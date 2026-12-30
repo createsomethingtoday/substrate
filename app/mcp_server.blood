@@ -1,0 +1,147 @@
+namespace substrate
+
+// Native MCP transport: a fixed provider and identity are selected at process
+// creation. Tool arguments can never select a home, bot, file, or command.
+struct McpServerState {initialized:bool = false,ready:bool = false}
+const MCP_SERVER_VERSION:str = "2025-06-18"
+
+fn mcp_server_mode(mode:str) -> bool {
+    local_connector(mode) || ext_provider(mode) || mode == "fixture" || mode == "timeout" || mode == "malformed"
+}
+fn mcp_server_catalog(mode:str) -> str {
+    let tools:Vec<str> = []
+    if mode == "role-context" || mode == "fixture" {
+        tools.push(r#"{"name":"read_role_context","description":"Read the assigned bot's verified local role document.","inputSchema":{"type":"object","properties":{},"required":[],"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}}"#)
+    }
+    if mode == "repository-context" || mode == "fixture" {
+        tools.push(r#"{"name":"search_repository_paths","description":"Find up to five matching paths in the approved local repository catalog.","inputSchema":{"type":"object","properties":{"query":{"type":"string","minLength":1,"maxLength":512}},"required":["query"],"additionalProperties":false},"annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}}"#)
+    }
+    if !mcp_extra_tool(mode).is_empty() {tools.push(mcp_extra_catalog(mode))}
+    let catalog = std.text.join(tools,",")
+    "{\"tools\":[${catalog}]}"
+}
+fn mcp_server_error(id:str,code:i64,message:str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"error\":{\"code\":${code},\"message\":${std.json.encode(message)}}}"
+}
+fn mcp_server_result(id:str,result:str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":${result}}"
+}
+
+// An empty query is valid only for the zero-argument role tool.
+fn mcp_server_call(mode:str,params:std.json.Value) -> Option<str> {
+    let .Object {keys,..} = params else {return .None}
+    if keys.len() != 2 || !rpc_has(params,"name") || !rpc_has(params,"arguments") {return .None}
+    let name = rpc_text(params,"name")
+    let .Object {keys:args,..} = rpc_field(params,"arguments") else {return .None}
+    if !mcp_extra_tool(mode).is_empty() && name == mcp_extra_tool(mode) {
+        if mode == "scoped-input" {
+            let digest = rpc_text(rpc_field(params,"arguments"),"digest")
+            if args.len() == 1 && sub_digest(digest) {return .Some(digest.clone())}
+        } else if args.len() == 0 {return .Some("")}
+        return .None
+    }
+    if name == "read_role_context" && (mode == "role-context" || mode == "fixture") && args.len() == 0 {return .Some("")}
+    if name != "search_repository_paths" || (mode != "repository-context" && mode != "fixture") || args.len() != 1 || args[0] != "query" {return .None}
+    let .Some(query) = rpc_field(rpc_field(params,"arguments"),"query").as_str() else {return .None}
+    if query.trim().is_empty() || query.len() > 512 || !single_line(query,512) {return .None}
+    .Some(move query)
+}
+
+fn mcp_server_reply(mode:str,frame:std.json.Value,mut state:McpServerState,body:Option<str> = .None) -> str {
+    let id = rpc_id(rpc_field(frame,"id"))
+    let response_id = if id.is_empty() {"null"} else {id.clone()}
+    let .Object {keys,..} = frame else {return mcp_server_error("null",-32600,"Invalid request")}
+    if !unique_object_tree(frame) || rpc_text(frame,"jsonrpc") != "2.0" {return mcp_server_error(response_id,-32600,"Invalid request")}
+    for idx in 0..keys.len() {let key = keys[idx]
+        if key != "jsonrpc" && key != "id" && key != "method" && key != "params" {return mcp_server_error(response_id,-32600,"Invalid request")}
+    }
+    let method = rpc_text(frame,"method")
+    if method == "notifications/initialized" && !rpc_has(frame,"id") {
+        if state.initialized {state.ready = true}
+        return ""
+    }
+    if id.is_empty() || method.is_empty() {return mcp_server_error(response_id,-32600,"Invalid request")}
+    if method == "ping" {return mcp_server_result(id,"{}")}
+    if method == "initialize" {
+        if state.initialized || rpc_text(rpc_field(frame,"params"),"protocolVersion") != MCP_SERVER_VERSION {return mcp_server_error(id,-32602,"Unsupported initialization")}
+        state.initialized = true
+        return mcp_server_result(id,r#"{"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"substrate-native-context","version":"0.1.0"}}"#)
+    }
+    if !state.ready {return mcp_server_error(id,-32000,"Server is not initialized")}
+    if method == "tools/list" {
+        let params = rpc_field(frame,"params")
+        if rpc_has(frame,"params") {
+            let .Object {keys:pkeys,..} = params else {return mcp_server_error(id,-32602,"Invalid parameters")}
+            if pkeys.len() != 0 {return mcp_server_error(id,-32602,"Invalid parameters")}
+        }
+        return mcp_server_result(id,mcp_server_catalog(mode))
+    }
+    if method != "tools/call" {return mcp_server_error(id,-32601,"Method not found")}
+    let .Some(query) = mcp_server_call(mode,rpc_field(frame,"params")) else {return mcp_server_error(id,-32602,"Invalid tool or arguments")}
+    let result:Option<str> = if mode == "fixture" {.Some(if query.is_empty() {"Fixture role"} else {"Fixture paths"})} else {body.clone()}
+    let ok = result.is_some()
+    let text = result ?? "No verified local context available."
+    mcp_server_result(id,"{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(text)}}],\"isError\":${!ok}}")
+}
+
+fn mcp_server_scope(raw:str,mode:str) -> Option<FleetBot> {
+    if raw.len() > 8192 || (!local_connector(mode) && !ext_provider(mode)) {return .None}
+    let value = try {std.json.decode<std.json.Value>(raw)?} catch {_ => return .None}
+    if !unique_object_tree(value) {return .None}
+    if rpc_has(value,"paused") && rpc_field(value,"paused").as_bool() != .Some(false) {return .None}
+    let connectors = try {std.json.decode<Vec<str>>(rpc_field(value,"connectors").encode())?} catch {_ => return .None}
+    let bot = FleetBot {id:rpc_text(value,"id"),folder:rpc_text(value,"folder"),name:rpc_text(value,"name"),agent:rpc_text(value,"agent"),soul:rpc_text(value,"soul"),avatar:"",skills:[],connectors,paused:false}
+    if !local_assigned(bot,mode) && !(ext_provider(mode) && profile_eligible(bot,mode)) {return .None}
+    .Some(move bot)
+}
+
+fn mcp_server_read() -> Option<std.json.Value> needs {std.sys.Stdio} fails {std.sys.IoError,std.Malformed,std.json.Bad} {
+    let line = std.bytes.Bytes.new()
+    while line.len() < 8192 {
+        if std.sys.Stdio.read_in_max(mut line,1)? == 0 {
+            if line.len() == 0 {return .None}
+            fail std.Malformed {at:line.len()}
+        }
+        if line.byte(line.len()-1) == 10 {return .Some(std.json.decode<std.json.Value>(line.to_str()?)?)}
+    }
+    fail std.Malformed {at:8192}
+}
+
+fn mcp_server(mode:str) -> u8 needs {std.sys.Stdio,std.sys.Clock,std.sys.Env,std.sys.Fs,std.os.Libc,std.sys.Process} {
+    if !mcp_server_mode(mode) {return 2}
+    if mode == "timeout" {std.sys.Clock.sleep(std.time.millis(5000)); return 0}
+    try {
+        if mode == "malformed" {peer_send("{malformed fixture")?; return 0}
+        let home = std.sys.Env.var("HOME") ?? ""
+        let bot:Option<FleetBot> = if mode == "fixture" {.None} else {mcp_server_scope(std.sys.Env.var("SUBSTRATE_MCP_BOT") ?? "",mode)}
+        if mode != "fixture" && (bot.is_none() || home.is_empty() || !home.starts_with("/")) {return 2}
+        let token = ""
+        if ext_provider(mode) {
+            let .Some(secret) = mcp_server_read()? else {return 2}
+            let .Some(value) = secret.as_str() else {return 2}
+            if !profile_token_valid(mode,value) {return 2}
+            token = value.clone()
+        }
+        let state = McpServerState {}
+        for _ in 0..256 {
+            let .Some(frame) = mcp_server_read()? else {return 0}
+            let body:Option<str> = .None
+            // Validate the complete envelope before permitting any local read.
+            let probe = state.clone()
+            let checked = mcp_server_reply(mode,frame,mut probe)
+            if state.ready && rpc_text(frame,"method") == "tools/call" && !checked.contains("\"error\":") {
+                if bot is .Some(scope) {
+                    if mcp_server_call(mode,rpc_field(frame,"params")) is .Some(query) {
+                        body = if ext_provider(mode) || mode == "chrome-devtools" {mcp_remote_read(mode,token)}
+                            else if mode == "scoped-input" {mcp_scoped_preview(home,scope,query)}
+                            else if mcp_extra_local(mode) {mcp_source_preview(home,scope,mode)}
+                            else if mode == "role-context" {local_role("${home}/Library/Application Support/orca-dev-business-suggestions/bots",scope)} else {local_repository(home,query)}
+                    }
+                }
+            }
+            let reply = mcp_server_reply(mode,frame,mut state,body)
+            if !reply.is_empty() {peer_send(reply)?}
+        }
+        0
+    } catch {std.sys.IoError {..} => 3,std.Malformed {..} => 2,std.json.Bad {..} => 2}
+}

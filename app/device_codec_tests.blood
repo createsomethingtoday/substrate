@@ -1,0 +1,31 @@
+namespace substrate
+
+test "device codec presents encoded BGRA as RGBA and fits a wide display" {
+    let pixels = Vec.filled<u8>(1200*400*4,255u8)
+    for i in 0..480000u64 {
+        pixels[i*4] = 12u8
+        pixels[i*4+1] = 48u8
+        pixels[i*4+2] = 223u8
+    }
+    let url = device_encode(DeviceFrame {width:1200,height:400,pixels:move pixels})
+    assert url.starts_with("data:image/jpeg;base64,") && url.len()<=48000
+    let .Some(img) = device_decode(url) else {assert false;return}
+    assert img.w == 960 && img.h == 320
+    assert img.pixels[0] > 210 && img.pixels[1] < 60 && img.pixels[2] < 25 && img.pixels[3] == 255
+}
+
+test "device codec bounds busy frames and rejects invalid images" {
+    let pixels = Vec.filled<u8>(512*512*4,255u8)
+    for i in 0..262144u64 {
+        let value = ((i*7919 + i*i*11) % 256).to_u8()
+        for c in 0..3u64 {pixels[i*4+c] = value}
+    }
+    let url = device_encode(DeviceFrame {width:512,height:512,pixels:move pixels})
+    assert !url.is_empty() && url.len()<=48000
+    let .Some(img) = device_decode(url) else {assert false;return}
+    assert img.w == img.h && img.w <= 512
+    assert device_encode(DeviceFrame {width:2,height:2,pixels:[]}).is_empty()
+    assert device_decode("data:image/jpeg;base64,AA==").is_none()
+    assert device_decode("https://example.invalid/a.jpg").is_none()
+    assert device_decode(std.text.repeat("x",48001)).is_none()
+}

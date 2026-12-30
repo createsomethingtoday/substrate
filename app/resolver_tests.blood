@@ -1,0 +1,34 @@
+namespace substrate
+
+test "resolver exposes just var link metadata to the linked app server" {
+    let rule = "(allow file-read-metadata (literal \"/var\"))"
+    for linked in [false,true] {
+        let cmd = bot_server_command("/synthetic/client","/private/tmp/probe","/Users/fixture",linked)
+        let policy = cmd.args[1]
+        assert policy.contains(rule) == linked
+        assert !policy.contains("(subpath \"/var\")") && !policy.contains("(allow file-read* (literal \"/var\"))")
+        assert policy.contains("(deny network*)") == !linked
+        assert policy.contains("(deny network-inbound)") == linked
+        assert policy.contains("(deny network-bind)") == linked
+        assert policy.contains("(deny file-write*)") && policy.contains("(deny file-read*)")
+        assert policy.contains("(deny mach-lookup (global-name \"com.apple.securityd\"))")
+        assert policy.contains("(deny file-write* (literal \"/Users/fixture/.codex/auth.json\")") == linked
+    }
+}
+
+test "resolver requires the earlier zero-send account stop and cannot treat it as approval" {
+    let t = live_test_failure()
+    assert resolver_stopped(t)
+    assert !resolver_stopped(live_test_complete())
+    t.send_reserved = true
+    assert !resolver_stopped(t)
+    t.send_reserved = false
+    t.role_written = true
+    assert !resolver_stopped(t)
+    t.role_written = false
+    t.reaped = false
+    assert !resolver_stopped(t)
+    t.reaped = true
+    t.reason = .None
+    assert !resolver_stopped(t)
+}

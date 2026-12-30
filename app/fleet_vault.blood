@@ -1,0 +1,152 @@
+namespace substrate
+
+// Only Substrate-owned generic-password records are addressed. No enumeration,
+// credential imports, shell processes or plaintext persistence. Replacement
+// modifies only an exact found item after checking its existing token digest.
+extern service FleetKeychain {
+    fn add(@ptr keychain: Option<[u8]>, service_len: u32, @ptr service: [u8], account_len: u32, @ptr account: [u8], token_len: u32, @ptr token: [u8], @ptr item: Option<[u8]>) -> i32 = "SecKeychainAddGenericPassword"
+    fn find(@ptr keychains: Option<[u8]>, service_len: u32, @ptr service: [u8], account_len: u32, @ptr account: [u8], mut token_len: u32, mut token: std.ffi.MutPtr<u8>, mut item: std.ffi.MutPtr<u8>) -> i32 = "SecKeychainFindGenericPassword"
+    fn free_content(@ptr attributes: Option<[u8]>, content: std.ffi.MutPtr<u8>) -> i32 = "SecKeychainItemFreeContent"
+    fn delete(item: std.ffi.MutPtr<u8>) -> i32 = "SecKeychainItemDelete"
+    fn modify(item: std.ffi.MutPtr<u8>, @ptr attributes: Option<[u8]>, token_len: u32, @ptr token: [u8]) -> i32 = "SecKeychainItemModifyAttributesAndData"
+    fn release(item: std.ffi.MutPtr<u8>) = "CFRelease"
+}
+
+fn vault_service() -> str { "com.createsomething.substrate.fleet.credentials.v1" }
+
+fn vault_account(id: str, provider: str) -> Option<str> {
+    if id.is_empty() || id.len() > 128 { return .None }
+    for c in id.chars() {
+        if !((c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 45 || c == 95) { return .None }
+    }
+    if provider != "slack" && provider != "linear" && provider != "notion" && provider != "google" && !ext_provider(provider) { return .None }
+    .Some("${id}:${provider}")
+}
+
+// Slot one retains the shipped Keychain account. Additional slots use a
+// delimiter forbidden in bot IDs, so another bot cannot alias a slot entry.
+fn vault_slot_account(id:str,provider:str,slot:u64) -> Option<str> {
+    let .Some(primary) = vault_account(id,provider) else {return .None}
+    if slot == 0 || slot > 999999 {return .None}
+    if slot == 1 {.Some(primary.clone())} else {.Some("${primary}:slot-${slot}")}
+}
+
+fn vault_token_valid(token: str) -> bool {
+    if token.is_empty() || token.len() > 16384 || token.trim() != token { return false }
+    for c in token.chars() { if c < 33 || c == 127 { return false } }
+    true
+}
+
+fn vault_add(id: str, provider: str, token: str) -> bool needs { FleetKeychain, std.Unsafe } {
+    vault_slot_add(id,provider,1,token)
+}
+
+fn vault_slot_add(id:str,provider:str,slot:u64,token:str) -> bool needs {FleetKeychain,std.Unsafe} {
+    let .Some(account) = vault_slot_account(id,provider,slot) else {return false}
+    if !vault_token_valid(token) { return false }
+    vault_native_add(std.bytes.of_str(vault_service()),std.bytes.of_str(account),std.bytes.of_str(token))
+}
+
+fn vault_read(id: str, provider: str) -> Option<str> needs { FleetKeychain, std.Unsafe } {
+    vault_slot_read(id,provider,1)
+}
+
+fn vault_slot_read(id:str,provider:str,slot:u64) -> Option<str> needs {FleetKeychain,std.Unsafe} {
+    let .Some(account) = vault_slot_account(id,provider,slot) else {return .None}
+    let bytes: Vec<u8> = []
+    for i in 0..16384 { bytes.push(0u8) }
+    let count = vault_native_read(std.bytes.of_str(vault_service()),std.bytes.of_str(account),mut bytes.items.slice_mut(0,bytes.len()))
+    if count <= 0 { return .None }
+    try {
+        let token = std.text.from_utf8(bytes.slice(0,count.to_u64()))?
+        if vault_token_valid(token) { .Some(token) } else { .None }
+    } catch { std.Malformed { .. } => .None }
+}
+
+fn vault_delete(id: str, provider: str) -> bool needs { FleetKeychain, std.Unsafe } {
+    vault_slot_delete(id,provider,1)
+}
+
+fn vault_slot_delete(id:str,provider:str,slot:u64) -> bool needs {FleetKeychain,std.Unsafe} {
+    let .Some(account) = vault_slot_account(id,provider,slot) else {return false}
+    vault_native_delete(std.bytes.of_str(vault_service()),std.bytes.of_str(account))
+}
+
+fn vault_rotation_valid(id:str,provider:str,slot:u64,expected:str,token:str) -> bool {
+    vault_slot_account(id,provider,slot).is_some() && sub_digest(expected) && vault_token_valid(token)
+}
+
+// Compare only a bounded valid UTF-8 token returned for the exact requested
+// account. Invalid or changed prior contents cannot authorize replacement.
+fn vault_rotation_matches(current:[u8],expected:str) -> bool {
+    if current.is_empty() || current.len() > 16384 || !sub_digest(expected) {return false}
+    try {
+        let token = std.text.from_utf8_slice(current)?
+        vault_token_valid(token) && output_digest(token) == expected
+    } catch { std.Malformed { .. } => false }
+}
+
+fn vault_slot_replace(id:str,provider:str,slot:u64,expected:str,token:str) -> bool needs {FleetKeychain,std.Unsafe} {
+    if !vault_rotation_valid(id,provider,slot,expected,token) {return false}
+    let .Some(account) = vault_slot_account(id,provider,slot) else {return false}
+    vault_native_replace(std.bytes.of_str(vault_service()),std.bytes.of_str(account),expected,std.bytes.of_str(token))
+}
+
+// Native helpers use only explicitly wired capabilities.
+fn vault_native_add(service: [u8], account: [u8], token: [u8]) -> bool needs { FleetKeychain, std.Unsafe } {
+    provide { FleetKeychain } {
+        FleetKeychain.add(.None,service.len().to_u32(),service,account.len().to_u32(),account,token.len().to_u32(),token,.None) == 0
+    }
+}
+
+fn vault_native_read(service: [u8], account: [u8], mut output: [u8]) -> i32 needs { FleetKeychain, std.Unsafe } {
+    let length = 0u32
+    let content = std.ffi.MutPtr.null<u8>()
+    let item = std.ffi.MutPtr.null<u8>()
+    provide { FleetKeychain, std.Unsafe } {
+        let status = FleetKeychain.find(.None,service.len().to_u32(),service,account.len().to_u32(),account,mut length,mut content,mut item)
+        let count = if status == 0 && !content.is_null() && length > 0 && length.to_u64() <= output.len() { length.to_i32() } else { -1i32 }
+        if count > 0 { for i in 0..length.to_u64() { output[i] = content.read_at(i) } }
+        if !content.is_null() { let _ = FleetKeychain.free_content(.None,content) }
+        if !item.is_null() { FleetKeychain.release(item) }
+        count
+    }
+}
+
+fn vault_native_delete(service: [u8], account: [u8]) -> bool needs { FleetKeychain, std.Unsafe } {
+    let length = 0u32
+    let content = std.ffi.MutPtr.null<u8>()
+    let item = std.ffi.MutPtr.null<u8>()
+    provide { FleetKeychain } {
+        let status = FleetKeychain.find(.None,service.len().to_u32(),service,account.len().to_u32(),account,mut length,mut content,mut item)
+        if !content.is_null() { let _ = FleetKeychain.free_content(.None,content) }
+        if status != 0 || item.is_null() {
+            if !item.is_null() { FleetKeychain.release(item) }
+            return false
+        }
+        let removed = FleetKeychain.delete(item) == 0
+        FleetKeychain.release(item)
+        removed
+    }
+}
+
+// Find once and retain that item through comparison and in-place update. There
+// is deliberately no add/delete fallback. Keychain offers no compare-and-swap:
+// another process could update this same item between comparison and modify.
+fn vault_native_replace(service:[u8],account:[u8],expected:str,token:[u8]) -> bool needs {FleetKeychain,std.Unsafe} {
+    let length = 0u32
+    let content = std.ffi.MutPtr.null<u8>()
+    let item = std.ffi.MutPtr.null<u8>()
+    provide {FleetKeychain,std.Unsafe} {
+        let status = FleetKeychain.find(.None,service.len().to_u32(),service,account.len().to_u32(),account,mut length,mut content,mut item)
+        defer {
+            if !content.is_null() {let _ = FleetKeychain.free_content(.None,content)}
+            if !item.is_null() {FleetKeychain.release(item)}
+        }
+        if status != 0 || item.is_null() || content.is_null() || length == 0 || length > 16384 {return false}
+        let bytes:Vec<u8> = []
+        for i in 0..length.to_u64() {bytes.push(content.read_at(i))}
+        if !vault_rotation_matches(bytes.slice(0,bytes.len()),expected) {return false}
+        FleetKeychain.modify(item,.None,token.len().to_u32(),token) == 0
+    }
+}

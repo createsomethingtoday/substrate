@@ -1,0 +1,54 @@
+namespace substrate
+
+// Bind one decision to this worker, turn, tool invocation and reviewed bytes.
+// The only output capability here is the already-open provider pipe.
+fn fleet_read_key(w:BotWorker) -> str {
+    let t = w.wire.tool
+    let fields:Vec<str> = ["${w.session}",w.wire.thread.clone(),w.wire.turn.clone(),t.item.clone(),
+        w.read_id.clone(),fleet_tool_name(t.provider,t.detail),t.channels.clone(),t.kind.clone(),t.input.clone(),t.output.clone(),t.device.target.clone(),output_digest(t.device.image)]
+    output_digest(std.json.encode(fields))
+}
+
+fn fleet_answer_read(mut w:BotWorker,mut b:BotChat,allow:bool) needs {std.sys.Process} {
+    let .Some(ctx) = b.fleet_context else {bot_failed(mut b,.Unsupported);return}
+    let t = w.wire.tool
+    if w.fixed || w.read_id.is_empty() || b.read_request != fleet_read_key(w) || b.read_choice != .Some(allow) ||
+        w.session != b.session || b.at != .Some(w.owner) || b.leaving || !fleet_route(b) ||
+        b.stage != .Sending || !b.account_checked || !b.opened || !t.called || t.done ||
+        t.turn != w.wire.turn || w.wire.phase != .Streaming || w.wire.closed ||
+        t.detail != ctx.detail || t.provider != ctx.provider || t.channels != ctx.channels || t.channels.is_empty() {
+        bot_failed(mut b,.Unsupported)
+        return
+    }
+    if t.provider == "host" && (!host_decision_matches(w,b) || (allow && t.output.is_empty())) {
+        bot_failed(mut b,.Unsupported)
+        return
+    }
+    if t.provider==LIVE_LINEAR && allow && (!harness_shareable(t.output) || t.output==t.channels || t.output.len()>8192) {
+        bot_failed(mut b,.Unsupported)
+        return
+    }
+    if allow && t.search_limited {bot_failed(mut b,.Unsupported);return}
+    let result = if allow {fleet_tool_result(t)} else {fleet_decline_result(t)}
+    let response = "{\"id\":${w.read_id},\"result\":${result}}"
+    let rec_host = t.provider == "host"
+    let rec_provider = t.provider.clone()
+    let rec_scope = fleet_tool_scope(t.provider,t.detail)
+    let rec_image = !b.device.image.is_empty()
+    w.wire.tool.declined = !allow
+    if !allow {w.wire.tool.device = DeviceReview {}}
+    b.device = DeviceReview {}
+    let answered=w.read_id.clone()
+    let rec_kind = b.host_kind.clone()
+    let rec_output = !b.host_output.is_empty()
+    let rec_conv = allow && ob_has_conversation_allowance(b,rec_host,rec_kind,rec_output,rec_provider)
+    w.read_id = ""
+    b.host_kind = ""; b.ctx_followup = false; b.host_input = ""; b.host_output = ""
+    b.read_request = ""
+    b.read_choice = .None
+    b.focus_read = false
+    b.auto_working = false
+    if !fleet_write_open(mut w.child,response) {bot_failed(mut b,.Transport);return}
+    ob_record_approval_receipt(mut b,rec_host,rec_kind,rec_output,rec_image,rec_scope,allow,rec_conv)
+    w.wire.awaiting_resolution.push(move answered)
+}

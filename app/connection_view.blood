@@ -1,0 +1,90 @@
+namespace substrate
+
+// Keep the composer out of the layout until the thread has been verified.
+// Close remains a stable keyboard target as the account read completes.
+fn bot_connection_view(s: State, mut v: ui.View<Msg>, small: bool) {
+    let b = s.bot
+    if s.daily_enabled && b.stage == .Checked && b.choosing { daily_models_view(s,mut v,small); return }
+    let at = current(s.desk)
+    let stamp = s.service_token
+    let title = label_style(mut v,if small { 16.0 } else { 19.0 },INK,true)
+    let body = label_style(mut v,if small { 13.5 } else { 15.0 },BODY,false)
+    let quiet = label_style(mut v,12.5,MUTED,false)
+    let alert = label_style(mut v,13.0,ALERT,true)
+    let primary = bot_primary(mut v)
+    let secondary = action_style(mut v,ACTIVE,INK,13.0,true)
+    let card = surface(mut v,if s.fleet_session {PAPER} else {CHROME},10.0)
+    let pad: f32 = if small { 12.0 } else { 20.0 }
+    if s.daily_enabled && b.stage == .Checked {
+        v.scroll("confirmation",ui.Box {w:.Fill,h:.Fill,style:card,pad:ui.Insets.xy(pad,pad),gap:8.0}) { mut v =>
+            v.text("heading","ChatGPT sign-in confirmed",title)
+            v.text_box("choice","System default · ${daily_selection(b.config)}",.Fill,.Hug,quiet)
+            if s.fleet_session && b.fleet_context is .Some(c) && !c.quick {
+                let scope = if c.provider==CREATIVE {CREATIVE_SCOPE} else if c.provider == "host" {entry_scope(c.channels)}
+                    else if s.memory.share && c.provider == LIVE_LINEAR {"Live Linear access sends current assigned issue identifiers and titles automatically to OpenAI, once per turn. No Linear writes."}
+                    else if s.memory.share {"Only the reviewed ${fleet_tool_scope(c.provider,c.detail)} snapshot is shared automatically."}
+                    else {"Text only. No tools or connectors."}
+                v.text_box("scope",scope,.Fill,.Hug,body)
+                v.text_box("explain","Start chat shares ${b.name}’s instructions with OpenAI. Your first message waits for Send.",.Fill,.Hug,body)
+                v.button_styled("instructions",if s.memory.show_instructions {"Hide instructions"} else {"Review instructions"},secondary,.Daily(at,stamp,.Instructions))
+                if s.memory.show_instructions {v.text_box("preview",c.instructions,.Fill,.Hug,body)}
+            } else {
+                v.text_box("explain",if quick_chat(b) {"Start chat shares only these instructions with OpenAI."} else {"Start chat shares this role with OpenAI."},.Fill,.Hug,body)
+                if b.fleet_context is .Some(context) {
+                    v.text_box("preview",if context.quick {"${QUICK_BASE}\n${QUICK_INSTRUCTIONS}"} else {context.instructions.clone()},.Fill,.Hug,body)
+                } else {v.text_box("preview",daily_role(b.key,b.config),.Fill,.Hug,body)}
+            }
+            let hint = if b.discover && !b.catalog.ready {"Checking available models and usage…"} else if !daily_can_start(b) { "Check models and usage to verify your saved choice." }
+                else if !s.preference_note.is_empty() { s.preference_note.clone() }
+                else { "Check expires in two minutes. Sending uses your subscription." }
+            v.text_box("privacy",hint,.Fill,.Hug,quiet)
+        }
+    } else {
+    v.col("check",ui.Box {w:.Fill,style:card,pad:ui.Insets.xy(pad,pad),gap:9.0}) { mut v =>
+        if b.stage == .Checked {
+            v.text_box("heading","ChatGPT sign-in confirmed",.Fill,.Hug,title)
+            v.text_box("explain","Starting a chat shares ${b.name}’s built-in role with OpenAI.",.Fill,.Hug,body)
+            v.text_box("preview",bot_role(b.key),.Fill,.Hug,body)
+            v.text_box("privacy","No chat is open. This check lasts two minutes. Sending uses your subscription.",.Fill,.Hug,quiet)
+        } else if b.stage == .Failed {
+            let heading = if b.open_requested { "Chat unavailable" }
+                else if b.account_checked { "Check sign-in again" } else { "Sign-in unconfirmed" }
+            v.text_box("heading",heading,.Fill,.Hug,title)
+            v.text_box("issue",bot_issue(b),.Fill,.Hug,body)
+            if b.open_requested {
+                v.text_box("role",if quick_chat(b) {"Codex may have received instructions and opened a chat."} else {"Codex may have received the role and opened a chat."},.Fill,.Hug,quiet)
+            }
+            v.text_box("delivery","No message was sent.",.Fill,.Hug,quiet)
+        } else if bot_starting(b) {
+            v.text_box("heading",if quick_chat(b) {"Opening Quick ask"} else {"Opening a chat with ${b.name}"},.Fill,.Hug,title)
+            v.text_box("explain",if s.fleet_session {"Codex is opening the chat. No message has been sent."} else {"Codex is preparing a temporary, text-only chat. Your local note stays here."},.Fill,.Hug,body)
+        } else {
+            v.text_box("heading","Checking your Codex sign-in",.Fill,.Hug,title)
+            v.text_box("explain","OpenAI may check workspace access. This step won’t open a chat or share a bot role.",.Fill,.Hug,body)
+        }
+    }
+    v.space()
+    }
+    v.col("bot-input",ui.Box {w:.Fill,pad:ui.Insets.xy(4.0,6.0)}) { mut v =>
+        v.row("buttons",ui.Box {align:.Center,gap:6.0}) { mut v =>
+            if s.daily_enabled && b.stage == .Checked {
+                let action = if b.catalog.ready { DailyAction.Choose } else { DailyAction.Fetch }
+                v.button_styled("models","Models & usage",secondary,.Daily(at,stamp,action))
+                v.describe(0u8,"Show Codex models and subscription usage for this sign-in without starting a chat.")
+            } else { v.text("status",bot_status(b),if b.stage == .Failed { alert } else { quiet }) }
+            v.space()
+            if b.stage == .Checked {
+                if daily_can_start(b) {
+                    v.button_styled("start","Start chat",primary,.Bot(at,stamp,.StartChat))
+                    v.describe(0u8,"Share the reviewed instructions with OpenAI and open a temporary chat. No message is sent.")
+                }
+            } else if b.stage == .Failed {
+                v.button_styled("providers",if s.fleet_session {"Back to review"} else {"Back to providers"},secondary,.Bot(at,stamp,.Providers))
+                v.describe(0u8,if s.fleet_session {"Review bot instructions without reconnecting"} else {"Return to provider choices without reconnecting"})
+            } else {
+                v.button_styled("stop","Cancel",secondary,.Bot(at,stamp,.Stop))
+                v.describe(0u8,"Cancel this connection and return to the desk")
+            }
+        }
+    }
+}

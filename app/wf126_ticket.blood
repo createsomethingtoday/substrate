@@ -1,0 +1,26 @@
+namespace substrate
+
+// Rebuild both MCP representations from one checked version. The upstream
+// may successfully read review comments without reading Zendesk.
+fn wf126_ticket_reply(result:std.json.Value,version:str)->Result<str,str> {
+    let reject="template_review_get_ticket_thread [evidence] No matching public thread was verified."
+    let payload=if rpc_has(result,"structuredContent") {rpc_field(result,"structuredContent")} else {
+        let .List {items}=rpc_field(result,"content") else {return .Err(reject)}
+        if items.len()!=1 {return .Err(reject)}
+        try {std.json.decode<std.json.Value>(rpc_text(items[0],"text"))?} catch {_=>return .Err(reject)}
+    }
+    let data=rpc_field(payload,"data")
+    if !unique_object_tree(payload) || !wf_hub_envelope_ok(payload) || rpc_field(payload,"ok").as_bool()!=.Some(true) || !wf_record_id_valid(version) || rpc_text(data,"version_id")!=version {return .Err(reject)}
+    let thread=rpc_field(data,"thread")
+    let status=rpc_text(data,"thread_status")
+    if rpc_has(data,"thread") && thread is .Null && (status=="no_ticket_linked" || status=="zendesk_not_configured") {
+        return .Err("template_review_get_ticket_thread [lookup] ${status}. No live ticket was read. Keep hold verification open.")
+    }
+    if (rpc_has(data,"thread_status") && status!="read") || rpc_field(thread,"includesInternalNotes").as_bool()!=.Some(false) {return .Err(reject)}
+    let .List {items}=rpc_field(thread,"comments") else {return .Err(reject)}
+    for i in 0..items.len() {
+        if rpc_field(items[i],"isPublic").as_bool()!=.Some(true) {return .Err(reject)}
+    }
+    let body="{\"ok\":true,\"data\":{\"version_id\":${std.json.encode(version)},\"thread_status\":\"read\",\"thread_read\":true,\"thread\":${thread.encode()}}}"
+    .Ok("{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(body)}}],\"structuredContent\":${body}}")
+}

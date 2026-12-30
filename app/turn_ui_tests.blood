@@ -1,0 +1,119 @@
+namespace substrate
+
+test "compact run controls reopen a closed request and replay an approval without acting" {
+    provide { std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let workers = Vec.new<Worker>()
+        defer shutdown(move workers)
+        let s = State { desk: new_desk() }
+        let scene = ui.Scene.open<Msg>(1024, 550.0, 460.0)
+        frame(mut scene, s)
+        event(mut scene, mut s, .Key { key: .Char(116u32), mods: ui.Mods { cmd: true } })
+        let at = current(s.desk)
+        let workspace = ui.key("root").child("workspace")
+        let page = workspace.child("page")
+        let composer = page.child("composer")
+        assert click(mut scene, mut s, composer.child("controls").child("script"))
+        assert click(mut scene, mut s, composer.child("examples").child("request"))
+        assert scene.focused() == composer_id(at)
+        assert s.desk.spaces[0].chats[2].draft == "/run task Review the launch checklist"
+        assert live_count(s.desk) == 0
+        event(mut scene, mut s, .Key { key: .Enter })
+        let .Some(proposal) = await_request(mut workers, mut s, exe, at) else { assert false; return }
+        scene.invalidate()
+        frame(mut scene, s)
+        let actions = page.child("approval-actions-${proposal.run}")
+        assert scene.rect_of(actions.child("allow")).is_some()
+        assert scene.rect_of(composer_id(at)).is_none()
+        event(mut scene, mut s, .Key { key: .Enter })
+        assert s.vote.is_none() && s.desk.items.is_empty()
+        event(mut scene, mut s, .Key { key: .Char(119u32), mods: ui.Mods { cmd: true } })
+        assert current(s.desk) != at && !s.desk.spaces[0].chats[2].open
+        assert scene.rect_of(actions.child("allow")).is_none()
+        assert click(mut scene, mut s, workspace.child("status").child("runs"))
+        assert current(s.desk) == at && s.desk.spaces[0].chats[2].open
+        assert click(mut scene, mut s, actions.child("allow"))
+        assert s.vote.is_some() && s.desk.items.is_empty()
+        assert drain_processes(mut workers, mut s, exe)
+        assert s.desk.items.len() == 1 && s.desk.items[0].body == proposal.text
+        scene.invalidate()
+        frame(mut scene, s)
+        let snapshot = std.json.encode(s.desk)
+        assert click(mut scene, mut s, page.child("context").child("log"))
+        let playback = page.child("playback")
+        assert click(mut scene, mut s, playback.child("first").child("action"))
+        assert s.log == .Some(LogCursor { turn: 0, frame: 0 })
+        for _ in 0..2u64 { assert click(mut scene, mut s, playback.child("next")) }
+        assert s.log == .Some(LogCursor { turn: 0, frame: 2 })
+        assert scene.rect_of(page.child("replay-0-2").child("permission")).is_some()
+        assert scene.rect_of(actions.child("allow")).is_none()
+        assert click(mut scene, mut s, playback.child("last").child("action"))
+        event(mut scene, mut s, .Key { key: .Escape })
+        assert s.log.is_none() && s.vote.is_none()
+        assert std.json.encode(s.desk) == snapshot
+    }
+}
+
+test "compact run controls never redirect stale stop actions to a replacement" {
+    let s = State { desk: new_desk() }
+    new_chat(mut s.desk)
+    let at = current(s.desk)
+    assert start_turn(mut s.desk, "slow First") == .Started
+    let scene = ui.Scene.open<Msg>(1024, 550.0, 460.0)
+    frame(mut scene, s)
+    let controls = ui.key("root").child("workspace").child("page").child("composer").child("controls")
+    let stale = controls.child("stop-${run_id(at, 1)}")
+    assert scene.rect_of(stale).is_some()
+    cancel_turn(mut s.desk, at)
+    assert start_turn(mut s.desk, "slow Second") == .Started
+    scene.invalidate()
+    frame(mut scene, s)
+    assert scene.rect_of(stale).is_none()
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, .Stop(at, run_id(at, 1)), mut cmds)
+    assert running(s.desk.spaces[0].chats[2])
+    event(mut scene, mut s, .Key { key: .Char(46u32), mods: ui.Mods { cmd: true } })
+    assert s.desk.spaces[0].chats[2].turns[1].end == .Cancelled
+    assert live_count(s.desk) == 0
+}
+
+test "compact keyboard access reaches Deny before Allow once, without implicit selection" {
+    let s = State { desk: new_desk() }
+    new_chat(mut s.desk)
+    let at = current(s.desk)
+    assert start_turn(mut s.desk, "task Review") == .Started
+    let proposal = Packet { kind: .Tool, run: run_id(at, 1), seq: 1, tool: TOOL_NAME, text: "Review" }
+    assert apply_event(mut s.desk, at, proposal)
+    let scene = ui.Scene.open<Msg>(1024, 550.0, 460.0)
+    frame(mut scene, s)
+    let actions = ui.key("root").child("workspace").child("page").child("approval-actions-${proposal.run}")
+    let allow = actions.child("allow")
+    let deny = actions.child("deny")
+    assert scene.focused() != allow && scene.focused() != deny
+    let visited = false
+    for _ in 0..100u64 {
+        event(mut scene, mut s, .Key { key: .Tab })
+        if scene.focused() == deny { visited = true }
+        if scene.focused() == allow { break }
+    }
+    assert visited && scene.focused() == allow && s.vote.is_none()
+    event(mut scene, mut s, .Key { key: .Tab, mods: ui.Mods { shift: true } })
+    assert scene.focused() == deny
+    event(mut scene, mut s, .Key { key: .Enter })
+    let .Some(decision) = s.vote else { assert false; return }
+    assert decision.kind == .Deny && bound_decision(proposal, decision)
+    assert s.desk.items.is_empty()
+}
+
+test "new chat tabs show the request subject while the transcript retains the script command" {
+    let d = new_desk()
+    for prompt in ["task Review the brief", "slow Review the brief", "plan Review the brief, Share feedback", "Review the brief"] {
+        new_chat(mut d)
+        assert start_turn(mut d, prompt) == .Started
+        let at = current(d)
+        assert d.spaces[at.space].chats[at.chat].title == "Review the brief"
+        assert d.spaces[at.space].chats[at.chat].lines[0].body == "/run ${prompt}"
+        cancel_turn(mut d, at)
+    }
+    assert valid_desk(d)
+}

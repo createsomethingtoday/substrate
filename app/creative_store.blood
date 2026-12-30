@@ -1,0 +1,60 @@
+namespace substrate
+
+// Codex imageGeneration.result is raw standard base64, never a URL or path.
+const CREATIVE_PNG_BYTES:u64 = 16777216
+const CREATIVE_PNG_PIXELS:u64 = 16777216
+const CREATIVE_RESULT_BYTES:u64 = 22369624
+
+fn creative_be32(bytes:[u8],at:u64) -> u64 {
+    bytes[at].to_u64()*16777216 + bytes[at+1].to_u64()*65536 +
+        bytes[at+2].to_u64()*256 + bytes[at+3].to_u64()
+}
+
+// Inspect IHDR before the native decoder can allocate a pixel buffer.
+fn creative_png_header(bytes:[u8]) -> bool {
+    if bytes.len()<45 || bytes.len()>CREATIVE_PNG_BYTES {return false}
+    for i in 0..8u64 {
+        let signature = [137u8,80u8,78u8,71u8,13u8,10u8,26u8,10u8]
+        if bytes[i]!=signature[i] {return false}
+    }
+    if creative_be32(bytes,8)!=13 || bytes[12]!=73 || bytes[13]!=72 || bytes[14]!=68 || bytes[15]!=82 {return false}
+    let w = creative_be32(bytes,16)
+    let h = creative_be32(bytes,20)
+    w>0 && h>0 && w<=4096 && h<=4096 && w*h<=CREATIVE_PNG_PIXELS
+}
+
+fn creative_png(result:str) -> Option<Vec<u8>> {
+    if result.is_empty() || result.len()>CREATIVE_RESULT_BYTES || result.len()%4!=0 {return .None}
+    try {
+        let bytes = std.enc.base64_decode_vec_with(std.bytes.of_str(result),.Standard,.Strict)?
+        if !creative_png_header(bytes.view_of()) || std.enc.base64_str(bytes.view_of(),.Standard)!=result {return .None}
+        let decoded = image.png_decode(bytes.view_of(),image.Caps {max_pixels:CREATIVE_PNG_PIXELS,max_chunks:8192},.Libpng)?
+        if decoded.w.to_u64()!=creative_be32(bytes.view_of(),16) || decoded.h.to_u64()!=creative_be32(bytes.view_of(),20) ||
+            decoded.pixels.len()!=decoded.w.to_u64()*decoded.h.to_u64()*4 {return .None}
+        .Some(move bytes)
+    } catch {_ => .None}
+}
+
+// root is the caller-resolved, trusted private app directory. Its ancestors
+// must be trusted too: path-based Fs operations cannot defend hostile renames.
+// CreateNew rejects existing regular files and symlinks; no replacement occurs.
+fn creative_store(root:str,result:str) -> Option<str> needs {std.sys.Fs} {
+    if !root.starts_with("/") || root=="/" || root.ends_with("/") {return .None}
+    let .Some(bytes) = creative_png(result) else {return .None}
+    try {
+        if std.sys.Fs.resolve(root)?!=root || !archive_directory(root) {return .None}
+        let folder = "${root}/images"
+        if !std.sys.Fs.exists(folder)? {std.sys.Fs.create_dir_mode(folder,448u32)?}
+        if !archive_directory(folder) {return .None}
+        let digest = std.enc.hex_str_in(std.crypto.sha256(bytes.view_of()),.Lower)
+        let path = "${folder}/${digest}.png"
+        let fd = std.sys.Fs.open(path,.CreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd,bytes.view_of())?
+        std.sys.Fs.sync(fd,.Stable)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder))?
+        let saved = std.sys.Fs.read_regular_bounded_nofollow(path,CREATIVE_PNG_BYTES)?
+        if std.enc.hex_str_in(std.crypto.sha256(saved.view_of()),.Lower)!=digest {return .None}
+        .Some(move path)
+    } catch {_ => .None}
+}

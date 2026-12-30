@@ -1,0 +1,79 @@
+namespace substrate
+
+// Local transcript only: no provider session ID, replay, launch or retry authority.
+@derive(Eq,std.Json)
+struct ClaudeExchange {prompt:str,reply:str}
+@derive(Eq,std.Json)
+struct ClaudeJournal {owner:str="",model:str="",revision:u64=0,turns:Vec<ClaudeExchange> = []}
+const CLAUDE_JOURNAL_TURNS:u64=24
+const CLAUDE_JOURNAL_BYTES:u64=1048576
+
+fn claude_journal_leaf(id:str) -> str {"claude-journal-${output_digest(id)}.json"}
+fn claude_journal_valid(j:ClaudeJournal) -> bool {
+    if !inv_leaf(j.owner) || !inv_leaf(j.model) || j.owner.len()>128 || j.model.len()>128 || j.turns.len()>CLAUDE_JOURNAL_TURNS {return false}
+    for i in 0..j.turns.len() {
+        let t=j.turns[i]
+        if t.prompt.trim().is_empty() || t.prompt.len()>32768 || t.reply.len()>262144 ||
+            (t.reply.is_empty() && i+1!=j.turns.len()) {return false}
+    }
+    true
+}
+
+// One durable step per save. A settled exchange can never be rewritten or
+// appended directly. Pending dismissal removes only the final unanswered turn.
+fn claude_journal_transition(old:ClaudeJournal,next:ClaudeJournal) -> bool {
+    if !claude_journal_valid(old) || !claude_journal_valid(next) || old.owner!=next.owner || old.model!=next.model {return false}
+    let n=old.turns.len()
+    let pending=n>0 && old.turns[n-1].reply.is_empty()
+    if pending {
+        if next.turns.len()!=n && next.turns.len()+1!=n {return false}
+        for i in 0..n-1 {if old.turns[i]!=next.turns[i] {return false}}
+        if next.turns.len()+1==n {return true}
+        return next.turns[n-1].prompt==old.turns[n-1].prompt && !next.turns[n-1].reply.is_empty()
+    }
+    if next.turns.len()!=n+1 || !next.turns[n].reply.is_empty() {return false}
+    for i in 0..n {if old.turns[i]!=next.turns[i] {return false}}
+    true
+}
+
+fn claude_journal_root(root:str) -> bool needs {std.sys.Fs} {
+    try {archive_directory(root) && std.sys.Fs.resolve(root)?==root} catch {_=>false}
+}
+
+// Existing private snapshot required. Missing journal is fresh; corrupt,
+// redirected, mismatched or unreadable journal fails closed.
+fn claude_load(root:str,id:str,model:str) -> Option<ClaudeJournal> needs {std.sys.Fs} {
+    let fresh=ClaudeJournal {owner:id.clone(),model:model.clone()}
+    if !claude_journal_valid(fresh) || !claude_journal_root(root) {return .None}
+    try {
+        let leaf=claude_journal_leaf(id)
+        let present=false
+        for e in std.sys.Fs.list(root)? {if e.name==leaf {present=true}}
+        if !present {return .Some(move fresh)}
+        let raw=std.sys.Fs.read_regular_bounded_nofollow("${root}/${leaf}",CLAUDE_JOURNAL_BYTES)?.to_str()?
+        let j=std.json.decode<ClaudeJournal>(raw)?
+        if !claude_journal_valid(j) || j.owner!=id || j.model!=model || j.revision==0 || raw!="${std.json.encode(j)}\n" {return .None}
+        .Some(move j)
+    } catch {_=>.None}
+}
+
+// Directory lock serializes cooperating writers. Crash locks remain closed;
+// they are never automatically removed or treated as a reason to resend.
+fn claude_save(root:str,mut journal:ClaudeJournal) -> bool needs {std.sys.Fs} {
+    if !claude_journal_valid(journal) || journal.revision==18446744073709551615u64 || !claude_journal_root(root) {return false}
+    try {
+        let leaf=claude_journal_leaf(journal.owner)
+        let lock="${root}/${leaf}.lock"
+        std.sys.Fs.create_dir_mode(lock,448u32)?
+        defer {let _=try std.sys.Fs.remove_tree(lock)}
+        let .Some(old)=claude_load(root,journal.owner,journal.model) else {return false}
+        if old.revision!=journal.revision || !claude_journal_transition(old,journal) {return false}
+        let next=journal.clone()
+        next.revision+=1
+        let raw="${std.json.encode(next)}\n"
+        if raw.len()>CLAUDE_JOURNAL_BYTES {return false}
+        std.sys.Fs.write_atomic("${root}/${leaf}",std.bytes.of_str(raw))?
+        journal.revision=next.revision
+        true
+    } catch {_=>false}
+}

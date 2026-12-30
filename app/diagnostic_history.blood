@@ -1,0 +1,63 @@
+namespace substrate
+
+// These are the two pinned observations, never templates for a future run.
+// A validated legacy error remains ambiguous even if newer code can tell
+// the difference. No arbitrary strings from either file enter the report.
+const SECOND_GUARD: str = "694290525f1c169e78331cf56fcf6c8b155203f25d10cdd12743e37b1084971d"
+const SECOND_SOURCE: str = "0ff2c882f819dd2fe7d3ad14c85b3ec8e29d9038247800704be62797b009f00a"
+const SECOND_RECEIPT: str = "c59a49bb7ef1a2ecf77d02810a5885f2381e505de5d137b54740c23845e46269"
+
+@derive(std.Json)
+struct SavedDiagnostics {
+    first: Diagnostic
+    follow_up: Diagnostic
+}
+
+fn first_diagnostic(root: str) -> Option<Diagnostic> needs { std.sys.Fs } {
+    try {
+        if !(std.sys.Fs.lstat(root)?.kind is .Dir) || !sub_prior("${root}/prior") { return .None }
+        let raw = sub_artifact("${root}/prior/account-test.json")?
+        if output_digest(raw) != FIRST_RECEIPT { return .None }
+        let row = std.json.decode<std.json.Value>(raw)?
+        if rpc_field(row,"turn_requests").as_u64() != .Some(1u64) ||
+            rpc_field(row,"thread_observed").as_bool() != .Some(true) ||
+            rpc_field(row,"turn_observed").as_bool() != .Some(false) ||
+            rpc_text(row,"reason") != "non-text item" { return .None }
+        .Some(Diagnostic {source:.FirstAttempt,stage:.ThreadOpened,code:"unclassified_non_text_item",
+            requests:1,advisory_count:.None,clean_exit_observed:false,verified:false})
+    } catch { _ => .None }
+}
+
+fn followup_diagnostic(guard: str, raw: str, manifest: str) -> Option<Diagnostic> {
+    if guard.len() > 4096 || raw.len() > 4096 || manifest.len() > SUB_MANIFEST_MAX { return .None }
+    if output_digest(guard) != SECOND_GUARD || output_digest(raw) != SECOND_RECEIPT ||
+        output_digest(manifest) != SECOND_SOURCE || sub_decode_version(guard,raw,SECOND_SOURCE,"0.179.0") != .Some(.Unconfirmed) {
+        return .None
+    }
+    let row = try { std.json.decode<SubReceipt>(raw)? } catch { _ => return .None }
+    let stage = diagnostic_stage(row.turn_requests,row.thread_observed,row.turn_observed,row.matched,row.completed)
+    if stage != .TurnStarted || row.outcome != .Fatal || row.jsonl_warnings != 1 || row.clean_exit { return .None }
+    .Some(Diagnostic {source:.FollowUp,stage,code:diagnostic_code(row.outcome),requests:row.turn_requests,
+        advisory_count:.Some(row.jsonl_warnings),clean_exit_observed:row.clean_exit,verified:false})
+}
+
+fn saved_diagnostics(root: str = "evidence") -> Option<SavedDiagnostics> needs { std.sys.Fs } {
+    let .Some(first) = first_diagnostic(root) else { return .None }
+    try {
+        let dir = "${root}/history"
+        if !(std.sys.Fs.lstat(dir)?.kind is .Dir) { return .None }
+        let .Some(follow_up) = followup_diagnostic(sub_artifact("${dir}/send-guard.json")?,
+            sub_artifact("${dir}/account-test.json")?,sub_artifact("${dir}/sources.sha256",SUB_MANIFEST_MAX)?) else { return .None }
+        .Some(SavedDiagnostics {first,follow_up})
+    } catch { _ => .None }
+}
+
+// Exit zero indicates a valid report, never a confirmed subscription.
+// This command and the desktop readback have no dispatch capability.
+fn list_diagnostics() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(records) = saved_diagnostics() else {
+        std.sys.Stdio.eprintln("Saved test evidence is missing or inconsistent. No request was sent.")
+        return 2u8
+    }
+    try { up_print(std.json.encode(records))?; 0u8 } catch { _ => 2u8 }
+}

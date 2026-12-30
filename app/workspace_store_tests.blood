@@ -1,0 +1,69 @@
+namespace substrate
+
+test "workspace restore validates owners archive references and draft byte limits" {
+    let file = WorkspaceFile {selected:output_digest("chat")}
+    assert !workspace_valid(file)
+    file.owner = "fleet/kata"
+    for i in 0..5 {file.items.push(WorkspaceItem {key:"fleet/kata",draft:std.text.repeat("é",MAX_INPUT/2)})}
+    assert workspace_valid(file)
+    file.items.push(WorkspaceItem {key:"fleet/other"})
+    assert !workspace_valid(file)
+    let _ = file.items.pop()?
+    file.items[1].draft = std.text.repeat("é",MAX_INPUT/2+1)
+    assert !workspace_valid(file)
+    file.items[1].draft = ""
+    file.items[0].key = "fleet/../other"
+    assert !workspace_valid(file)
+    file.items[0].key = "fleet/kata"
+    file.items[0].id = "invalid"
+    assert !workspace_valid(file)
+    file.items[0].id = ""
+    file.selected = "invalid"
+    assert !workspace_valid(file)
+}
+
+test "workspace restore preserves same bot drafts and refuses stale or locked writes" {
+    provide {std.sys.Host} {
+        let root = sub_scratch()?
+        defer {let _ = try std.sys.Fs.remove_tree(root)}
+        let data = "${root}/desk"
+        assert workspace_load(data) == .Some(WorkspaceFile {})
+        let file = WorkspaceFile {owner:"fleet/kata",selected:output_digest("first"),sidebar:false,items:[
+            WorkspaceItem {key:"fleet/kata",id:output_digest("first"),draft:"Café\n一"},
+            WorkspaceItem {key:"fleet/kata",draft:"second",interrupted:true}]}
+        assert workspace_save(data,mut file) && file.revision == 1 && archive_directory(data)
+        let .Some(stale) = workspace_load(data) else {assert false;return}
+        assert stale == file
+        file.items = []
+        assert workspace_save(data,mut file)
+        assert !workspace_save(data,mut stale) && stale.revision == 1
+        assert workspace_load(data) == .Some(file.clone())
+        std.sys.Fs.create_dir_mode("${data}/${WORKSPACE_LEAF}.lock",448u32)?
+        assert !workspace_save(data,mut file) && file.revision == 2
+    }
+}
+
+test "workspace restore never overwrites invalid oversized or redirected data" {
+    provide {std.sys.Host} {
+        let root = sub_scratch()?
+        defer {let _ = try std.sys.Fs.remove_tree(root)}
+        let data = "${root}/desk"
+        std.sys.Fs.create_dir_mode(data,448u32)?
+        let file = WorkspaceFile {}
+        let path = "${data}/${WORKSPACE_LEAF}"
+        for raw in ["{",std.text.repeat("x",WORKSPACE_BYTES+1),"${std.json.encode(file)}\n"] {
+            std.sys.write_text(path,raw)?
+            assert workspace_load(data).is_none() && !workspace_save(data,mut file)
+            assert sub_artifact(path,WORKSPACE_BYTES+1)? == raw
+        }
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.symlink("${root}/missing",path)?
+        assert workspace_load(data).is_none() && !workspace_save(data,mut file)
+        assert !std.sys.Fs.exists("${root}/missing")?
+        std.sys.Fs.remove(path)?
+        let alias = "${root}/alias"
+        std.sys.Fs.symlink(data,alias)?
+        assert workspace_load(alias).is_none() && !workspace_save(alias,mut file)
+        assert !std.sys.Fs.exists(path)?
+    }
+}

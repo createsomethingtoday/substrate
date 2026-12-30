@@ -1,0 +1,130 @@
+namespace substrate
+
+// Bounded JSONL verification. This package uses only synthetic peers.
+struct SubStream {
+    trial: CliTrial = CliTrial {}
+    pending: Vec<u8> = []
+    frames: u64 = 0
+    total: u64 = 0
+    requests: u64 = 0
+    clean: bool = false
+    stop: Option<SubOutcome> = .None
+}
+
+fn sub_rejection(raw: str, started: bool) -> SubOutcome {
+    let row = try { std.json.decode<std.json.Value>(raw)? } catch { _ => return .Malformed }
+    if !unique_object_tree(row) { return .Malformed }
+    let event = rpc_text(row,"type")
+    // A v2 Fatal was ambiguous. Do not infer the failure from message text.
+    if event == "error" {
+        if !history_object_size(row,2) || rpc_text(row,"message").trim().is_empty() { return .Malformed }
+        return .StreamError
+    }
+    if event == "turn.failed" {
+        let detail = rpc_field(row,"error")
+        if !history_object_size(row,2) || !history_object_size(detail,1) ||
+            rpc_text(detail,"message").trim().is_empty() { return .Malformed }
+        if !started { return .Unexpected }
+        return .TurnFailed
+    }
+    let kind = rpc_text(rpc_field(row,"item"),"type")
+    if kind == "agent_message" { return .Mismatch }
+    for unsafe_item in ["tool_call","command_execution","file_change","mcp_tool_call",
+        "function_call_output","web_search","hook_prompt","sub_agent_activity","collab_tool_call"] {
+        if kind == unsafe_item { return .Tool }
+    }
+    .Unexpected
+}
+
+// Preserve the first terminal reason across chunk boundaries and EOF.
+// Discard unfinished bytes even when the failed event contained provider text.
+fn sub_stop(mut s: SubStream, reason: SubOutcome) -> SubOutcome {
+    if s.stop is .Some(prior) { return prior }
+    s.pending.clear()
+    s.stop = .Some(reason)
+    reason
+}
+
+fn sub_chunk(mut s: SubStream, bytes: [u8]) -> Option<SubOutcome> {
+    if s.stop.is_some() { return s.stop }
+    if sub_parse_chunk(mut s,bytes) is .Some(reason) { return .Some(sub_stop(mut s,reason)) }
+    .None
+}
+
+fn sub_parse_chunk(mut s: SubStream, bytes: [u8]) -> Option<SubOutcome> {
+    if bytes.len() > 1048576 - s.total { return .Some(.Overflow) }
+    s.total += bytes.len()
+    for byte in bytes {
+        if s.trial.done { return .Some(.Unexpected) }
+        if byte != 10 {
+            if s.pending.len() >= 65536 { return .Some(.Overflow) }
+            s.pending.push(byte)
+            continue
+        }
+        if s.frames >= 128 { return .Some(.Overflow) }
+        s.frames += 1
+        let raw = try { std.text.from_utf8(s.pending)? } catch { _ => return .Some(.Malformed) }
+        if !cli_event(mut s.trial,raw) { return .Some(sub_rejection(raw,s.trial.started)) }
+        s.pending.clear()
+    }
+    .None
+}
+
+fn sub_finish(s: SubStream) -> SubOutcome {
+    if s.stop is .Some(reason) {
+        if reason != .Complete { return reason }
+    }
+    if !s.pending.is_empty() { return .Truncated }
+    if s.requests != 1 || s.trial.rejected || !s.trial.started || !s.trial.done ||
+        s.trial.thread.is_empty() || !s.trial.matched { return .MissingReply }
+    if !s.clean { return .Nonzero }
+    .Complete
+}
+
+fn sub_transfer(cmd: std.sys.Command, mut s: SubStream, budget: u64 = 75_000_000_000,
+    cancel_on_start: bool = false) -> SubOutcome
+    needs { std.sys.Clock, std.sys.Process } {
+    if s.stop.is_some() || s.requests != 0 || s.frames != 0 || s.total != 0 ||
+        s.clean || output_digest(PLAN_PROMPT) != FIXED_DIGEST { return .Write }
+    let result = sub_receive(cmd,mut s,budget,cancel_on_start)
+    sub_stop(mut s,result)
+}
+
+fn sub_receive(cmd: std.sys.Command, mut s: SubStream, budget: u64, cancel_on_start: bool) -> SubOutcome
+    needs { std.sys.Clock, std.sys.Process } {
+    let until = std.sys.Clock.now() + budget
+    let wall = std.sys.Clock.wall().ns
+    let options = std.sys.SpawnOptions {stdin:.Pipe,stdout:.Capture,stderr:.Null,own_group:true,reset_sigpipe:true}
+    let child = try { std.sys.spawn_io(cmd,options)? } catch { _ => return .Launch }
+    defer child.abort()
+    // Count the attempt even on a short write. Never resend after uncertainty.
+    s.requests = 1
+    if !send_line(mut child,PLAN_PROMPT) { return .Write }
+    child.close_stdin()
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= until || std.sys.Clock.wall().ns - wall > budget.to_i64() { return .Timeout }
+        bytes.clear()
+        let count = try { child.read_stdout_within(mut bytes,until - now)? } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => return .Timeout
+            _ => return .Stream
+        }
+        if count == 0 { break }
+        // Simulate a local cancel at a frame boundary even if the peer's
+        // entire response arrived in a single read. No wire cancel event.
+        if cancel_on_start {
+            for byte in bytes.view_of() {
+                if sub_chunk(mut s,[byte]) is .Some(reason) { return reason }
+                if s.trial.started { return .Cancelled }
+            }
+        } else if sub_chunk(mut s,bytes.view_of()) is .Some(reason) { return reason }
+    }
+    let now = std.sys.Clock.now()
+    if now >= until { return .Timeout }
+    let exit = try { child.wait_within(until - now)? } catch { _ => return .Stream }
+    let .Some(status) = exit else { return .Timeout }
+    s.clean = status == .Code(0u8)
+    sub_finish(s)
+}
+

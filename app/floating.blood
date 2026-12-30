@@ -1,0 +1,77 @@
+namespace substrate
+
+enum FloatAction {Follow(u64,u64),Unfollow,Show,Hide,MoveHere,Back,Visit(u64,u64),Route,Decide(u64,u64,str,bool)}
+struct FloatState {
+    followed:u64=0
+    last_label:str=""
+    open:bool = false
+    recenter:bool = false
+    pending:Option<u64> = .None
+    stamp:u64 = 0
+    review:str = ""
+    session:u64 = 0
+    notice:str = ""
+}
+
+fn float_review(s:State) -> bool {
+    let f = s.floating
+    !s.autonomous && f.open && !f.review.is_empty() && f.session == s.bot.session && f.stamp == s.service_token &&
+        !s.inbox.open && !s.aside.shown && !s.compact.open && !s.saved.open && s.fleet_session &&
+        s.bot.stage == .Sending && s.bot.read_request == f.review && s.bot.read_choice.is_none() &&
+        s.memory.share && !s.bot.leaving && bot_visible(s) && bot_target(s)
+}
+
+fn float_action(mut s:State,op:FloatAction,mut cmds:ui.Cmds<Msg>) {
+    if !s.fleet_chat_enabled || s.local || s.fleet.is_empty() {return}
+    if op is .Show {s.floating = FloatState {open:true,followed:s.floating.followed};return}
+    if op is .Hide {s.floating = FloatState {};return}
+    if !s.floating.open {return}
+    if op is .Follow(token,id) {
+        if token!=s.service_token || id==0 || s.floating.pending.is_some() || float_review(s) || !follow_exists(s,id) {return}
+        s.floating=FloatState {open:true,followed:id}
+        return
+    }
+    if op is .Unfollow && !float_review(s) {
+        s.floating=FloatState {open:true}
+        return
+    }
+    if op is .MoveHere {s.floating.recenter = true;return}
+    if op is .Back {s.floating = FloatState {open:true,followed:s.floating.followed};return}
+    if op is .Visit(stamp,id) {
+        if stamp != s.service_token || id == 0 || s.floating.pending.is_some() || float_review(s) {return}
+        s.floating = FloatState {open:true,followed:s.floating.followed,pending:.Some(id),stamp}
+        return
+    }
+    if op is .Decide(stamp,id,request,allow) {
+        if !float_review(s) || stamp != s.service_token || id != s.bot.session || request != s.bot.read_request {return}
+        bot_action(mut s,current(s.desk),stamp,.ReadDecision(request.clone(),allow),mut cmds)
+        s.floating = FloatState {open:true,followed:s.floating.followed}
+        return
+    }
+    // Route on the main window's command sink so focus goes to the right scene.
+    if !(op is .Route) {return}
+    let .Some(id) = s.floating.pending else {return}
+    let stamp = s.floating.stamp
+    s.floating = FloatState {open:true,followed:s.floating.followed}
+    if stamp != s.service_token || s.saved.open || s.compact.open || s.aside.shown {
+        s.floating.notice = "Finish the current view in Substrate first."
+        return
+    }
+    if s.inbox.open {
+        s.inbox.filter = .All
+        inbox_action(mut s,stamp,.Open(id),mut cmds)
+    } else if !s.fleet_session || s.bot.session != id {
+        tab_action(mut s,stamp,.Switch(id),mut cmds)
+    }
+    if !s.fleet_session || s.bot.session != id || !bot_visible(s) {
+        s.floating.notice = "Finish the current action in Substrate first."
+        return
+    }
+    if !s.autonomous && !s.bot.read_request.is_empty() && s.bot.read_choice.is_none() {
+        s.floating.session = id
+        s.floating.stamp = s.service_token
+        s.floating.review = s.bot.read_request.clone()
+        cmds.focus(bot_page().child("read-actions").child("deny"))
+    }
+    s.refresh = true
+}

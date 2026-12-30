@@ -1,0 +1,47 @@
+namespace substrate
+
+// Native TextField is single-line. Reconcile its edit against the exact draft:
+// unchanged spans retain their original paragraph separators; the changed span
+// is authoritative, so deleting a break or replacing the whole draft stays valid.
+fn draft_native_offset(raw:str,offset:u64) -> u64 {
+    let at=0u64
+    let projected=0u64
+    while at<raw.len() {
+        if projected>=offset {return at}
+        let c=std.text.decode_char(raw,at)
+        at+=c.len
+        if c.c==13 && at<raw.len() {
+            let next=std.text.decode_char(raw,at)
+            if next.c==10 {at+=next.len}
+        }
+        if c.c==13 || c.c==10 || c.c==9 || c.c==0x2028 || c.c==0x2029 || c.c==0x85 {projected+=1}
+        else if c.c>=32 && (c.c<127 || c.c>=160) {projected+=c.len}
+    }
+    raw.len()
+}
+
+fn draft_native_edit(previous:str,value:str) -> str {
+    if !previous.contains("\n") && !previous.contains("\r") {return value.clone()}
+    // Explicit multiline values (paste/context actions) already carry structure.
+    if value.contains("\n") || value.contains("\r") {return value.clone()}
+    let flat=ui.field_single_line(previous)
+    let prefix=0u64
+    while prefix<flat.len() && prefix<value.len() {
+        let a=std.text.decode_char(flat,prefix)
+        let b=std.text.decode_char(value,prefix)
+        if a.c!=b.c {break}
+        prefix+=a.len
+    }
+    let old_end=flat.len()
+    let new_end=value.len()
+    while old_end>prefix && new_end>prefix {
+        let a=flat.floor_char_boundary(old_end-1)
+        let b=value.floor_char_boundary(new_end-1)
+        if flat[a..old_end]!=value[b..new_end] {break}
+        old_end=a
+        new_end=b
+    }
+    let raw_start=draft_native_offset(previous,prefix)
+    let raw_end=draft_native_offset(previous,old_end)
+    "${previous[..raw_start]}${value[prefix..new_end]}${previous[raw_end..]}"
+}

@@ -1,0 +1,808 @@
+namespace substrate
+
+@derive(Copy, Eq) enum Panel { Bots, Chats, Items, Projects }
+@derive(Copy, Eq) struct Visit { space: u64, chat: u64 }
+
+struct State {
+    bot_controls:BotControlsState=BotControlsState {}
+    orca_sidebar:OrcaSidebarState=OrcaSidebarState {}
+    closed_chats:ClosedChatStack=ClosedChatStack {}
+    task_dispatch:TaskDispatchState=TaskDispatchState {}
+    claude_models:ClaudeModelCatalog=ClaudeModelCatalog {}
+    software:UpdateDesk=UpdateDesk {}
+    devour:DevourPanel=DevourPanel {}
+    branch:BranchPanel=BranchPanel {}
+    saved_prompts:Vec<SavedPrompt>=[]
+    prompts_dirty:bool=false
+    prompts_save_failed:bool=false
+    prompts_revision:u64=0
+    palette:CommandPalette=CommandPalette {}
+    recent_commands:Vec<RecentCommand>=[]
+    spaces:Vec<SpaceOverview> = []
+    space_index:u64 = 0
+    spaces_open:bool = false
+    space_art:Vec<Portrait> = []
+    connector_art:Vec<ConnectorMark> = []
+    space_home:str=""
+    active_space_id:str="create-something"
+    active_store_root:str=STORE_DIR
+    pending_space_switch:Option<str>=.None
+    pending_space_bot:Option<u64>=.None
+    studio_space:SpaceDesk=SpaceDesk {}
+    webflow_root:str=""
+    webflow_art:Vec<Portrait> = []
+    wardrobe:DeviceTexture=DeviceTexture {}
+    art_base:str="."
+    art_refresh:str=""
+    art_note:str=""
+    profiles:CodexProfiles=CodexProfiles {}
+    console:Console = Console {}
+    studio:Studio = Studio {}
+    observer: BrowserWatch = BrowserWatch {}
+    autonomous:bool = false
+    tool_ms:u64 = 0
+    think_ms:u64 = 0
+    device_status:DeviceStatus = DeviceStatus {},
+    ctx_default:bool = false
+    artwork:DeviceTexture = DeviceTexture {}
+    upload_textures:Vec<DeviceTexture> = []
+    preview_device:DeviceTexture = DeviceTexture {}
+    recovery:Recovery = Recovery {}
+    floating:FloatState = FloatState {}
+    inbox:ActivityInbox = ActivityInbox {}
+    wf_inbox:WfInboxState = WfInboxState {}
+    automations:AutomationsState = AutomationsState {}
+    parked:Vec<ParkedChat> = []
+    pins:TabPins = TabPins {}
+    compact:CompactPlan = CompactPlan {}
+    aside:SideChat = SideChat {}
+    saved:SavedSearch = SavedSearch {}
+    totals:UsageHistory = UsageHistory {}
+    ink:StreamInk = StreamInk {}
+    instant_ink:bool = false
+    memory:FleetMemory = FleetMemory {}
+    workspace_memory:WorkspaceMemory = WorkspaceMemory {}
+    workspace_memory_panel:WorkspaceMemoryPanel = WorkspaceMemoryPanel {}
+    settings:SettingsPanel = SettingsPanel {}
+    skill_query:str = ""
+    skill_filter:u64 = 0
+    migration:MigrationState = MigrationState {}
+    onboarding:Onboarding = Onboarding {}
+    custom:CustomEditor = CustomEditor {}
+    fleet:Vec<FleetBot> = []
+    fleet_chat_enabled:bool = false
+    fleet_session:bool = false
+    fleet_skill:Option<u64> = .None
+    fleet_tab:u64 = 0
+    fleet_doc:u64 = 0
+    context_expanded:bool = false
+    rail_query:str = ""
+    roster_filter:RosterFilter = .All
+    fleet_query:str = ""
+    observed_at:u64 = 0
+    connector_wall:i64 = 0
+    updates:Vec<DeskUpdate> = []
+    chat_tree:str = ""
+    chat_parent:str = ""
+    context_shown:bool = false
+    portraits:Vec<Portrait> = []
+    roster:Vec<ActivatedBot> = []
+    activation:Option<ActivatedBot> = .None
+    activation_review:bool = false
+    activation_pending:bool = false
+    package_preview:Option<ImportPreview> = .None
+    package_role:str = ""
+    package_source:str = ""
+    activation_requested:bool = false
+    package_pending:bool = false
+    package_saved:bool = false
+    daily_enabled: bool = false
+    editing_role: bool = false
+    role_text: str = ""
+    role_too_long: bool = false
+    pending_role: bool = false
+    daily: DailyConfig = DailyConfig {}
+    preferences: Vec<DailyPreference> = []
+    save_preference: bool = false
+    preference_note: str = ""
+    desk: Desk
+    bot: BotChat = BotChat {}
+    service: Option<ChatService> = .None
+    rotation_generation:u64 = 0
+    mcp_generation: u64 = 0
+    service_token: u64 = 0
+    claude_generation:u64 = 0
+    probe: ProbeStatus = .Idle
+    saved_probe: ProbeStatus = .Idle
+    saved_chat: BotEvidence = .Missing
+    account_record: AccountHistory = AccountHistory {}
+    live_history: LiveHistory = LiveHistory {}
+    panel: Panel = .Bots
+    form: Form = Form {}
+    query: str = ""
+    cursor: u64 = 0
+    browsing: bool = false
+    // A shared bot has one conversation and several visible occurrences.
+    // The last picked parent belongs to navigation, never persisted identity.
+    thread_clip:ThreadClip=ThreadClip {}
+    composer:ComposerInput=ComposerInput {}
+    viewport:DraftViewport=DraftViewport {}
+    copy_target: Option<ReplyTarget> = .None
+    code_copy_pending: str = ""
+    code_copied_key: str = ""
+    picked_parent: str = ""
+    sidebar: bool = true
+    notice: str = ""
+    local: bool = false
+    dirty: bool = false
+    refresh: bool = false
+    history: HistoryPanel = HistoryPanel {}
+    save_failed: bool = false
+    back: Vec<Visit> = []
+    forward: Vec<Visit> = []
+    page: u64 = 0
+    review: Option<u64> = .None
+    log: Option<LogCursor> = .None
+    vote: Option<Packet> = .None
+}
+
+enum Msg {
+    BotControls(u64,BotControlOp)
+    OrcaSidebar(u64,SidebarPrefOp)
+    QuickStartStage(u64,u64)
+    TaskDispatch(u64,u64,TaskDispatchOp)
+    ReopenClosed(u64)
+    Updates(UpdateAction)
+    Branch(u64,u64,BranchOp)
+    Palette(u64,u64,PaletteOp)
+    SpaceOp(str,SpaceAction)
+    Spaces
+    Space(u64)
+    StarterEdit(u64,str),
+    Guide(GuideAction),
+    HideBrowser
+    Locked
+    Restore(u64,u64,RestoreOp)
+    Float(FloatAction)
+    Inbox(u64,InboxAction)
+    WfInbox(u64,WfInboxOp)
+    Automations(u64,AutomationsAction)
+    WorkspaceMemory(u64,WorkspaceMemoryOp)
+    Settings(u64,SettingsOp)
+    Migrate(u64,MigrateOp)
+    Rail(u64,RailAction)
+    Tabs(u64,TabAction)
+    Compact(u64,u64,CompactAction)
+    Aside(u64,u64,SideAction)
+    Fleet(FleetAction)
+    Reply(ReplyTarget,ReplyTool), CopyCode(str,str), Threads(str,str), Context
+    ActivateBot
+    ReviewActivation
+    StagePackage
+    Daily(Visit,u64,DailyAction), Role(Visit,u64,RoleEdit),
+    Toggle(str), Pick(Row), Show(Panel), Sidebar, Back, Forward,
+    Search(str), Find(bool), Move(i64), Jump(u64), Accept, Escape,
+    New, Select(u64), Shortcut(u64), Close, Draft(str), Send, Stop(Visit, str), Tick, Pulse, Decide(Packet, bool),
+    History(Visit, u64, HistoryAction), Service(Visit,u64,ServiceChoice), Bot(Visit,u64,BotAction),
+    GoRun, Log(u64), Frame(u64), Example(str), Scenario(Visit, Trial), Recover(Visit, str),
+    Answer(u64, str), Record(u64), Dismiss, Check(u64), Prompt(str), Older, Newer(u64), Latest, Quit,
+    Create(Kind), Edit, ChooseKind(Kind), Member(str), Name(str), SaveForm, CancelForm
+}
+
+fn matches_chat(c: Chat, term: str) -> bool {
+    if term.is_empty() || std.text.ascii_lower_str(c.title).contains(term) { return true }
+    if c.archive is .Some(a) {
+        for e in a.entries {
+            if history_matches(e,term) { return true }
+        }
+    }
+    for line in c.lines {
+        if std.text.ascii_lower_str(line.body).contains(term) { return true }
+    }
+    false
+}
+
+fn choices(s: State) -> Vec<Row> {
+    let term = std.text.ascii_lower_str(s.query.trim())
+    if s.panel == .Bots { return rows(s.desk, term) }
+    let out: Vec<Row> = []
+    if s.panel == .Chats && !term.is_empty() {
+        if resolve_local_chat(s.desk, s.query) is .Some(target) {
+            out.push(Row { index: target.space, chat: .Some(target.chat) })
+            return move out
+        }
+        if term.starts_with("orca_session_id:") || term.starts_with("orcatabid:") || term.starts_with("orcasessionid:") ||
+           term.starts_with("agent-session:") || term.starts_with("structured-agent-session-") || term.starts_with("blood_") { return move out }
+    }
+    if s.panel == .Items {
+        // Keep unresolved questions ahead of ordinary tasks, in creation order.
+        for waiting in [true, false] {
+            for i in 0..s.desk.items.len() {
+                let item = s.desk.items[i]
+                if (item.question && !item.done) != waiting { continue }
+                let .Some(index) = space_index(s.desk, item.owner) else { continue }
+                if term.is_empty() || std.text.ascii_lower_str(item.body).contains(term) {
+                    out.push(Row { index, chat: .Some(item.chat), item: .Some(i) })
+                }
+            }
+        }
+        return move out
+    }
+    for index in 0..s.desk.spaces.len() {
+        let space = s.desk.spaces[index]
+        let name_match = std.text.ascii_lower_str(space.entry.name).contains(term)
+        if s.panel == .Projects {
+            if space.entry.kind == .Project && name_match { out.push(Row { index }) }
+        } else {
+            for i in 0..space.chats.len() {
+                let chat = space.chats[i]
+                if name_match || matches_chat(chat, term) { out.push(Row { index, chat: .Some(i) }) }
+            }
+        }
+    }
+    move out
+}
+
+fn current(d: Desk) -> Visit { Visit { space: d.active, chat: d.spaces[d.active].current } }
+
+fn reset_search(mut s: State) { s.query = ""; s.cursor = 0; s.browsing = false }
+
+fn remember(mut s: State, before: Visit) {
+    close_history(mut s)
+    s.review = .None
+    s.log = .None
+    if before == current(s.desk) { return }
+    s.context_shown = false
+    s.service_token += 1
+    if s.back.len() >= 64 { let _ = try s.back.remove(0) }
+    s.back.push(before)
+    s.forward.clear()
+    s.page = 0
+}
+
+fn navigate(mut s: State, target: Visit) {
+    s.service_token += 1
+    close_history(mut s)
+    s.review = .None
+    s.log = .None
+    let key = s.desk.spaces[target.space].entry.key.clone()
+    s.picked_parent = ""
+    open_space(mut s.desk, key)
+    select_chat(mut s.desk, target.chat)
+    s.page = 0
+    reset_search(mut s)
+    s.dirty = true
+}
+
+fn choose(mut s: State, row: Row) {
+    if row.index >= s.desk.spaces.len() { return }
+    let before = current(s.desk)
+    let key = s.desk.spaces[row.index].entry.key.clone()
+    open_space(mut s.desk, key)
+    s.picked_parent = row.parent.clone()
+    if row.chat is .Some(n) { select_chat(mut s.desk, n) }
+    remember(mut s, before)
+    if row.item is .Some(k) {
+        if k < s.desk.items.len() && s.desk.items[k].question { s.review = .Some(k) }
+    }
+    s.dirty = true
+    reset_search(mut s)
+}
+
+// Escape can come from the focused sidebar field or the window shortcut.
+// Both must unwind one layer and restore focus to the invoking control.
+fn route_history(mut s: State, at: Visit, token: u64, action: HistoryAction, mut cmds: ui.Cmds<Msg>) {
+    let previous = s.history.stage
+    let old = s.history.detail
+    let old_offset = s.history.item_offset
+    let comparing_before = s.history.comparison.is_some()
+    let update_before = timeline_index(s.history)
+    let output_before = output_location(s.history)
+    let media_before: Option<MediaTab> = if s.history.comparison is .Some(r) { selected_media(r) } else { .None }
+    let fields_before = if s.history.comparison is .Some(before) { before.fields } else { false }
+    let second_before = if s.history.comparison is .Some(before) { before.new_record } else { false }
+    let index_before = if s.history.comparison is .Some(before) { before.index } else { 0u64 }
+    let page = ui.key("root").child("workspace").child("page").child("history")
+    history_action(mut s,at,token,action)
+    if s.history.comparison is .Some(review) {
+        let location = review_location(review)
+        if review.media is .Some(m) {
+            if media_before.is_none() { cmds.focus(page.child("heading").child("return")) }
+            else if media_before != .Some(m.tab) { cmds.focus(page.child("sides").child(media_key(m.tab))) }
+        } else if media_before.is_some() {
+            cmds.focus(page.child("scope").child("media"))
+        } else if location != output_before {
+            if location == .Closed {
+                cmds.focus(page.child("scope").child("long"))
+            } else if location == .Overview {
+                if output_before is .Reading(full,_) {
+                    cmds.focus(page.child("read").child(if full { "full" } else { "saved" }))
+                } else { cmds.focus(page.child("heading").child("return")) }
+            } else if output_before == .Overview {
+                cmds.focus(page.child("heading").child("return"))
+            } else if location is .Reading(_,target) {
+                if output_before is .Reading(_,prior) {
+                    let key = if target > prior { "next" } else { "previous" }
+                    if review.output is .Some(out) {
+                        if out.reader is .Some(shown) {
+                            if target == 0 { key = "first" }
+                            else if target+1 == shown.count { key = "last" }
+                            else if target == shown.middle && target+1 != prior && prior+1 != target { key = "middle" }
+                        }
+                    }
+                    cmds.focus(page.child("navigate").child(key))
+                }
+            }
+        } else if review.timeline is .Some(log) {
+            if update_before.is_none() { cmds.focus(page.child("heading").child("return")) }
+            else if update_before != .Some(log.index) { cmds.focus(page.child("steps").child("pick-${log.index}")) }
+        } else if update_before.is_some() {
+            cmds.focus(page.child("scope").child("timeline"))
+        } else if !comparing_before || review.fields != fields_before {
+            if fields_before { cmds.focus(page.child("scope").child("sources")) }
+            else { cmds.focus(page.child("heading").child("return")) }
+        } else if second_before != review.new_record {
+            cmds.focus(page.child("identity").child("switch"))
+        } else if review.index != index_before {
+            cmds.focus(page.child("results").child("pick-${review.index}"))
+        }
+    } else if comparing_before && s.history.stage == .Failed {
+        cmds.focus(page.child("actions").child("retry"))
+    } else if comparing_before && s.history.stage != .Closed {
+        cmds.focus(page.child("actions").child("compare"))
+    } else if s.history.stage == .Ready && old != s.history.detail {
+        if old is .Some(i) {
+            let h = s.history
+            cmds.focus(page.child("exchanges-${h.token}-${h.list_key}").child("entry-${i}").child("status").child("details"))
+        } else { cmds.focus(page.child("heading").child("list")) }
+    } else if s.history.detail.is_some() && old_offset != s.history.item_offset {
+        let next = if s.history.item_offset > old_offset { "previous" } else { "next" }
+        cmds.focus(page.child("items").child(next))
+    }
+    if previous != .Closed && s.history.stage == .Closed {
+        cmds.focus(ui.key("root").child("workspace").child("page").child("context").child("history"))
+    }
+}
+
+fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    if msg is .Updates(op) {update_action(mut s,op,mut cmds);return}
+    if s.software.open && !(msg is .Pulse || msg is .Tick || msg is .Quit) {
+        if msg is .Escape || msg is .Close {update_action(mut s,.Close,mut cmds)}
+        return
+    }
+    if s.palette.open && (!palette_available(s) || s.palette.owner!=s.service_token) {
+        s.palette=CommandPalette {epoch:s.palette.epoch+1}
+        s.refresh=true
+        if !(msg is .Pulse || msg is .Tick || msg is .Quit) {return}
+    }
+    if s.task_dispatch.open {
+        if msg is .TaskDispatch(stamp,epoch,op) {orca_task_dispatch_action(mut s,stamp,epoch,op,mut cmds);return}
+        if msg is .Escape || msg is .Close {orca_task_dispatch_action(mut s,s.service_token,s.task_dispatch.epoch,.Close,mut cmds);return}
+        if msg is .Quit {cmds.quit();return}
+        if !(msg is .Pulse || msg is .Tick) {return}
+    }
+    if s.orca_sidebar.quick_start_open {
+        if msg is .OrcaSidebar(stamp,op) {orca_sidebar_action(mut s,stamp,op,mut cmds);return}
+        if msg is .QuickStartStage(stamp,epoch) {orca_quick_start_stage(mut s,stamp,epoch,mut cmds);return}
+        if msg is .Escape || msg is .Close {orca_sidebar_action(mut s,s.service_token,.CloseQuickStart,mut cmds);return}
+        if msg is .Quit {cmds.quit();return}
+        if !(msg is .Pulse || msg is .Tick) {return}
+    }
+    if msg is .BotControls(stamp,op) {
+        if stamp == s.service_token && !orca_modal_blocked(s) && !s.fleet_session {
+            bot_controls_apply(mut s.bot_controls,op)
+            s.refresh = true
+        }
+        return
+    }
+    if msg is .WorkspaceMemory(stamp,op) {workspace_memory_action(mut s,stamp,op,mut cmds);return}
+    if msg is .Settings(stamp,op) {settings_action(mut s,stamp,op,mut cmds);return}
+    if s.workspace_memory_panel.open {
+        if msg is .Escape || msg is .Close {workspace_memory_action(mut s,s.service_token,.Close,mut cmds);return}
+        if msg is .Quit {cmds.quit();return}
+        if !(msg is .Pulse || msg is .Tick) {return}
+    }
+    if msg is .Migrate(stamp,op) {migrate_action(mut s,stamp,op,mut cmds);return}
+    if s.migration.open {
+        if msg is .Escape || msg is .Close {migrate_action(mut s,s.service_token,.Close,mut cmds);return}
+        if msg is .Quit {cmds.quit();return}
+        if !(msg is .Pulse || msg is .Tick) {return}
+    }
+    if msg is .CopyCode(key,text) {
+        if !text.is_empty() && text.len() <= 32768 {
+            s.code_copy_pending = text.clone()
+            s.code_copied_key = key.clone()
+            s.refresh = true
+        }
+        return
+    }
+    if msg is .OrcaSidebar(stamp,op) {orca_sidebar_action(mut s,stamp,op,mut cmds);return}
+    if msg is .QuickStartStage(stamp,epoch) {orca_quick_start_stage(mut s,stamp,epoch,mut cmds);return}
+    if msg is .TaskDispatch(stamp,epoch,op) {orca_task_dispatch_action(mut s,stamp,epoch,op,mut cmds);return}
+    if msg is .ReopenClosed(stamp) {orca_reopen_closed(mut s,stamp,mut cmds);return}
+    if msg is .Palette(token,epoch,op) {palette_action(mut s,token,epoch,op,mut cmds);return}
+    if msg is .Branch(stamp,epoch,op) {branch_action(mut s,stamp,epoch,op,mut cmds);return}
+    if s.palette.open {
+        if msg is .Pulse {palette_refresh(mut s)}
+        if msg is .Escape || msg is .Close {palette_cancel(mut s,mut cmds);return}
+        if msg is .Float(.Route) {s.palette.open=false}
+        else if !(msg is .Pulse || msg is .Tick || msg is .Quit || msg is .Float(_) || msg is .HideBrowser) {return}
+    }
+    if s.spaces_open {
+        if msg is .SpaceOp(id,op) {space_action(mut s,id,op,mut cmds);return}
+        if s.studio_space.grants.open && (msg is .Space(_) || msg is .Spaces || msg is .Escape || msg is .Close) {
+            if !s.studio_space.busy {s.studio_space.grants=WfGrantPanel {};s.claude_generation+=1;s.refresh=true}
+            return
+        }
+        if msg is .Space(n) && n<s.spaces.len() && s.studio_space.chat.phase==.Idle && !s.studio_space.busy && !s.studio_space.dirty {s.space_index=n;s.studio_space=SpaceDesk {};s.refresh=true}
+        if msg is .Spaces || msg is .Escape || msg is .Close {
+            if s.studio_space.chat.phase!=.Idle || s.studio_space.busy || s.studio_space.dirty {return}
+            if s.studio_space.image || s.studio_space.member.is_some() {s.studio_space=SpaceDesk {}}
+            else {s.spaces_open=false}
+            s.refresh=true
+        }
+        if msg is .Quit {cmds.quit()}
+        if !(msg is .Tick || msg is .Pulse) {return}
+    }
+    if msg is .Spaces {
+        if !s.spaces.is_empty() && !s.onboarding.open && !s.custom.open && !s.fleet_session && !s.inbox.open && !s.automations.open && !s.saved.open && !s.aside.shown && !s.compact.open {
+            s.spaces_open=true
+            s.refresh=true
+        }
+        return
+    }
+    if msg is .StarterEdit(n,value) {starter_edit(mut s,n,value);return}
+    if msg is .Guide(op) {onboarding_action(mut s,op,mut cmds);return}
+    if s.onboarding.open && !(msg is .Pulse || msg is .Tick) {
+        if msg is .Quit || msg is .Close {cmds.quit()}
+        return
+    }
+    if msg is .Locked {return}
+    if msg is .HideBrowser {s.observer.hidden=true;return}
+    if msg is .Restore(stamp,n,op) {restore_action(mut s,stamp,n,op);return}
+    if msg is .Float(op) {float_action(mut s,op,mut cmds);return}
+    if msg is .Inbox(stamp,op) {inbox_action(mut s,stamp,op,mut cmds);return}
+    if s.inbox.open {
+        if msg is .WfInbox(stamp,op) {wf_inbox_action(mut s,stamp,op,mut cmds)}
+        else if msg is .Automations(stamp,op) {
+            if op is .Show || op is .MarkRead(_) {automations_action(mut s,stamp,op,mut cmds)}
+        } else if msg is .Escape || msg is .Close {inbox_action(mut s,s.service_token,.Back,mut cmds)}
+        else if msg is .Quit {cmds.quit()}
+        return
+    }
+    if msg is .Automations(stamp,op) {automations_action(mut s,stamp,op,mut cmds);return}
+    if s.automations.open {
+        if msg is .Escape || msg is .Close {automations_action(mut s,s.service_token,.Back,mut cmds)}
+        else if msg is .Quit {cmds.quit()}
+        return
+    }
+    if msg is .Rail(stamp,op) {rail_action(mut s,stamp,op,mut cmds);return}
+    if msg is .Tabs(stamp,op) {tab_action(mut s,stamp,op,mut cmds);return}
+    if msg is .Compact(stamp,epoch,action) {
+        if s.saved.open {return}
+        compact_action(mut s,stamp,epoch,action,mut cmds)
+        return
+    }
+    if s.compact.open {
+        if msg is .Escape || msg is .Close {compact_action(mut s,s.service_token,s.compact.epoch,.Cancel,mut cmds)}
+        else if msg is .Quit {cmds.quit()}
+        else if msg is .Pulse && s.compact.focus {
+            s.compact.focus = false
+            cmds.focus(ui.key("compact").child("actions").child("start"))
+        }
+        return
+    }
+    if msg is .Aside(session,epoch,action) {
+        aside_action(mut s,session,epoch,action,mut cmds)
+        return
+    }
+    if s.aside.shown {
+        if msg is .Escape || msg is .Close {aside_action(mut s,s.bot.session,s.aside.epoch,.Back,mut cmds)}
+        else if msg is .Quit {cmds.quit()}
+        else if msg is .Pulse && s.aside.focus {
+            s.aside.focus = false
+            cmds.focus(aside_focus(s.aside.chat,s.autonomous))
+        }
+        return
+    }
+    if msg is .Escape && s.bot.status_open && status_available(s) && bot_visible(s) {
+        s.bot.status_open = false
+        s.refresh = true
+        cmds.focus(status_button())
+        return
+    }
+    if msg is .Escape && s.bot.usage_open && usage_available(s.bot) && bot_visible(s) {
+        s.bot.usage_open = false
+        s.refresh = true
+        cmds.focus(usage_button())
+        return
+    }
+    if !s.fleet.is_empty() {
+        if s.fleet_session {fleet_session_action(mut s,move msg,mut cmds);return}
+        if msg is .Quit || msg is .Close {cmds.quit();return}
+        if move msg is .Fleet(choice) {fleet_action(mut s,move choice,mut cmds)}
+        return
+    }
+    if s.activation_review {
+        if msg is .Quit { s.activation_pending = false; cmds.quit() }
+        if msg is .ActivateBot && s.activation.is_some() && !s.activation_pending { s.activation_pending = true }
+        return
+    }
+    if s.package_preview.is_some() {
+        if msg is .Quit { cmds.quit() }
+        if msg is .ReviewActivation && s.package_saved { s.activation_requested = true }
+        if msg is .StagePackage && !s.package_saved {
+            s.package_pending = true
+            cmds.focus(ui.key("package").child("controls").child("close"))
+        }
+        return
+    }
+    let before = current(s.desk)
+    if !(msg is .Tick) && !(msg is .Pulse) { s.notice = "" }
+    if s.bot.focus_draft && !(msg is .Tick) {
+        s.bot.focus_draft = false
+        if msg is .Pulse && bot_visible(s) && s.bot.stage == .Ready && !s.bot.leaving &&
+            s.query.is_empty() && !s.browsing { cmds.focus(bot_field()) }
+    }
+    if msg is .Role(at,stamp,action) { role_action(mut s,at,stamp,action,mut cmds); return }
+    if s.editing_role {
+        if msg is .Escape || msg is .Close {
+            let token = s.service_token
+            role_action(mut s,before,token,.Back,mut cmds)
+        } else if msg is .Quit { cmds.quit() }
+        return
+    }
+    if msg is .Daily(at,stamp,action) { daily_action(mut s,at,stamp,action,mut cmds); return }
+    if msg is .Bot(at,stamp,action) { bot_action(mut s,at,stamp,action,mut cmds); return }
+    if bot_visible(s) {
+        let stamp = s.service_token
+        if msg is .Escape {
+            if !s.query.is_empty() || s.browsing { reset_search(mut s); return }
+            if s.bot.leaving { bot_action(mut s,before,stamp,.Keep,mut cmds) }
+            else if bot_busy(s.bot) || s.bot.stage == .Connecting { bot_action(mut s,before,stamp,.Stop,mut cmds) }
+            else { bot_action(mut s,before,stamp,.Leave,mut cmds) }
+            return
+        }
+        if msg is .Close { bot_action(mut s,before,stamp,.Leave,mut cmds); return }
+        // A queued local note, shortcut or form must never become a provider turn.
+        if msg is .Service(_,_,_) || msg is .Draft(_) || msg is .Send || msg is .Stop(_,_) ||
+            msg is .Scenario(_,_) || msg is .Recover(_,_) || msg is .Prompt(_) || msg is .Example(_) ||
+            msg is .Decide(_,_) || msg is .Edit || msg is .History(_,_,_) || msg is .Log(_) { return }
+    }
+    if s.service.is_some() {
+        if msg is .Escape && (!s.query.is_empty() || s.browsing) { reset_search(mut s); return }
+        if msg is .Escape || msg is .Close || msg is .Dismiss {
+            let stamp = s.service_token
+            service_action(mut s,before,stamp,.Back,mut cmds)
+            return
+        }
+        if msg is .New || msg is .Select(_) || msg is .Shortcut(_) || msg is .Back || msg is .Forward ||
+           msg is .Pick(_) || msg is .Accept || msg is .GoRun || msg is .Quit || msg is .Edit || msg is .Create(_) {
+            close_providers(mut s)
+        } else if !(msg is .Service(_,_,_) || msg is .Search(_) || msg is .Find(_) || msg is .Move(_) ||
+                   msg is .Jump(_) || msg is .Toggle(_) || msg is .Threads(_,_) || msg is .Sidebar || msg is .Show(_) || msg is .Pulse || msg is .Tick) { return }
+    }
+    if s.history.stage != .Closed {
+        // Clear search owns its field's Escape before the history panel.
+        if msg is .Escape && (!s.query.is_empty() || s.browsing) {
+            reset_search(mut s)
+            return
+        }
+        if msg is .Escape {
+            let token = s.history.token
+            route_history(mut s,before,token,.Back,mut cmds)
+            return
+        }
+        if msg is .Close || msg is .Dismiss {
+            close_history(mut s)
+            return
+        }
+        if msg is .Draft(_) || msg is .Send || msg is .Prompt(_) || msg is .Example(_) ||
+           msg is .Scenario(_,_) || msg is .Recover(_,_) || msg is .Log(_) || msg is .Decide(_,_) ||
+           msg is .Stop(_,_) || msg is .Older || msg is .Newer(_) || msg is .Latest { return }
+        if msg is .Create(_) || msg is .Edit || msg is .Quit { close_history(mut s) }
+    }
+    match move msg {
+         .BotControls(_,_) | .OrcaSidebar(_,_) | .QuickStartStage(_,_) | .TaskDispatch(_,_,_) | .ReopenClosed(_) | .Updates(_) | .Branch(_,_,_) | .Palette(_,_,_) | .SpaceOp(_,_) | .Space(_) | .Spaces | .StarterEdit(_,_) | .Guide(_) | .HideBrowser | .Locked | .Restore(_,_,_) | .Float(_) | .Inbox(_,_) | .WfInbox(_,_) | .Automations(_,_) | .WorkspaceMemory(_,_) | .Settings(_,_) | .Migrate(_,_) | .Rail(_,_) | .Tabs(_,_) | .Fleet(_) | .Aside(_,_,_) | .Compact(_,_,_) => {}
+        .Threads(key,parent) => chat_disclosure(mut s,key,parent)
+        .Context => {s.context_shown = !s.context_shown}
+        .Reply(t,tool) => reply_action(mut s,t,tool,mut cmds)
+        .CopyCode(key,text) => {
+            if !text.is_empty() && text.len() <= 32768 {
+                s.code_copy_pending = text.clone()
+                s.code_copied_key = key.clone()
+                s.refresh = true
+            }
+        }
+        .Bot(_,_,_) | .Daily(_,_,_) | .Role(_,_,_) => {}
+        .History(at,token,action) => route_history(mut s,at,token,action,mut cmds)
+        .Service(at,token,choice) => service_action(mut s,at,token,choice,mut cmds)
+        .Create(kind) => {
+            s.form = Form { visible: true, kind }
+            cmds.focus(ui.key("editor").child("form").child("name"))
+        }
+        .Edit => {
+            let existing = s.desk.spaces[before.space]
+            if existing.entry.key.starts_with("local/") {
+                s.form = Form { visible: true, edit: true, kind: existing.entry.kind, name: existing.entry.name.clone(), members: existing.members.clone() }
+            }
+        }
+        .ChooseKind(kind) => {
+            if !s.form.edit { s.form.kind = kind; s.form.members.clear() }
+        }
+        .Member(key) => toggle_member(mut s.form, key)
+        .Name(value) => s.form.name = move value
+        .CancelForm => s.form = Form {}
+        .SaveForm => save_form(mut s)
+        .Toggle(key) => { toggle_group(mut s.desk, key); s.dirty = true; s.browsing = false }
+        .Pick(row) => choose(mut s, row)
+        .Show(panel) => { s.panel = panel; s.sidebar = true; reset_search(mut s) }
+        .Sidebar => { s.sidebar = !s.sidebar; reset_search(mut s) }
+        .Back => {
+            if !s.back.is_empty() {
+                let target = s.back.pop() ?? before
+                s.forward.push(before)
+                navigate(mut s, target)
+            }
+        }
+        .Forward => {
+            if !s.forward.is_empty() {
+                let target = s.forward.pop() ?? before
+                s.back.push(before)
+                navigate(mut s, target)
+            }
+        }
+        .Search(text) => { s.query = move text; s.cursor = 0; s.browsing = false }
+        .Find(desktop) => {
+            s.sidebar = true
+            let parent = if desktop { ui.key("root").child("nav").child("sides") } else { ui.key("root") }
+            cmds.focus(parent.child("sidebar").child("search").child("query"))
+        }
+        .Jump(position) => {
+            if position < choices(s).len() { s.cursor = position; s.browsing = true }
+        }
+        .Move(direction) => {
+            let total = choices(s).len()
+            if total > 0 {
+                s.browsing = true
+                if s.cursor >= total { s.cursor = 0 }
+                if direction < 0 { s.cursor = if s.cursor == 0 { total - 1 } else { s.cursor - 1 } }
+                else { s.cursor = (s.cursor + 1) % total }
+            }
+        }
+        .Accept => {
+            let list = choices(s)
+            if s.cursor < list.len() {
+                choose(mut s, list[s.cursor])
+                if s.review is .Some(k) { cmds.focus(answer_id(k)) }
+                else { cmds.focus(composer_id(current(s.desk))) }
+            }
+        }
+        .Escape => reset_search(mut s)
+        .New => {
+            new_chat(mut s.desk)
+            if current(s.desk) == before { s.notice = "Chat limit reached in this workspace." }
+            else { cmds.focus(composer_id(current(s.desk))) }
+            remember(mut s, before)
+            s.dirty = true
+        }
+        .Select(n) => { select_chat(mut s.desk, n); remember(mut s, before); s.dirty = true }
+        .Shortcut(k) => {
+            let shown = 0u64
+            for n in 0..s.desk.spaces[before.space].chats.len() {
+                if !s.desk.spaces[before.space].chats[n].open { continue }
+                if shown == k { select_chat(mut s.desk, n); break }
+                shown += 1
+            }
+            remember(mut s, before)
+            s.dirty = true
+        }
+        .Close => {
+            if s.review.is_some() || s.log.is_some() { s.review = .None; s.log = .None; return }
+            close_chat(mut s.desk, before.chat)
+            if before.chat == 0 { s.notice = "Home stays pinned." }
+            remember(mut s, before)
+            s.dirty = true
+        }
+        .Draft(text) => {
+            if text.len() > MAX_INPUT { s.notice = "Keep the note under 4,096 bytes." }
+            else { draft(mut s.desk, text); s.dirty = true }
+        }
+        .Prompt(command) => {
+            if s.desk.spaces[before.space].chats[before.chat].draft.is_empty() {
+                draft(mut s.desk, command)
+                s.dirty = true
+            }
+            cmds.focus(composer_id(before))
+        }
+        .GoRun => {
+            if next_run(s.desk) is .Some(target) {
+                navigate(mut s, target)
+                remember(mut s, before)
+            }
+        }
+        .Log(k) => open_log(mut s, k)
+        .Frame(n) => {
+            if s.log is .Some(cursor) {
+                let c = s.desk.spaces[before.space].chats[before.chat]
+                if cursor.turn < c.turns.len() && n < c.turns[cursor.turn].events.len() {
+                    s.log = .Some(LogCursor { turn: cursor.turn, frame: n })
+                }
+            }
+        }
+        .Scenario(at, trial) => {
+            if at != before || s.form.visible || s.review.is_some() || s.log.is_some() { return }
+            let c = s.desk.spaces[at.space].chats[at.chat]
+            if active_chat(c) || c.pending > 0 || c.draft.trim() != "/codex" { return }
+            if !has_thread(c) || recovery_target(c).is_some() { return }
+            draft(mut s.desk, "/codex recall")
+            s.desk.spaces[at.space].chats[at.chat].trial = trial
+            s.dirty = true
+            cmds.focus(composer_id(at))
+        }
+        .Recover(at, run) => {
+            if s.form.visible || s.review.is_some() || s.log.is_some() { return }
+            if confirm_recovery(mut s.desk, at, run) {
+                s.dirty = true
+                cmds.focus(composer_id(at))
+            }
+        }
+        .Example(text) => {
+            let command = s.desk.spaces[before.space].chats[before.chat].draft.trim()
+            if (command == "/run" && text.starts_with("/run ")) || (command == "/codex" && text.starts_with("/codex ")) {
+                draft(mut s.desk, text)
+                s.dirty = true
+                cmds.focus(composer_id(before))
+            }
+        }
+        .Send => {
+            match submit(mut s.desk) {
+                .ReviewFirst => s.notice = "Choose Continue here to start a new turn."
+                .BadPrompt => s.notice = "Use /run or /codex with 1–1,024 prompt bytes."
+                .BadTask => s.notice = "Use a single-line task of up to 512 bytes."
+                .Limit => s.notice = "Four turns are active. Stop one to start another."
+                .Busy => s.notice = "Wait for this command or stop it."
+                .Full => s.notice = "Start a new chat to continue."
+                .Empty => s.notice = "Write a note or enter /help."
+                .Note | .Started => {
+                    let key = s.desk.spaces[before.space].entry.key.clone()
+                    note_activity(mut s,key)
+                    s.page = 0; s.dirty = true
+                }
+            }
+        }
+        .Pulse => {}
+        .Decide(request, allow) => decide_tool(mut s, request, allow)
+        .Stop(at, token) => {
+            if at != before || token.is_empty() || s.form.visible || s.review.is_some() || s.log.is_some() { return }
+            if token != stop_token(at, s.desk.spaces[at.space].chats[at.chat]) { return }
+            let opening = s.desk.spaces[at.space].chats[at.chat].opening.is_some()
+            stop_pending(mut s.desk)
+            if opening { cmds.focus(composer_id(at)) }
+            s.dirty = true
+        }
+        .Tick => { finish_pending(mut s.desk); s.dirty = true }
+        .Answer(k, text) => hold_answer(mut s, k, text)
+        .Record(k) => record_answer(mut s, k)
+        .Dismiss => { s.review = .None; s.log = .None }
+        .Check(n) => {
+            if n < s.desk.items.len() && !s.desk.items[n].question {
+                s.desk.items[n].done = !s.desk.items[n].done
+                s.dirty = true
+            }
+        }
+        .Older => s.page += 1
+        .Newer(n) => s.page = n
+        .Latest => s.page = 0
+        .StagePackage | .ActivateBot | .ReviewActivation => {}
+        .Quit => cmds.quit()
+    }
+}
+
+fn composer_id(at: Visit) -> ui.Id {
+    ui.key("root").child("workspace").child("page").child("composer").child("draft-${at.space}-${at.chat}")
+}
+
+fn answer_id(k: u64) -> ui.Id {
+    ui.key("root").child("workspace").child("page").child("answer-${k}")
+}

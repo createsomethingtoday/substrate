@@ -1,0 +1,228 @@
+namespace substrate
+
+// A session belongs to one worker and one local turn. The peer is a separate
+// process. Its thread, turn and RPC IDs are never used to look up a desk.
+@derive(Copy, Eq) enum RpcPhase { Initialize, Thread, Backoff, Ready, Turn, Streaming, Finished }
+struct CodexClient {
+    prompt: str
+    phase: RpcPhase = .Initialize
+    session: Option<SessionSeed> = .None
+    open_id: u64 = 2
+    refusals: u64 = 0
+    thread: str = ""
+    turn: str = ""
+    thread_started: bool = false
+    turn_started: bool = false
+    messages: Vec<str> = []
+    message: str = ""
+    partial: str = ""
+    output_bytes: u64 = 0
+    call: str = ""
+    title: str = ""
+    rpc_id: str = ""
+    vote: Option<bool> = .None
+    settled: bool = false
+    resolved: bool = false
+    error_seen: bool = false
+    exhausted: bool = false
+    stopping: bool = false
+    accepted: bool = false
+    interrupted: bool = false
+    frames: u64 = 0
+}
+
+struct CodexEvent {
+    kind: PacketType
+    text: str = ""
+    context: Option<ContextUse> = .None
+}
+
+struct CodexEffect {
+    writes: Vec<str> = []
+    events: Vec<CodexEvent> = []
+}
+
+const CODEX_TOOL: str = "substrate_add_item"
+const CODEX_INIT: str = "{\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"substrate_blood\",\"version\":\"0.1.0\"},\"capabilities\":{\"experimentalApi\":true}}}"
+const CODEX_READY: str = "{\"method\":\"initialized\"}"
+fn thread_start_wire(ephemeral: bool) -> str {
+    "{\"id\":2,\"method\":\"thread/start\",\"params\":{\"ephemeral\":${std.json.encode(ephemeral)},\"sandbox\":\"read-only\",\"approvalPolicy\":\"on-request\",\"approvalsReviewer\":\"user\",\"dynamicTools\":[{\"type\":\"function\",\"name\":\"substrate_add_item\",\"description\":\"Request one local item for explicit review.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"}},\"required\":[\"title\"],\"additionalProperties\":false}}]}}"
+}
+
+fn open_wire(c: CodexClient) -> str {
+    let .Some(session) = c.session else { return thread_start_wire(true) }
+    if !session.resume { return thread_start_wire(false) }
+    "{\"id\":${c.open_id},\"method\":\"thread/resume\",\"params\":{\"threadId\":${std.json.encode(session.thread)},\"excludeTurns\":true,\"sandbox\":\"read-only\",\"approvalPolicy\":\"on-request\",\"approvalsReviewer\":\"user\"}}"
+}
+
+// Match the provider's diagnostic, not a generic substring in an error.
+// Keywords are case-insensitive. The thread ID is always case-sensitive.
+fn writer_message(message: str, thread: str) -> bool {
+    let line = message.trim().replace("\t", " ")
+    if !std.text.ascii_lower_str(line).starts_with("thread ") { return false }
+    let rest = line[7..line.len()].trim()
+    if !rest.starts_with(thread) || rest.len() <= thread.len() || rest.byte(thread.len()) != 32 { return false }
+    let suffix = std.text.ascii_lower_str(rest[thread.len()..rest.len()].trim())
+    suffix == "already has an active writer" || suffix == "already has an active writer."
+}
+
+// Only a refusal of this exact resume can cause a second acquisition request.
+// A transport timeout, a turn error and another thread's writer are final.
+fn writer_refused(mut c: CodexClient, frame: std.json.Value, id: u64) -> bool {
+    let .Some(session) = c.session else { return false }
+    if !session.resume || c.phase != .Thread || id != c.open_id || c.refusals >= 40 { return false }
+    if rpc_has(frame, "result") || c.thread_started { return false }
+    let error = rpc_field(frame, "error")
+    if rpc_field(error, "code").encode() != "-32600" { return false }
+    if !writer_message(rpc_text(error, "message"), session.thread) { return false }
+    c.refusals += 1
+    c.phase = .Backoff
+    true
+}
+
+fn resume_retry(mut c: CodexClient) -> Option<str> {
+    if c.phase != .Backoff || c.refusals == 0 { return .None }
+    c.open_id = 4 + c.refusals
+    c.phase = .Thread
+    .Some(open_wire(c))
+}
+
+// The desktop must commit the dispatch record before writing this line.
+fn dispatch_wire(mut c: CodexClient) -> Option<str> {
+    if c.phase != .Ready || c.thread.is_empty() || c.session.is_none() { return .None }
+    c.phase = .Turn
+    .Some(codex_prompt(c))
+}
+
+fn codex_prompt(c: CodexClient) -> str {
+    "{\"id\":3,\"method\":\"turn/start\",\"params\":{\"threadId\":${std.json.encode(c.thread)},\"input\":[{\"type\":\"text\",\"text\":${std.json.encode(c.prompt)},\"text_elements\":[]}]}}"
+}
+
+// Stop at the transport boundary if a cancellable turn has not been established.
+fn codex_interrupt(mut c: CodexClient) -> Option<str> {
+    if c.phase != .Streaming || c.stopping || c.thread.is_empty() || c.turn.is_empty() { return .None }
+    c.stopping = true
+    .Some("{\"id\":4,\"method\":\"turn/interrupt\",\"params\":{\"threadId\":${std.json.encode(c.thread)},\"turnId\":${std.json.encode(c.turn)}}}")
+}
+
+// Check the pipe's request as well as the local journal before committing.
+// A previously displayed card cannot outlive withdrawal or provider failure.
+fn codex_can_answer(c: CodexClient, vote: Packet) -> bool {
+    if c.phase != .Streaming || c.stopping || c.error_seen || c.resolved || c.settled { return false }
+    if c.rpc_id.is_empty() || c.call.is_empty() || c.vote.is_some() || vote.context.is_some() { return false }
+    vote.tool == TOOL_NAME && vote.text == c.title && (vote.kind == .Allow || vote.kind == .Deny)
+}
+
+// Call only after committing the exact local decision and (if allowed) receipt.
+// The request ID is already an encoded integer or JSON string from this pipe.
+fn codex_result(mut c: CodexClient, vote: Packet) -> Option<str> {
+    if !codex_can_answer(c, vote) { return .None }
+    let success = vote.kind == .Allow
+    c.vote = .Some(success)
+    let text = if success { "One local item was added." } else { "The user denied this request." }
+    .Some("{\"id\":${c.rpc_id},\"result\":{\"success\":${std.json.encode(success)},\"contentItems\":[{\"type\":\"inputText\",\"text\":${std.json.encode(text)}}]}}")
+}
+
+// The Blood JSON tree preserves duplicate keys. Refuse ambiguity before
+// selecting fields, including nested arguments and envelope discriminators.
+fn unique_object_tree(v: std.json.Value, depth: u64 = 0) -> bool {
+    if depth > 24 { return false }
+    match v {
+        .Object { keys, values } => {
+            if keys.len() > 128 { return false }
+            for i in 0..keys.len() {
+                for j in 0..i { if keys[i] == keys[j] { return false } }
+                if !unique_object_tree(values[i], depth + 1) { return false }
+            }
+        }
+        .List { items } => {
+            for i in 0..items.len() { if !unique_object_tree(items[i], depth + 1) { return false } }
+        }
+        _ => {}
+    }
+    true
+}
+
+fn rpc_field(v: std.json.Value, key: str) -> std.json.Value {
+    try { v.get(key)? } catch { _ => .Null }
+}
+
+fn rpc_has(v: std.json.Value, key: str) -> bool {
+    if v is .Object { keys, .. } {
+        for i in 0..keys.len() { if keys[i] == key { return true } }
+    }
+    false
+}
+
+fn rpc_text(v: std.json.Value, key: str) -> str {
+    let .Some(value) = rpc_field(v, key).as_str() else { return "" }
+    move value
+}
+
+fn rpc_id(v: std.json.Value) -> str {
+    if v.as_u64().is_some() { return v.encode() }
+    if v.as_str() is .Some(id) { if single_line(id, 128) { return v.encode() } }
+    ""
+}
+
+fn codex_bind(mut id: str, value: str) -> bool {
+    if value.len() > 160 || !single_line(value, 160) { return false }
+    if id.is_empty() { id = value.clone() }
+    id == value
+}
+
+fn codex_ack(mut c: CodexClient, frame: std.json.Value, mut out: CodexEffect) -> bool {
+    if rpc_has(frame, "params") || rpc_has(frame, "method") { return false }
+    let .Some(id) = rpc_field(frame, "id").as_u64() else { return false }
+    if rpc_has(frame, "error") { return writer_refused(mut c, frame, id) }
+    let result = rpc_field(frame, "result")
+    if !(result is .Object { .. }) { return false }
+    if c.phase == .Initialize && id == 1 {
+        if rpc_text(result, "userAgent").is_empty() { return false }
+        out.writes.push(CODEX_READY.clone())
+        out.writes.push(open_wire(c))
+        c.phase = .Thread
+        return true
+    }
+    if c.phase == .Thread && id == c.open_id {
+        let thread = rpc_field(result, "thread")
+        if !codex_bind(mut c.thread, rpc_text(thread, "id")) { return false }
+        if rpc_field(thread, "ephemeral").as_bool() != .Some(c.session.is_none()) { return false }
+        if c.session is .Some(seed) {
+            if c.thread != seed.thread || rpc_text(rpc_field(thread, "status"), "type") != "idle" { return false }
+            // Our request explicitly excludes history. Never accept an
+            // unsolicited transcript through this control channel.
+            let .List { items } = rpc_field(thread, "turns") else { return false }
+            if items.len() != 0 { return false }
+        }
+        let sandbox = rpc_field(result, "sandbox")
+        if rpc_text(sandbox, "type") != "readOnly" { return false }
+        // The v2 readOnly schema defaults to false when the field is absent.
+        if rpc_has(sandbox, "networkAccess") && rpc_field(sandbox, "networkAccess").as_bool() != .Some(false) { return false }
+        if rpc_text(result, "approvalPolicy") != "on-request" || rpc_text(result, "approvalsReviewer") != "user" { return false }
+        if c.session.is_some() { c.phase = .Ready }
+        else {
+            c.phase = .Turn
+            out.writes.push(codex_prompt(c))
+        }
+        return true
+    }
+    if c.phase == .Turn && id == 3 {
+        let turn = rpc_field(result, "turn")
+        if !codex_bind(mut c.turn, rpc_text(turn, "id")) || rpc_text(turn, "status") != "inProgress" { return false }
+        if c.session is .Some(seed) { if c.turn != seed.turn { return false } }
+        c.phase = .Streaming
+        return true
+    }
+    if c.phase == .Streaming && id == 4 && c.stopping && !c.accepted {
+        if result.encode() != "{}" { return false }
+        c.accepted = true
+        out.events.push(CodexEvent { kind: .StopAccepted })
+        if c.interrupted {
+            c.phase = .Finished
+            out.events.push(CodexEvent { kind: .Stopped })
+        }
+        return true
+    }
+    false
+}

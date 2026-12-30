@@ -1,0 +1,40 @@
+namespace substrate
+
+struct PickerSource {session:u64,name:str,title:str,lines:Vec<FleetResumeLine>}
+
+fn picker_source(s:State,t:ParkedChat) -> Option<PickerSource> {
+    let b=t.bot
+    if quick_chat(b) || b.stage!=.Completed || b.uncertain || b.leaving || !b.opened ||
+        !b.read_request.is_empty() || b.read_choice.is_some() || b.auto_working ||
+        t.memory.failed || t.memory.load || t.memory.erase || (t.memory.saving && t.memory.committed!=b.completions) ||
+        aside_running(t.side.chat) || !fleet_route(b) {return .None}
+    let lines:Vec<FleetResumeLine>=[]
+    for l in b.lines {lines.push(FleetResumeLine {author:l.author.clone(),body:l.body.clone()})}
+    if !fleet_resume_lines_valid(lines) {return .None}
+    let name=session_label(s,b)
+    let count=lines.len()/2
+    let unit=if count==1 {"exchange"} else {"exchanges"}
+    .Some(PickerSource {session:b.session,name:name.clone(),title:"${name} · ${count} ${unit}",lines})
+}
+
+fn picker_sources(s:State,query:str) -> Vec<PickerSource> {
+    let hits:Vec<PickerSource>=[]
+    let term=std.text.ascii_lower_str(query.trim())
+    for t in s.parked {
+        let .Some(source)=picker_source(s,t) else {continue}
+        let found=term.is_empty() || std.text.ascii_lower_str(source.name).contains(term)
+        if !found {for l in source.lines {if std.text.ascii_lower_str(l.body).contains(term) {found=true;break}}}
+        if found {hits.push(source.clone())}
+    }
+    hits
+}
+
+// A stale picker must not substitute a newer reply or another session.
+fn picker_current(s:State,source:PickerSource) -> bool {
+    for t in s.parked {
+        if t.bot.session!=source.session {continue}
+        let .Some(now)=picker_source(s,t) else {return false}
+        return now.name==source.name && std.json.encode(now.lines)==std.json.encode(source.lines)
+    }
+    false
+}

@@ -1,0 +1,177 @@
+namespace substrate
+
+fn viewing_update(s: State, row: u64, update: u64) -> bool {
+    let .Some(review) = s.history.comparison else { return false }
+    let .Some(log) = review.timeline else { return false }
+    !review.fields && review.index == row && log.index == update && update < log.steps.len()
+}
+
+test "timeline recovery from disk retains the complete archive notes unsent draft and separate question" {
+    provide { std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let pool = Vec.new<Worker>()
+        defer shutdown(move pool)
+        let (pid,seed) = std.sys.Fs.temp_seed("timeline")
+        let root = ".blood/timeline-${pid}-${seed}"
+        std.sys.Fs.create_dir_mode(root,448u32)?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let s = State { desk:new_desk(),local:true }
+        assert open_history_sample(mut s.desk)
+        let at = current(s.desk)
+        let key = s.desk.spaces[at.space].entry.key.clone()
+        s.desk.items.push(Item { owner:move key,chat:0,body:"Review a separate draft?",question:true })
+        draft(mut s.desk,"A note after the archive")
+        assert submit(mut s.desk) == .Note
+        draft(mut s.desk,"Leave this draft alone")
+        assert save_desk(s.desk,root)
+        let file = "${root}/desk.json"
+        let before = std.sys.Fs.read_text(file)?
+        assert read_history(mut pool,mut s,exe)
+        history_input(mut s,.Timeline(2))
+        history_input(mut s,.Compare)
+        assert s.history.comparison.is_none() && s.history.missing == 6 && std.sys.Fs.read_text(file)? == before
+        history_input(mut s,.Restore)
+        pump_once(mut pool,mut s,exe,root)
+        assert s.history.stage == .Restored
+        let saved = std.sys.Fs.read_text(file)?
+        assert saved == std.json.encode(s.desk) && saved != before
+        for term in ["Three replies so far.","ownerEnd","10 AM.","observations","settled_at"] {
+            assert !saved.contains(term)
+        }
+        let maxima = [5u64,4u64,3u64]
+        for i in 0..3u64 {
+            history_input(mut s,.Compare)
+            assert comparing(s,2)
+            history_input(mut s,.PickResult(2,i))
+            history_input(mut s,.Timeline(i))
+            let last = maxima[i]
+            assert viewing_update(s,i,last)
+            history_input(mut s,.Moment(i,last,0))
+            let cmds = ui.Cmds.new<Msg>()
+            on(mut s,.Send,mut cmds)
+            on(mut s,.Draft("/task Queued action"),mut cmds)
+            on(mut s,.Decide(fixture_vote(),true),mut cmds)
+            on(mut s,.Prompt("/codex Stale prompt"),mut cmds)
+            history_input(mut s,.Restore)
+            history_input(mut s,.Retry)
+            pump_once(mut pool,mut s,exe,root)
+            assert viewing_update(s,i,0) && pool.is_empty() && !s.dirty && !history_active(s)
+            assert s.vote.is_none() && s.review.is_none() && live_count(s.desk) == 0 && pending_count(s.desk) == 0
+            assert s.desk.items.len() == 1 && !s.desk.items[0].done && s.desk.items[0].answer.is_empty()
+            let c = s.desk.spaces[at.space].chats[at.chat]
+            assert c.lines.len() == 1 && c.lines[0].body == "A note after the archive"
+            assert c.draft == "Leave this draft alone" && c.turns.is_empty()
+            assert matches_chat(c,"the time is blank") && !matches_chat(c,"three replies so far")
+            assert std.json.encode(s.desk) == saved && std.sys.Fs.read_text(file)? == saved
+            // Discard the entire open window as if the process stopped.
+            let .Some(reopened) = load_desk(root) else { assert false; return }
+            s = State { desk:move reopened,local:true }
+            pump_once(mut pool,mut s,exe,root)
+            assert s.history.stage == .Closed && s.history.comparison.is_none() && pool.is_empty()
+            assert std.json.encode(s.desk) == saved && std.sys.Fs.read_text(file)? == saved
+            assert read_history(mut pool,mut s,exe) && s.history.missing == 0
+        }
+        assert pool.is_empty() && std.sys.Fs.read_text(file)? == saved
+    }
+}
+
+test "timeline navigation rejects stale activations at every layer and after changing chat" {
+    let s = restored_sample()
+    let original = std.json.encode(s.desk)
+    let at = current(s.desk)
+    let home = Visit { space:at.space,chat:0 }
+    history_input(mut s,.Timeline(2))
+    assert s.history.comparison.is_none()
+    history_input(mut s,.Compare)
+    let start = s.history.token
+    history_input(mut s,.Timeline(0))
+    history_input(mut s,.Fields(2,true))
+    history_input(mut s,.Timeline(2))
+    assert comparing(s,2,true) && timeline_index(s.history).is_none()
+    history_input(mut s,.Back)
+    history_input(mut s,.Timeline(2))
+    let opened = s.history.token
+    assert opened != start && viewing_update(s,2,3)
+    history_action(mut s,at,start,.Back)
+    history_action(mut s,home,opened,.Back)
+    for action in [HistoryAction.Compare,.Read,.Change,.Retry,.Restore,.Inspect(1,2),.Fields(2,true),
+        .PickResult(2,0),.SourcePage(2,true),.Timeline(2),.Moment(2,3,4),.Moment(2,0,1),.Moment(1,3,2)] {
+        history_input(mut s,action)
+        assert viewing_update(s,2,3) && s.history.token == opened
+    }
+    history_input(mut s,.Moment(2,3,0))
+    assert viewing_update(s,2,0)
+    history_input(mut s,.Moment(2,0,3))
+    history_action(mut s,at,opened,.Moment(2,3,1))
+    assert viewing_update(s,2,3)
+    let late = s.history.token
+    history_input(mut s,.Back)
+    history_action(mut s,at,late,.Back)
+    assert comparing(s,2) && timeline_index(s.history).is_none()
+    assert std.json.encode(s.desk) == original
+    history_input(mut s,.Timeline(2))
+    let cmds = ui.Cmds.new<Msg>()
+    let stale = s.history.token
+    on(mut s,.Select(0),mut cmds)
+    assert s.history.stage == .Closed && s.history.comparison.is_none()
+    let other = std.json.encode(s.desk)
+    on(mut s,.History(at,stale,.Moment(2,3,1)),mut cmds)
+    on(mut s,.History(at,stale,.Timeline(2)),mut cmds)
+    assert current(s.desk) == home && s.history.comparison.is_none() && std.json.encode(s.desk) == other
+}
+
+test "timeline opening rechecks the comparison source row and snapshot before publication" {
+    let s = restored_sample()
+    let original = std.json.encode(s.desk)
+    history_input(mut s,.Compare)
+    for i in 0..5u64 {
+        let damaged = s.clone()
+        let .Some(review) = damaged.history.comparison.clone() else { assert false; return }
+        if i == 0 { review.rows[2].turn = review.rows[0].turn.clone() }
+        if i == 1 { review.rows[2].pair.observed.raw = review.rows[1].pair.observed.raw.clone() }
+        if i == 2 { review.rows[2].pair.saved.text[0] = "Replaced in memory" }
+        if i == 3 { damaged.history.reader.entries[4].middle[1].text[0] = "New recording" }
+        if i == 4 { review.rows[2].source = 2 }
+        damaged.history.comparison = .Some(move review)
+        history_input(mut damaged,.Timeline(2))
+        assert damaged.history.stage == .Failed && damaged.history.comparison.is_none()
+        assert std.json.encode(damaged.desk) == original && !damaged.dirty
+    }
+    history_input(mut s,.Timeline(2))
+    s.history.reader.entries[1].middle[1].text[0] = "Changed while open"
+    history_input(mut s,.Moment(2,3,2))
+    assert s.history.stage == .Failed && s.history.comparison.is_none() && std.json.encode(s.desk) == original
+}
+
+test "timeline regression queued selection is stale after leaving a result and coming back" {
+    let s = restored_sample()
+    let at = current(s.desk)
+    history_input(mut s,.Compare)
+    let first = s.history.token
+    history_input(mut s,.PickResult(2,0))
+    history_input(mut s,.PickResult(0,2))
+    assert comparing(s,2)
+    history_action(mut s,at,first,.PickResult(2,1))
+    assert comparing(s,2) && s.history.token != first
+    history_action(mut s,at,first,.Timeline(2))
+    assert timeline_index(s.history).is_none()
+}
+
+test "timeline regression source page and return actions expire on a round trip" {
+    let s = restored_sample()
+    let at = current(s.desk)
+    history_input(mut s,.Compare)
+    let first = s.history.token
+    history_input(mut s,.Fields(2,true))
+    let sources = s.history.token
+    history_input(mut s,.SourcePage(2,true))
+    history_input(mut s,.SourcePage(2,false))
+    history_action(mut s,at,sources,.SourcePage(2,true))
+    let .Some(review) = s.history.comparison else { assert false; return }
+    assert review.fields && !review.new_record && sources != s.history.token
+    history_action(mut s,at,sources,.Back)
+    assert comparing(s,2,true)
+    history_input(mut s,.Back)
+    history_action(mut s,at,first,.Timeline(2))
+    assert timeline_index(s.history).is_none() && comparing(s,2)
+}

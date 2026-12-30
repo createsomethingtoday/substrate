@@ -1,0 +1,41 @@
+namespace substrate
+
+// Synthetic offline evidence only; no site receipts or live calls.
+fn wf120_fixture()->std.json.Value {std.json.decode<std.json.Value>(r#"{"run_id":"original-synthetic","source_url":"https://demo.webflow.io/platform","status":"ok","ok":true,"cleanup":{"killed":true},"controls":{"max_network_requests":250,"viewports":[{"name":"desktop","width":1440,"height":900},{"name":"mobile","width":390,"height":844}]},"evidence":{"static_pages":[{"url":"https://demo.webflow.io/platform","status":200}],"rendered":{"status":"ok","pages":[{"url":"https://demo.webflow.io/platform","viewports":[{"name":"desktop","width":1440,"height":900,"status":"ok","console_error_count":0},{"name":"mobile","width":390,"height":844,"status":"ok","console_error_count":40}]}]},"network_summary":{"request_count":250}}}"#) catch {_=>std.json.Value.Null}}
+fn wf120_clean_fixture()->std.json.Value {std.json.decode<std.json.Value>(r#"{"run_id":"fresh-synthetic","source_url":"https://demo.webflow.io/platform","status":"ok","ok":true,"cleanup":{"killed":true},"controls":{"max_network_requests":250,"viewports":[{"name":"mobile","width":390,"height":844}]},"evidence":{"static_pages":[{"url":"https://demo.webflow.io/platform","status":200}],"rendered":{"status":"ok","pages":[{"url":"https://demo.webflow.io/platform","viewports":[{"name":"mobile","width":390,"height":844,"status":"ok","console_error_count":0}]}]},"network_summary":{"request_count":76}}}"#) catch {_=>std.json.Value.Null}}
+
+test "wf120 cap evidence requires bounded same-size diagnostic" {
+ let original=wf120_fixture()
+ let args=std.json.decode<std.json.Value>(r#"{"published_url":"https://demo.webflow.io/platform","max_pages":1,"include_screenshots":false,"timeout_ms":45000}"#)?
+ assert wf120_budget_hit(original) && wf120_diagnostic_eligible(args,original)
+ assert !wf_page_complete(original,rpc_text(original,"source_url"))
+ let forwarded=std.json.decode<std.json.Value>(wf120_mobile_args(args,original))?
+ assert rpc_field(forwarded,"max_network_requests").as_u64()==.Some(250u64)
+ assert rpc_field(forwarded,"max_pages").as_u64()==.Some(1u64)
+ assert rpc_field(forwarded,"include_screenshots").as_bool()==.Some(false)
+ assert rpc_field(forwarded,"timeout_ms").as_u64()==.Some(45000u64)
+ assert rpc_text(forwarded,"published_url")==rpc_text(original,"source_url")
+ assert wf120_mobile_clean(original,wf120_clean_fixture())
+}
+test "wf120 inconclusive diagnostic never clears original cap" {
+ for raw in [
+r#"{"run_id":"original-synthetic","source_url":"https://demo.webflow.io/platform","status":"ok","ok":true,"cleanup":{"killed":true},"controls":{"max_network_requests":250,"viewports":[{"name":"mobile","width":390,"height":844}]},"evidence":{"static_pages":[{"url":"https://demo.webflow.io/platform","status":200}],"rendered":{"status":"ok","pages":[{"url":"https://demo.webflow.io/platform","viewports":[{"name":"mobile","width":390,"height":844,"status":"ok","console_error_count":0}]}]},"network_summary":{"request_count":76}}}"#,
+r#"{"run_id":"","source_url":"https://demo.webflow.io/platform","status":"ok","ok":true,"cleanup":{"killed":true},"controls":{"max_network_requests":250,"viewports":[{"name":"mobile","width":390,"height":844}]},"evidence":{"static_pages":[{"url":"https://demo.webflow.io/platform","status":200}],"rendered":{"status":"ok","pages":[{"url":"https://demo.webflow.io/platform","viewports":[{"name":"mobile","width":390,"height":844,"status":"ok","console_error_count":0}]}]},"network_summary":{"request_count":76}}}"#,
+r#"{"run_id":"fresh-synthetic","source_url":"https://other.webflow.io/","status":"ok","ok":true,"cleanup":{"killed":true},"controls":{"max_network_requests":250,"viewports":[{"name":"mobile","width":390,"height":844}]},"evidence":{"static_pages":[{"url":"https://demo.webflow.io/platform","status":200}],"rendered":{"status":"ok","pages":[{"url":"https://demo.webflow.io/platform","viewports":[{"name":"mobile","width":390,"height":844,"status":"ok","console_error_count":0}]}]},"network_summary":{"request_count":76}}}"#,
+r#"{"run_id":"fresh-synthetic","source_url":"https://demo.webflow.io/platform","status":"ok","ok":true,"cleanup":{"killed":true},"controls":{"max_network_requests":1000,"viewports":[{"name":"mobile","width":390,"height":844}]},"evidence":{"static_pages":[{"url":"https://demo.webflow.io/platform","status":200}],"rendered":{"status":"ok","pages":[{"url":"https://demo.webflow.io/platform","viewports":[{"name":"mobile","width":390,"height":844,"status":"ok","console_error_count":0}]}]},"network_summary":{"request_count":76}}}"#,
+r#"{"run_id":"fresh-synthetic","source_url":"https://demo.webflow.io/platform","status":"ok","ok":true,"cleanup":{"killed":true},"controls":{"max_network_requests":250,"viewports":[{"name":"mobile","width":400,"height":844}]},"evidence":{"static_pages":[{"url":"https://demo.webflow.io/platform","status":200}],"rendered":{"status":"ok","pages":[{"url":"https://demo.webflow.io/platform","viewports":[{"name":"mobile","width":390,"height":844,"status":"ok","console_error_count":0}]}]},"network_summary":{"request_count":76}}}"#,
+r#"{"run_id":"fresh-synthetic","source_url":"https://demo.webflow.io/platform","status":"ok","ok":true,"cleanup":{"killed":true},"controls":{"max_network_requests":250,"viewports":[{"name":"mobile","width":390,"height":844}]},"evidence":{"static_pages":[{"url":"https://demo.webflow.io/platform","status":200}],"rendered":{"status":"ok","pages":[{"url":"https://demo.webflow.io/platform","viewports":[{"name":"mobile","width":390,"height":844,"status":"ok","console_error_count":0}]}]},"network_summary":{"request_count":250}}}"#,
+r#"{"run_id":"fresh-synthetic","source_url":"https://demo.webflow.io/platform","status":"ok","ok":true,"cleanup":{"killed":false},"controls":{"max_network_requests":250,"viewports":[{"name":"mobile","width":390,"height":844}]},"evidence":{"static_pages":[{"url":"https://demo.webflow.io/platform","status":200}],"rendered":{"status":"ok","pages":[{"url":"https://demo.webflow.io/platform","viewports":[{"name":"mobile","width":390,"height":844,"status":"ok","console_error_count":0}]}]},"network_summary":{"request_count":76}}}"#,
+r#"{"run_id":"fresh-synthetic","source_url":"https://demo.webflow.io/platform","status":"ok","ok":true,"cleanup":{"killed":true},"controls":{"max_network_requests":250,"viewports":[{"name":"mobile","width":390,"height":844}]},"evidence":{"static_pages":[{"url":"https://demo.webflow.io/platform","status":200}],"rendered":{"status":"ok","pages":[{"url":"https://demo.webflow.io/platform","viewports":[{"name":"mobile","width":390,"height":844,"status":"ok","console_error_count":1}]}]},"network_summary":{"request_count":76}}}"#] {assert !wf120_mobile_clean(wf120_fixture(),std.json.decode<std.json.Value>(raw)?)}
+}
+test "wf120 request mismatch cannot schedule diagnostic" {
+ for raw in [r#"{"published_url":"https://other.webflow.io/"}"#,r#"{"published_url":"https://demo.webflow.io/platform","viewports":[{"name":"mobile","width":400,"height":844}]}"#,r#"{"published_url":"https://demo.webflow.io/platform","max_network_requests":1000}"#] {assert !wf120_diagnostic_eligible(std.json.decode<std.json.Value>(raw)?,wf120_fixture())}
+}
+
+test "wf120 no diagnostic after cleanup failure or missing budget evidence" {
+ let baseline=wf120_fixture().encode()
+ let args=std.json.decode<std.json.Value>(r#"{"published_url":"https://demo.webflow.io/platform"}"#)?
+ for raw in [baseline.replace("\"killed\":true","\"killed\":false"),baseline.replace("\"max_network_requests\":250,",""),baseline.replace("\"request_count\":250","\"unavailable\":true"),baseline.replace("\"run_id\":\"original-synthetic\"","\"run_id\":\"\"")] {
+  assert !wf120_diagnostic_eligible(args,std.json.decode<std.json.Value>(raw)?)
+ }
+}

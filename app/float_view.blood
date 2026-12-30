@@ -1,0 +1,87 @@
+namespace substrate
+
+fn float_row(s:State,mut v:ui.View<Msg>,b:BotChat,status:str) {
+    let name = session_label(s,b)
+    let n = 1u64
+    for t in s.parked {if t.bot.session < b.session {n += 1}}
+    if s.fleet_session && s.bot.session < b.session {n += 1}
+    let review = !s.autonomous && !b.auto_working && !b.read_request.is_empty() && b.read_choice.is_none()
+    let label = if review {"Approval"} else if status.is_empty() {"Ready"} else {status.clone()}
+    let alert = review || label == "Not saved" || label == "Failed"
+    let color = if alert {OB_DESTRUCTIVE_FG} else if label == "Working" {OB_PROGRESS_FG} else if label == "Replied" {OB_SUCCESS_FG} else {MUTED}
+    let action = if review {action_style(mut v,OB_DESTRUCTIVE_BG,OB_DESTRUCTIVE_FG,12.5,true)} else {inbox_ghost_style(mut v,INK)}
+    let title = label_style(mut v,14.0,INK,true)
+    let meta = label_style(mut v,12.0,MUTED,false)
+    let badge = label_style(mut v,12.5,color,true)
+    separator(mut v,"rule-${b.session}",false)
+    v.row("row-${b.session}",ui.Box {align:.Center,gap:8.0,pad:ui.Insets.xy(0.0,10.0)}) {mut v =>
+        v.col("info",ui.Box {w:.Fill,gap:2.0}) {mut v =>
+            v.text_box("name",fit(mut v,name,76.0,14.0,true),.Fill,.Hug,title)
+            v.text("tab","Tab ${n}",meta)
+        }
+        // Only the indicator eases. The label and action change immediately,
+        // and the fixed lane keeps their hit areas independent of the spring.
+        v.row("signal",ui.Box {w:.Fixed(96.0),align:.Center,gap:6.0}) {mut v =>
+            let target = if alert {11.0f32} else if label == "Working" {16.0f32} else {6.0f32}
+            let width = if s.instant_ink {target} else {v.spring("extent",target,motion.SWIFT)}
+            let tint = rgb(color)
+            let ink = ui.Color {
+                r:v.spring("red",tint.r,motion.SWIFT),
+                g:v.spring("green",tint.g,motion.SWIFT),
+                b:v.spring("blue",tint.b,motion.SWIFT),a:1.0
+            }
+            v.space()
+            v.rect("mark",ui.Box {w:.Fixed(width),h:.Fixed(6.0),style:v.style(ui.Style {bg:.Some(ink),radius:3.0})})
+            v.text("status",label,badge)
+        }
+        v.button_box("follow","Follow",.Fixed(58.0),.Fixed(30.0),inbox_ghost_style(mut v,MUTED),.Float(.Follow(s.service_token,b.session)))
+        v.describe(0u8,"Follow ${name}, tab ${n}")
+        v.button_box("open",if review {"Review"} else {"Open"},.Fixed(68.0),.Fixed(30.0),action,.Float(.Visit(s.service_token,b.session)))
+        v.describe(0u8,"${name}, tab ${n}, ${label}, open in Substrate")
+    }
+}
+
+fn float_view(s:State,mut v:ui.View<Msg>) {
+    let quiet = action_style(mut v,CHROME,INK,12.5,true)
+    let title = label_style(mut v,16.0,INK,true)
+    let meta = label_style(mut v,13.0,MUTED,false)
+    let body = label_style(mut v,13.0,INK,false)
+    let review = float_review(s)
+    let back = if review {Msg.Float(.Back)} else if s.floating.followed!=0 {Msg.Float(.Unfollow)} else {Msg.Float(.Hide)}
+    v.key(.Escape,ui.Mods {},back.clone())
+    v.col("floating",ui.Box {h:.Fill,gap:8.0,pad:ui.Insets.xy(14.0,12.0),style:surface(mut v,PAPER,0.0)}) {mut v =>
+        v.row("heading",ui.Box {align:.Center}) {mut v =>
+            v.text("title",if review {fit(mut v,s.bot.name,216.0,16.0,true)} else if s.floating.followed!=0 {"Following"} else {"Activity"},title)
+            v.space()
+            v.button_styled("back",if review {"Back"} else if s.floating.followed!=0 {"All chats"} else {"Hide"},quiet,move back)
+        }
+        if review {
+            let scope = fleet_tool_scope(s.memory.snapshot_provider,s.memory.detail)
+            v.text_box("scope","Read the ${scope}?",.Fill,.Hug,body)
+            v.text_box("info","Allow once sends this text to OpenAI for this turn. No live lookup. 60-second turn limit.",.Fill,.Hug,meta)
+            v.scroll("preview",ui.Box {h:.Fill,pad:ui.Insets.xy(11.0,9.0),style:ob_card_style(mut v,OB_CARD_SURFACE,9.0)}) {mut v =>
+                v.text_box("excerpt",s.memory.channels,.Fill,.Hug,body)
+            }
+            v.row("actions",ui.Box {gap:8.0}) {mut v =>
+                for allow in [false,true] {
+                    v.button_box(if allow {"allow"} else {"deny"},if allow {"Allow once"} else {"Decline"},.Fill,.Fixed(32.0),
+                        if allow {bot_primary(mut v)} else {quiet},.Float(.Decide(s.service_token,s.bot.session,s.bot.read_request.clone(),allow)))
+                }
+            }
+        } else {
+            if !s.floating.notice.is_empty() {v.text_box("notice",s.floating.notice,.Fill,.Hug,meta)}
+            if s.floating.followed!=0 {follow_view(s,mut v);return}
+            v.scroll("list",ui.Box {h:.Fill}) {mut v =>
+                if s.fleet_session && s.bot.opened {
+                    float_row(s,mut v,s.bot,if s.memory.failed {"Not saved"} else if s.bot.stage == .Sending {"Working"}
+                        else if s.bot.stage == .Failed {"Failed"} else if s.bot.stage == .Cancelled {"Stopped"} else {"Current"})
+                } else if s.parked.is_empty() {v.text("empty","No open chats",meta)}
+                for rank in 0..5u64 {
+                    for t in s.parked {
+                        if inbox_rank(t) == rank {float_row(s,mut v,t.bot,tab_activity(t))}
+                    }
+                }
+            }
+        }
+    }
+}

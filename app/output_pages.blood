@@ -1,0 +1,142 @@
+namespace substrate
+
+// Byte offsets partition the exact supplied text. Rendering trims one final
+// line break only. The reader keeps a single small page, even for a source
+// larger than the journal cap.
+struct OutputPage {
+    full: bool
+    index: u64
+    count: u64
+    middle: u64
+    start: u64
+    total: u64
+    text: str
+}
+
+const OUTPUT_PAGE_BYTES: u64 = 230
+const OUTPUT_PAGE_LINES: u64 = 5
+const OUTPUT_SKIP: u64 = 20
+
+fn output_skip_target(page: OutputPage, forward: bool) -> u64 {
+    if forward {
+        if page.index+OUTPUT_SKIP < page.count { return page.index+OUTPUT_SKIP }
+        return page.count-1
+    }
+    if page.index >= OUTPUT_SKIP { page.index-OUTPUT_SKIP } else { 0u64 }
+}
+
+fn output_starts(text: str) -> Vec<u64> {
+    let starts = Vec.new<u64>()
+    let at = 0u64
+    let first = 0u64
+    let rows = 0u64
+    while at < text.len() {
+        let line = at
+        while at < text.len() && at-line < OUTPUT_PAGE_BYTES {
+            let c = text.byte(at)
+            at += 1
+            if c == 10 { break }
+        }
+        at = text.floor_char_boundary(at)
+        if rows == OUTPUT_PAGE_LINES || at-first > OUTPUT_PAGE_BYTES {
+            starts.push(first)
+            first = line
+            rows = 0
+        }
+        rows += 1
+    }
+    if first < at { starts.push(first) }
+    starts.push(at)
+    move starts
+}
+
+fn output_page(text: str, full: bool, cut: bool, target: Option<u64>) -> Option<OutputPage> {
+    if text.is_empty() || text.len() > OUTPUT_TEXT_LIMIT { return .None }
+    let starts = output_starts(text)
+    let count = starts.len()-1
+    let middle = count/2
+    if cut {
+        // Jump to the saved marker between the two edges. A literal marker
+        // printed in the output could also occur on another page.
+        let half = text.len()/2
+        for i in 0..count {
+            if starts[i] <= half && starts[i+1] > half { middle = i; break }
+        }
+    }
+    let index = if target is .Some(n) { n } else if full { middle } else { 0u64 }
+    if index >= count { return .None }
+    let start = starts[index]
+    let end = starts[index+1]
+    .Some(OutputPage { full,index,count,middle,start,total:text.len(),text:text[start..end].clone() })
+}
+
+fn checked_page(row: ComparedResult, output: OutputReview, full: bool, target: Option<u64>) -> Option<OutputPage> {
+    let .Some(i) = output_example_index(row) else { return .None }
+    let running = i == 1
+    if !full {
+        let original = std.text.join(report_parts(i,false),"\n")
+        if output.saved.digest != output_digest(original) || output.saved.byte_length != original.len() ||
+           !output.saved.truncated || output.saved.head != output_head(original,running) { return .None }
+        return output_page(output.saved.head,false,!running,target)
+    }
+    if output.proof != .Verified || running { return .None }
+    let supplied = std.text.join(report_parts(i,true),"\n")
+    if supplied.len() != output.received || output.observed_digest != output.saved.digest ||
+       !verified_whole(output.saved,running,supplied) { return .None }
+    output_page(supplied,true,false,target)
+}
+
+@derive(Copy, Eq)
+enum OutputLocation { Closed, Overview, Reading(bool,u64) }
+
+fn output_location(h: HistoryPanel) -> OutputLocation {
+    if h.comparison is .Some(review) {
+        return review_location(review)
+    }
+    .Closed
+}
+
+fn review_location(review: ResultComparison) -> OutputLocation {
+    if review.output is .Some(output) {
+        if output.reader is .Some(page) { return .Reading(page.full,page.index) }
+        return .Overview
+    }
+    .Closed
+}
+
+// Validate the same call and the still-current nine-exchange snapshot at
+// every transition. A stale control is a no-op. A changed source discards
+// the inspector and sends the operator to the existing recovery view.
+fn output_action(mut review: ResultComparison, action: HistoryAction, c: Chat, a: Archive, at: Visit, entries: [HistoryEntry]) -> bool {
+    if review.fields || review.timeline.is_some() { return true }
+    if review.index >= review.rows.len() || history_gap(c,at,a.thread,entries) != .Some(0u64) ||
+       !same_result_source(review,a,at) { return false }
+    let index = review.index
+    let row = review.rows[index]
+    if review.output is .Some(old) {
+        let output = old.clone()
+        if action == .Back {
+            if output.reader.is_none() { review.output = .None; return true }
+            output.reader = .None
+        } else if action is .ReadOutput(which,full) {
+            if which != index || output.reader.is_some() || (full && output.proof != .Verified) { return true }
+            let .Some(page) = checked_page(row,output,full,.None) else { return false }
+            output.reader = .Some(move page)
+        } else if action is .OutputStep(which,full,prior,target) {
+            let .Some(page) = output.reader else { return true }
+            if which != index || full != page.full || prior != page.index || target == prior || target >= page.count { return true }
+            if target != 0 && target != page.middle && target+1 != page.count && target+1 != prior && prior+1 != target &&
+               target != output_skip_target(page,target > prior) { return true }
+            let .Some(next) = checked_page(row,output,full,.Some(target)) else { return false }
+            output.reader = .Some(move next)
+        } else { return true }
+        review.output = .Some(move output)
+        return true
+    }
+    let .LongOutput(which) = action else { return true }
+    if which != index { return true }
+    let .Some(raw) = output_sample(a.thread,row) else { return false }
+    let .Some(output) = read_output(a.thread,row,raw) else { return false }
+    review.output = .Some(move output)
+    true
+}

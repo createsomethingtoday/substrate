@@ -1,0 +1,84 @@
+namespace substrate
+
+fn up_fixture_commit(repo: str, text: str) -> str needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError, std.sys.Nonzero, std.Malformed } {
+    std.sys.write_text("${repo}/nested/surface",text)?
+    let _ = up_git(repo,["add","nested/surface"])?
+    let _ = up_git(repo,["-c","user.name=Fixture","-c","user.email=fixture@example.invalid","commit","-qm",text.clone()])?
+    up_commit(repo,"HEAD")?
+}
+fn up_fixture_pin(repo: str, rev: str) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, std.Malformed } {
+    let blob = up_git(repo,["rev-parse","${rev}:nested/surface"])?
+    let tree = up_git(repo,["rev-parse","${rev}:nested"])?
+    "{\"nested\":\"${tree}\",\"nested/surface\":\"${blob}\",\"absent\":null}"
+}
+
+test "upstream synthetic local Git accepted candidate drift missing refs identity ancestry and source inventory" {
+    provide { std.sys.Host } {
+        let repo = sub_scratch()?
+        defer { let _ = try std.sys.Fs.remove_tree(repo) }
+        // Never inherit a home or config. All Git commands use the explicit environment.
+        let _ = up_git(repo,["init","-q","--template="])?
+        let _ = up_git(repo,["remote","add","origin","https://github.com/stablyai/orca.git"])?
+        let _ = up_git(repo,["remote","add","substrate","https://github.com/createsomethingtoday/substrate.git"])?
+        std.sys.Fs.create_dir("${repo}/nested")?
+        let base = up_fixture_commit(repo,"accepted")?
+        let _ = up_git(repo,["tag","v1.4.305"])?
+        let main = up_fixture_commit(repo,"private main")?
+        let _ = up_git(repo,["update-ref","refs/remotes/substrate/main",main.clone()])?
+        let fork = up_fixture_commit(repo,"private checkout")?
+        let _ = up_git(repo,["checkout","-q","--detach",base.clone()])?
+        let newer = up_fixture_commit(repo,"candidate")?
+        let _ = up_git(repo,["tag","v1.4.321"])?
+        let _ = up_git(repo,["checkout","-q","--detach",fork.clone()])?
+        let bp = up_fixture_pin(repo,base)?
+        let mp = up_fixture_pin(repo,main)?
+        let fp = up_fixture_pin(repo,fork)?
+        let np = up_fixture_pin(repo,newer)?
+        let path = "${repo}/contracts.json"
+        let pins = "{\"${base}\":${bp},\"${main}\":${mp},\"${fork}\":${fp},\"${newer}\":${np}}"
+        std.sys.write_text(path,pins)?
+        assert upstream_check_pins(repo,path,"v1.4.305",false,base,main,fork,newer) == 0
+        assert upstream_check_pins(repo,path,"v1.4.321",true,base,main,fork,newer) == 1
+        assert upstream_check_pins(repo,path,"",false,base,main,fork,newer) == 1
+        assert upstream_check_pins(repo,path,"v9.9.9",false,base,main,fork,newer) == 2
+        let _ = up_git(repo,["remote","set-url","origin","https://example.invalid/wrong.git"])?
+        assert upstream_check_pins(repo,path,"v1.4.305",false,base,main,fork,newer) == 2
+        let _ = up_git(repo,["remote","set-url","origin","https://github.com/stablyai/orca.git"])?
+        let _ = up_git(repo,["update-ref","refs/remotes/substrate/main",fork.clone()])?
+        assert upstream_check_pins(repo,path,"v1.4.305",false,base,main,fork,newer) == 1
+        let _ = up_git(repo,["update-ref","refs/remotes/substrate/main",main.clone()])?
+        // Corrupt a source pin while keeping a complete key inventory.
+        let bad = changed_wire(pins,bp,np)
+        std.sys.write_text(path,bad)?
+        assert upstream_check_pins(repo,path,"v1.4.305",false,base,main,fork,newer) == 2
+        std.sys.write_text(path,pins)?
+        let _ = up_git(repo,["tag","-d","v1.4.321"])?
+        assert upstream_check_pins(repo,path,"",false,base,main,fork,newer) == 0
+        let _ = up_git(repo,["tag","-f","v1.4.305",main.clone()])?
+        assert upstream_check_pins(repo,path,"v1.4.305",false,base,main,fork,newer) == 2
+    }
+}
+
+test "upstream stable versions reject revision injection and sort numerically" {
+    for bad in ["","HEAD","--help","v1.2","v1.2.3-rc1","v1.2.3^{commit}","v1.2.3\n","v1.x.3"] { assert up_version(bad).is_none() }
+    assert up_version("v1.4.305").is_some()
+    assert up_newer("v1.10.0","v1.9.99")
+    assert !up_newer("v1.4.305","v1.4.321")
+    assert !up_newer("v1.4.305","v1.4.305")
+}
+test "upstream Git is absolute argv and replaces inherited environment" {
+    let cmd = up_command("/fixture with spaces",["rev-parse","HEAD^{commit}"])
+    assert cmd.program == "/usr/bin/git"
+    assert cmd.args[3] == "/fixture with spaces"
+    assert cmd.args[5] == "HEAD^{commit}"
+    let .Some(env) = cmd.env else { assert false; return }
+    assert env.len() == 10
+    assert env[4] == "GIT_NO_LAZY_FETCH=1"
+    assert env[7] == "GIT_ALLOW_PROTOCOL="
+    assert cmd.timeout_ns == 30000000000
+}
+test "upstream pins are full lowercase Git object names" {
+    for pin in [UP_BASE,UP_MAIN,UP_FORK,UP_NEW] { assert up_oid(pin) }
+    assert !up_oid("HEAD")
+    assert !up_oid("03D73f1932d9edb85841a0f37ae602948c528900")
+}

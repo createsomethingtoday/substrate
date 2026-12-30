@@ -1,0 +1,27 @@
+namespace substrate
+
+// These checks also compile against the previous handoff. They use only
+// public controls through the existing native event loop.
+test "mixed entry regression a restored result opens an ordered media list" {
+    let s = restored_sample()
+    let scene = ui.Scene.open<Msg>(1024,550.0,460.0)
+    scene.prefer(.Instant)
+    let panel = comparison_panel()
+    frame(mut scene,s)
+    assert click(mut scene,mut s,panel.child("actions").child("compare"))
+    assert click(mut scene,mut s,panel.child("scope").child("media"))
+    assert native_label(scene,panel.child("heading").child("title")) == "Result items"
+    assert native_label(scene,panel.child("verdict")) == "Item types differ"
+}
+
+test "mixed entry regression a new chat offers subscription Codex outside the demo commands" {
+    let s = State { desk:new_desk() }
+    new_chat(mut s.desk)
+    let scene = ui.Scene.open<Msg>(1024,550.0,460.0)
+    scene.prefer(.Instant)
+    let page = ui.key("root").child("workspace").child("page")
+    frame(mut scene,s)
+    assert click(mut scene,mut s,page.child("composer").child("controls").child("providers"))
+    assert native_label(scene,page.child("providers").child("detail").child("account")) == "ChatGPT subscription"
+    assert live_count(s.desk) == 0
+}

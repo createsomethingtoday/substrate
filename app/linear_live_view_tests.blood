@@ -1,0 +1,41 @@
+namespace substrate
+
+test "live Linear access is explicit and opaque bindings never appear in chat review" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for size in [(550u64,460u64),(1120u64,740u64)] {
+            let (w,h) = size
+            let s = linear_live_fixture()
+            let scene = ui.Scene.open<Msg>(4096,w.to_f32(),h.to_f32())
+            scene.prefer(.Instant)
+            let reader = ui.key("fleet").child("reader")
+            let connectors = reader.child("page-${s.desk.active}-2-0")
+            let live = connectors.child("linear").child("live")
+            frame(mut scene,s)
+            assert native_label(scene,live)=="Use live titles"
+            assert native_label(scene,connectors.child("linear").child("live-scope")).contains("No Linear writes")
+            assert capture(s,"plan/linear-live-connectors",w,h)
+            assert click(mut scene,mut s,live)
+            assert s.fleet_tab==4 && s.memory.share && s.memory.snapshot_provider==LIVE_LINEAR
+            let page = reader.child("page-${s.desk.active}-4-0")
+            assert native_label(scene,page.child("capability")).contains("automatically to OpenAI, once per turn")
+            assert scene.rect_of(page.child("names")).is_none()
+            assert native_label(scene,page.child("disable"))=="Remove live Linear access"
+            assert !s.fleet_session && s.bot.requests==0
+            assert capture(s,"plan/linear-live-chat-review",w,h)
+            assert click(mut scene,mut s,page.child("disable"))
+            assert !s.memory.share && !s.fleet_session && s.bot.requests==0
+            assert scene.rect_of(page.child("capability")).is_none()
+        }
+    }
+}
+
+test "live Linear action is hidden outside autonomous mode" {
+    let s = linear_live_fixture()
+    s.autonomous = false
+    let scene = ui.Scene.open<Msg>(4096,1120.0,740.0)
+    scene.prefer(.Instant)
+    frame(mut scene,s)
+    let page = ui.key("fleet").child("reader").child("page-${s.desk.active}-2-0")
+    assert scene.rect_of(page.child("linear").child("live")).is_none()
+}

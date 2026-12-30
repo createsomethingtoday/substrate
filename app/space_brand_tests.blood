@@ -1,0 +1,50 @@
+namespace substrate
+
+// Rasterize the existing WebflowLogo.svelte path at the native texture size.
+// The two cubic segments are flattened once. Sampling is offline only.
+struct BrandPoint {x:f32,y:f32}
+fn brand_curve(mut points:Vec<BrandPoint>,ax:f32,ay:f32,bx:f32,by:f32,cx:f32,cy:f32) {
+    let first=points[points.len()-1].clone()
+    for i in 1u64..33u64 {
+        let t=i.to_f32()/32.0
+        let u=1.0-t
+        points.push(BrandPoint {x:u*u*u*first.x+3.0*u*u*t*ax+3.0*u*t*t*bx+t*t*t*cx,
+            y:u*u*u*first.y+3.0*u*u*t*ay+3.0*u*t*t*by+t*t*t*cy})
+    }
+}
+
+test "workspace image Webflow mark matches native texture" {
+    provide {std.sys.Host} {
+        let points:Vec<BrandPoint> = []
+        for p in [(1080.0f32,0.0f32),(735.386,673.684),(411.696,673.684),(555.916,394.481),(549.445,394.481)] {
+            let (x,y)=p
+            points.push(BrandPoint {x,y})
+        }
+        brand_curve(mut points,430.464,548.934,252.942,650.61,0.0,673.684)
+        points.push(BrandPoint {x:0.0,y:398.344})
+        brand_curve(mut points,0.0,398.344,161.813,388.787,256.939,288.776)
+        for p in [(0.0f32,288.776f32),(0.0,0.005),(288.771,0.005),(288.771,237.515),(295.253,237.489),(413.255,0.005),(631.645,0.005),(631.645,236.009),(638.126,235.999),(760.556,0.0),(1080.0f32,0.0f32)] {
+            let (x,y)=p
+            points.push(BrandPoint {x,y})
+        }
+        let pixels:Vec<u8> = []
+        for row in 0..96u64 {for col in 0..96u64 {
+            let hits=0u64
+            for sub in 0..16u64 {
+                let x=(col.to_f32()+((sub%4).to_f32()+0.5)/4.0-48.0)*15.0+540.0
+                let y=(row.to_f32()+((sub/4).to_f32()+0.5)/4.0-48.0)*15.0+337.0
+                let inside=false
+                for i in 1u64..points.len() {
+                    let a=points[i-1]
+                    let b=points[i]
+                    if (a.y>y)!=(b.y>y) && x<a.x+(b.x-a.x)*(y-a.y)/(b.y-a.y) {inside = !inside}
+                }
+                if inside {hits+=1}
+            }
+            for base in [245u64,110u64,20u64,255u64] {pixels.push((base+(255-base)*hits/16).to_u8())}
+        }}
+        let .Some(bytes)=frame_png(96,96,pixels) else {assert false;return}
+        if std.sys.Env.var("SUBSTRATE_EXPORT_MARK")==.Some("1") {std.sys.Fs.write_atomic(".blood/webflow-mark.png",bytes)?}
+        assert space_image_decode(bytes).is_some()
+    }
+}

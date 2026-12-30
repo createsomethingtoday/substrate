@@ -1,0 +1,164 @@
+namespace substrate
+
+fn access_panel(s:State,mut v:ui.View<Msg>,bot:FleetBot,owner:str) {
+    let caption = label_style(mut v,12.5,MUTED,false)
+    let heading = label_style(mut v,14.5,INK,true)
+    let action = v.style(ui.Style {
+        bg:.Some(rgb(PAPER)),hover_bg:.Some(rgb(WASH)),pressed_bg:.Some(rgb(ACTIVE)),
+        border_w:1.0,border:.Some(rgb(LINE)),color:.Some(rgb(BODY)),
+        font:font(12.0,true),radius:7.0,pad:ui.Insets.xy(9.0,4.5)
+    })
+    let primary = bot_primary(mut v)
+    let busy = !s.memory.lookup.pending.is_empty() || s.memory.slack || s.memory.access.pending.is_some()
+    let card = ob_card_style(mut v,OB_CARD_SURFACE,10.0)
+    let available = false
+    for provider in ["slack","linear","notion","google","stripe","cloudflare","runway","resend","composio"] {
+        if !profile_eligible(bot,provider) {continue}
+        if !available {
+            v.text_box("privacy","Verified tokens are stored in Keychain for ${bot.name} only.",.Fill,.Hug,caption)
+            available = true
+        }
+        let name = grant_name(provider)
+        let slot = grant_slot(s.memory.access,provider)
+        let count = grant_slots(bot,provider)
+        let selected = s.memory.access.provider == provider
+        let reading = selected && s.memory.access.hosted.status == "connected" && !s.memory.channels.is_empty()
+        let is_verified = provider == s.memory.snapshot_provider && s.memory.access.snapshot_slot == slot && !s.memory.verified.is_empty()
+        let is_managed = selected && s.memory.access.hosted.status == "connected"
+        let (st_lbl, st_fg, st_bg) = if is_managed {
+            ("Managed", OB_SUCCESS_FG, OB_SUCCESS_BG)
+        } else if is_verified {
+            ("Connected · ${s.memory.verified}", OB_SUCCESS_FG, OB_SUCCESS_BG)
+        } else if selected && !s.memory.access.note.is_empty() {
+            ("Needs check", OB_WARNING_FG, OB_WARNING_BG)
+        } else {
+            ("Not connected", MUTED, CHROME)
+        }
+        let hint = match provider {
+            "slack" => "Bot token · Public channels · Renew with Reconnect"
+            "linear" => "Read access · Assigned issues"
+            "google" => "Drive metadata read access · File names only"
+            "notion" => "Integration token · Shared pages · Renew with Reconnect"
+            _ => mcp_hint(provider)
+        }
+        let tight_card = v.width() < 640.0
+        v.col(provider,ui.Box {w:.Fill,gap:if tight_card { 6.0 } else { 8.0 },pad:ui.Insets.xy(if tight_card { 11.0 } else { 13.0 },if tight_card { 10.0 } else { 12.0 }),style:card}) {mut v =>
+            v.row("identity",ui.Box {w:.Fill,align:.Center,gap:9.0}) {mut v =>
+                connector_mark(mut v,s.connector_art,provider)
+                v.text("name",name,heading)
+                v.space()
+                ob_status_pill(mut v,"conn-status",st_lbl,st_fg,st_bg)
+            }
+            if selected && !s.memory.verified.is_empty() && s.memory.access.snapshot_slot == slot {
+                let health = connector_health(s.memory.access,s.observed_at,s.connector_wall)
+                if !health.is_empty() {v.text_box("health",health,.Fill,.Hug,caption)}
+            }
+            if selected && !s.memory.access.note.is_empty() && desktop_supported(provider) {
+                v.text_box("outcome",s.memory.access.note,.Fill,.Hug,caption)
+            }
+            if !reading {v.text_box("hint",hint,.Fill,.Hug,caption)}
+            if count > 1 {
+                v.text_box("account","Account slot ${slot} of ${count} · Separate Keychain entry",.Fill,.Hug,caption)
+                if !busy {
+                    v.row("slots",ui.Box {gap:6.0}) {mut v =>
+                        if slot > 1 {v.button_styled("previous","Previous account",action,.Fleet(.Memory(owner.clone(),.Grant(provider.clone(),.Slot(slot-1)))))}
+                        if slot < count {v.button_styled("next","Next account",action,.Fleet(.Memory(owner.clone(),.Grant(provider.clone(),.Slot(slot+1)))))}
+                    }
+                }
+            }
+            if provider == "linear" && selected && s.autonomous && linear_live_ready(s.memory,bot) && !s.memory.access.removing {
+                v.text_box("live-scope","Share up to 10 assigned issue IDs and titles automatically with OpenAI once per turn. No Linear writes.",.Fill,.Hug,caption)
+                if !busy {
+                    v.button_styled("live","Use live titles",primary,.Fleet(.Memory(owner.clone(),.LiveLinear)))
+                    v.describe(0u8,"Use current assigned Linear issue identifiers and titles in Chat, with one automatic read per turn and no writes")
+                }
+            }
+            if desktop_supported(provider) && !s.memory.access.removing {
+                let brand = if provider == "linear" {"Linear"} else {"Google"}
+                if !busy {
+                    let oauth_st = if is_verified || is_managed { action } else { primary }
+                    v.button_styled("browser","Sign in with ${brand}",oauth_st,.Fleet(.Memory(owner.clone(),.Grant(provider.clone(),.Browser))))
+                    v.describe(0u8,"Open ${brand} in the browser to authorize access for ${bot.name}, slot ${slot}")
+                    if !is_verified && !is_managed && s.memory.access.drive_expiry == 0 && s.memory.access.note.is_empty() {v.text_box("expiry","Browser access renews on use. Manual tokens require Reconnect.",.Fill,.Hug,caption)}
+                } else if selected && s.memory.access.pending == .Some(.Browser) {
+                    v.text_box("waiting","Finish sign-in in your browser, then review the account ID here.",.Fill,.Hug,caption)
+                }
+            }
+            if reading && !busy {
+                v.button_styled("back-managed","Back to managed account",action,.Fleet(.Memory(owner.clone(),.Grant(provider.clone(),.Hosted(.Status,s.rotation_generation)))))
+            } else if selected && s.memory.access.removing && !busy {
+                v.text_box("warning","Remove ${bot.name}’s ${name} account slot ${slot} token from this Mac? The token stays active at ${name}.",.Fill,.Hug,caption)
+                v.row("confirm",ui.Box {gap:6.0}) {mut v =>
+                    v.button_styled("keep","Keep",action,.Fleet(.Memory(owner.clone(),.Grant(provider.clone(),.Keep))))
+                    v.button_styled("remove","Remove token",primary,.Fleet(.Memory(owner.clone(),.Grant(provider.clone(),.Confirm))))
+                }
+            } else if !busy {
+                if provider == "slack" || provider == "notion" {hosted_view(s,mut v,owner,provider,caption,action,primary)}
+                let add_st = if desktop_supported(provider) || is_verified || is_managed { action } else { primary }
+                v.row("actions",ui.Box {gap:5.0}) {mut v =>
+                    v.button_styled("add","Add token",add_st,.Fleet(.Memory(owner.clone(),.Grant(provider.clone(),.Add))))
+                    v.describe(0u8,"Verify and save a ${name} token for ${bot.name}")
+                    v.button_styled("check","Check",action,.Fleet(.Memory(owner.clone(),.Grant(provider.clone(),.Check))))
+                    v.describe(0u8,"Check the saved ${name} token")
+                    v.button_styled("forget","Remove…",action,.Fleet(.Memory(owner.clone(),.Grant(provider.clone(),.Forget))))
+                    v.describe(0u8,"Remove the saved ${name} token from Keychain")
+                }
+                v.button_styled("reconnect","Reconnect…",action,.Fleet(.Memory(owner.clone(),.Grant(provider.clone(),.Reconnect))))
+                v.describe(0u8,"Verify a replacement ${name} token for ${bot.name}, slot ${slot}")
+            } else if selected && (s.memory.access.pending == .Some(.Browser) || s.memory.access.pending == .Some(.Reconnect) || s.memory.access.pending == .Some(.Review)) {
+                rotation_review(s,mut v,owner,provider,caption,action,primary)
+            } else if selected || (provider == "slack" && s.memory.slack) {
+                if s.memory.access.pending is .Some(.Hosted(op,_)) {
+                    v.text_box("managed-wait",if op == .Login {"Verifying your Substrate Identity…"} else if op == .Connect || op == .Recover {"Complete sign-in in your browser. Return here to review."} else {"Checking managed account…"},.Fill,.Hug,caption)
+                } else if mcp_account_pending(s) {
+                    v.button_styled("cancel","Cancel read",action,.Fleet(.Memory(owner.clone(),.CancelLocal)))
+                } else {v.text("busy","Checking…",caption)}
+            }
+            if selected && !s.memory.access.note.is_empty() && !desktop_supported(provider) {
+                v.text_box("outcome",s.memory.access.note,.Fill,.Hug,caption)
+            }
+            if !reading && provider == "slack" && slot == 1 && !s.memory.access.removing {
+                if !busy {
+                    v.button_styled("env","Check environment token",action,.Fleet(.Memory(owner.clone(),.Slack)))
+                    v.describe(0u8,fleet_slack_variable(bot))
+                }
+            }
+            if provider == s.memory.snapshot_provider && s.memory.access.snapshot_slot == slot && !s.memory.access.removing {
+                if !s.memory.verified.is_empty() && s.memory.access.hosted.status != "connected" {
+                    if !busy {
+                        if provider == "slack" {v.button_styled("channels","List public channels",action,.Fleet(.Memory(owner.clone(),.Channels)))}
+                        else {
+                            let list = if ext_provider(provider) {"List ${mcp_scope(provider)}"} else if provider == "linear" {"List assigned issues"} else if provider == "google" {"List Drive file names"} else {"List page titles"}
+                            v.button_styled("list",list,action,.Fleet(.Memory(owner.clone(),.Grant(provider.clone(),.List))))
+                            if !s.memory.detail && !tight_card && (!ext_provider(provider) || s.memory.channels.is_empty()) {v.text_box("scope",if ext_provider(provider) {"Only these names can be shared."} else if provider == "google" {"Up to 10 file names. Review and share this list only; file contents stay unavailable."} else {"Up to 10 titles. Preview one item or share the list."},.Fill,.Hug,caption)}
+                        }
+                    }
+                }
+                let choices = s.memory.access.choices
+                if s.memory.detail {
+                    for choice in choices {
+                        if s.memory.access.selected == choice.id {
+                            v.text_box("source",choice.label,.Fill,.Hug,heading)
+                        }
+                    }
+                    v.text_box("notice","Only the text below can be shared. Review it for sensitive information.",.Fill,.Hug,caption)
+                }
+                if !s.memory.status.is_empty() && (s.memory.detail || choices.is_empty()) {
+                    v.text_box("result",s.memory.status,.Fill,.Hug,caption)
+                }
+                if provider != "google" && !busy && !choices.is_empty() && !s.memory.detail {
+                    for i in 0..choices.len() {
+                        let choice = choices[i]
+                        v.text_box("label-${i}",choice.label,.Fill,.Hug,heading)
+                        v.button_styled("preview-${i}",preview_label(provider),action,.Fleet(.Memory(owner.clone(),.Preview(provider.clone(),choice.id.clone()))))
+                        v.describe(0u8,"${preview_label(provider)} · ${choice.label}")
+                    }
+                }
+                if !s.memory.channels.is_empty() && !busy {
+                    v.button_styled("share",if s.memory.share {"Remove ${name} tool"} else if s.memory.detail {"Review text in Chat"} else if provider == "slack" || provider == "google" || ext_provider(provider) {"Review names in Chat"} else {"Review titles in Chat"},action,.Fleet(.Memory(owner.clone(),.Share)))
+                }
+            }
+        }
+    }
+    local_panel(s,mut v,bot,owner)
+}

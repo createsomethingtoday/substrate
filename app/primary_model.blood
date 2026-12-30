@@ -1,0 +1,44 @@
+namespace substrate
+
+// An explicit user choice, when set, always wins.
+fn select_primary_model(mut s:State) {
+    if !s.autonomous || !s.fleet_session || s.bot.stage!=.Checked || quick_chat(s.bot) ||
+        !s.bot.config.model.is_empty() || !s.bot.catalog.ready || s.bot.catalog.failed {return}
+    for p in s.preferences {if p.key==s.bot.key && (p.explicit || !p.config.model.is_empty()) {return}}
+    // Prefer the exact pair only when this account offers it. Keep the
+    // existing catalog fallback for accounts with different entitlements.
+    let primary = DailyConfig {model:"gpt-6.3-astra",effort:"medium",role:s.bot.config.role.clone()}
+    if daily_matches(s.bot.catalog,primary) {
+        s.bot.config = primary.clone()
+        s.daily = move primary
+        return
+    }
+    let choice = worker_model_config(s.bot.catalog,DailyConfig {},"complex")
+    for model in s.bot.catalog.models {
+        if model.id==choice.model && std.text.ascii_lower_str("${model.id} ${model.label}").contains("astra") {
+            s.bot.config = choice.clone()
+            s.daily = choice.clone()
+            return
+        }
+    }
+}
+
+fn worker_preference(s:State) -> DailyConfig {
+    if s.bot.catalog.ready {
+        for p in s.preferences {if p.key==s.bot.key {return p.config.clone()}}
+        // Primary auto-selection does not force all workers onto that model.
+        return DailyConfig {}
+    }
+    s.bot.config.clone()
+}
+
+fn worker_recommendation(b:BotChat) -> str {
+    if b.stage!=.Completed || b.lines.is_empty() || b.requests==0 || b.completions!=b.requests {return ""}
+    let last = b.lines[b.lines.len()-1]
+    if last.author.is_empty() || last.author!=b.name {return ""}
+    let text = last.body.trim()
+    for route in ["astra","fast"] {
+        if text.ends_with("\nWorker model: ${route}") {return route.clone()}
+    }
+    ""
+}

@@ -1,0 +1,46 @@
+namespace substrate
+
+fn import_transport_fixture() -> Vec<ImportFile> {
+    [ImportFile { path:"SOUL.md", text:"Review carefully.\r\n" },
+     ImportFile { path:"dev.orca.bot-sharing/bot.json", text:"{}" }]
+}
+
+test "import transport validates inert inventory and normalized identity" {
+    let files = import_transport_fixture()
+    let raw = import_sample_manifest(files)
+    assert import_transport(raw,files)
+    assert import_transport_identity("a\r\nb\rc") == output_digest("a\nb\nc")
+    assert !import_transport(raw.replace("\"size\":2","\"size\":3"),files)
+    assert !import_transport(raw.replace("\"role\":\"soul\"","\"role\":\"memory\""),files)
+    assert !import_transport(raw.replace("\"executable\":false","\"executable\":true"),files)
+    assert !import_transport(raw.replace("\"classification\":\"text\"","\"classification\":\"binary\""),files)
+    assert !import_transport(raw.replace("\"schemaVersion\":1","\"schemaVersion\":2"),files)
+    assert !import_transport(raw.replace("\"kind\":\"bot\"","\"kind\":\"skill\""),files)
+    assert !import_transport(raw.replace("\"kind\":\"bot\"","\"kind\":\"bot\",\"extra\":true"),files)
+    assert !import_transport(raw.replace("\"displayName\":\"Finch\"","\"displayName\":\" Finch\""),files)
+    assert !import_transport(raw.replace("2026-12-24T00:00:00Z","invalid"),files)
+    assert !import_transport(raw.replace(output_digest("{}"),output_digest("changed")),files)
+}
+
+test "import transport rejects missing duplicate and changed inventory" {
+    let files = import_transport_fixture()
+    let raw = import_sample_manifest(files)
+    assert !import_transport(raw,[ImportFile {path:files[0].path.clone(),text:files[0].text.clone()}])
+    assert !import_transport(raw,[ImportFile {path:files[0].path.clone(),text:files[0].text.clone()},ImportFile {path:files[0].path.clone(),text:files[0].text.clone()}])
+    assert !import_transport(raw,[ImportFile {path:files[0].path.clone(),text:files[0].text.clone()},ImportFile {path:files[1].path.clone(),text:"changed"}])
+    assert !import_transport("{}",files)
+    assert !import_transport("{",files)
+}
+
+test "import transport rejects traversal reserved paths and case folder collisions" {
+    for path in ["../SOUL.md","/SOUL.md","memory/../x.md","memory/con.md","memory/x.md/","skills/test/a:b","skills/test/AUX.txt","skills/test/a.","skills/test/a\\b"] {
+        assert !import_transport_path(path)
+    }
+    for path in ["SOUL.md","memory/review.md","skills/review/SKILL.md"] { assert import_transport_path(path) }
+    for pair in [("skills/review/A.md","skills/review/a.md"),("skills/review/a","skills/review/a/child.md")] {
+        let files = import_transport_fixture()
+        files.push(ImportFile {path:pair.0.clone(),text:"a"})
+        files.push(ImportFile {path:pair.1.clone(),text:"b"})
+        assert !import_transport(import_sample_manifest(files),files)
+    }
+}

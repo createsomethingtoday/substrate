@@ -1,0 +1,88 @@
+namespace substrate
+
+test "fleet profile eligibility requires exact saved provider and active safe bot" {
+    let bot = fleet_slack_fixture()
+    assert profile_eligible(bot,"slack") && !profile_eligible(bot,"linear")
+    for label in ["Linear","Linear (2)","Linear (12)"] {
+        bot.connectors = [label.clone()]
+        assert profile_eligible(bot,"linear") && !profile_eligible(bot,"notion")
+    }
+    for label in ["Notion","MCP · notion","MCP · Notion"] {
+        bot.connectors = [label.clone()]
+        assert profile_eligible(bot,"notion")
+    }
+    for label in ["linear","Linear injected","Linear (0)","Linear (02)","MCP · linear","Notion injected"] {
+        bot.connectors = [label.clone()]
+        assert !profile_eligible(bot,"linear") && !profile_eligible(bot,"notion")
+    }
+    bot.connectors = ["Linear","Notion"]
+    assert !profile_eligible(bot,"Linear") && !profile_eligible(bot,"unknown")
+    bot.paused = true
+    assert !profile_eligible(bot,"linear") && !profile_eligible(bot,"notion")
+    bot.paused = false
+    bot.id = "../unsafe"
+    assert !profile_eligible(bot,"linear") && !profile_eligible(bot,"notion")
+}
+
+test "fleet profile headers validate provider token and resist config injection offline" {
+    for pair in [("linear","lin_api_synthetic_fixture_123456"),("notion","ntn_synthetic_fixture_123456"),
+        ("notion","secret_synthetic_fixture_123456"),("slack","xoxb-synthetic-fixture-123456")] {
+        let (provider,token) = pair
+        assert profile_token_valid(provider,token)
+        assert profile_header(provider,token) == if provider == "linear" {"header = \"Authorization: ${token}\"\n"} else {"header = \"Authorization: Bearer ${token}\"\n"}
+        for bad in ["${token}\nurl=evil","${token}\r", "${token}\"", "${token}\\", "${token} ","${token}é"] {
+            assert !profile_token_valid(provider,bad) && profile_header(provider,bad).is_empty()
+        }
+        assert !profile_token_valid(provider,std.text.repeat(token,40))
+    }
+    for provider in ["linear","notion","slack","unknown",""] {
+        assert !profile_token_valid(provider,"") && !profile_token_valid(provider,"short")
+    }
+    assert !profile_token_valid("linear","ntn_synthetic_fixture_123456")
+    assert !profile_token_valid("notion","lin_api_synthetic_fixture_123456")
+    assert profile_header("unknown","lin_api_synthetic_fixture_123456").is_empty()
+}
+
+test "fleet profile commands have fixed TLS destinations minimal queries and sanitized environment" {
+    for provider in ["linear","notion"] {
+        let cmd = profile_command(provider)
+        assert cmd.program == "/usr/bin/curl" && cmd.cwd == "/" && cmd.timeout_ns == FLEET_SLACK_LIMIT
+        assert cmd.args[0] == "-q" && cmd.args[1] == "--config" && cmd.args[2] == "-"
+        assert cmd.env == .Some(["HOME=/var/empty","PATH=/usr/bin:/bin","LC_ALL=C"])
+        assert cmd.args.contains("--max-filesize") && cmd.args.contains("16384")
+        assert cmd.args.contains("--proxy") && cmd.args.contains("--noproxy")
+        assert !cmd.args.contains("--location") && !cmd.args.contains("--retry")
+        if provider == "linear" {
+            assert cmd.args[cmd.args.len()-1] == "https://api.linear.app/graphql"
+            assert cmd.args.contains(r#"{"query":"{ viewer { id } }"}"#)
+        } else {
+            assert cmd.args[cmd.args.len()-1] == "https://api.notion.com/v1/users/me"
+            assert cmd.args.contains("GET") && cmd.args.contains("Notion-Version: 2026-12-01")
+        }
+    }
+    assert profile_command("slack").args == fleet_slack_command().args
+    assert profile_command("unknown").args == ["-q","--config","-","--version"]
+}
+
+test "fleet profile identity parsing retains only UUID and rejects malformed partial responses offline" {
+    let id = "01234567-89ab-4cde-8f01-23456789abcd"
+    let linear = r#"{"data":{"viewer":{"id":"01234567-89ab-4cde-8f01-23456789abcd","email":"private@example.invalid","name":"Hidden"}}}"#
+    let notion = r#"{"object":"user","type":"bot","id":"01234567-89ab-4cde-8f01-23456789abcd","name":"Hidden","bot":{"owner":{"email":"private@example.invalid"}}}"#
+    for pair in [("linear",linear.clone()),("notion",notion.clone())] {
+        let (provider,body) = pair
+        assert profile_response(provider,"${body}\n200") == .Some(id.clone())
+        for suffix in ["","\n201","\n301","\n401","\n200\n"] {assert profile_response(provider,"${body}${suffix}").is_none()}
+        for bad in [body.replace(id,"not-an-id"),body.replace(id,""),"{}","[]","null","not json",std.text.repeat("x",17000)] {
+            assert profile_response(provider,"${bad}\n200").is_none()
+        }
+        assert profile_response(provider,"${body.replace(id,"01234567-89ab-4cde-8f01-23456789abcg")}\n200").is_none()
+    }
+    assert profile_response("linear",r#"{"data":{"viewer":{"id":"01234567-89ab-4cde-8f01-23456789abcd"}},"errors":[]}
+200"#).is_none()
+    assert profile_response("notion","${notion.replace("\"bot\"","\"person\"")}\n200").is_none()
+    assert profile_response("notion",r#"{"object":"user","type":"bot","id":"01234567-89ab-4cde-8f01-23456789abcd","id":"01234567-89ab-4cde-8f01-23456789abcd"}
+200"#).is_none()
+    assert profile_response("unknown","${linear}\n200").is_none()
+    assert profile_response("slack",r#"{"ok":true,"team_id":"T123","user_id":"U456"}
+200"#) == .Some("T123 · U456")
+}

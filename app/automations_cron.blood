@@ -1,0 +1,380 @@
+namespace substrate
+
+// Pure calendar, America/Chicago DST, 5-field cron, and Orca RRULE evaluator.
+// Zero FFI, zero filesystem, fail-closed on unsupported timezones or syntax.
+
+struct LocalTime {
+    year: i64
+    month: i64
+    day: i64
+    hour: i64
+    minute: i64
+    dow: i64
+}
+
+@derive(Copy, Eq)
+enum ScheduleDue { Skip, RunNow, AdvanceOnly }
+
+// Howard Hinnant civil_from_days: epoch days (1970-01-01 = 0) -> (year, month 1..12, day 1..31).
+fn civil_from_days(z_in: i64) -> (i64, i64, i64) {
+    let z = z_in + 719468
+    let era = if z >= 0 { z / 146097 } else { (z - 146096) / 146097 }
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = if m <= 2 { y + 1 } else { y }
+    (year, m, d)
+}
+
+fn days_from_civil(y_in: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y_in - 1 } else { y_in }
+    let era = if y >= 0 { y / 400 } else { (y - 399) / 400 }
+    let yoe = y - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+// Returns 0=Sunday .. 6=Saturday for Unix epoch day (1970-01-01 = Thursday = 4).
+fn dow_from_days(days: i64) -> i64 {
+    let r = (days + 4) % 7
+    if r < 0 { r + 7 } else { r }
+}
+
+fn floor_div_i64(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r != 0 && ((r < 0) != (b < 0)) { q - 1 } else { q }
+}
+
+// Nth Sunday (1-indexed) in given year/month as Unix epoch days.
+fn nth_sunday_days(year: i64, month: i64, nth: i64) -> i64 {
+    let first = days_from_civil(year, month, 1)
+    let dow = dow_from_days(first)
+    let offset = (7 - dow) % 7
+    first + offset + (nth - 1) * 7
+}
+
+// US Central Time DST (effective 2007+):
+// Spring forward: 2nd Sunday in March at 02:00 CST (08:00 UTC) -> CDT (-5h = -18000s)
+// Fall back:      1st Sunday in November at 02:00 CDT (07:00 UTC) -> CST (-6h = -21600s)
+fn chicago_offset_s(utc_s: i64) -> i64 {
+    let days = floor_div_i64(utc_s, 86400)
+    let (year, _, _) = civil_from_days(days)
+    let spring_utc = nth_sunday_days(year, 3, 2) * 86400 + 8 * 3600
+    let fall_utc = nth_sunday_days(year, 11, 1) * 86400 + 7 * 3600
+    if utc_s >= spring_utc && utc_s < fall_utc { -18000 } else { -21600 }
+}
+
+fn tz_supported(tz: str) -> bool {
+    tz == "America/Chicago" || tz == "UTC"
+}
+
+fn local_time_at(utc_s: i64, tz: str) -> Option<LocalTime> {
+    let offset = if tz == "UTC" { 0i64 } else if tz == "America/Chicago" { chicago_offset_s(utc_s) } else { return .None }
+    let local_s = utc_s + offset
+    let days = floor_div_i64(local_s, 86400)
+    let sec_of_day = local_s - days * 86400
+    let (year, month, day) = civil_from_days(days)
+    let hour = sec_of_day / 3600
+    let minute = (sec_of_day % 3600) / 60
+    let dow = dow_from_days(days)
+    .Some(LocalTime { year, month, day, hour, minute, dow })
+}
+
+fn parse_uint_range(s: str, min_v: i64, max_v: i64) -> Option<i64> {
+    if s.is_empty() || s.len() > 6 { return .None }
+    let v = 0i64
+    for b in std.bytes.of_str(s) {
+        if b < 48u8 || b > 57u8 { return .None }
+        v = v * 10 + (b - 48u8).to_i64()
+    }
+    if v < min_v || v > max_v { return .None }
+    .Some(v)
+}
+
+fn cron_field_valid(field: str, min_v: i64, max_v: i64, is_dow: bool) -> bool {
+    if field.is_empty() || field.len() > 64 { return false }
+    let hi_bound = if is_dow { 7i64 } else { max_v }
+    for part in field.split(",") {
+        if part.is_empty() { return false }
+        let slash = part.split("/")
+        if slash.len() > 2 { return false }
+        let step = 1i64
+        if slash.len() == 2 {
+            let .Some(s) = parse_uint_range(slash[1], 1, hi_bound) else { return false }
+            step = s
+        }
+        let range = slash[0]
+        if range == "*" {
+            if step <= 0 { return false }
+            continue
+        }
+        let dash = range.split("-")
+        if dash.len() == 1 {
+            if parse_uint_range(dash[0], min_v, hi_bound).is_none() { return false }
+        } else if dash.len() == 2 {
+            let .Some(a) = parse_uint_range(dash[0], min_v, hi_bound) else { return false }
+            let .Some(b) = parse_uint_range(dash[1], min_v, hi_bound) else { return false }
+            if a > b { return false }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+fn cron_field_matches(field: str, value: i64, min_v: i64, max_v: i64, is_dow: bool) -> bool {
+    let hi_bound = if is_dow { 7i64 } else { max_v }
+    for part in field.split(",") {
+        let slash = part.split("/")
+        let step = if slash.len() == 2 {
+            let .Some(s) = parse_uint_range(slash[1], 1, hi_bound) else { return false }
+            s
+        } else { 1i64 }
+        let range = slash[0]
+        if range == "*" {
+            if (value - min_v) % step == 0 { return true }
+            continue
+        }
+        let dash = range.split("-")
+        if dash.len() == 1 {
+            let .Some(a) = parse_uint_range(dash[0], min_v, hi_bound) else { return false }
+            let target = if is_dow && a == 7 { 0 } else { a }
+            if slash.len() == 1 {
+                if value == target { return true }
+            } else {
+                // Standard cron A/step means A..max by step
+                let c = a
+                while c <= hi_bound {
+                    let norm = if is_dow && c == 7 { 0 } else { c }
+                    if norm == value { return true }
+                    c += step
+                }
+            }
+        } else if dash.len() == 2 {
+            let .Some(a) = parse_uint_range(dash[0], min_v, hi_bound) else { return false }
+            let .Some(b) = parse_uint_range(dash[1], min_v, hi_bound) else { return false }
+            let c = a
+            while c <= b {
+                let norm = if is_dow && c == 7 { 0 } else { c }
+                if norm == value { return true }
+                c += step
+            }
+        }
+    }
+    false
+}
+
+fn rrule_day_code(code: str) -> Option<i64> {
+    match code {
+        "SU" => .Some(0)
+        "MO" => .Some(1)
+        "TU" => .Some(2)
+        "WE" => .Some(3)
+        "TH" => .Some(4)
+        "FR" => .Some(5)
+        "SA" => .Some(6)
+        _ => .None
+    }
+}
+
+struct ParsedRRule {
+    freq: str = ""
+    by_day: Vec<i64> = []
+    by_hour: Option<i64> = .None
+    by_minute: Option<i64> = .None
+}
+
+fn parse_rrule(expr: str) -> Option<ParsedRRule> {
+    let body = if expr.starts_with("RRULE:") { expr[6..].clone() } else { expr.clone() }
+    if body.is_empty() || body.len() > 256 { return .None }
+    let r = ParsedRRule {}
+    for pair in body.split(";") {
+        if pair.is_empty() { return .None }
+        let kv = pair.split("=")
+        if kv.len() != 2 { return .None }
+        let k = kv[0]
+        let v = kv[1]
+        if k == "FREQ" {
+            if !r.freq.is_empty() { return .None }
+            if v != "HOURLY" && v != "DAILY" && v != "WEEKLY" { return .None }
+            r.freq = v.clone()
+        } else if k == "BYDAY" {
+            if !r.by_day.is_empty() || v.is_empty() { return .None }
+            for d in v.split(",") {
+                let .Some(code) = rrule_day_code(d) else { return .None }
+                if !r.by_day.contains(code) { r.by_day.push(code) }
+            }
+        } else if k == "BYHOUR" {
+            if r.by_hour.is_some() { return .None }
+            let .Some(h) = parse_uint_range(v, 0, 23) else { return .None }
+            r.by_hour = .Some(h)
+        } else if k == "BYMINUTE" {
+            if r.by_minute.is_some() { return .None }
+            let .Some(m) = parse_uint_range(v, 0, 59) else { return .None }
+            r.by_minute = .Some(m)
+        } else {
+            return .None
+        }
+    }
+    if r.freq.is_empty() { return .None }
+    if r.freq == "WEEKLY" && r.by_day.is_empty() { return .None }
+    .Some(move r)
+}
+
+fn is_rrule_expr(expr: str) -> bool {
+    expr.starts_with("RRULE:") || expr.starts_with("FREQ=")
+}
+
+fn schedule_valid(expr: str, tz: str) -> bool {
+    if !tz_supported(tz) || expr.is_empty() || expr.len() > 256 { return false }
+    if is_rrule_expr(expr) { return parse_rrule(expr).is_some() }
+    let fields = expr.trim().split(" ")
+    let parts: Vec<str> = []
+    for f in fields {
+        if !f.is_empty() { parts.push(f.clone()) }
+    }
+    if parts.len() != 5 { return false }
+    cron_field_valid(parts[0], 0, 59, false) &&
+    cron_field_valid(parts[1], 0, 23, false) &&
+    cron_field_valid(parts[2], 1, 31, false) &&
+    cron_field_valid(parts[3], 1, 12, false) &&
+    cron_field_valid(parts[4], 0, 7, true)
+}
+
+fn schedule_matches_local(expr: str, lt: LocalTime) -> bool {
+    if is_rrule_expr(expr) {
+        let .Some(r) = parse_rrule(expr) else { return false }
+        let want_min = r.by_minute ?? 0
+        if lt.minute != want_min { return false }
+        if r.freq == "HOURLY" {
+            if r.by_hour is .Some(h) && lt.hour != h { return false }
+            if !r.by_day.is_empty() && !r.by_day.contains(lt.dow) { return false }
+            return true
+        }
+        let want_hour = r.by_hour ?? 0
+        if lt.hour != want_hour { return false }
+        if r.freq == "WEEKLY" {
+            return r.by_day.contains(lt.dow)
+        }
+        if !r.by_day.is_empty() && !r.by_day.contains(lt.dow) { return false }
+        return true
+    }
+    let parts: Vec<str> = []
+    for f in expr.trim().split(" ") {
+        if !f.is_empty() { parts.push(f.clone()) }
+    }
+    if parts.len() != 5 { return false }
+    if !cron_field_matches(parts[3], lt.month, 1, 12, false) { return false }
+    if !cron_field_matches(parts[1], lt.hour, 0, 23, false) { return false }
+    if !cron_field_matches(parts[0], lt.minute, 0, 59, false) { return false }
+    let dom_star = parts[2] == "*"
+    let dow_star = parts[4] == "*"
+    let dom_ok = cron_field_matches(parts[2], lt.day, 1, 31, false)
+    let dow_ok = cron_field_matches(parts[4], lt.dow, 0, 7, true)
+    if dom_star || dow_star { dom_ok && dow_ok } else { dom_ok || dow_ok }
+}
+
+fn schedule_matches(expr: str, tz: str, utc_s: i64) -> bool {
+    if !schedule_valid(expr, tz) { return false }
+    let .Some(lt) = local_time_at(utc_s, tz) else { return false }
+    schedule_matches_local(expr, lt)
+}
+
+// Next matching minute strictly after after_utc_s, searching up to 366 days.
+fn schedule_next_after(expr: str, tz: str, after_utc_s: i64) -> Option<i64> {
+    if !schedule_valid(expr, tz) { return .None }
+    let start = (floor_div_i64(after_utc_s, 60) + 1) * 60
+    let limit = start + 366 * 86400
+    let t = start
+    while t <= limit {
+        let .Some(lt) = local_time_at(t, tz) else { return .None }
+        if schedule_matches_local(expr, lt) { return .Some(t) }
+        // Fast skip only inside the current hour when hour/month/day cannot match.
+        // Safe for America/Chicago because DST transitions occur on :00 boundaries.
+        let need_next_hour = false
+        if is_rrule_expr(expr) {
+            if parse_rrule(expr) is .Some(r) {
+                if r.freq != "HOURLY" {
+                    if lt.hour != (r.by_hour ?? 0) { need_next_hour = true }
+                } else if r.by_hour is .Some(h) && lt.hour != h { need_next_hour = true }
+                if !r.by_day.is_empty() && !r.by_day.contains(lt.dow) { need_next_hour = true }
+            }
+        } else {
+            let parts: Vec<str> = []
+            for f in expr.trim().split(" ") { if !f.is_empty() { parts.push(f.clone()) } }
+            if parts.len() == 5 {
+                if !cron_field_matches(parts[3], lt.month, 1, 12, false) { need_next_hour = true }
+                else if !cron_field_matches(parts[1], lt.hour, 0, 23, false) { need_next_hour = true }
+                else {
+                    let dom_star = parts[2] == "*"
+                    let dow_star = parts[4] == "*"
+                    let dom_ok = cron_field_matches(parts[2], lt.day, 1, 31, false)
+                    let dow_ok = cron_field_matches(parts[4], lt.dow, 0, 7, true)
+                    let day_ok = if dom_star || dow_star { dom_ok && dow_ok } else { dom_ok || dow_ok }
+                    if !day_ok { need_next_hour = true }
+                }
+            }
+        }
+        t += if need_next_hour { (60 - lt.minute) * 60 } else { 60 }
+    }
+    .None
+}
+
+fn schedule_due(enabled: bool, retired: bool, blocked_reason: str, expr: str, tz: str, next_run_s: i64, missed_policy: str, missed_grace_min: i64, now_s: i64) -> ScheduleDue {
+    if !enabled || retired || !blocked_reason.trim().is_empty() || !schedule_valid(expr, tz) { return .Skip }
+    if next_run_s <= 0 { return .AdvanceOnly }
+    if now_s < next_run_s { return .Skip }
+    let late_s = now_s - next_run_s
+    if late_s < 120 { return .RunNow }
+    if missed_policy == "run_once_within_grace" && missed_grace_min > 0 && late_s <= missed_grace_min * 60 {
+        return .RunNow
+    }
+    .AdvanceOnly
+}
+
+fn two_digits(n: i64) -> str {
+    if n < 10 { "0${n}" } else { "${n}" }
+}
+
+fn rrule_day_name(d: i64) -> str {
+    match d {
+        0 => "Sunday", 1 => "Monday", 2 => "Tuesday", 3 => "Wednesday", 4 => "Thursday", 5 => "Friday", 6 => "Saturday", _ => "?"
+    }
+}
+
+fn schedule_human(expr: str) -> str {
+    if expr == "*/2 * * * *" { return "Every 2 min" }
+    if expr == "0 10 * * 1-5" { return "Weekdays at 10:00" }
+    if expr == "30 10 * * 5" { return "Fridays at 10:30" }
+    if expr == "30 9 1 * *" { return "Monthly (1st) at 09:30" }
+    if expr == "45 7,12 * * 1-5" { return "Weekdays at 07:45 & 12:45" }
+    if expr == "12 8,12,16,20 * * *" { return "Daily at 08:12, 12:12, 16:12, 20:12" }
+    if is_rrule_expr(expr) {
+        let .Some(r) = parse_rrule(expr) else { return expr.clone() }
+        let mm = two_digits(r.by_minute ?? 0)
+        let hh = two_digits(r.by_hour ?? 0)
+        if r.freq == "HOURLY" { return "Hourly at :${mm}" }
+        if r.freq == "DAILY" { return "Daily at ${hh}:${mm}" }
+        if r.freq == "WEEKLY" && r.by_day.len() == 1 {
+            return "${rrule_day_name(r.by_day[0])}s at ${hh}:${mm}"
+        }
+        return expr.clone()
+    }
+    let parts: Vec<str> = []
+    for f in expr.trim().split(" ") { if !f.is_empty() { parts.push(f.clone()) } }
+    if parts.len() == 5 {
+        if parts[1] == "*" && parts[2] == "*" && parts[3] == "*" && parts[4] == "*" {
+            if parse_uint_range(parts[0], 0, 59) is .Some(m) {
+                return "Hourly at :${two_digits(m)}"
+            }
+        }
+    }
+    expr.clone()
+}

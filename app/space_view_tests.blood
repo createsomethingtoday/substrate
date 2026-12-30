@@ -1,0 +1,149 @@
+namespace substrate
+
+fn space_view_render(s:State,mut v:ui.View<Msg>) {
+    space_panel(mut v,s,v.width()<680.0)
+}
+
+fn space_view_frame(mut scene:ui.Scene<Msg>,s:State) {
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s,mut shell,ui.OutlineText {},space_view_render)
+}
+
+fn space_view_fixture() -> State {
+    let s = fleet_picker_fixture()
+    let .Some(space) = business_space(s.fleet,"design-team","Design team",["Kata","Bobbin"]) else {return move s}
+    let members:Vec<SpaceProfile> = []
+    for m in space.members {members.push(SpaceProfile {id:m.id.clone(),name:m.name.clone(),skills:m.skills.clone(),connectors:m.connectors.clone()})}
+    s.spaces = [SpaceOverview {id:space.id,name:space.name,members}]
+    s.space_index = 0
+    move s
+}
+
+test "spaces inventory shows assigned skills and connector labels at compact and desktop sizes" {
+    for size in [(550.0f32,460.0f32),(910.0f32,600.0f32)] {
+        let (width,height) = size
+        let s = space_view_fixture()
+        let before = std.json.encode(s.spaces)
+        let scene = ui.Scene.open<Msg>(4096,width,height)
+        scene.prefer(.Instant)
+        space_view_frame(mut scene,s)
+        let root = ui.key("spaces")
+        let content = if width<680.0 {root} else {root.child("content")}
+        let inventory = content.child("inventory-0")
+        assert native_label(scene,root.child("scope")).contains("Live access is not checked")
+        assert native_label(scene,content.child("picker").child("row-0").child("space-0"))=="Design team"
+        assert native_label(scene,inventory.child("name"))=="Design team"
+        assert native_label(scene,inventory.child("member-0").child("profile").child("name"))=="Kata"
+        assert native_label(scene,inventory.child("member-0").child("skill-0"))=="skills/brief/SKILL.md"
+        assert native_label(scene,inventory.child("member-0").child("assignment-0").child("connector-0"))=="Example calendar"
+        assert inside_output(scene,root,root.child("heading").child("return"))
+        assert inside_output(scene,root,content.child("picker").child("row-0").child("space-0"))
+        assert std.json.encode(s.spaces)==before && s.bot.requests==0
+    }
+}
+
+test "spaces empty and stale selection remain readable without manufacturing live status" {
+    let s = space_view_fixture()
+    let scene = ui.Scene.open<Msg>(4096,550.0,460.0)
+    s.space_index = 999
+    space_view_frame(mut scene,s)
+    let root = ui.key("spaces")
+    assert native_label(scene,root.child("inventory-999").child("missing")).contains("Choose a Space")
+    s.spaces = []
+    scene.invalidate()
+    space_view_frame(mut scene,s)
+    assert native_label(scene,root.child("empty"))=="No Spaces yet"
+    assert scene.rect_of(root.child("picker")).is_none()
+    assert inside_output(scene,root,root.child("heading").child("return"))
+    assert s.bot.requests==0
+}
+
+test "spaces inventory preserves empty capability assignments" {
+    let s = space_view_fixture()
+    s.spaces[0].members[0].skills = []
+    s.spaces[0].members[0].connectors = []
+    let scene = ui.Scene.open<Msg>(4096,910.0,600.0)
+    space_view_frame(mut scene,s)
+    let member = ui.key("spaces").child("content").child("inventory-0").child("member-0")
+    assert native_label(scene,member.child("skills-empty"))=="No skills assigned"
+    assert native_label(scene,member.child("connectors-empty"))=="No connectors assigned"
+}
+
+ test "spaces inventory displays assigned model and groups" {
+    let s = space_view_fixture()
+    s.spaces[0].members[0].model = "Claude Sonnet"
+    s.spaces[0].members[0].groups = ["Marketplace review","Coordination"]
+    let scene = ui.Scene.open<Msg>(4096,910.0,600.0)
+    space_view_frame(mut scene,s)
+    let member = ui.key("spaces").child("content").child("inventory-0").child("member-0")
+    assert native_label(scene,member.child("model"))=="Model · Claude Sonnet"
+    assert native_label(scene,member.child("group-0"))=="Marketplace review"
+    assert native_label(scene,member.child("group-1"))=="Coordination"
+}
+
+test "spaces picker returns to the same bot and never switches chat authority" {
+    provide {std.sys.Host,ui.WindowHost} {
+        let s=space_view_fixture()
+        let before=std.json.encode(s.fleet)
+        let owner=s.desk.active
+        let cmds=ui.Cmds.new<Msg>()
+        let m=SpaceProfile {id:"fixture",name:"Swatch · Template Reviewer",model:"claude-fable-5-2",skills:["Template review","Ego browser"],groups:["Marketplace Obeya","Templates Line"],connectors:["MCP · template-review"]}
+        s.spaces.push(SpaceOverview {id:"webflow",name:"Webflow Marketplace",members:[m]})
+        on(mut s,.Spaces,mut cmds)
+        assert s.spaces_open
+        on(mut s,.Space(1),mut cmds)
+        on(mut s,.Space(22),mut cmds)
+        assert s.space_index==1
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        assert capture(s,"plan/guide-canon-spaces",550,460)
+        assert capture(s,"plan/guide-canon-spaces",1120,740)
+        on(mut s,.Escape,mut cmds)
+        assert !s.spaces_open && s.desk.active==owner && std.json.encode(s.fleet)==before && s.bot.requests==0
+        s.fleet_session=true
+        on(mut s,.Spaces,mut cmds)
+        assert !s.spaces_open
+    }
+}
+
+test "spaces Webflow inventory validates identities and memberships" {
+    let s=space_view_fixture()
+    let b=s.fleet[0].clone()
+    let record=FleetRecord {id:b.id.clone(),name:b.name.clone(),folder:"fixture",avatar:"upload:0123456789abcdef",agent:"claude",paused:false,slack:0,google:0,github:0,linear:0}
+    b.folder="fixture"
+    b.agent="claude"
+    b.avatar="0123456789abcdef"
+    let copy=WebflowCopy {bots:[b],records:[WebflowRecord {bot:record,model:"fixture-model",host:false,look:false}],groups:[WebflowGroup {name:"Fixture group",ids:["kata"]}]}
+    assert wf_profiles(copy).is_some()
+    copy.groups[0].ids.push("kata")
+    assert wf_profiles(copy).is_none()
+    copy.groups[0].ids=["outside"]
+    assert wf_profiles(copy).is_none()
+    copy.groups[0].ids=["kata"]
+    copy.records[0].bot.id="other"
+    assert wf_profiles(copy).is_none()
+}
+
+test "spaces local Webflow copy renders independently of the active chat roster" {
+    provide {std.sys.Host,ui.WindowHost} {
+        if std.sys.Env.var("SUBSTRATE_SPACE_REVIEW")!=.Some("1") {return}
+        let .Some(home)=sub_user_home() else {assert false;return}
+        let .Some(root)=bundle_roster(home) else {assert false;return}
+        let .Some(s)=fleet_open("${root}/${FLEET_ROOT}") else {assert false;return}
+        s.fleet_chat_enabled=true
+        space_catalog(mut s,home)
+        assert s.spaces.len()==2 && s.spaces[1].members.len()==11
+        let cmds=ui.Cmds.new<Msg>()
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        on(mut s,.Spaces,mut cmds)
+        on(mut s,.Space(1),mut cmds)
+        assert s.spaces_open && s.space_index==1
+        assert capture(s,"plan/guide-canon-webflow",550,460)
+        assert capture(s,"plan/guide-canon-webflow",1120,740)
+        on(mut s,.Spaces,mut cmds)
+        assert !s.spaces_open && s.fleet.len()==10
+    }
+}
+fn bundle_roster(home:str) -> Option<str> {
+    if !bundle_home_valid(home) {return .None}
+    .Some("${home}/Code/create-something-monorepo/experiments/substrate-blood-roster")
+}

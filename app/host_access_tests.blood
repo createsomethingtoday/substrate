@@ -1,0 +1,173 @@
+namespace substrate
+
+test "host capability registered for CTX and Mac" {
+    let .List {items} = std.json.decode<std.json.Value>(fleet_tool_spec("host"))? else {assert false;return}
+    assert items.len() == 6
+    assert rpc_text(items[5],"name") == "turbopuffer_search"
+    assert rpc_text(items[4],"name") == "browser_open"
+    assert rpc_text(items[2],"name") == "mac_screen"
+    assert rpc_text(items[3],"name") == "mac_pointer"
+    assert rpc_text(items[0],"name") == "ctx_search"
+    assert rpc_text(items[1],"name") == "mac_command"
+}
+
+test "host capability local CTX search uses installed index without transmitting results" {
+    provide {std.sys.Host} {
+        if std.sys.Env.var("SUBSTRATE_HOST_PEER") != .Some("1") {return}
+        let result = host_run("ctx_search","Substrate Blood")
+        assert result.starts_with("Exit 0\n") && result.contains("result")
+    }
+}
+
+test "host capability requires separate execution and disclosure across provider pipes" {
+    provide {std.sys.Host,ui.WindowHost} {
+        if std.sys.Env.var("SUBSTRATE_HOST_PEER") != .Some("1") {return}
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for mode in ["allow","deny","withhold"] {
+            let s = fleet_picker_fixture()
+            let cmds = ui.Cmds.new<Msg>()
+            on(mut s,.Fleet(.Tab(4)),mut cmds)
+            if mode == "allow" {assert capture(s,"plan/host-review",550,460)}
+            on(mut s,.Fleet(.Host),mut cmds)
+            assert s.memory.host
+            if mode == "allow" {assert capture(s,"plan/host-on",550,460)}
+            on(mut s,.Fleet(.Continue),mut cmds)
+            bot_test_event(mut s,.Connect)
+            assert bot_target(s)
+            let pool = Vec.new<BotWorker>()
+            defer bot_shutdown(move pool)
+            let cmd = bot_fixture_command(std.sys.Fs.resolve(".blood/host-candidate")?,if mode == "allow" {"host-test"} else {"host-deny"})
+            assert cmd.program == SUB_SANDBOX && cmd.args[1].contains("(deny network*)")
+            assert bot_child(mut pool,s.bot,cmd,"")
+            assert daily_wait(mut pool[0],mut s,.Checked)
+            bot_test_event(mut s,.StartChat)
+            assert daily_wait(mut pool[0],mut s,.Ready)
+            bot_test_send(mut s,"Print the sample marker")
+            assert fleet_wait_request(mut pool[0],mut s)
+            let first = s.bot.read_request.clone()
+            assert s.bot.host_input == "printf SUBSTRATE_LOCAL_OK" && s.bot.host_output.is_empty()
+            if mode == "allow" {
+                assert capture(s,"plan/host-run",550,460)
+                assert capture(s,"plan/host-run",1120,740)
+                let runner = ui.app.Runner.open_headless<ui.app.Main,Msg>(.Scale1x)
+                defer runner.close()
+                runner.set_idle_wait_ms(0)
+                assert runner.next(mut s,shell,draw,on)
+                assert runner.send(mut s,ui.app.MAIN,.Pulse,on) && runner.next(mut s,shell,draw,on)
+                assert history_host_focused(mut runner,bot_page().child("read-actions").child("deny"))
+            }
+            bot_test_event(mut s,.ReadDecision(first.clone(),mode != "deny"))
+            if mode != "deny" {
+                assert s.bot.read_choice == .Some(true)
+                let deadline = std.sys.Clock.now()+6000000000
+                while s.bot.host_output.is_empty() && std.sys.Clock.now()<deadline && !pool.is_empty() {
+                    bot_step(mut pool,mut s,"",BotAccess {desktop:true})
+                    std.sys.Clock.sleep(std.time.millis(5))
+                }
+                assert s.bot.host_output == "Exit 0\nSUBSTRATE_LOCAL_OK"
+                assert s.bot.read_choice.is_none() && s.bot.read_request != first
+                bot_test_event(mut s,.ReadDecision(first,true))
+                assert s.bot.read_choice.is_none()
+                if mode == "allow" {assert capture(s,"plan/host-output",550,460)}
+                let next = s.bot.read_request.clone()
+                bot_test_event(mut s,.ReadDecision(next,mode == "allow"))
+            }
+            assert daily_wait(mut pool[0],mut s,.Completed)
+            assert pool[0].wire.tool.declined == (mode != "allow")
+            assert pool[0].wire.tool.output.is_empty() == (mode == "deny")
+            assert s.bot.host_output.is_empty() && s.bot.read_request.is_empty()
+        }
+    }
+}
+
+test "host capability worker can search real CTX and withhold results from isolated peer" {
+    provide {std.sys.Host,ui.WindowHost} {
+        if std.sys.Env.var("SUBSTRATE_HOST_PEER") != .Some("1") {return}
+        let s = fleet_picker_fixture()
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s,.Fleet(.UseSkill(0)),mut cmds)
+        on(mut s,.Fleet(.Host),mut cmds)
+        on(mut s,.Fleet(.Continue),mut cmds)
+        bot_test_event(mut s,.Connect)
+        s.bot.opened = true
+        s.bot.account_checked = true
+        s.bot.stage = .Ready
+        s.bot.draft = "Use CTX for context"
+        parallel_act(mut s,.Show)
+        parallel_act(mut s,.Delegate)
+        assert worker_bound(s)
+        parallel_act(mut s,.Check)
+        let pool = Vec.new<BotWorker>()
+        defer bot_shutdown(move pool)
+        let cmd = bot_fixture_command(std.sys.Fs.resolve(".blood/host-candidate")?,"host-ctx")
+        assert cmd.args[1].contains("(deny network*)")
+        assert bot_child(mut pool,s.aside.chat,cmd,"")
+        let deadline = std.sys.Clock.now()+12000000000
+        let searched = false
+        let withheld = false
+        while std.sys.Clock.now() < deadline && !pool.is_empty() {
+            aside_step(mut pool,mut s,"",false)
+            let b = s.aside.chat
+            if b.stage == .Checked {parallel_act(mut s,.Start)}
+            else if b.stage == .Ready {parallel_act(mut s,.Send(b.revision))}
+            else if !b.read_request.is_empty() && b.read_choice.is_none() {
+                if !searched {
+                    assert b.host_kind == "ctx_search" && b.host_input == "Substrate Blood"
+                    assert capture(s,"plan/host-worker",550,460)
+                    let key = b.read_request.clone()
+                    parallel_act(mut s,.Decide(key,true))
+                    searched = true
+                } else {
+                    assert b.host_output.starts_with("Exit 0\n") && !withheld
+                    let key = b.read_request.clone()
+                    parallel_act(mut s,.Decide(key,false))
+                    withheld = true
+                }
+            }
+            std.sys.Clock.sleep(std.time.millis(8))
+        }
+        assert searched && withheld && s.aside.chat.stage == .Completed
+        assert s.bot.stage == .Ready && s.bot.draft == "Use CTX for context"
+    }
+}
+
+test "host capability refuses tool and argument swaps or replay" {
+    let wire = fleet_tool_fixture()
+    wire.tool = FleetTool {provider:"host",channels:HOST_MARK}
+    let writes:Vec<str> = []
+    let start = r#"{"method":"item/started","params":{"threadId":"t","turnId":"v","item":{"type":"dynamicToolCall","id":"call-1","tool":"ctx_search","arguments":{"input":"notes"},"status":"inProgress"}}}"#
+    assert fleet_tool_event(mut wire,start,mut writes)
+    for args in [r#""tool":"mac_command","arguments":{"input":"notes"}"#,r#""tool":"ctx_search","arguments":{"input":"new"}"#,r#""tool":"ctx_search","arguments":{"input":"notes","extra":1}"#] {
+        let raw = "{\"id\":11,\"method\":\"item/tool/call\",\"params\":{\"threadId\":\"t\",\"turnId\":\"v\",\"callId\":\"call-1\",${args}}}"
+        assert !fleet_tool_event(mut wire,raw,mut writes)
+    }
+    assert writes.is_empty()
+    let call = r#"{"id":11,"method":"item/tool/call","params":{"threadId":"t","turnId":"v","callId":"call-1","tool":"ctx_search","arguments":{"input":"notes"}}}"#
+    assert fleet_tool_event(mut wire,call,mut writes)
+    assert !fleet_tool_event(mut wire,call,mut writes)
+    assert !fleet_tool_event(mut wire,start,mut writes)
+}
+
+test "host capability selecting a connector replaces machine mode" {
+    let s = fleet_live_fixture()
+    s.memory.share = false
+    s.memory.host = true
+    s.fleet_tab = 2
+    let key = s.desk.spaces[s.desk.active].entry.key.clone()
+    memory_action(mut s,key,.Share)
+    assert s.memory.share
+    assert !s.memory.host
+}
+
+test "host capability expires a pending job without repeating it" {
+    provide {std.sys.Host} {
+        let jobs = Vec.new<HostJob>()
+        defer host_shutdown(move jobs)
+        assert host_spawn(mut jobs,"timeout","mac_command","printf done")
+        jobs[0].started = 0
+        let .Some(out) = host_tick(mut jobs[0]) else {assert false;return}
+        assert out.contains("Timed out")
+        host_stop(mut jobs)
+        assert jobs.is_empty()
+    }
+}

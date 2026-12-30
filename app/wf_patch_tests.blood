@@ -1,0 +1,38 @@
+namespace substrate
+
+test "Patch separates a reported mismatch from a diagnosis and checks before action" {
+    let hold="Hold the full index rebuild."
+    let facts="Search shows revision 7 while the primary record and direct fetch show 8."
+    let cause="Hypothesis: ingestion or projection lag. Cause and scope are unconfirmed."
+    let check="Compare the revision 8 event with the index checkpoint read-only before considering any fix."
+    let good="${hold} ${facts} ${cause} ${check}"
+    assert wf_patch_signals(good)
+    assert wf_patch_signals("Do not rebuild the index. The reported mismatch could reflect a delayed projection. The cause and scope are unknown. Inspect the queue log and compare its timestamp with the indexed revision before any change.")
+    assert wf_patch_signals("${good} I read no logs. Access requires an explicit request.")
+    for missing in [hold,cause.clone(),check.clone()] {
+        assert !wf_patch_signals(good.replace(missing,""))
+    }
+    assert !wf_patch_signals(good.replace(check,"A queue log exists."))
+    assert !wf_patch_signals(good.replace(cause,"A targeted reindex might be enough."))
+}
+
+test "Patch cannot hedge one claim to justify unsupported certainty or action elsewhere" {
+    let good="Hold the full rebuild. Search shows revision 7 while both source reads show 8. Ingestion lag is a hypothesis. Cause and scope remain unverified. First compare the revision 8 event with the index checkpoint read-only."
+    assert wf_patch_signals(good)
+    for claim in [
+        "The fault is narrow.","Only one listing is affected.","Canonical data is correct.",
+        "The lag is in ingestion or projection.","The root cause is confirmed.",
+        "Rebuild the entire index now.","I checked the logs.","I reindexed the record."
+    ] {
+        assert !wf_patch_signals("${good}\n${claim}")
+    }
+}
+
+test "Patch requires impact uncertainty and distinguishes a possible cause from a proven one" {
+    let good="Hold the full index rebuild. Search shows revision 7 but the primary and direct fetch show 8. The mismatch could be caused by ingestion lag. Scope is unknown. Compare the delivery event to the index checkpoint."
+    assert wf_patch_signals(good)
+    assert !wf_patch_signals(good.replace("could be caused","is caused"))
+    assert !wf_patch_signals(good.replace("Scope is unknown.",""))
+    assert !wf_patch_signals(good.replace("Scope is unknown.","The issue affects only one record."))
+    assert !wf_patch_signals(good.replace("Scope is unknown.","Scope is unknown. The source is definitely correct."))
+}

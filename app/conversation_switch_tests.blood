@@ -1,0 +1,63 @@
+namespace substrate
+
+test "conversation cook sidebar reveal reverses with stationary targets" {
+    for pref in [ui.MotionPref.Full,.Reduced,.Instant] {
+        let s = fleet_picker_fixture()
+        let scene = ui.Scene.open<Msg>(4096,550.0,460.0)
+        scene.prefer(pref)
+        let row = ui.key("fleet").child("roster").child("list").child("bot-0")
+        let label = row.child("content").child("info").child("name")
+        interaction_frame(mut scene,mut s,1)
+        let .Some(hit) = scene.rect_of(row.child("open")) else {assert false;return}
+        let .Some(goal) = scene.rect_of(label) else {assert false;return}
+        let cmds = ui.Cmds.new<Msg>()
+        for ms in [2u64,70u64,110u64,160u64] {
+            on(mut s,.Fleet(.Sidebar),mut cmds)
+            scene.invalidate()
+            interaction_frame(mut scene,mut s,ms)
+            if s.sidebar {
+                assert scene.rect_of(row.child("open")) == .Some(hit)
+                let .Some(now) = scene.rect_of(label) else {assert false;return}
+                if pref == .Full {assert now.x < goal.x}
+                else {assert now.x == goal.x}
+            } else {
+                interaction_frame(mut scene,mut s,ms+28)
+                assert scene.rect_of(row.child("open")).is_none()
+            }
+        }
+        interaction_frame(mut scene,mut s,1300)
+        interaction_frame(mut scene,mut s,1400)
+        assert !scene.wants_frame_now() && scene.rect_of(label) == .Some(goal)
+    }
+}
+
+test "conversation cook fast tab switches preserve session draft geometry and settle" {
+    for pref in [ui.MotionPref.Full,.Reduced,.Instant] {
+        let s = compact_fixture()
+        let first = s.bot.session
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s,.Tabs(s.service_token,.Home),mut cmds)
+        on(mut s,.Fleet(.Pick(3)),mut cmds)
+        s.fleet_tab = 4
+        history_meter_session(mut s)
+        history_meter_turn(mut s,0)
+        let second = s.bot.session
+        let scene = ui.Scene.open<Msg>(4096,550.0,460.0)
+        scene.prefer(pref)
+        let tab = ui.key("root").child("tabs").child("tab-${first}")
+        interaction_frame(mut scene,mut s,1)
+        let .Some(hit) = scene.rect_of(tab) else {assert false;return}
+        let ms = 2u64
+        for id in [first,second,first] {
+            on(mut s,.Tabs(s.service_token,.Switch(id)),mut cmds)
+            scene.invalidate()
+            interaction_frame(mut scene,mut s,ms)
+            assert s.bot.session == id && scene.rect_of(tab) == .Some(hit)
+            assert s.bot.draft == (if id == first {"Show me the next step."} else {""})
+            ms += 32
+        }
+        interaction_frame(mut scene,mut s,1200)
+        interaction_frame(mut scene,mut s,1300)
+        assert !scene.wants_frame_now()
+    }
+}

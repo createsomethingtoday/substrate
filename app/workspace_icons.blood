@@ -1,0 +1,98 @@
+namespace substrate
+
+// Pixel-independent 18pt drawings. Keep the interactive bounds on the
+// parent button, with one accessible name and no extra focus target.
+fn glyph_point(d:f32,x:f32,y:f32) -> ui.canvas.Pt {ui.canvas.Pt {x:d+x,y:d+y}}
+
+fn glyph_line(mut c:ui.canvas.Ctx,pen:ui.canvas.StrokeStyle,d:f32,x:f32,y:f32,u:f32,w:f32) {
+    c.line(glyph_point(d,x,y),glyph_point(d,u,w),pen)
+}
+
+fn glyph_box(mut c:ui.canvas.Ctx,p:ui.canvas.StrokeStyle,d:f32,x:f32,y:f32,r:f32,b:f32) {
+    glyph_line(mut c,p,d,x+2.0,y,r-2.0,y)
+    glyph_line(mut c,p,d,r,y+2.0,r,b-2.0)
+    glyph_line(mut c,p,d,r-2.0,b,x+2.0,b)
+    glyph_line(mut c,p,d,x,b-2.0,x,y+2.0)
+    c.arc(glyph_point(d,r-2.0,y+2.0),2.0,-1.5708,0.0,p)
+    c.arc(glyph_point(d,r-2.0,b-2.0),2.0,0.0,1.5708,p)
+    c.arc(glyph_point(d,x+2.0,b-2.0),2.0,1.5708,3.1416,p)
+    c.arc(glyph_point(d,x+2.0,y+2.0),2.0,3.1416,4.7124,p)
+}
+
+fn workspace_icon(mut v:ui.View<Msg>,name:str,size:f32,color:u32) {
+    let d = (size-18.0)*0.5
+    let p = ui.canvas.StrokeStyle {width:1.55,ink:rgb(color),caps:ui.CAP_ROUND}
+    v.canvas_static("icon",ui.Size {w:size,h:size}) {mut c =>
+        if name=="check" {
+            glyph_line(mut c,p,d,2.5,9.0,7.0,13.5)
+            glyph_line(mut c,p,d,7.0,13.5,15.5,4.5)
+        } else if name=="blocked" {
+            c.arc(glyph_point(d,9.0,9.0),6.5,0.0,6.28318,p)
+            glyph_line(mut c,p,d,4.5,4.5,13.5,13.5)
+        } else if name=="sidebar.left" {
+            glyph_box(mut c,p,d,1.5,2.5,16.5,15.5)
+            glyph_line(mut c,p,d,6.5,3.0,6.5,15.0)
+        } else if name=="doc.on.doc" {
+            glyph_box(mut c,p,d,6.0,6.0,16.0,16.0)
+            c.quad_bezier(glyph_point(d,3.5,12.0),glyph_point(d,2.0,12.0),glyph_point(d,2.0,10.0),p)
+            glyph_line(mut c,p,d,2.0,10.0,2.0,4.0)
+            c.arc(glyph_point(d,4.0,4.0),2.0,3.1416,4.7124,p)
+            glyph_line(mut c,p,d,4.0,2.0,10.0,2.0)
+            c.quad_bezier(glyph_point(d,10.0,2.0),glyph_point(d,12.0,2.0),glyph_point(d,12.0,3.5),p)
+        } else if name=="arrowshape.turn.up.left" {
+            glyph_line(mut c,p,d,6.5,2.5,2.0,7.0)
+            glyph_line(mut c,p,d,2.0,7.0,6.5,11.5)
+            glyph_line(mut c,p,d,2.0,7.0,9.0,7.0)
+            c.quad_bezier(glyph_point(d,9.0,7.0),glyph_point(d,16.0,7.0),glyph_point(d,16.0,14.5),p)
+        } else if name=="magnifyingglass" {
+            c.arc(glyph_point(d,7.5,7.5),5.5,0.0,6.28318,p)
+            glyph_line(mut c,p,d,11.5,11.5,16.0,16.0)
+        } else if name=="chart.bar" {
+            glyph_line(mut c,p,d,3.0,14.5,3.0,10.0)
+            glyph_line(mut c,p,d,8.5,14.5,8.5,3.5)
+            glyph_line(mut c,p,d,14.0,14.5,14.0,7.0)
+        } else if name=="tray" {
+            glyph_line(mut c,p,d,1.5,10.0,4.0,3.0)
+            glyph_line(mut c,p,d,4.0,3.0,14.0,3.0)
+            glyph_line(mut c,p,d,14.0,3.0,16.5,10.0)
+            glyph_line(mut c,p,d,1.5,10.0,6.0,10.0)
+            glyph_line(mut c,p,d,12.0,10.0,16.5,10.0)
+            c.quad_bezier(glyph_point(d,6.0,10.0),glyph_point(d,9.0,15.0),glyph_point(d,12.0,10.0),p)
+            glyph_line(mut c,p,d,1.5,10.0,1.5,15.0)
+            glyph_line(mut c,p,d,1.5,15.0,16.5,15.0)
+            glyph_line(mut c,p,d,16.5,15.0,16.5,10.0)
+        } else if name=="tray.and.arrow.down" {
+            glyph_line(mut c,p,d,2.0,10.5,2.0,15.0)
+            glyph_line(mut c,p,d,2.0,15.0,16.0,15.0)
+            glyph_line(mut c,p,d,16.0,15.0,16.0,10.5)
+            glyph_line(mut c,p,d,9.0,2.5,9.0,11.0)
+            glyph_line(mut c,p,d,5.5,7.8,9.0,11.3)
+            glyph_line(mut c,p,d,9.0,11.3,12.5,7.8)
+        } else if name=="bookmark" {
+            glyph_line(mut c,p,d,4.5,2.5,13.5,2.5)
+            glyph_line(mut c,p,d,13.5,2.5,13.5,15.5)
+            glyph_line(mut c,p,d,13.5,15.5,9.0,12.0)
+            glyph_line(mut c,p,d,9.0,12.0,4.5,15.5)
+            glyph_line(mut c,p,d,4.5,15.5,4.5,2.5)
+        } else if name=="clock" {
+            c.arc(glyph_point(d,9.0,9.0),6.5,0.0,6.28318,p)
+            glyph_line(mut c,p,d,9.0,5.0,9.0,9.0)
+            glyph_line(mut c,p,d,9.0,9.0,12.0,10.5)
+        } else if name=="slider.horizontal.3" {
+            glyph_line(mut c,p,d,2.5,4.5,15.5,4.5)
+            c.arc(glyph_point(d,6.5,4.5),1.7,0.0,6.28318,p)
+            glyph_line(mut c,p,d,2.5,9.0,15.5,9.0)
+            c.arc(glyph_point(d,12.0,9.0),1.7,0.0,6.28318,p)
+            glyph_line(mut c,p,d,2.5,13.5,15.5,13.5)
+            c.arc(glyph_point(d,8.0,13.5),1.7,0.0,6.28318,p)
+        } else if name=="tray.and.arrow.down" {
+            glyph_line(mut c,p,d,9.0,2.5,9.0,10.5)
+            glyph_line(mut c,p,d,6.0,7.5,9.0,10.5)
+            glyph_line(mut c,p,d,12.0,7.5,9.0,10.5)
+            glyph_line(mut c,p,d,2.5,10.5,2.5,15.0)
+            glyph_line(mut c,p,d,2.5,15.0,15.5,15.0)
+            glyph_line(mut c,p,d,15.5,15.0,15.5,10.5)
+        }
+    }
+    v.decorative()
+}

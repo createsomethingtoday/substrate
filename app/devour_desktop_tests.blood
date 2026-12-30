@@ -1,0 +1,108 @@
+namespace substrate
+
+test "devour desktop off denies inherited CLI destination and old workers cannot cross sessions" {
+    provide {std.sys.Host} {
+        let p=DevourPanel {desktop:true}
+        let d=DevourTeam {}
+        devour_team_start(mut d,0,p)
+        assert d.id==0
+        let root=devour_private_root()
+        assert !root.is_empty()
+        defer devour_close_root(root)
+        p.active=true
+        p.wanted=true
+        p.outbox="${root}/devour-outbox"
+        devour_team_start(mut d,0,p)
+        assert d.id>0
+        devour_sample(mut p)
+        assert p.pending==1 && p.delivered==0
+        devour_close_root(root)
+        let next=devour_private_root()
+        assert next!=root && !next.is_empty()
+        defer devour_close_root(next)
+        p.outbox="${next}/devour-outbox"
+        devour_team_launch(mut d,true)
+        devour_sample(mut p)
+        assert p.pending==0 && p.delivered==0
+        assert !std.sys.Fs.exists(root)?
+    }
+}
+
+test "devour desktop consumes only acknowledged typed events once" {
+    provide {std.sys.Host} {
+        let root=devour_private_root()
+        assert !root.is_empty()
+        defer devour_close_root(root)
+        let d="${root}/devour-outbox"
+        let p=DevourPanel {desktop:true,active:true,wanted:true,outbox:d.clone()}
+        for name in ["ack.dv.1.33.stalled.30","ack.dv.2.33.completed.127","ack.dv.3.33.prompt.1","dv.4.34.dispatch.0"] {
+            std.sys.Fs.write("${d}/${name}",[])?
+        }
+        devour_sample(mut p)
+        devour_sample(mut p)
+        assert p.delivered==2 && p.completed==1 && p.stalls==1 && p.failed==0 && p.pending==1 && p.last=="completed"
+    }
+}
+
+// Opt-in integration with the actual local helper and Blood relay. Only the
+// team state is synthetic. Exercise the same Commands actions as the desktop.
+test "devour integrated Commands start close observe stop and restart" {
+    provide {std.sys.Host,ui.WindowHost} {
+        if std.sys.Env.var("SUBSTRATE_DEVOUR_PEER")!=.Some("1") {return}
+        let exe=std.sys.Fs.resolve("substrate")?
+        let session=DevourSession {}
+        defer devour_session_end(move session)
+        let s=conversation_sample()
+        s.devour.desktop=true
+        let draft=s.bot.draft.clone()
+        let cmds=ui.Cmds.new<Msg>()
+        let previous=""
+        for round in 0..2 {
+            on(mut s,palette_msg(s,.Open),mut cmds)
+            on(mut s,palette_msg(s,.Query("Devour")),mut cmds)
+            on(mut s,palette_msg(s,.Run),mut cmds)
+            assert s.palette.devour && !s.devour.wanted
+            on(mut s,palette_msg(s,.DevourWanted(true)),mut cmds)
+            on(mut s,palette_msg(s,.Cancel),mut cmds)
+            assert !s.palette.open && s.devour.wanted
+            let start=std.sys.Clock.now()
+            while !s.devour.active && std.sys.Clock.now()-start<12_000_000_000 {
+                devour_desktop_step(mut session,mut s.devour,exe)
+                assert s.devour.problem.is_empty()
+                std.sys.Clock.sleep(std.time.millis(25))
+            }
+            assert s.devour.active && s.devour.delivered==0 && session.root!=previous
+            previous=session.root.clone()
+            let d=DevourTeam {}
+            devour_team_start(mut d,0,s.devour)
+            devour_team_launch(mut d,true)
+            d.changed=std.sys.Clock.now()-30_000_000_001
+            devour_team_poll(mut d,BotChat {stage:.Connecting})
+            devour_team_poll(mut d,BotChat {stage:.Sending,revision:1})
+            devour_team_poll(mut d,BotChat {stage:.Completed})
+            let batch=TeamBatch {jobs:[TeamJob {child:BotChat {stage:.Connecting}}]}
+            let kids=Vec.new<BotWorker>()
+            team_start(mut batch,mut kids,"",true,s.devour)
+            assert kids.is_empty()
+            bot_shutdown(move kids)
+            while s.devour.delivered<7 && std.sys.Clock.now()-start<15_000_000_000 {
+                devour_desktop_step(mut session,mut s.devour,exe)
+                std.sys.Clock.sleep(std.time.millis(40))
+            }
+            assert s.devour.delivered==7 && s.devour.failed==1 && s.devour.completed==1 && s.devour.stalls==1 && s.devour.pending==0
+            on(mut s,palette_msg(s,.Open),mut cmds)
+            on(mut s,palette_msg(s,.Query("Devour")),mut cmds)
+            on(mut s,palette_msg(s,.Run),mut cmds)
+            assert s.palette.devour && s.devour.active
+            if round==0 {
+                std.sys.Fs.make_dir_all(".blood/plan")?
+                assert capture(s,"plan/devour-integrated",550,460)
+            }
+            on(mut s,palette_msg(s,.DevourWanted(false)),mut cmds)
+            devour_desktop_step(mut session,mut s.devour,exe)
+            assert !s.devour.active && session.jobs.is_empty() && !std.sys.Fs.exists(previous)?
+            on(mut s,palette_msg(s,.Cancel),mut cmds)
+            assert s.bot.draft==draft
+        }
+    }
+}

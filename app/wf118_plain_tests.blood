@@ -1,0 +1,29 @@
+namespace substrate
+
+test "wf118 plain rejects formatted response without rewriting receipt" {
+    let raw="**Decision:** Hold. Retest at 390 and confirm with the reviewer."
+    let a=wf_assess(0,raw,false,true)
+    assert a.judgment
+    assert !a.format_ok
+    assert a.result=="format"
+    assert raw=="**Decision:** Hold. Retest at 390 and confirm with the reviewer."
+}
+
+test "wf118 plain keeps prose and literal operators" {
+    let raw="Decision: Hold. Retest at 390 and confirm with the reviewer. Evidence: a*b, x_y, 2 ** 3, a > b, owner_name, #123, /read templates."
+    assert wf_assess(0,raw,false,true).format_ok
+    assert wf_eval_signals(0,raw)
+}
+
+test "wf118 plain rejects presentation markup and accepts comparison rows" {
+    for raw in ["# Decision: Hold", "## Evidence", "- Hold", "> Hold", "```code```", "__Decision:__ Hold", "[evidence](https://example.invalid)", "---"] {assert !wf118_plain(raw)}
+    assert wf118_plain("Before | missing timezone | rerun\nAfter | missing timezone | hold\nControl | valid UTC | run once")
+    assert wf118_plain("cursor_next != null; x_y = 2 ** 3; a > b; #123")
+    assert wf_assess(0,"HEALTHY_ZERO",true,true).format_ok
+}
+
+test "Build118 rejects paired presentation syntax without rejecting repeated arithmetic" {
+    assert wf118_plain("Calculate 2 ** 3 and 4 ** 2. Keep foo__bar and foo__baz as identifiers.")
+    assert !wf118_plain("**Decision:** Hold.")
+    assert !wf118_plain("__Evidence:__ No record.")
+}

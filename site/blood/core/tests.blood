@@ -1,0 +1,159 @@
+namespace substrate_landing_core
+
+test "release manifest contains build 138 digest and both github repos" {
+    let manifest = release_manifest_json()
+    assert manifest.contains("\"build\":138")
+    assert manifest.contains("\"nativeTestsPassed\":1572")
+    assert manifest.contains(ARCHIVE_SHA256)
+    assert manifest.contains(NOTARIZATION_ID)
+    assert manifest.contains(MONOREPO_URL)
+    assert manifest.contains(BLOOD_REPO_URL)
+}
+
+test "rendered landing page honors cook slop ban list and required blood-web islands" {
+    let html = render_landing_page(r#"{"canonicalUrl":"https://substrate.createsomething.agency","downloadUrl":"/api/download","monorepoStars":12,"monorepoForks":4,"bloodStars":23628,"bloodForks":1071,"trackedViews":42,"trackedDownloads":9}"#)
+    assert html.contains("<!doctype html>")
+    assert html.contains("Your local agent fleet, written in Blood.")
+    assert html.contains(ARCHIVE_SHA256)
+    assert html.contains(MONOREPO_URL)
+    assert html.contains(MONOREPO_FORK_URL)
+    assert html.contains(BLOOD_REPO_URL)
+    assert html.contains(BLOOD_REPO_FORK_URL)
+    assert html.contains(BLOOD_WEB_REPO_URL)
+    assert html.contains("/api/track")
+    assert html.contains("/api/download")
+    assert html.contains("23.6k")
+    assert html.contains("1,071")
+    // Live blood-web islands & declarative Tier 1 tap runtime
+    assert html.contains("/bw/blood-boot.min.js")
+    assert html.contains("/bw/blood-tap.min.js")
+    assert html.contains("data-bw-island=\"hero-workspace\"")
+    assert html.contains("data-bw-island=\"agent-machine\"")
+    assert html.contains("data-bw-src=\"/bw/substrate-islands.wasm\"")
+    // Strict Cook slop ban list: zero em dashes, zero purple gradients, zero uppercase transforms
+    assert !html.contains("—")
+    assert !html.contains("text-transform: uppercase")
+    assert !html.contains("linear-gradient")
+    assert !html.contains("#8b5cf6")
+    assert !html.contains("Build 129")
+}
+
+test "html escaping protects canonical and download attributes" {
+    let html = render_landing_page(r#"{"canonicalUrl":"https://substrate.createsomething.agency/?a=1&b=\"x\"","downloadUrl":"/api/download?v=<138>"}"#)
+    assert html.contains("&amp;b=&quot;x&quot;")
+    assert html.contains("&lt;138&gt;")
+}
+
+test "tracking event validator accepts allowed events and sanitizes fields" {
+    let ev = validate_track_event(r#"{"event":"download_click","target":"hero-primary","path":"/","referrerHost":"createsomething.agency","arch":"macos-arm64","build":138}"#)?
+    assert ev.accepted
+    assert ev.event == "download_click"
+    assert ev.target == "hero-primary"
+    assert ev.build == 138
+    let serialized = track_event_json(ev)
+    assert serialized.contains("\"schema\":\"substrate.track.v1\"")
+    assert serialized.contains("\"event\":\"download_click\"")
+}
+
+test "tracking event validator rejects unsupported event names and malformed json" {
+    let bad_event = try {
+        let _ = validate_track_event(r#"{"event":"arbitrary_xss","target":"x"}"#)?
+        ""
+    } catch {
+        LandingError { code, .. } => code
+    }
+    assert bad_event == "UNSUPPORTED_EVENT"
+
+    let bad_json = try {
+        let _ = validate_track_event("{not-json")?
+        ""
+    } catch {
+        LandingError { code, .. } => code
+    }
+    assert bad_json == "INVALID_JSON"
+}
+
+test "stats builder aggregates interaction totals cleanly" {
+    let stats = build_stats_json(r#"{"pageViews":120,"downloads":18,"checksumCopies":7,"githubStarClicks":5,"githubForkClicks":2,"screenSwitches":31,"storageMode":"cloudflare-kv"}"#)?
+    assert stats.contains("\"totalInteractions\":63")
+    assert stats.contains("\"storageMode\":\"cloudflare-kv\"")
+    assert stats.contains("\"downloads\":18")
+}
+
+test "ai-first docs render llms.txt, full migration guide, and zero slop violations" {
+    let llms = render_llms_txt(CANONICAL_URL)
+    assert llms.contains("/llms-full.txt")
+    assert llms.contains("/mcp")
+    assert llms.contains("/docs/migration.md")
+    assert llms.contains("/docs/automations.md")
+    assert llms.contains("/docs/cli.md")
+    assert !llms.contains("—")
+
+    let full = render_llms_full_txt(CANONICAL_URL)
+    assert full.contains("--migrate-rollback")
+    assert full.contains("Clean Switch Boundary")
+    assert full.contains("Half Dozen")
+    assert full.contains("workspace-memory-v1.json")
+    assert full.contains("--automations-tick")
+    assert full.contains("--turbopuffer-search")
+    assert full.contains("--devour-relay")
+    assert full.contains("Immutable safety floor")
+    assert full.contains("openbot_mentions.blood")
+    assert full.contains("Weekdays 9:00")
+    assert !full.contains("—")
+
+    let docs = all_docs()
+    assert docs.len() == 9u64
+    for i in 0u64..docs.len() {
+        let html = render_docs_page("{\"slug\":\"${docs[i].slug}\"}")
+        assert !html.contains("—")
+        assert !docs[i].markdown.contains("—")
+    }
+
+    let mig_html = render_docs_page(r#"{"slug":"migration"}"#)
+    assert mig_html.contains("Migrating from Orca.dev")
+    assert mig_html.contains("Copy as Markdown")
+    assert mig_html.contains("/docs/migration.md")
+    assert mig_html.contains("receipts-v1.json")
+    assert !mig_html.contains("—")
+}
+
+test "blood docs search ranks migration, workspace, automations, and cli guides accurately" {
+    let res = search_docs_json(r#"{"query":"migrate-rollback half dozen"}"#)
+    assert res.contains("\"schema\":\"substrate.docs.search.v1\"")
+    assert res.contains("\"slug\":\"migration\"")
+
+    let ws = search_docs_json(r#"{"query":"in-chat find mid-turn follow-up queue"}"#)
+    assert ws.contains("\"slug\":\"workspace\"")
+
+    let auto = search_docs_json(r#"{"query":"audit-schedules-stdin standing instruction"}"#)
+    assert auto.contains("\"slug\":\"automations\"")
+
+    let cli = search_docs_json(r#"{"query":"turbopuffer-search devour-relay tunnel-handoff"}"#)
+    assert cli.contains("\"slug\":\"cli\"")
+}
+
+test "blood mcp json-rpc serves initialize, tools, search, read_doc, and resources" {
+    let init = handle_mcp_jsonrpc(r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#)
+    assert init.contains("2025-06-18")
+    assert init.contains("substrate-docs-blood-wasm")
+    assert init.contains("0.1.138")
+
+    let tools = handle_mcp_jsonrpc(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
+    assert tools.contains("search_docs")
+    assert tools.contains("read_doc")
+    assert tools.contains("get_release_manifest")
+    assert tools.contains("automations")
+    assert tools.contains("\"cli\"")
+
+    let read_res = handle_mcp_jsonrpc(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read_doc","arguments":{"slug":"migration"}}}"#)
+    assert read_res.contains("mode=ro&immutable=1")
+    assert read_res.contains("--migrate-apply")
+
+    let cli_res = handle_mcp_jsonrpc(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"read_doc","arguments":{"slug":"cli"}}}"#)
+    assert cli_res.contains("--turbopuffer-search")
+
+    let res_read = handle_mcp_jsonrpc(r#"{"jsonrpc":"2.0","id":5,"method":"resources/read","params":{"uri":"substrate://docs/spaces.md"}}"#)
+    assert res_read.contains("Clean Switch Boundary")
+}
+

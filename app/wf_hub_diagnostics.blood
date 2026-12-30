@@ -1,0 +1,58 @@
+namespace substrate
+
+// A proxy can return a text policy rejection, a structured downstream error,
+// or a JSON-RPC fault. Never reflect its message, request data or identifiers.
+// These labels describe the reported signal, not the cause of a template defect.
+fn wf_hub_diagnostic(tool:str, fault:std.json.Value) -> str {
+    if !wf_hub_readonly_tool_allowed(tool) {return "Unknown review tool. Check the read-only catalog."}
+    let hint=std.text.ascii_lower_str(fault.encode())
+    if tool=="template_review_get_ticket_thread" {
+        if hint.contains("not enabled for this session") {return "${tool} [access] session_denied. The Hub denied this session. No live ticket was read."}
+        if hint.contains("not visible for this session") || hint.contains("unknown tool") {return "${tool} [route] catalog_unavailable. The reviewer Hub did not expose this tool. No live ticket was read."}
+        if hint.contains("method not found") || hint.contains("-32601") {return "${tool} [route] method_unavailable. The requested method was unavailable. No live ticket was read."}
+    }
+    let reason=if wf_eval_any(hint,["not visible for this session","not enabled for this session","unknown tool","method not found","-32601"]) {
+        "[route] Verify the reviewer Hub advertises this tool for this session."
+    } else if wf_eval_any(hint,["rate limit","rate_limit","quota exceeded","429 too many","\"status\":429"]) {
+        "[limit] Wait for the Hub limit to reset before another read."
+    } else if wf_eval_any(hint,["forbidden","unauthorized","unauthenticated","not authorized","permission denied","blocked by policy","review policy=","access denied","\"status\":403","\"status\":401"]) {
+        "[access] Check reviewer identity and read-only policy. Stop this step."
+    } else if wf_eval_any(hint,["invalid argument","invalid input","invalid params","validation error","-32602","\"status\":400","\"status\":422"]) {
+        "[arguments] Check required fields against the current tool schema."
+    } else if wf_eval_any(hint,["timed out","timeout","deadline exceeded","unavailable","not configured","bad gateway","\"status\":503","\"status\":504"]) {
+        "[availability] Check service health and configuration. Treat the evidence as unavailable."
+    } else if wf_eval_any(hint,["not found","not_found","out of scope","\"status\":404"]) {
+        "[lookup] Recheck the record or URL and its reviewer scope."
+    } else {
+        "[upstream] Inspect the Hub trace. The cause is unconfirmed."
+    }
+    let step=match tool {
+        "template_review_get_asset" | "template_review_get_version" => "Use only fields independently verified in template_review_get_review_context."
+        "template_review_list_releases" => "Leave release selection unresolved."
+        "template_review_run_published_site_validation" => "Do not infer validator counts from page text."
+        "template_review_run_published_site_sandbox" => "Sandbox preparation alone is not executed evidence."
+        "template_review_list_comments" => "Hold status remains unverified."
+        _ => "Keep this check open for manual review."
+    }
+    "${tool} ${reason} ${step}"
+}
+
+// Some downstream servers return the failure in structuredContent or an
+// embedded JSON text block without setting the MCP result's isError flag.
+fn wf_hub_result_failure(tool:str,result:std.json.Value) -> Option<str> {
+    let structured=rpc_field(result,"structuredContent")
+    if structured is .Object {..} && !wf_hub_envelope_ok(structured) {
+        return .Some(wf_hub_diagnostic(tool,structured))
+    }
+    if rpc_field(result,"content") is .List {items} && items.len()>0 {
+        let text=rpc_text(items[0],"text")
+        if text.len()<=65536 && text.trim().starts_with("{") {
+            let embedded=try {std.json.decode<std.json.Value>(text)?} catch {_=>std.json.Value.Null}
+            if embedded is .Object {..} && !wf_hub_envelope_ok(embedded) {
+                return .Some(wf_hub_diagnostic(tool,embedded))
+            }
+        }
+    }
+    if !wf_hub_envelope_ok(result) {return .Some(wf_hub_diagnostic(tool,result))}
+    .None
+}

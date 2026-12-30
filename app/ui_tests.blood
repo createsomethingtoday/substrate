@@ -1,0 +1,184 @@
+namespace substrate
+
+// Route events through Blood's actual retained view instead of calling handlers.
+fn render(s: State, mut v: ui.View<Msg>) { draw(ui.app.MAIN, s, mut v) }
+
+fn frame(mut scene: ui.Scene<Msg>, s: State) {
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, render)
+}
+
+fn event(mut scene: ui.Scene<Msg>, mut s: State, ev: ui.Input) {
+    scene.input_with(mut s, ev, render, dispatch)
+    frame(mut scene, s)
+}
+
+test "search handles command F, text, Down and Return in the rendered view" {
+    let s = State { desk: new_desk() }
+    let scene = ui.Scene.open<Msg>(1024, 1120.0, 740.0)
+    frame(mut scene, s)
+    event(mut scene, mut s, .Key { key: .Char(102u32), mods: ui.Mods { cmd: true } })
+    let query = ui.key("root").child("sidebar").child("search").child("query")
+    assert scene.focused() == query
+    event(mut scene, mut s, .Commit { text: "Bobbin" })
+    assert s.query == "Bobbin"
+    event(mut scene, mut s, .Key { key: .Down })
+    event(mut scene, mut s, .Key { key: .Enter })
+    assert s.desk.spaces[s.desk.active].entry.key == "runtime:lab/bobbin"
+    assert s.query == ""
+}
+
+fn click(mut scene: ui.Scene<Msg>, mut s: State, id: ui.Id) -> bool {
+    let .Some(r) = scene.rect_of(id) else { return false }
+    if r.w <= 0.0 || r.h <= 0.0 { return false }
+    let x = r.x + r.w / 2.0
+    let y = r.y + r.h / 2.0
+    event(mut scene, mut s, .Down { x, y })
+    event(mut scene, mut s, .Up { x, y })
+    true
+}
+
+test "real row hit targets separate disclosure from chat and share a member draft" {
+    let s = State { desk: new_desk() }
+    let scene = ui.Scene.open<Msg>(1024, 1120.0, 740.0)
+    frame(mut scene, s)
+    let list = ui.key("root").child("sidebar").child("entries-Bots")
+    assert click(mut scene, mut s, list.child("local/client--2").child("fold").child("action"))
+    assert s.desk.expanded.contains("local/client")
+    assert s.desk.active == 0
+    assert click(mut scene, mut s, list.child("local/ops--5").child("fold").child("action"))
+    assert s.desk.expanded.len() == 2
+    assert click(mut scene, mut s, list.child("local/bobbin-local/client-3").child("target").child("open"))
+    assert s.desk.spaces[s.desk.active].entry.key == "local/bobbin"
+    assert click(mut scene, mut s, composer_id(current(s.desk)))
+    event(mut scene, mut s, .Commit { text: "draft visible twice" })
+    assert click(mut scene, mut s, list.child("local/bobbin-local/ops-6").child("target").child("open"))
+    assert s.desk.spaces[s.desk.active].chats[0].draft == "draft visible twice"
+    assert click(mut scene, mut s, list.child("local/client--2").child("target").child("open"))
+    assert s.desk.spaces[s.desk.active].entry.key == "local/client"
+    assert s.desk.expanded.len() == 2
+}
+
+test "opening a chat focuses its own draft without losing keyboard input" {
+    let s = State { desk: new_desk() }
+    let scene = ui.Scene.open<Msg>(1024, 880.0, 560.0)
+    frame(mut scene, s)
+    event(mut scene, mut s, .Key { key: .Char(116u32), mods: ui.Mods { cmd: true } })
+    assert s.desk.spaces[0].current == 2
+    assert scene.focused() == composer_id(current(s.desk))
+    event(mut scene, mut s, .Commit { text: "Hello workspace" })
+    event(mut scene, mut s, .Key { key: .Enter })
+    assert s.desk.spaces[0].chats[2].lines.len() == 1
+    assert s.desk.spaces[0].chats[2].lines[0].body == "Hello workspace"
+}
+
+test "command F opens the hidden sidebar and focuses its field" {
+    let s = State { desk: new_desk(), sidebar: false }
+    let scene = ui.Scene.open<Msg>(1024, 550.0, 460.0)
+    frame(mut scene, s)
+    event(mut scene, mut s, .Key { key: .Char(102u32), mods: ui.Mods { cmd: true } })
+    assert s.sidebar
+    assert scene.focused() == ui.key("root").child("sidebar").child("search").child("query")
+}
+
+test "the new group form can be completed through its actual controls" {
+    let s = State { desk: new_desk() }
+    let scene = ui.Scene.open<Msg>(1024, 550.0, 460.0)
+    frame(mut scene, s)
+    assert click(mut scene, mut s, ui.key("root").child("sidebar").child("caption").child("create").child("action"))
+    assert s.form.visible
+    let form = ui.key("editor").child("form")
+    assert click(mut scene, mut s, form.child("type").child("group"))
+    assert click(mut scene, mut s, form.child("name"))
+    event(mut scene, mut s, .Commit { text: "Launch" })
+    assert click(mut scene, mut s, form.child("members").child("local/kata"))
+    assert click(mut scene, mut s, form.child("actions").child("save"))
+    assert !s.form.visible
+    assert s.desk.spaces[s.desk.active].entry.name == "Launch"
+    assert s.desk.spaces[s.desk.active].members[0] == "local/kata"
+}
+
+test "the last keyboard result stays visible in a compact sidebar" {
+    let s = State { desk: new_desk(), panel: .Chats }
+    let scene = ui.Scene.open<Msg>(1024, 550.0, 460.0)
+    frame(mut scene, s)
+    event(mut scene, mut s, .Key { key: .Char(102u32), mods: ui.Mods { cmd: true } })
+    event(mut scene, mut s, .Commit { text: "home" })
+    event(mut scene, mut s, .Key { key: .Up })
+    let list = choices(s)
+    assert s.cursor == list.len() - 1
+    let button = ui.key("root").child("sidebar").child("entries-Chats").child("local/project-blood--14").child("target").child("open")
+    let .Some(rect) = scene.rect_of(button) else { assert false; return }
+    assert rect.y > 130.0 && rect.y + rect.h < 425.0
+    event(mut scene, mut s, .Key { key: .Enter })
+    assert s.desk.spaces[s.desk.active].entry.key == "local/project-blood"
+}
+
+test "opening long history brings the last note above the composer" {
+    let s = State { desk: new_desk() }
+    let line = "A long note about the team review and the handoff is ready for a second pass. "
+    for n in 0..6u64 {
+        draft(mut s.desk, "${line}${line}${line}Entry ${n}")
+        assert submit(mut s.desk) == .Note
+    }
+    let scene = ui.Scene.open<Msg>(1024, 640.0, 600.0)
+    frame(mut scene, s)
+    let list = ui.key("root").child("workspace").child("page").child("transcript-0-0-10")
+    let .Some(latest) = scene.rect_of(list.child("post-10")) else { assert false; return }
+    let .Some(editor) = scene.rect_of(composer_id(current(s.desk))) else { assert false; return }
+    assert latest.y + latest.h < editor.y
+    assert click(mut scene, mut s, list.child("paging").child("older"))
+    assert s.page == 1
+}
+
+test "the results navigation buttons retain the same query and host context" {
+    let s = State { desk: new_desk(), panel: .Chats, query: "Home" }
+    let scene = ui.Scene.open<Msg>(1024, 550.0, 460.0)
+    frame(mut scene, s)
+    let bar = ui.key("root").child("sidebar").child("pages")
+    assert click(mut scene, mut s, bar.child("next").child("action"))
+    assert s.query == "Home" && s.cursor == 4 && s.panel == .Chats
+    assert click(mut scene, mut s, bar.child("prev").child("action"))
+    assert s.query == "Home" && s.cursor == 0 && s.panel == .Chats
+}
+
+test "at minimum width a quick reply is a draft until Record answer" {
+    let s = State { desk: new_desk(), panel: .Items }
+    sample_question(mut s.desk)
+    let scene = ui.Scene.open<Msg>(1024, 550.0, 460.0)
+    frame(mut scene, s)
+    let row = ui.key("root").child("sidebar").child("entries-Items").child("local/kata--0").child("target").child("open")
+    let page = ui.key("root").child("workspace").child("page")
+    assert click(mut scene, mut s, row)
+    assert s.review == .Some(0u64)
+    assert click(mut scene, mut s, page.child("question-0").child("option-0"))
+    assert s.desk.items[0].answer == "Compact" && !s.desk.items[0].done
+    event(mut scene, mut s, .Key { key: .Escape })
+    assert s.review.is_none() && !s.desk.items[0].done
+    assert click(mut scene, mut s, row)
+    assert click(mut scene, mut s, page.child("decision-controls").child("save"))
+    assert s.review.is_none() && s.desk.items[0].done
+    assert click(mut scene, mut s, row)
+    assert scene.rect_of(page.child("question-0").child("result")).is_some()
+    assert scene.rect_of(page.child("decision-controls").child("save")).is_none()
+}
+
+test "an item checkbox is independent of opening the originating closed chat" {
+    let s = State { desk: new_desk(), panel: .Items }
+    new_chat(mut s.desk)
+    draft(mut s.desk, "/task Prepare the brief")
+    assert submit(mut s.desk) == .Started
+    finish_pending(mut s.desk)
+    close_chat(mut s.desk, 2)
+    open_space(mut s.desk, "local/bobbin")
+    let scene = ui.Scene.open<Msg>(1024, 850.0, 660.0)
+    frame(mut scene, s)
+    let row = ui.key("root").child("sidebar").child("entries-Items").child("local/kata--0")
+    assert click(mut scene, mut s, row.child("check").child("action"))
+    assert task_count(s.desk) == 0 && s.desk.spaces[s.desk.active].entry.key == "local/bobbin"
+    assert click(mut scene, mut s, row.child("check").child("action"))
+    assert task_count(s.desk) == 1
+    assert click(mut scene, mut s, row.child("target").child("open"))
+    assert s.desk.active == 0 && s.desk.spaces[0].current == 2
+    assert s.desk.spaces[0].chats[2].open && s.review.is_none()
+}

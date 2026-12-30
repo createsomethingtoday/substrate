@@ -1,0 +1,71 @@
+namespace substrate
+
+test "fleet saved chat review restart editable excerpt isolation and confirmed deletion" {
+    provide {ui.WindowHost,std.sys.Host} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for size in [(550u64,460u64),(1120u64,740u64)] {
+            let (w,h) = size
+            let root = sub_scratch()?
+            defer {let _ = try std.sys.Fs.remove_tree(root)}
+            let a = archive_example()
+            assert archive_save(root,"fleet/kata",mut a)
+            let s = fleet_picker_fixture()
+            fleet_enable(mut s,root)
+            let scene = ui.Scene.open<Msg>(4096,w.to_f32(),h.to_f32())
+            scene.prefer(.Instant)
+            let reader = ui.key("fleet").child("reader")
+            let controls = reader.child("chat-actions")
+            let list = reader.child("page-0-5-0")
+            let detail = reader.child("page-0-6-0")
+            frame(mut scene,s)
+            assert click(mut scene,mut s,reader.child("tabs").child("tab-4"))
+            assert inside_output(scene,reader,controls.child("saved"))
+            assert click(mut scene,mut s,controls.child("saved"))
+            memory_disk(mut s,root)
+            scene.invalidate()
+            frame(mut scene,s)
+            assert click(mut scene,mut s,list.child("read-0"))
+            assert native_label(scene,detail.child("line-2")) == "Answer"
+            assert capture(s,"plan/cook-memory-detail",w,h)
+            assert click(mut scene,mut s,detail.child("nav").child("more"))
+            assert click(mut scene,mut s,detail.child("quote"))
+            assert !s.memory.saving && s.memory.draft.contains("Answer") && s.bot.requests == 0
+            assert capture(s,"plan/cook-memory-review",w,h)
+            assert click(mut scene,mut s,controls.child("continue"))
+            bot_test_event(mut s,.Connect)
+            let .Some(c) = s.bot.fleet_context else {assert false;return}
+            assert !c.instructions.contains("Answer") && s.bot.draft.is_empty()
+            bot_test_event(mut s,.Stop)
+            assert s.memory.draft.is_empty()
+            memory_action(mut s,"fleet/kata",.Browse)
+            memory_disk(mut s,root)
+            memory_action(mut s,"fleet/kata",.Read(output_digest("chat")))
+            memory_action(mut s,"fleet/kata",.Confirm)
+            assert !s.memory.erase
+            memory_action(mut s,"fleet/kata",.Delete)
+            memory_action(mut s,"fleet/bobbin",.Confirm)
+            assert !s.memory.erase
+            memory_action(mut s,"fleet/kata",.Confirm)
+            memory_disk(mut s,root)
+            let .Some(after) = archive_load(root,"fleet/kata") else {assert false;return}
+            assert after.chats.is_empty() && after.revision == 2
+        }
+    }
+}
+
+test "fleet slack request isolated by bot and leaving connector panel" {
+    provide {std.sys.Host,ui.WindowHost} {
+        let s = fleet_picker_fixture()
+        s.fleet[0].connectors = ["Slack","MCP · fixture"]
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s,.Fleet(.Tab(2)),mut cmds)
+        on(mut s,.Fleet(.Memory("fleet/bobbin",.Slack)),mut cmds)
+        assert !s.memory.slack
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        assert capture(s,"plan/cook-memory-slack",550,460)
+        on(mut s,.Fleet(.Memory("fleet/kata",.Slack)),mut cmds)
+        assert s.memory.slack && s.bot.at.is_none()
+        on(mut s,.Fleet(.Pick(1)),mut cmds)
+        assert !s.memory.slack && s.memory.status.is_empty()
+    }
+}

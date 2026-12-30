@@ -1,0 +1,89 @@
+namespace substrate
+
+fn profile_control(s:State,key:str) -> ui.Id {
+    if !s.sidebar {return fleet_controls(s).child(key)}
+    fleet_controls(s).child("row-${key}").child(key)
+}
+
+fn profile_tool(mut v:ui.View<Msg>,key:str,symbol:str,label:str,detail:str,selected:bool,notice:bool,move action:Msg) {
+    let fill = if selected {WASH} else {CHROME}
+    let ink = if notice {LINK} else if selected {INK} else {BODY}
+    let tight = v.height() < 520.0
+    let row_h = if tight { 24.0f32 } else { 30.0f32 }
+    let style = v.style(ui.Style {bg:.Some(rgb(fill)),hover_bg:.Some(rgb(WASH)),pressed_bg:.Some(rgb(ACTIVE)),radius:7.0,
+        pad:ui.Insets {left:32.0,top:if tight { 3.0 } else { 5.0 },bottom:if tight { 3.0 } else { 5.0 }},font:font(if tight { 12.5 } else { 13.0 },selected),color:.Some(rgb(ink))})
+    v.stack("row-${key}",ui.Box {w:.Fill,h:.Fixed(row_h)}) {mut v =>
+        v.button_box(key,label,.Fill,.Fill,style,move action)
+        v.describe(if selected {ui.SELECTED} else if key=="usage" {ui.SELECTABLE} else {0u8},detail)
+        v.row("mark",ui.Box {h:.Fill,align:.Center,pad:ui.Insets {left:6.0}}) {mut v =>
+            v.decorative()
+            workspace_icon(mut v,symbol,if tight { 16.0 } else { 18.0 },if notice {LINK} else {MUTED})
+        }
+    }
+}
+
+fn profile_skill_title(path:str) -> str {
+    let parts = path.split("/")
+    let last = parts.len()-1
+    let base = if last>0 && parts[last]=="SKILL.md" {parts[last-1].clone()} else {parts[last].clone()}
+    let words = base.replace("-"," ").replace("_"," ")
+    if words.is_empty() {return path.clone()}
+    if words.starts_with("cs ") { return "CS ${words[3..words.len()]}" }
+    let first = words.byte(0)
+    if first<97 || first>122 {return words.clone()}
+    let caps = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    let index = (first-97).to_u64()
+    "${caps[index..index+1]}${words[1..words.len()]}"
+}
+
+fn profile_skill(mut v:ui.View<Msg>,skill:FleetSkill,i:u64,room:f32,can_use:bool = false) {
+    let title = profile_skill_title(skill.path)
+    let kind = if skill.nested {"Bundled"} else {"Direct"}
+    let summary = ob_trim_words(ob_skill_summary(skill), 66)
+    let style = v.style(ui.Style {bg:.Some(rgb(PAPER)),hover_bg:.Some(rgb(OB_CARD_SURFACE)),pressed_bg:.Some(rgb(WASH)),
+        border_w:1.0,border:.Some(rgb(OB_CARD_BORDER_LIT)),
+        radius:10.0,pad:ui.Insets.zero(),color:.Some(ui.Color.clear()),font:font(1.0,false)})
+    let tag_style = v.style(ui.Style {bg:.Some(rgb(if skill.nested { CHROME } else { OB_PROGRESS_BG })),radius:5.0})
+    let use_btn = v.style(ui.Style {
+        bg:.Some(rgb(PAPER)),hover_bg:.Some(rgb(OB_PROGRESS_BG)),pressed_bg:.Some(rgb(ACTIVE)),
+        border_w:1.0,border:.Some(rgb(LINE)),color:.Some(rgb(INK)),
+        font:font(11.5,true),radius:6.5,pad:ui.Insets.xy(9.0,3.5)
+    })
+    let tile_st = v.style(ui.Style {
+        bg:.Some(rgb(if skill.nested { OB_CARD_SURFACE } else { OB_PROGRESS_BG })),
+        border_w:1.0,border:.Some(rgb(if skill.nested { LINE } else { OB_PROGRESS_BORDER })),
+        radius:8.0
+    })
+    let compact_sk = v.height() < 520.0
+    let card_h = if compact_sk { 48.0f32 } else { 64.0f32 }
+    let tile_sz = if compact_sk { 26.0f32 } else { 32.0f32 }
+    v.stack("skill-${i}",ui.Box {w:.Fill,h:.Fixed(card_h)}) {mut v =>
+        v.button_box("read","Read ${kind} skill · ${title}",.Fill,.Fill,style,.Fleet(.Skill(i)))
+        v.describe(0u8,"${title} · ${summary} · ${skill.path}")
+        v.row("details",ui.Box {h:.Fill,align:.Center,gap:10.0,pad:ui.Insets.xy(11.0,0.0)}) {mut v =>
+            v.decorative()
+            v.col("icon-tile", ui.Box { w:.Fixed(tile_sz), h:.Fixed(tile_sz), align:.Center, justify:.Center, style:tile_st }) { mut v =>
+                v.system_symbol("file",if skill.nested {"doc.on.doc"} else {"doc.text"},if compact_sk { 15.0 } else { 18.0 },if compact_sk { 12.0 } else { 14.0 },1,.Color(rgb(if skill.nested { MUTED } else { OB_PROGRESS_FG })))
+            }
+            v.col("info",ui.Box {w:.Fill,gap:3.0}) {mut v =>
+                v.row("head", ui.Box { align:.Center, gap:7.0 }) { mut v =>
+                    v.text("name",fit(mut v,title,std.num.max(90.0, room - 210.0),13.5,true),label_style(mut v,13.5,INK,true))
+                    v.row("kind-pill",ui.Box {w:.Hug,pad:ui.Insets.xy(6.0,1.5),style:tag_style}) {mut v =>
+                        v.text("kind",kind,medium_style(mut v,10.5,if skill.nested { MUTED } else { OB_PROGRESS_FG }))
+                    }
+                }
+                v.text("summary",saved_fit_words(mut v,summary,std.num.max(100.0, room - (if can_use { 170.0 } else { 110.0 })),12.0,false),label_style(mut v,12.0,MUTED,false))
+            }
+            if can_use {
+                v.spacer("use-slot", .Fixed(46.0), .Fixed(1.0))
+            }
+            v.system_symbol("arrow","chevron.right",16.0,11.0,1,.Color(rgb(MUTED)))
+        }
+        if can_use {
+            v.row("use-overlay", ui.Box { h:.Fill, align:.Center, justify:.End, pad:ui.Insets { right: 32.0 } }) { mut v =>
+                v.button_styled("use","Use",use_btn,.Fleet(.UseSkill(i)))
+                v.describe(0u8,"Use ${title} in Chat")
+            }
+        }
+    }
+}

@@ -1,0 +1,170 @@
+namespace substrate
+
+test "session loss records dispatch before reply and never repeats a past approval" {
+    provide { std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let pool = Vec.new<Worker>()
+        defer shutdown(move pool)
+        let (pid, seed) = std.sys.Fs.temp_seed("dispatch")
+        let root = ".blood/dispatch-${pid}-${seed}"
+        std.sys.Fs.create_dir_mode(root, 448u32)?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let s = State { desk: new_desk(), local: true }
+        new_chat(mut s.desk)
+        let at = current(s.desk)
+        let prompt = "task Approve once"
+        assert start_turn(mut s.desk, prompt, .Codex) == .Started
+        let .Some(original) = await_request(mut pool, mut s, exe, at, root) else { assert false; return }
+        decide_tool(mut s, original, true)
+        assert drain_processes(mut pool, mut s, exe, root)
+        assert s.desk.items.len() == 1 && s.desk.items[0].origin == original.run
+        assert start_trial(mut s.desk, .Lost, prompt)
+        assert save_desk(s.desk, root)
+        let .Some(queued) = load_desk(root) else { assert false; return }
+        let held = queued.spaces[at.space].chats[at.chat]
+        assert held.unsent == .Restart && held.draft == "/codex ${prompt}" && !active_chat(held)
+        assert held.turns.len() == 1 && held.trial == .Normal && valid_desk(queued)
+        // No event loop autosave in this test. The on-disk reservation must
+        // come from the acquisition boundary, before observing the reply.
+        assert drain_processes(mut pool, mut s, exe, root)
+        let c = s.desk.spaces[at.space].chats[at.chat]
+        assert c.turns.len() == 2 && c.turns[1].end == .Uncertain && c.turns[1].events.len() == 1
+        assert c.draft.is_empty() && c.unsent == .None && s.desk.items.len() == 1
+        let sent = c.turns[1].events[0].run.clone()
+        let raw = std.json.decode<Desk>(std.sys.Fs.read_text("${root}/desk.json")?)?
+        let reserved = raw.spaces[at.space].chats[at.chat].turns[1]
+        assert reserved.end == .Active && reserved.events[0].run == sent
+        let .Some(link) = reserved.link else { assert false; return }
+        assert link.turn.is_empty() && link.number == 2 && !link.reviewed
+        let .Some(recovered) = load_desk(root) else { assert false; return }
+        assert std.json.encode(recovered) == std.json.encode(s.desk)
+        s.desk = move recovered
+        pump_once(mut pool, mut s, exe, root)
+        assert pool.is_empty() && live_count(s.desk) == 0
+        draft(mut s.desk, "/codex ${prompt}")
+        assert submit(mut s.desk) == .ReviewFirst
+        assert !confirm_recovery(mut s.desk, at, original.run)
+        open_space(mut s.desk, "runtime:lab/bobbin")
+        assert !confirm_recovery(mut s.desk, at, sent)
+        open_space(mut s.desk, "local/kata")
+        assert current(s.desk) == at
+        assert confirm_recovery(mut s.desk, at, sent)
+        assert !confirm_recovery(mut s.desk, at, sent)
+        pump_once(mut pool, mut s, exe, root)
+        assert pool.is_empty() && s.desk.items.len() == 1
+        assert save_desk(s.desk, root)
+        let .Some(resolved) = load_desk(root) else { assert false; return }
+        s.desk = move resolved
+        assert submit(mut s.desk) == .Started
+        let .Some(next) = await_request(mut pool, mut s, exe, at, root) else { assert false; return }
+        assert next.text == original.text && next.run != original.run && next.run != sent
+        decide_tool(mut s, original, true)
+        assert s.vote.is_none()
+        decide_tool(mut s, next, false)
+        assert drain_processes(mut pool, mut s, exe, root)
+        let final = s.desk.spaces[at.space].chats[at.chat]
+        assert final.turns.len() == 3 && final.turns[2].end == .Complete
+        assert final.turns[2].item.is_none() && s.desk.items.len() == 1 && valid_desk(s.desk)
+        assert final.lines[5].body.starts_with("Denied.")
+        for k in 0..3u64 { assert replay_frame(final.turns[k], 0).is_some() }
+        let tampered = s.desk.clone()
+        tampered.spaces[at.space].chats[at.chat].turns[1].link = .Some(link.clone())
+        assert !valid_desk(tampered)
+    }
+}
+
+test "session storage rejects mismatched or misnumbered identities and imports v3 without linking it" {
+    provide { std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let pool = Vec.new<Worker>()
+        defer shutdown(move pool)
+        let (pid, seed) = std.sys.Fs.temp_seed("legacy")
+        let root = ".blood/legacy-${pid}-${seed}"
+        std.sys.Fs.create_dir_mode(root, 448u32)?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let s = State { desk: new_desk() }
+        new_chat(mut s.desk)
+        let at = current(s.desk)
+        assert run_dialogue(mut pool, mut s, exe, .Codex, "Earlier local session")
+        let .Some(link) = s.desk.spaces[at.space].chats[at.chat].turns[0].link.clone() else { assert false; return }
+        let file = "${root}/desk.json"
+        for kind in 0..7u64 {
+            let broken = s.desk.clone()
+            let wrong = link.clone()
+            match kind {
+                0 => wrong.thread = "thr_run_1_2_1"
+                1 => wrong.turn = "turn_run_1_2_1"
+                2 => wrong.number = 2
+                3 => wrong.reviewed = true
+                4 => wrong.refusals = 1
+                5 => wrong.turn = ""
+                _ => broken.format = 3
+            }
+            broken.spaces[at.space].chats[at.chat].turns[0].link = .Some(move wrong)
+            let raw = std.json.encode(broken)
+            std.sys.write_text(file, raw)?
+            assert load_desk(root).is_none() && std.sys.Fs.read_text(file)? == raw
+        }
+        s.desk.format = 3
+        s.desk.spaces[at.space].chats[at.chat].turns[0].link = .None
+        let legacy = std.json.encode(s.desk)
+        for key in [",\"link\":null", ",\"epoch\":0", ",\"opening\":null", ",\"unsent\":\"None\"", ",\"trial\":\"Normal\""] {
+            legacy = changed_wire(legacy, key, "")
+        }
+        assert !legacy.contains("\"link\":") && !legacy.contains("\"epoch\":")
+        std.sys.write_text(file, legacy)?
+        let .Some(upgraded) = load_desk(root) else { assert false; return }
+        assert upgraded.format == 6 && latest_link(upgraded.spaces[at.space].chats[at.chat]).is_none()
+        s.desk = move upgraded
+        assert run_dialogue(mut pool, mut s, exe, .Codex, "recall")
+        let c = s.desk.spaces[at.space].chats[at.chat]
+        assert c.lines[3].body == "No earlier completed prompt."
+        let .Some(fresh) = c.turns[1].link else { assert false; return }
+        assert fresh.thread != link.thread && fresh.number == 1 && valid_desk(s.desk)
+    }
+}
+
+test "session unsent reasons and example flags cannot be attached to unrelated drafts" {
+    provide { std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let pool = Vec.new<Worker>()
+        defer shutdown(move pool)
+        let s = State { desk: new_desk() }
+        new_chat(mut s.desk)
+        let at = current(s.desk)
+        assert run_dialogue(mut pool, mut s, exe, .Codex, "First")
+        for k in 0..4u64 {
+            let d = s.desk.clone()
+            draft(mut d, if k == 1 { "/codex task Other" } else { "Ordinary local note" })
+            if k <= 1 { d.spaces[at.space].chats[at.chat].trial = .Lost }
+            else { d.spaces[at.space].chats[at.chat].unsent = .Busy }
+            if k == 3 { d.spaces[at.space].chats[at.chat].epoch = 1 }
+            assert !valid_desk(d)
+        }
+        draft(mut s.desk, "/codex ")
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s, .Scenario(at, .Lost), mut cmds)
+        assert valid_desk(s.desk) && s.desk.spaces[at.space].chats[at.chat].trial == .Lost
+        draft(mut s.desk, "/codex new content")
+        assert s.desk.spaces[at.space].chats[at.chat].trial == .Normal
+    }
+}
+
+test "session first turn with a failed dispatch save restores the draft and creates no tool" {
+    provide { std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let pool = Vec.new<Worker>()
+        defer shutdown(move pool)
+        let s = State { desk: new_desk(), local: true }
+        new_chat(mut s.desk)
+        let at = current(s.desk)
+        let (pid, seed) = std.sys.Fs.temp_seed("unsaved")
+        let absent = ".blood/missing-${pid}-${seed}"
+        draft(mut s.desk, "/codex task Save me")
+        assert submit(mut s.desk) == .Started
+        assert drain_processes(mut pool, mut s, exe, absent)
+        let c = s.desk.spaces[at.space].chats[at.chat]
+        assert c.draft == "/codex task Save me" && c.turns[0].end == .Failed && c.turns[0].link.is_none()
+        assert s.desk.items.is_empty() && valid_desk(s.desk)
+    }
+}

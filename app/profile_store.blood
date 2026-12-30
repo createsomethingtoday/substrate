@@ -1,0 +1,65 @@
+namespace substrate
+
+@derive(std.Json)
+struct ProfilePreferences {revision:u64=0,choices:Vec<ProfileChoice>=[]}
+const PROFILE_FILE:str="codex-profiles-v1.json"
+
+fn profile_valid(rows:[ProfileChoice]) -> bool {
+    if rows.len()>256 {return false}
+    let used:Vec<str>=[]
+    for r in rows {
+        if !archive_key(r.key) || used.contains(r.key) {return false}
+        if !r.alias.is_empty() && r.alias!="*" && !profile_alias_ok(r.alias) {return false}
+        used.push(r.key.clone())
+    }
+    true
+}
+
+fn profile_load(root:str) -> Option<ProfilePreferences> needs {std.sys.Fs} {
+    try {
+        if !std.sys.Fs.exists(root)? {
+            if try {let _=std.sys.Fs.lstat(root)?;true} catch {_=>false} {return .None}
+            return .Some(ProfilePreferences {})
+        }
+        if !archive_directory(root) {return .None}
+        let found=false
+        for item in std.sys.Fs.list(root)? {if item.name==PROFILE_FILE {found=true}}
+        if !found {return .Some(ProfilePreferences {})}
+        let bytes=std.sys.Fs.read_regular_bounded_nofollow("${root}/${PROFILE_FILE}",81920)?
+        let raw=bytes.to_str()?
+        let p=std.json.decode<ProfilePreferences>(raw)?
+        if p.revision==0 || !profile_valid(p.choices) || raw!="${std.json.encode(p)}\n" {return .None}
+        .Some(move p)
+    } catch {_=>.None}
+}
+
+fn profile_restore(mut p:CodexProfiles,root:str) needs {std.sys.Fs} {
+    let .Some(disk)=profile_load(root) else {p.store_failed=true;return}
+    p.choices=disk.choices.clone()
+    p.revision=disk.revision
+}
+
+fn profile_write(p:CodexProfiles,root:str) -> bool needs {std.sys.Fs} {
+    if !profile_valid(p.choices) || p.revision==18446744073709551615u64 {return false}
+    try {
+        if !std.sys.Fs.exists(root)? {std.sys.Fs.create_dir_mode(root,448u32)?}
+        if !archive_directory(root) {return false}
+        let lock="${root}/${PROFILE_FILE}.lock"
+        std.sys.Fs.create_dir_mode(lock,448u32)?
+        defer {let _=try std.sys.Fs.remove_tree(lock)}
+        let .Some(old)=profile_load(root) else {return false}
+        if old.revision!=p.revision {return false}
+        let disk=ProfilePreferences {revision:p.revision+1,choices:p.choices.clone()}
+        let raw="${std.json.encode(disk)}\n"
+        if raw.len()>81920 {return false}
+        std.sys.Fs.write_atomic("${root}/${PROFILE_FILE}",std.bytes.of_str(raw))?
+        true
+    } catch {_=>false}
+}
+
+fn profile_commit(mut p:CodexProfiles,root:str) needs {std.sys.Fs} {
+    if !p.dirty {return}
+    p.dirty=false
+    p.store_failed=!profile_write(p,root)
+    if !p.store_failed {p.revision+=1}
+}

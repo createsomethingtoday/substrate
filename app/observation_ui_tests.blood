@@ -1,0 +1,236 @@
+namespace substrate
+
+test "timeline keyboard pages two recorded scans and returns focus through every level" {
+    let s = restored_sample()
+    let original = std.json.encode(s.desk)
+    let scene = ui.Scene.open<Msg>(1024,550.0,460.0)
+    scene.prefer(.Instant)
+    let panel = comparison_panel()
+    let open = panel.child("actions").child("compare")
+    let timeline = panel.child("scope").child("timeline")
+    let back = panel.child("heading").child("return")
+    let steps = panel.child("steps")
+    frame(mut scene,s)
+    assert click(mut scene,mut s,open) && comparing(s,2) && scene.focused() == back
+    event(mut scene,mut s,.Key { key:.Tab })
+    assert scene.focused() == panel.child("scope").child("sources")
+    event(mut scene,mut s,.Key { key:.Tab })
+    assert scene.focused() == timeline && native_label(scene,timeline) == "Timeline"
+    event(mut scene,mut s,.Key { key:.Enter })
+    assert viewing_update(s,2,3) && scene.focused() == back
+    assert native_label(scene,back) == "Back to results" && scene.rect_of(timeline).is_none()
+    let page = panel.child("moment-3")
+    assert native_label(scene,page.child("title")) == "Output change ignored"
+    assert scene.a11y.speak(steps.child("pick-3")).contains("Update 4 of 4. Output change ignored, selected")
+    assert scene.a11y.speak(steps.child("next")).contains("dimmed")
+    event(mut scene,mut s,.Activate {id:steps.child("next")})
+    assert viewing_update(s,2,3)
+    assert native_label(scene,page.child("reported").child("output-0")).contains("10 AM.")
+    assert native_label(scene,page.child("kept").child("output-0")).contains("time is blank")
+    event(mut scene,mut s,.Key { key:.PageDown })
+    assert viewing_update(s,2,3)
+    event(mut scene,mut s,.Key { key:.PageUp })
+    assert viewing_update(s,2,2) && scene.focused() == steps.child("pick-2")
+    assert native_label(scene,panel.child("moment-2").child("title")) == "Earlier status ignored"
+    event(mut scene,mut s,.Key { key:.PageDown })
+    assert viewing_update(s,2,3) && scene.focused() == steps.child("pick-3")
+    event(mut scene,mut s,.Key { key:.Tab })
+    // Tab can leave the selected page without applying either result.
+    assert scene.focused() != steps.child("pick-3")
+    event(mut scene,mut s,.Key { key:.Escape })
+    assert comparing(s,2) && timeline_index(s.history).is_none() && scene.focused() == timeline
+    assert click(mut scene,mut s,panel.child("results").child("pick-1"))
+    event(mut scene,mut s,.Activate {id:timeline})
+    assert viewing_update(s,1,4) && scene.focused() == back
+    event(mut scene,mut s,.Key { key:.Tab })
+    assert scene.focused() == steps.child("previous")
+    event(mut scene,mut s,.Key { key:.Enter })
+    assert viewing_update(s,1,3) && scene.focused() == steps.child("pick-3")
+    assert native_label(scene,page.child("reported").child("label")).contains("Failed")
+    assert native_label(scene,page.child("kept").child("label")).contains("Interrupted")
+    event(mut scene,mut s,.Activate {id:steps.child("pick-2")})
+    assert viewing_update(s,1,2) && scene.focused() == steps.child("pick-2")
+    assert native_label(scene,panel.child("moment-2").child("title")) == "Call interrupted"
+    assert click(mut scene,mut s,steps.child("pick-0"))
+    assert viewing_update(s,1,0)
+    let input = panel.child("moment-0").child("reported").child("input")
+    assert native_label(scene,input).contains("/task Check the printed proof")
+    let .Some(node) = scene.a11y.node(input) else { assert false; return }
+    assert node.role == .Label
+    event(mut scene,mut s,.Activate {id:input})
+    event(mut scene,mut s,.Key { key:.PageUp })
+    assert viewing_update(s,1,0) && scene.focused() != input
+    assert scene.a11y.speak(steps.child("previous")).contains("dimmed")
+    assert !scene.a11y.speak(steps.child("next")).contains("dimmed")
+    assert click(mut scene,mut s,steps.child("next")) && viewing_update(s,1,1)
+    event(mut scene,mut s,.Resize {width:1120.0,height:740.0})
+    let both = panel.child("moment-1").child("pair")
+    assert native_label(scene,both.child("reported").child("output-0")).contains("footer")
+    assert native_label(scene,both.child("kept").child("label")).contains("In progress")
+    for id in [both.child("reported").child("output-0"),both.child("kept").child("output-0")] {
+        let .Some(label) = scene.a11y.node(id) else { assert false; return }
+        assert label.role == .Label
+        event(mut scene,mut s,.Activate {id})
+        assert viewing_update(s,1,1) && scene.focused() != id
+    }
+    event(mut scene,mut s,.Key { key:.Escape })
+    assert comparing(s,1) && scene.focused() == timeline
+    event(mut scene,mut s,.Key { key:.Escape })
+    assert s.history.comparison.is_none() && scene.focused() == open
+    event(mut scene,mut s,.Key { key:.Escape })
+    assert s.history.stage == .Closed && std.json.encode(s.desk) == original
+    assert !s.dirty && s.desk.items.is_empty() && s.vote.is_none()
+}
+
+test "timeline every observation and navigation control fits the shortest window across sidebar breakpoints" {
+    let s = restored_sample()
+    history_input(mut s,.Compare)
+    let scene = ui.Scene.open<Msg>(1024,550.0,460.0)
+    scene.prefer(.Instant)
+    let panel = comparison_panel()
+    let steps = panel.child("steps")
+    let counts = [6u64,5u64,4u64]
+    frame(mut scene,s)
+    for i in 0..3u64 {
+        assert click(mut scene,mut s,panel.child("results").child("pick-${i}"))
+        assert click(mut scene,mut s,panel.child("scope").child("timeline"))
+        assert viewing_update(s,i,counts[i]-1)
+        for j in 0..counts[i] {
+            let control = steps.child("pick-${j}")
+            assert click(mut scene,mut s,control) && viewing_update(s,i,j)
+            assert native_label(scene,panel.child("identity").child("position")) == "Update ${j+1} of ${counts[i]}"
+            for k in 0..counts[i] {
+                let option = steps.child("pick-${k}")
+                let .Some(node) = scene.a11y.node(option) else { assert false; return }
+                assert node.role == .Button && ((node.flags & ui.SELECTED) != 0u8) == (k == j)
+                assert scene.a11y.speak(option).contains("Update ${k+1} of ${counts[i]}")
+            }
+            let widths: [f32; 6] = [550.0,680.0,790.0,880.0,1000.0,1120.0]
+            for w in widths {
+                event(mut scene,mut s,.Resize {width:w,height:460.0})
+                let body = panel.child("moment-${j}")
+                let .Some(view) = scene.rect_of(body) else { assert false; return }
+                let .Some(end) = scene.rect_of(body.child("explain")) else { assert false; return }
+                assert end.y + end.h <= view.y + view.h
+                for id in [control,steps.child("previous"),steps.child("next"),panel.child("heading").child("return"),
+                           body.child("reported"),body.child("kept"),body.child("title")] {
+                    let .Some(box) = scene.rect_of(id) else { assert false; return }
+                    assert box.w > 0.0 && box.h > 0.0 && box.x >= view.x && box.x+box.w <= view.x+view.w+0.5
+                }
+            }
+            event(mut scene,mut s,.Resize {width:550.0,height:460.0})
+        }
+        assert click(mut scene,mut s,panel.child("heading").child("return")) && comparing(s,i)
+    }
+}
+
+test "timeline headless host keeps search shortcuts distinct and refuses stale navigation without moving focus" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let s = restored_sample()
+        close_history(mut s)
+        let pool = Vec.new<Worker>()
+        defer shutdown(move pool)
+        assert read_history(mut pool,mut s,exe)
+        let original = std.json.encode(s.desk)
+        let owner = current(s.desk)
+        let host = ui.app.Runner.open_headless<ui.app.Main,Msg>(.Scale1x)
+        defer host.close()
+        host.set_idle_wait_ms(0)
+        let panel = comparison_panel()
+        let open = panel.child("actions").child("compare")
+        let timeline = panel.child("scope").child("timeline")
+        let back = panel.child("heading").child("return")
+        let row = panel.child("results").child("pick-0")
+        let fourth = panel.child("steps").child("pick-3")
+        assert desktop_step(mut host,mut pool,mut s,exe)
+        for pair in [(open,back),(row,row),(timeline,back)] {
+            let (control,expected) = pair
+            assert host_press(mut host,control)
+            for _ in 0..2u64 { assert desktop_step(mut host,mut pool,mut s,exe) }
+            assert history_host_focused(mut host,expected)
+        }
+        assert viewing_update(s,0,5)
+        let stale = s.history.token
+        assert host_press(mut host,fourth)
+        for _ in 0..2u64 { assert desktop_step(mut host,mut pool,mut s,exe) }
+        assert viewing_update(s,0,3) && history_host_focused(mut host,fourth)
+        assert host.send(mut s,ui.app.MAIN,.History(owner,stale,.Back),on)
+        assert desktop_step(mut host,mut pool,mut s,exe)
+        assert viewing_update(s,0,3) && history_host_focused(mut host,fourth)
+        assert post(mut host,ui.engine.EV_KEY,1,102,3)
+        assert desktop_step(mut host,mut pool,mut s,exe)
+        assert host.send(mut s,ui.app.MAIN,.Search("Bobbin"),on)
+        assert desktop_step(mut host,mut pool,mut s,exe) && s.query == "Bobbin"
+        assert post(mut host,ui.engine.EV_KEY,0,27,53)
+        assert desktop_step(mut host,mut pool,mut s,exe)
+        assert s.query.is_empty() && viewing_update(s,0,3)
+        for expected in [timeline,open] {
+            assert post(mut host,ui.engine.EV_KEY,0,27,53)
+            for _ in 0..2u64 { assert desktop_step(mut host,mut pool,mut s,exe) }
+            assert history_host_focused(mut host,expected)
+        }
+        assert s.history.comparison.is_none() && s.history.stage == .Ready && pool.is_empty()
+        assert std.json.encode(s.desk) == original && s.desk.items.is_empty() && s.vote.is_none() && !s.dirty
+    }
+}
+
+test "timeline page keys respect active search and close does not restore a stale inspector" {
+    let s = restored_sample()
+    history_input(mut s,.Compare)
+    history_input(mut s,.Timeline(2))
+    let scene = ui.Scene.open<Msg>(1024,880.0,540.0)
+    scene.prefer(.Instant)
+    frame(mut scene,s)
+    let old = s.history.token
+    let at = current(s.desk)
+    event(mut scene,mut s,.Key {key:.Char(102u32),mods:ui.Mods {cmd:true}})
+    event(mut scene,mut s,.Commit {text:"Bobbin"})
+    assert s.query == "Bobbin"
+    event(mut scene,mut s,.Key {key:.PageUp})
+    assert viewing_update(s,2,3)
+    event(mut scene,mut s,.Key {key:.Escape})
+    assert s.query.is_empty() && viewing_update(s,2,3)
+    event(mut scene,mut s,.Key {key:.Char(119u32),mods:ui.Mods {cmd:true}})
+    assert s.history.stage == .Closed && s.history.comparison.is_none()
+    assert current(s.desk) == at
+    history_action(mut s,at,old,.Timeline(2))
+    assert s.history.stage == .Closed && s.history.comparison.is_none()
+    assert s.desk.items.is_empty() && s.vote.is_none() && !s.dirty
+}
+
+test "timeline regression the explanation identifies the synthetic interruption evidence" {
+    let s = restored_sample()
+    history_input(mut s,.Compare)
+    history_input(mut s,.PickResult(2,1))
+    history_input(mut s,.Timeline(1))
+    history_input(mut s,.Moment(1,4,2))
+    let scene = ui.Scene.open<Msg>(1024,550.0,460.0)
+    scene.prefer(.Instant)
+    frame(mut scene,s)
+    let page = comparison_panel().child("moment-2")
+    assert native_label(scene,page.child("reported").child("label")) == "Turn · Interrupted"
+    assert native_label(scene,page.child("explain")) == "Only this synthetic update reports an interruption."
+}
+
+test "timeline regression an empty output list is visible separately from an omitted field" {
+    let s = restored_sample()
+    history_input(mut s,.Compare)
+    history_input(mut s,.PickResult(2,0))
+    let .Some(review) = s.history.comparison.clone() else { assert false; return }
+    let row = review.rows[0]
+    let raw = timeline_sample(review.thread,row)
+    let empty = changed_wire(raw,r#"[{"type":"inputText","text":"Three replies so far."}]"#,"[]")
+    assert empty != raw
+    let .Some(log) = checked_timeline(review.thread,row,empty) else { assert false; return }
+    log.index = 1
+    review.timeline = .Some(move log)
+    s.history.comparison = .Some(move review)
+    let scene = ui.Scene.open<Msg>(1024,550.0,460.0)
+    scene.prefer(.Instant)
+    frame(mut scene,s)
+    let panel = comparison_panel()
+    assert native_label(scene,panel.child("moment-1").child("reported").child("empty")) == "Empty output list."
+    assert click(mut scene,mut s,panel.child("steps").child("pick-5")) && viewing_update(s,0,5)
+    assert native_label(scene,panel.child("moment-5").child("reported").child("empty")) == "No output supplied."
+}

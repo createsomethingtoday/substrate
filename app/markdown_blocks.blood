@@ -1,0 +1,101 @@
+namespace substrate
+
+@derive(Copy, Eq)
+enum MdBlockKind { Paragraph, Heading, Bullet, Number, Quote, Fence, Rule, Table }
+struct MdBlock { kind: MdBlockKind, text: str, marker: str = "", level: u64 = 0, gap: bool = false, cells: Vec<Vec<str>> = [] }
+
+// Only a small, inert block vocabulary. All other syntax remains visible text.
+fn md_line(raw: str) -> MdBlock {
+    // Preserve indentation, including code and nested constructs, literally.
+    if raw.starts_with("    ") || raw.starts_with("\t") {
+        return MdBlock { kind: .Paragraph, text: raw.clone() }
+    }
+    let line = raw.trim()
+    let hashes = 0u64
+    while hashes < line.len() && hashes < 7 && line.byte(hashes) == 35 { hashes += 1 }
+    if hashes > 0 && hashes <= 6 && hashes < line.len() && line.byte(hashes) == 32 {
+        return MdBlock { kind: .Heading, text: line[hashes + 1..line.len()].trim().clone(), level: hashes }
+    }
+    if line == "---" || line == "***" || line == "___" {
+        return MdBlock { kind: .Rule, text: "" }
+    }
+    for prefix in ["- ", "* ", "+ "] {
+        if line.starts_with(prefix) {
+            let body = line[2..line.len()]
+            for task in ["[ ] ", "[x] ", "[X] "] {
+                if body.starts_with(task) {
+                    let glyph = if task == "[ ] " { "☐" } else { "☑" }
+                    return MdBlock { kind: .Bullet, text: body[4..body.len()].clone(), marker: glyph }
+                }
+            }
+            return MdBlock { kind: .Bullet, text: body.clone(), marker: "•" }
+        }
+    }
+    let digits = 0u64
+    while digits < line.len() && line.byte(digits) >= 48 && line.byte(digits) <= 57 { digits += 1 }
+    if digits > 0 && digits <= 9 && digits + 1 < line.len() && line.byte(digits) == 46 && line.byte(digits + 1) == 32 {
+        return MdBlock { kind: .Number, text: line[digits + 2..line.len()].clone(), marker: line[0..digits + 1].clone() }
+    }
+    if line == ">" { return MdBlock { kind: .Quote, text: "" } }
+    if line.starts_with("> ") { return MdBlock { kind: .Quote, text: line[2..line.len()].clone() } }
+    MdBlock { kind: .Paragraph, text: raw.clone() }
+}
+
+fn md_fence_token(line: str) -> str {
+    // Exact triple fences only; longer/ambiguous delimiters remain literal.
+    if line.starts_with("```") && !line.starts_with("````") { return "```" }
+    if line.starts_with("~~~") && !line.starts_with("~~~~") { return "~~~" }
+    ""
+}
+
+fn md_blocks(raw: str,streaming:bool = false) -> Vec<MdBlock> {
+    if raw.len() > 32768 { return [] }
+    let lines = raw.split("\n")
+    let blocks: Vec<MdBlock> = []
+    let i = 0u64
+    let gap = false
+    while i < lines.len() {
+        let line = lines[i]
+        if line.trim().is_empty() { gap = true; i += 1; continue }
+        let token = md_fence_token(line)
+        if !token.is_empty() {
+            let close = i + 1
+            while close < lines.len() && lines[close].trim() != token { close += 1 }
+            if close < lines.len() {
+                let body = ""
+                for n in i + 1..close {
+                    if n > i + 1 { body.push("\n") }
+                    body.push(lines[n])
+                }
+                blocks.push(MdBlock { kind: .Fence, text: move body, marker: line[3..line.len()].trim().clone(), gap: gap })
+                if blocks.len() > 128 { return [] }
+                gap = false
+                i = close + 1
+                continue
+            }
+            // An unfinished fence is best displayed by the caller's raw fallback.
+            return []
+        }
+        let table = md_table(lines,i,streaming)
+        if table.lines > 0 {
+            blocks.push(MdBlock {kind:.Table,text:table.text.clone(),cells:table.cells.clone(),gap:gap})
+            if blocks.len() > 128 {return []}
+            gap = false
+            i += table.lines
+            continue
+        }
+        let block = md_line(line)
+        block.gap = gap
+        if block.kind == .Paragraph && !gap && !blocks.is_empty() && blocks[blocks.len() - 1].kind == .Paragraph {
+            let last = blocks.len() - 1
+            blocks[last].text.push("\n")
+            blocks[last].text.push(block.text)
+        } else {
+            blocks.push(move block)
+            if blocks.len() > 128 { return [] }
+        }
+        gap = false
+        i += 1
+    }
+    move blocks
+}

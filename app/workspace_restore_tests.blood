@@ -1,0 +1,144 @@
+namespace substrate
+
+test "workspace restore restart retains selected bot and separate draft slots without live state" {
+    provide {std.sys.Host,ui.WindowHost} {
+        let root = sub_scratch()?
+        defer {let _ = try std.sys.Fs.remove_tree(root)}
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let s = inbox_fixture()
+        s.sidebar = false
+        s.parked[0].bot.draft = "Draft one · café"
+        s.parked[3].bot.draft = "Draft two"
+        s.parked[3].memory.channels = "connector must stay out"
+        let w = WorkspaceWriter {}
+        restore_sync(mut s,mut w,root,0,true)
+        assert workspace_load(root) == .Some(WorkspaceFile {})
+        s.recovery.enabled = true
+        restore_sync(mut s,mut w,root,1,false)
+        assert w.pending.is_some()
+        restore_sync(mut s,mut w,root,500_000_000,false)
+        assert !s.recovery.failed && w.last.items.len() == 4
+        let raw = sub_artifact("${root}/${WORKSPACE_LEAF}",WORKSPACE_BYTES)?
+        assert !raw.contains("connector must stay out") && !raw.contains("Synthetic handoff") && !raw.contains("pending")
+        let bots = s.fleet.clone()
+        let first = bots.remove(0)?
+        bots.push(move first)
+        let fresh = fleet_state(bots)
+        fleet_enable(mut fresh,root)
+        restore_start(mut fresh,root)
+        assert fresh.inbox.open && !fresh.sidebar && !fresh.fleet_session && fresh.service.is_none()
+        assert fresh.parked.is_empty() && fresh.bot.requests == 0 && fresh.bot.read_request.is_empty()
+        assert fresh.desk.spaces[fresh.desk.active].entry.key == w.last.owner
+        assert capture(fresh,"plan/cook-workspace-inbox",550,460)
+        assert capture(fresh,"plan/cook-workspace-wide",1120,740)
+        let scene = ui.Scene.open<Msg>(4096,550.0,460.0)
+        scene.prefer(.Instant)
+        frame(mut scene,fresh)
+        let row = ui.key("inbox").child("list").child("recovery").child("restore-3")
+        assert click(mut scene,mut fresh,row.child("review"))
+        restore_open(mut fresh,root)
+        assert !fresh.inbox.open && fresh.fleet_tab == 4 && fresh.memory.draft == "Draft two"
+        assert fresh.desk.active == bots.len()-1 && !fresh.memory.share && fresh.fleet_skill.is_none()
+        assert fresh.memory.channels.is_empty() && fresh.bot.at.is_none()
+        assert capture(fresh,"plan/cook-workspace-review",550,460)
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut fresh,.Inbox(fresh.service_token,.Show),mut cmds)
+        let stamp = fresh.service_token
+        on(mut fresh,.Restore(stamp,0,.Confirm),mut cmds)
+        assert restore_left(fresh) == 4
+        on(mut fresh,.Restore(stamp,0,.Forget),mut cmds)
+        on(mut fresh,.Restore(stamp,0,.Confirm),mut cmds)
+        assert restore_left(fresh) == 3
+        on(mut fresh,.Restore(stamp,3,.Review),mut cmds)
+        assert fresh.recovery.pending.is_none()
+    }
+}
+
+test "workspace restore selected archive revalidates before explicit continuation" {
+    provide {std.sys.Host} {
+        let root = sub_scratch()?
+        defer {let _ = try std.sys.Fs.remove_tree(root)}
+        let a = archive_example()
+        let key = "fleet/kata"
+        assert archive_save(root,key,mut a)
+        let id = a.chats[0].id.clone()
+        let file = WorkspaceFile {owner:key.clone(),selected:id.clone(),items:[WorkspaceItem {key:key.clone(),id:id.clone(),draft:"unsent"}]}
+        assert workspace_save(root,mut file)
+        let s = fleet_picker_fixture()
+        restore_start(mut s,root)
+        assert s.fleet_tab == 6 && s.memory.selected == id && !s.memory.saving
+        restore_action(mut s,s.service_token,0,.Review)
+        restore_open(mut s,root)
+        assert s.memory.resume.is_empty() && s.memory.prior.is_empty()
+        memory_action(mut s,key,.Resume)
+        assert s.memory.saving && s.memory.draft == "unsent" && s.memory.prior.len() == 2
+        assert s.bot.requests == 0 && s.service.is_none()
+        a.chats.clear()
+        assert archive_save(root,key,mut a)
+        let missing = fleet_picker_fixture()
+        restore_start(mut missing,root)
+        restore_action(mut missing,missing.service_token,0,.Review)
+        restore_open(mut missing,root)
+        assert !missing.recovery.note.is_empty() && !missing.memory.saving && missing.memory.prior.is_empty()
+        assert missing.memory.draft == "unsent" && missing.memory.active.is_empty()
+    }
+}
+
+test "workspace restore network denied peer stages editable draft exactly once without sending" {
+    provide {std.sys.Host} {
+        if std.sys.Env.var("SUBSTRATE_TABS_PEER") != .Some("1") {return}
+        let root = sub_scratch()?
+        defer {let _ = try std.sys.Fs.remove_tree(root)}
+        let pool = Vec.new<BotWorker>()
+        defer bot_shutdown(move pool)
+        let s = fleet_picker_fixture()
+        fleet_enable(mut s,root)
+        let file = WorkspaceFile {items:[WorkspaceItem {key:"fleet/kata",draft:"Resume me",interrupted:true}]}
+        assert workspace_save(root,mut file)
+        restore_start(mut s,root)
+        let w = WorkspaceWriter {last:file.clone()}
+        restore_action(mut s,s.service_token,0,.Review)
+        restore_open(mut s,root)
+        let cmds = ui.Cmds.new<Msg>()
+        fleet_begin(mut s,mut cmds)
+        bot_test_event(mut s,.Connect)
+        let peer = bot_fixture_command(std.sys.Fs.resolve("substrate-workspace")?,"sample")
+        assert peer.program == SUB_SANDBOX && peer.args[1].contains("(deny network*)")
+        assert bot_child(mut pool,s.bot,peer,"")
+        assert daily_wait(mut pool[0],mut s,.Checked)
+        bot_test_event(mut s,.StartChat)
+        assert daily_wait(mut pool[0],mut s,.Ready)
+        restore_sync(mut s,mut w,root,0,true)
+        assert restore_left(s) == 0 && w.last.items.len() == 1
+        assert s.bot.draft == "Resume me" && pool[0].wire.requests == 0
+        bot_test_event(mut s,.Draft("Edited"))
+        restore_sync(mut s,mut w,root,1,true)
+        assert w.last.items[0].draft == "Edited"
+        bot_test_event(mut s,.Submit(s.bot.revision))
+        restore_sync(mut s,mut w,root,2,true)
+        assert w.last.items[0].interrupted && w.last.items[0].draft.is_empty() && pool[0].wire.requests == 0
+    }
+}
+
+test "workspace restore unresolved identity cannot expose a draft or silently replace a newer snapshot" {
+    provide {std.sys.Host} {
+        let root = sub_scratch()?
+        defer {let _ = try std.sys.Fs.remove_tree(root)}
+        let f = WorkspaceFile {items:[WorkspaceItem {key:"fleet/kata",draft:"one"}]}
+        assert workspace_save(root,mut f)
+        let s = fleet_picker_fixture()
+        let other = s.fleet[0].clone()
+        s.fleet.push(other)
+        s.desk.spaces.push(s.desk.spaces[0].clone())
+        restore_start(mut s,root)
+        restore_action(mut s,s.service_token,0,.Review)
+        restore_open(mut s,root)
+        assert s.inbox.open && s.memory.draft.is_empty()
+        let w = WorkspaceWriter {last:f.clone()}
+        f.items[0].draft = "newer"
+        assert workspace_save(root,mut f)
+        s.sidebar = false
+        restore_sync(mut s,mut w,root,0,true)
+        assert s.recovery.failed && workspace_load(root) == .Some(f.clone())
+    }
+}

@@ -1,0 +1,81 @@
+namespace substrate
+
+const PROFILE_ART_SIDE:u64 = 96
+const PROFILE_ART_BYTES:u64 = 36864
+const PROFILE_ART_FOLDER:str = "profile-art-v1"
+
+fn profile_art_id(id:str) -> bool {id.starts_with("custom-") && sub_digest(id[7..])}
+
+fn profile_art_root(root:str) -> bool needs {std.sys.Fs} {
+    if !root.starts_with("/") || root=="/" || root.ends_with("/") {return false}
+    try {std.sys.Fs.resolve(root)?==root && archive_directory(root)} catch {_=>false}
+}
+
+// Input is only a digest-bound creative_store result in this trusted store.
+// Trusted root ancestors remain the caller's responsibility, as in creative_store.
+fn profile_art_save(root:str,id:str,path:str) -> bool needs {std.sys.Fs} {
+    if !profile_art_id(id) || !profile_art_root(root) {return false}
+    let prefix="${root}/images/"
+    if !path.starts_with(prefix) || !path.ends_with(".png") || path.len()!=prefix.len()+68 {return false}
+    let digest=path[prefix.len()..path.len()-4]
+    if !sub_digest(digest) {return false}
+    try {
+        if !archive_directory("${root}/images") {return false}
+        let bytes=std.sys.Fs.read_regular_bounded_nofollow(path,CREATIVE_PNG_BYTES)?
+        if std.enc.hex_str_in(std.crypto.sha256(bytes.view_of()),.Lower)!=digest || !creative_png_header(bytes.view_of()) {return false}
+        let src=image.png_decode(bytes.view_of(),image.Caps {max_pixels:CREATIVE_PNG_PIXELS,max_chunks:8192},.Libpng)?
+        let w=src.w.to_u64()
+        let h=src.h.to_u64()
+        if w!=creative_be32(bytes.view_of(),16) || h!=creative_be32(bytes.view_of(),20) || src.pixels.len()!=w*h*4 {return false}
+        let side=std.num.min(w,h)
+        let x=(w-side)/2
+        let y=(h-side)/2
+        let pixels:Vec<u8>=[]
+        for row in 0..side {for col in 0..side {for c in 0..4u64 {pixels.push(src.pixels[((row+y)*w+col+x)*4+c])}}}
+        let square=image.Image {w:side.to_u32(),h:side.to_u32(),pixels:move pixels}
+        let resized=image.resize(square,96u32,96u32)?
+        profile_art_pixels(root,id,resized.pixels.view_of())
+    } catch {_=>false}
+}
+
+// Local wardrobe pixels use the same private, stable-id atomic store.
+fn profile_art_pixels(root:str,id:str,pixels:[u8]) -> bool needs {std.sys.Fs} {
+    if pixels.len()!=PROFILE_ART_BYTES || !profile_art_id(id) || !profile_art_root(root) {return false}
+    try {
+        let folder="${root}/${PROFILE_ART_FOLDER}"
+        if !std.sys.Fs.exists(folder)? {std.sys.Fs.create_dir_mode(folder,448u32)?}
+        if !archive_directory(folder) {return false}
+        let target="${folder}/${id}.rgba"
+        let exists=try {let stat=std.sys.Fs.lstat(target)?; if !(stat.kind is .File) || (stat.mode & 63u16)!=0 {return false};true} catch {_=>false}
+        if exists && profile_art_load(root,id).is_none() {return false}
+        let staging="${folder}/${id}.pending"
+        std.sys.Fs.create_dir_mode(staging,448u32)?
+        defer {let _=try std.sys.Fs.remove_tree(staging)}
+        let temporary="${staging}/pixels.rgba"
+        let fd=std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temporary),.CreateNew,384u32)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd,pixels)?
+        std.sys.Fs.sync(fd,.Stable)?
+        std.sys.Fs.rename(temporary,target)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder))?
+        let .Some(saved)=profile_art_load(root,id) else {return false}
+        for i in 0..PROFILE_ART_BYTES {if saved[i]!=pixels[i] {return false}}
+        true
+    } catch {_=>false}
+}
+
+fn profile_art_load(root:str,id:str) -> Option<Vec<u8>> needs {std.sys.Fs} {
+    if !profile_art_id(id) || !profile_art_root(root) {return .None}
+    try {
+        let folder="${root}/${PROFILE_ART_FOLDER}"
+        if !archive_directory(folder) {return .None}
+        let path="${folder}/${id}.rgba"
+        let stat=std.sys.Fs.lstat(path)?
+        if !(stat.kind is .File) || (stat.mode & 63u16)!=0 {return .None}
+        let pixels=std.sys.Fs.read_regular_bounded_nofollow(path,PROFILE_ART_BYTES)?
+        if pixels.len()!=PROFILE_ART_BYTES {return .None}
+        let rgba:Vec<u8>=[]
+        for pixel in pixels.view_of() {rgba.push(pixel)}
+        .Some(move rgba)
+    } catch {_=>.None}
+}

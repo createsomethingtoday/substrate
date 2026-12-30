@@ -1,0 +1,37 @@
+namespace substrate
+
+@derive(Copy,Eq)
+enum DesktopWindow {Main,Activity,Web}
+
+fn desktop_shell(s:State,mut sh:ui.app.Shell<DesktopWindow,Msg>) {
+    declare_main(s,mut sh,DesktopWindow.Main)
+    browser_shell(s,mut sh)
+    if s.floating.open && s.fleet_chat_enabled && !s.local {
+        sh.window_with(.Activity,"Substrate activity",ui.app.WindowSpec {
+            kind:.FloatingPanel {size:ui.Size.new(344.0,296.0),focus:.NonActivating,close:.Ask},
+            screen_share_private:true,theme:.Light,motion:if s.instant_ink {.Reduced} else {.Full},capacity:512
+        })
+        sh.on_close(.Float(.Hide))
+    }
+}
+
+fn desktop_draw(id:DesktopWindow,s:State,mut v:ui.View<Msg>) {
+    if id == .Web {browser_view(s,mut v);return}
+    if id == .Activity {float_view(s,mut v)}
+    else {draw(ui.app.MAIN,s,mut v)}
+}
+
+fn desktop_next(mut runner:ui.app.Runner<DesktopWindow,Msg>,mut s:State) -> bool needs {ui.WindowHost} {
+    if !runner.next(mut s,desktop_shell,desktop_draw,on) {return false}
+    desktop_reply_reveal(mut runner,mut s)
+    if runner.has_open_error(.Web) {s.observer.hidden=true}
+    if runner.has_open_error(.Activity) {
+        s.floating = FloatState {notice:"Activity panel unavailable."}
+        runner.invalidate_all()
+    }
+    if s.floating.pending.is_some() {
+        if !runner.send(mut s,.Main,.Float(.Route),on) {s.floating.pending = .None}
+        runner.invalidate_all()
+    }
+    true
+}

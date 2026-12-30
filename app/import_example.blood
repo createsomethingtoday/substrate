@@ -1,0 +1,51 @@
+namespace substrate
+
+fn import_test_octal(mut data: Vec<u8>, at: u64, width: u64, value: u64) {
+    let n = value
+    for i in 0u64..width - 1 { data[at + width - 2 - i] = (48 + n % 8).to_u8(); n /= 8 }
+    data[at + width - 1] = 0u8
+}
+
+fn import_test_entry(mut tar: Vec<u8>, path: str, text: str, kind: u8) {
+    let h: Vec<u8> = []
+    for _ in 0u64..512 { h.push(0u8) }
+    let name = std.bytes.of_str(path)
+    for i in 0u64..name.len() { h[i] = name[i] }
+    import_test_octal(mut h,100,8,420)
+    import_test_octal(mut h,108,8,0)
+    import_test_octal(mut h,116,8,0)
+    import_test_octal(mut h,136,12,0)
+    import_test_octal(mut h,124,12,text.len())
+    h[156] = kind
+    h[257] = 117u8; h[258] = 115u8; h[259] = 116u8; h[260] = 97u8; h[261] = 114u8
+    h[263] = 48u8; h[264] = 48u8
+    for i in 148u64..156 { h[i] = 32u8 }
+    let sum = 0u64
+    for b in h { sum += b.to_u64() }
+    import_test_octal(mut h,148,7,sum)
+    for b in h { tar.push(b) }
+    for b in std.bytes.of_str(text) { tar.push(b) }
+    for _ in 0u64..((512 - text.len() % 512) % 512) { tar.push(0u8) }
+}
+
+fn import_test_gzip(tar: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [31u8,139,8,0,0,0,0,0,0,255]
+    let n = tar.len()
+    let at = 0u64
+    loop {
+        let last = n-at < 65535
+        let count = if last { n-at } else { 65535u64 }
+        out.push(if last { 1u8 } else { 0u8 })
+        let inverse = 65535 - count
+        out.push((count & 255).to_u8()); out.push((count >> 8).to_u8())
+        out.push((inverse & 255).to_u8()); out.push((inverse >> 8).to_u8())
+        for b in tar[at..at+count] { out.push(b) }
+        at += count
+        if last { break }
+    }
+    let crc = std.hash.crc32(tar).to_u64()
+    for shift in [0u64,8,16,24] { out.push(((crc >> shift) & 255).to_u8()) }
+    for shift in [0u64,8,16,24] { out.push(((n >> shift) & 255).to_u8()) }
+    move out
+}
+

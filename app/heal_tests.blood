@@ -1,0 +1,90 @@
+namespace substrate
+
+fn heal_wire() -> ChatWire {
+    let w=fleet_tool_fixture()
+    assert chat_wire_frame(mut w,fleet_tool_started()).is_empty()
+    assert chat_wire_frame(mut w,fleet_tool_request()).len()==1
+    move w
+}
+
+test "heal acknowledged tool resolution without replaying the tool or the prompt" {
+    let w=heal_wire()
+    w.awaiting_resolution.push(std.json.encode("request-1"))
+    assert chat_wire_frame(mut w,fleet_tool_completed()).is_empty()
+    assert w.phase==.Streaming && fleet_tool_settled(w)
+    let notice=r#"{"method":"serverRequest/resolved","params":{"threadId":"t","requestId":"request-1"}}"#
+    assert chat_wire_frame(mut w,notice).is_empty()
+    assert w.phase==.Streaming && w.fault==.None
+    for line in [
+        r#"{"method":"item/started","params":{"threadId":"t","turnId":"v","item":{"type":"agentMessage","id":"a","text":""}}}"#,
+        r#"{"method":"item/completed","params":{"threadId":"t","turnId":"v","item":{"type":"agentMessage","id":"a","text":"Ready"}}}"#,
+        r#"{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"v","status":"completed"}}}"#
+    ] {assert chat_wire_frame(mut w,line).is_empty()}
+    assert w.phase==.Complete && w.text=="Ready" && w.awaiting_resolution.is_empty()
+}
+
+test "heal never treats an outstanding withdrawal or foreign receipt as an answer" {
+    let notice=r#"{"method":"serverRequest/resolved","params":{"threadId":"t","requestId":"request-1"}}"#
+    let pending=heal_wire()
+    assert chat_wire_frame(mut pending,notice).is_empty() && pending.phase==.Failed
+    let w=heal_wire()
+    w.awaiting_resolution.push(std.json.encode("request-1"))
+    for bad in [
+        r#"{"method":"serverRequest/resolved","params":{"threadId":"other","requestId":"request-1"}}"#,
+        r#"{"method":"serverRequest/resolved","params":{"threadId":"t","requestId":1}}"#,
+        r#"{"method":"serverRequest/resolved","params":{"threadId":"t","requestId":"request-1","turnId":"old"}}"#
+    ] {
+        let rejected=w.clone()
+        assert chat_wire_frame(mut rejected,bad).is_empty() && rejected.phase==.Failed
+    }
+    assert chat_wire_frame(mut w,notice).is_empty() && w.phase==.Streaming && !fleet_tool_settled(w)
+    assert chat_wire_frame(mut w,notice).is_empty() && w.phase==.Failed
+}
+
+test "heal unmatched delivery prepares inline recovery without sending" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let s=failed_question()
+        s.bot.issue=.WrongThread
+        s.bot.lines=[Line {id:1,body:"Work with the team on a launch."}]
+        s.bot.requests=1
+        s.bot.completions=0
+        let cmds=ui.Cmds.new<Msg>()
+        assert inline_recovery(s)
+        on(mut s,.Pulse,mut cmds)
+        assert !s.bot.leaving && inline_recovery(s)
+        assert capture(s,"plan/guide-canon-recovered",550,460)
+        assert capture(s,"plan/guide-canon-recovered",1120,740)
+        bot_test_event(mut s,.RecoverDraft)
+        assert s.bot.recovering_draft && s.bot.leaving
+        bot_test_event(mut s,.Keep)
+        on(mut s,.Pulse,mut cmds)
+        assert !s.bot.leaving && inline_recovery(s) && s.bot.requests==1
+    }
+}
+
+test "uncertain chat parks in inbox and returns without losing the original" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let s=disconnect_fixture()
+        s.bot.issue=.WrongThread
+        s.sidebar=true
+        let cmds=ui.Cmds.new<Msg>()
+        let original=std.json.encode(s.bot.lines)
+        let id=s.bot.session
+        on(mut s,.Pulse,mut cmds)
+        let scene=ui.Scene.open<Msg>(4096,910.0,600.0)
+        frame(mut scene,s)
+        assert click(mut scene,mut s,bot_page().child("outcome").child("recovery").child("choices").child("park"))
+        assert !s.parked.is_empty() && tab_activity(s.parked[0])=="Unconfirmed"
+        assert s.inbox.open && !s.fleet_session && inbox_count(s,.Attention)==1
+        assert capture(s,"plan/guide-canon-attention",910,600)
+        on(mut s,.Inbox(s.service_token,.Open(id)),mut cmds)
+        assert s.fleet_session && s.bot.session==id && s.bot.uncertain && s.bot.requests==2
+        assert tab_navigable(s) && !tab_switchable(s)
+        assert std.json.encode(s.bot.lines)==original && s.bot.draft=="FOLLOW_UP" && s.memory.host
+        assert capture(s,"plan/guide-canon-returned",910,600)
+        on(mut s,.Rail(s.service_token,.Pick(1)),mut cmds)
+        assert s.parked.len()==1 && s.parked[0].bot.session==id
+    }
+}

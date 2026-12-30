@@ -1,0 +1,34 @@
+namespace substrate
+
+// Keep the old manifests immutable. These pins cover the actual catalog
+// account classification, including newly introduced helpers, and usage.
+const LIVE_ROOTS: [str;2] = ["src/main/codex/structured/catalog",
+    "src/main/codex/structured/session-lifecycle/codex-session-account-usage.ts"]
+
+fn live_roots_ok(live: std.json.Value) -> bool {
+    let .Object {keys,..} = live else { return false }
+    if keys.len() != 4 || !unique_object_tree(live) { return false }
+    for rev in [UP_BASE,UP_MAIN,UP_FORK,UP_NEW] {
+        let row = rpc_field(live,rev)
+        let .Object {keys:paths,..} = row else { return false }
+        if paths.len() != LIVE_ROOTS.len() { return false }
+        for path in LIVE_ROOTS { if !up_oid(rpc_text(row,path)) { return false } }
+    }
+    true
+}
+fn live_up_contract(core: std.json.Value, rev: str, extra: std.json.Value, live: std.json.Value)
+    -> std.json.Value fails { std.Malformed } {
+    let prior = up_contract(core,rev,extra)?
+    if live is .Null && extra is .Null { return move prior }
+    if !live_roots_ok(live) { fail std.Malformed {at:0} }
+    let .Object {keys:given,values:ids} = prior else { fail std.Malformed {at:0} }
+    let keys = given.clone()
+    let values = ids.clone()
+    let row = up_field(live,rev)?
+    for path in LIVE_ROOTS {
+        if rpc_has(prior,path) { fail std.Malformed {at:0} }
+        keys.push(path.clone())
+        values.push(up_field(row,path)?)
+    }
+    .Object {keys:move keys,values:move values}
+}

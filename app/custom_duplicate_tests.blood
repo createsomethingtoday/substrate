@@ -1,0 +1,54 @@
+namespace substrate
+
+test "custom duplicate isolates paused source role and identity after restart" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for size in [(550u64,460u64),(1120u64,740u64)] {
+            let (w,h)=size
+            let root=sub_scratch()?
+            defer {let _=try std.sys.Fs.remove_tree(root)}
+            let s=fleet_picker_fixture()
+            let i=s.fleet.len()
+            let original=CustomBot {id:"custom-${output_digest("original")}",name:"Swift",role:"Review daily notes.",paused:true}
+            assert custom_save(root,CustomFile {},CustomFile {revision:1,bots:[original.clone()]})
+            fleet_enable(mut s,root)
+            s.autonomous=true
+            s.sidebar=false
+            s.desk.active=i
+            let scene=ui.Scene.open<Msg>(4096,w.to_f32(),h.to_f32())
+            scene.prefer(.Instant)
+            let edit=ui.key("fleet").child("reader").child("identity").child("edit-bot")
+            let actions=ui.key("custom").child("actions")
+            frame(mut scene,s)
+            assert click(mut scene,mut s,edit)
+            let token=s.service_token
+            assert click(mut scene,mut s,ui.key("custom").child("header").child("duplicate"))
+            assert s.custom.copying && s.custom.id.is_empty() && s.custom.role==original.role
+            assert s.custom.name=="Swift-copy" && !s.custom.paused
+            let cmds=ui.Cmds.new<Msg>()
+            on(mut s,.Fleet(.Custom(token,.Save)),mut cmds)
+            assert !s.custom.pending
+            assert capture(s,"plan/custom-duplicate",w,h)
+            assert click(mut scene,mut s,actions.child("cancel"))
+            assert scene.focused()==edit && s.custom.file.bots.len()==1
+            assert click(mut scene,mut s,edit)
+            assert click(mut scene,mut s,actions.child("pause"))
+            assert click(mut scene,mut s,ui.key("custom").child("header").child("duplicate"))
+            assert !s.custom.copying && !s.custom.note.is_empty()
+            assert click(mut scene,mut s,actions.child("pause"))
+            assert click(mut scene,mut s,ui.key("custom").child("header").child("duplicate"))
+            assert click(mut scene,mut s,actions.child("save"))
+            custom_commit(mut s,root)
+            assert s.custom.file.bots.len()==2 && !s.fleet_session && s.bot.requests==0
+            let fresh=fleet_picker_fixture()
+            fleet_enable(mut fresh,root)
+            assert fresh.custom.file.bots[0]==original && fresh.fleet[i].paused
+            let b=fresh.fleet[i+1]
+            assert b.id!=original.id && b.soul==original.role && !b.paused
+            assert b.skills.is_empty() && b.connectors.is_empty()
+            assert fresh.desk.spaces[i+1].entry.key!=fresh.desk.spaces[i].entry.key
+            assert custom_copy_name(fresh,"SWIFT")=="SWIFT-copy-2"
+            assert custom_copy_name(fresh,"abcdefghijklmnopqrstuvwxyz012345").len()==32
+        }
+    }
+}

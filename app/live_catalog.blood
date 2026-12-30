@@ -1,0 +1,19 @@
+namespace substrate
+
+// Mirrors the account observation in Orca's catalog. This classification is
+// descriptive only. Approval to proceed still requires the stricter, typed
+// codex_plan_state check in the shared channel.
+@derive(Copy, Eq, std.Json)
+enum LiveCatalog { Unknown, SignedOut, ChatGPT, ApiKey, Custom, RpcError }
+
+fn live_catalog(result: std.json.Value) -> LiveCatalog {
+    if !rpc_has(result,"account") || !unique_object_tree(result) { return .Unknown }
+    let required_auth = rpc_field(result,"requiresOpenaiAuth").as_bool()
+    if required_auth == .Some(false) { return .Custom }
+    let account = rpc_field(result,"account")
+    if account is .Null && required_auth == .Some(true) { return .SignedOut }
+    let kind = rpc_text(account,"type")
+    if kind == "apiKey" { return .ApiKey }
+    if kind == "chatgpt" { return .ChatGPT }
+    .Unknown
+}

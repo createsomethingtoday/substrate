@@ -1,0 +1,28 @@
+namespace substrate
+
+test "Build117 reviewer requests isolated pages and distinguishes partial evidence" {
+    let p=wf_review_triage_prompt("reckjVma6Iid5A3jl")
+    assert p.contains("max_pages=3") && p.contains("isolated") && p.contains("coverage_complete")
+    assert !p.contains("bounded to 3 pages")
+}
+
+test "Build117 isolated targets stay on the submitted origin and never recurse" {
+    let root="https://demo.webflow.io/"
+    let raw=r#"{"url":"https://demo.webflow.io/","same_origin_links":["https://demo.webflow.io/","https://demo.webflow.io.evil.test/about","https://other.webflow.io/about","https://demo.webflow.io/../bad","https://demo.webflow.io//evil","https://demo.webflow.io/?logout","https://demo.webflow.io/about","https://demo.webflow.io/about/","https://demo.webflow.io/platform","https://demo.webflow.io/more"]}"#
+    let first=try {std.json.decode<std.json.Value>(raw)?} catch {_=>std.json.Value.Null}
+    let pages=wf_page_targets(root,first,3)
+    assert pages.len()==3 && pages[0]==root
+    assert pages[1]=="https://demo.webflow.io/about" && pages[2]=="https://demo.webflow.io/platform"
+    assert wf_page_targets(root,first,2).len()==2
+    assert wf_page_targets("https://other.webflow.io/",first,3).len()==1
+}
+
+test "Build117 successful envelope alone cannot satisfy page coverage" {
+    let raw=r#"{"source_url":"https://demo.webflow.io/","status":"ok","ok":true,"cleanup":{"killed":true},"controls":{"max_network_requests":250,"viewports":[{"name":"desktop"},{"name":"mobile"}]},"evidence":{"network_summary":{"request_count":76},"static_pages":[{"status":200,"url":"https://demo.webflow.io/"}],"rendered":{"status":"ok","pages":[{"url":"https://demo.webflow.io/","viewports":[{"name":"desktop","status":"ok"},{"name":"mobile","status":"ok"}]}]}}}"#
+    let url="https://demo.webflow.io/"
+    for text in [raw.clone(),raw.replace("true","false"),raw.replace("200","404"),raw.replace("\"max_network_requests\":250,",""),raw.replace("\"mobile\",\"status\":\"ok\"","\"mobile\",\"status\":\"failed\"")] {
+        let data=try {std.json.decode<std.json.Value>(text)?} catch {_=>std.json.Value.Null}
+        assert wf_page_complete(data,url)==(text==raw)
+        assert !wf_page_complete(data,"https://other.webflow.io/")
+    }
+}

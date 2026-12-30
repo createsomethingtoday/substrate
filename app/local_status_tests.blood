@@ -1,0 +1,71 @@
+namespace substrate
+
+test "quick status pointer shortcut and escape preserve the active turn" {
+    for size in [(550.0f32,460.0f32),(910.0f32,600.0f32)] {
+        let (width,height) = size
+        let s = usage_fixture()
+        s.bot.stage = .Sending
+        s.bot.completions = 0
+        s.bot.draft = "Keep my draft"
+        let scene = ui.Scene.open<Msg>(4096,width,height)
+        scene.prefer(.Instant)
+        frame(mut scene,s)
+        let input = bot_page().child("bot-input")
+        let stop = input.child("buttons").child("stop")
+        let before = scene.rect_of(stop)
+        assert click(mut scene,mut s,status_button())
+        assert s.bot.status_open && scene.focused() == status_button()
+        assert inside_output(scene,input,bot_field()) && inside_output(scene,input,stop)
+        assert scene.rect_of(stop) == before
+        let details = input.child("local")
+        assert native_label(scene,details.child("phase")) == "Receiving reply"
+        assert native_label(scene,details.child("context")).contains("87,214")
+        event(mut scene,mut s,.Key {key:.Escape})
+        assert !s.bot.status_open && s.bot.stage == .Sending
+        assert click(mut scene,mut s,bot_field())
+        event(mut scene,mut s,.Key {key:.Char(105u32),mods:ui.Mods {cmd:true}})
+        assert s.bot.status_open && !s.bot.usage_open
+        assert click(mut scene,mut s,usage_button())
+        assert s.bot.usage_open && !s.bot.status_open
+        assert click(mut scene,mut s,status_button())
+        assert !s.bot.usage_open && s.bot.status_open
+        assert s.bot.requests == 1 && s.bot.completions == 0 && s.bot.stage == .Sending
+        assert s.bot.draft == "Keep my draft" && s.bot.lines.len() == 2
+        assert click(mut scene,mut s,stop)
+        assert s.bot.stage == .Stopping
+    }
+}
+
+test "quick status distinguishes local queue from provider progress without commands" {
+    let s = usage_fixture()
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s,.Bot(current(s.desk),s.service_token+1,.Status),mut cmds)
+    assert !s.bot.status_open
+    s.bot.stage = .Queued
+    assert local_phase(s.bot) == "Queued on this Mac"
+    s.bot.stage = .Sending
+    s.bot.started = false
+    s.bot.acknowledged = false
+    assert local_phase(s.bot) == "Waiting for Codex to accept"
+    s.bot.acknowledged = true
+    assert local_phase(s.bot) == "Accepted by Codex"
+    s.bot.read_request = "fixture"
+    bot_test_event(mut s,.Status)
+    assert !s.bot.status_open && s.bot.read_choice.is_none()
+}
+
+test "quick status offscreen compact pending and desktop complete" {
+    provide {ui.WindowHost,std.sys.Host} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let s = usage_fixture()
+        s.bot.status_open = true
+        assert capture(s,"plan/cook-quick-status",910,600)
+        s.bot.elapsed_replies = []
+        s.bot.stage = .Sending
+        s.bot.acknowledged = true
+        s.bot.started = true
+        s.bot.completions = 0
+        s.bot.draft = "Keep my draft"
+        assert capture(s,"plan/cook-quick-status",550,460)
+    }
+}

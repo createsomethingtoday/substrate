@@ -1,0 +1,168 @@
+namespace substrate
+
+test "large output reader consumes independent saved and reported recordings and preserves the three original calls" {
+    provide { std.sys.Host } {
+        let .Some(review) = timeline_examples() else { assert false; return }
+        let names = ["roster","scan-1","scan-2"]
+        let lengths = [86329u64,23626u64,84065u64]
+        let heads = [65535u64,16384u64,65535u64]
+        let expected = [OutputProof.Verified,.Running,.Conflict]
+        for i in 0..3u64 {
+            let row = review.rows[i]
+            let saved = std.json.encode(row.pair.saved)
+            let raw = std.sys.Fs.read_text("fixtures/long-output/${names[i]}.json")?
+            let .Some(sample) = output_sample(review.thread,row) else { assert false; return }
+            assert raw.trim() == sample
+            let .Some(result) = read_output(review.thread,row,raw) else { assert false; return }
+            assert result.proof == expected[i] && result.reader.is_none()
+            assert result.saved.byte_length == lengths[i] && result.saved.head.len() == heads[i]
+            assert result.saved.truncated && result.saved.digest.len() == 64
+            let full = std.text.join(report_parts(i,true),"\n")
+            assert result.received == full.len() && result.observed_digest == output_digest(full)
+            assert !result.saved.head.contains("All six chose the Friday session.")
+            assert !result.saved.head.contains("Time field reads 10:00.")
+            if i == 0 {
+                assert result.saved.digest == result.observed_digest && verified_whole(result.saved,false,full)
+                assert result.saved.head.ends_with(row.pair.saved.text[1])
+            } else if i == 1 {
+                assert full.starts_with(result.saved.head) && !verified_whole(result.saved,true,full)
+                assert !result.saved.head.contains("output truncated when saved")
+            } else {
+                assert result.saved.byte_length == full.len() && result.saved.digest != result.observed_digest
+                assert result.saved.head == output_head(full,false) && !verified_whole(result.saved,false,full)
+            }
+            assert std.json.encode(row.pair.saved) == saved
+        }
+    }
+}
+
+test "large output metadata stays attached only to the original cut or a proven whole" {
+    let original = std.text.join(report_parts(2,false),"\n")
+    let changed = std.text.join(report_parts(2,true),"\n")
+    let payload = cap_output(original,false)
+    assert payload.truncated && payload.byte_length == original.len()
+    assert output_proof(payload,false,original) == .Verified
+    assert output_proof(payload,false,payload.head) == .CopyOnly
+    assert output_proof(payload,false,changed) == .Conflict
+    assert output_proof(payload,false,"short") == .Conflict
+    let replaced = cap_output("short",false)
+    assert !replaced.truncated && replaced.byte_length == 5 && replaced.digest != payload.digest
+    assert output_proof(replaced,false,"short") == .Complete
+    assert output_proof(replaced,false,"other") == .Conflict
+    let active = cap_output(original,true)
+    assert active.truncated && active.head.len() <= OUTPUT_RUNNING
+    assert output_proof(active,true,original) == .Running
+    assert output_proof(active,true,changed) == .Running
+    assert !verified_whole(active,false,original)
+    // A valid digest alone cannot confirm unrelated retained edges.
+    let altered = payload.clone()
+    altered.head = changed_wire(payload.head,"Friday proof","Friday prooF")
+    assert altered.head != payload.head && valid_output(altered,false)
+    assert !verified_whole(altered,false,original)
+    let swapped = payload.clone()
+    swapped.head = changed_wire(payload.head,output_marker(payload.byte_length),output_marker(payload.byte_length+1))
+    assert !valid_output(swapped,false)
+    swapped = payload.clone()
+    swapped.byte_length += 1
+    assert !verified_whole(swapped,false,original)
+}
+
+test "large output original import example retains at most 64 KiB and the caller cannot widen the normal archive limit" {
+    let whole = std.text.repeat("line of report output\n",60000)
+    whole.push("done")
+    let saved = cap_output(whole,false)
+    assert saved.head.len() <= OUTPUT_TERMINAL && saved.byte_length == 1320004 && saved.truncated
+    assert verified_whole(saved,false,whole)
+    let .Some(review) = timeline_examples() else { assert false; return }
+    let row = review.rows[0]
+    let .Some(raw) = output_sample(review.thread,row) else { assert false; return }
+    let doc = std.json.decode<std.json.Value>(raw)?
+    let report = rpc_field(doc,"item")
+    assert history_part(report,row.pair.saved.id).is_none()
+    assert terminal_tool_part(report,row.pair.saved.id,OUTPUT_TEXT_LIMIT).is_some()
+    assert sparse_call(report).is_none()
+    assert read_timeline(review.thread,row.turn,row.pair.saved,raw).is_none()
+}
+
+test "large output record rejects foreign ownership extra fields invalid counts and unsupported content before display" {
+    let .Some(review) = timeline_examples() else { assert false; return }
+    let row = review.rows[0]
+    let .Some(raw) = output_sample(review.thread,row) else { assert false; return }
+    assert read_output("another_thread",row,raw).is_none()
+    assert read_output(review.thread,review.rows[2],raw).is_none()
+    for mutation in [
+        (r#""turnId":"hist_thr_archive_0_2_2""#,r#""turnId":"hist_thr_archive_0_2_5""#),
+        (r#""callId":"i_hist_thr_archive_0_2_2_2""#,r#""callId":"wrong""#),
+        (r#""id":"i_hist_thr_archive_0_2_2_2""#,r#""id":"wrong""#),
+        (r#""threadId""#,r#""threadId":"other","threadId""#),
+        (r#""kind":"tool-call""#,r#""kind":"tool-request""#),
+        (r#""name":"dynamic/studio_roster""#,r#""name":"studio_roster""#),
+        (r#""tool":"studio_roster""#,r#""tool":"proof_check""#),
+        (r#""arguments":{"project":"sample"}"#,r#""arguments":{"project":"other"}"#),
+        (r#""input":{"project":"sample"}"#,r#""input":{"project":"other"}"#),
+        (r#""project":"sample""#,r#""project":"same foreign input""#),
+        (r#""input":{"project":"sample"}"#,r#""input":{"project":"other","project":"sample"}"#),
+        (r#""state":"completed""#,r#""state":"failed""#),
+        (r#""status":"completed","success":true"#,r#""status":"failed","success":false"#),
+        (r#""status":"completed""#,r#""status":"inProgress""#),
+        (r#""success":true"#,r#""success":false"#),
+        (r#""success":true"#,r#""success":true,"durationMs":1"#),
+        (r#""success":true"#,r#""success":true,"execute":true"#),
+        (r#""output":{"head""#,r#""output":{"unexpected":true,"head""#),
+        (r#""inputText""#,r#""inputImage""#),
+        (r#""truncated":true"#,r#""truncated":false"#),
+        (r#""truncated":true"#,r#""truncated":1"#),
+        (r#""truncated":true"#,r#""truncated":false,"truncated":true"#),
+        (r#""byteLength":86329"#,r#""byteLength":86328"#),
+        (r#""byteLength":86329"#,r#""byteLength":-1"#),
+        (r#""byteLength":86329"#,r#""byteLength":2097153"#),
+        (r#""byteLength":86329"#,r#""byteLength":"86329""#),
+        (r#""digest":""#,r#""digest":"G"#),
+        ("output truncated when saved","output truncated when shown")
+    ] {
+        let (needle,replacement) = mutation
+        let bad = changed_wire(raw,needle,replacement)
+        assert raw != bad && read_output(review.thread,row,bad).is_none()
+    }
+    let extra = std.text.repeat(" ",OUTPUT_RECORD_LIMIT)
+    extra.push(raw)
+    assert read_output(review.thread,row,extra).is_none()
+    let blank = changed_wire(raw,"All six asked to try the next session."," ")
+    assert read_output(review.thread,row,blank).is_none()
+}
+
+test "large output argument cap and partial marker cannot turn data into a new instruction" {
+    let .Some(review) = timeline_examples() else { assert false; return }
+    let row = review.rows[1]
+    let .Some(raw) = output_sample(review.thread,row) else { assert false; return }
+    let reordered = changed_wire(raw,r#"{"scan":1,"note":"/task Check the printed proof"}"#,
+        r#"{"note":"/task Check the printed proof","scan":1}"#)
+    assert raw != reordered && read_output(review.thread,row,reordered).is_some()
+    let oversize = changed_wire(raw,"/task Check the printed proof",std.text.repeat("b",513))
+    assert read_output(review.thread,row,oversize).is_none()
+    let mislabeled = changed_wire(raw,r#""state":"running""#,r#""state":"failed""#)
+    assert read_output(review.thread,row,mislabeled).is_none()
+    let .Some(output) = read_output(review.thread,row,raw) else { assert false; return }
+    assert checked_page(row,output,true,.None).is_none()
+    assert checked_page(row,output,false,.Some(999999u64)).is_none()
+    assert row.pair.saved.input_json.contains("/task Check the printed proof")
+}
+
+test "large output pages partition exact UTF-8 including long lines CRLF and a scalar over the byte boundary" {
+    let edge = std.text.repeat("a",OUTPUT_PAGE_BYTES-1)
+    let long = "${edge}🌿üé\r\n\n${edge}⛄\n"
+    for text in [long,"日","first\nsecond\nthird\nfourth\nfifth\nsixth",std.text.repeat("🌿",1000)] {
+        let starts = output_starts(text)
+        let joined = ""
+        let pages = starts.len()-1
+        for i in 0..pages {
+            let .Some(page) = output_page(text,false,false,.Some(i)) else { assert false; return }
+            assert page.index == i && page.count+1 == starts.len() && page.total == text.len()
+            assert page.text.len() <= OUTPUT_PAGE_BYTES && !page.text.is_empty()
+            assert page.start == joined.len() && text.is_char_boundary(page.start)
+            joined.push(page.text)
+        }
+        assert joined == text && output_page(text,false,false,.Some(starts.len()-1)).is_none()
+    }
+    assert output_page("",false,false,.None).is_none()
+}

@@ -1,0 +1,146 @@
+namespace substrate
+
+test "saved search native roster opens focused local field" {
+    provide {ui.WindowHost,std.sys.Host} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let s = fleet_picker_fixture()
+        let scene = ui.Scene.open<Msg>(4096,550.0,460.0)
+        scene.prefer(.Instant)
+        frame(mut scene,s)
+        assert capture(s,"plan/cook-saved-roster",550,460)
+        let button = ui.key("fleet").child("roster").child("row-saved-search").child("saved-search")
+        assert click(mut scene,mut s,button)
+        assert scene.focused() == ui.key("saved").child("find").child("query")
+        assert capture(s,"plan/cook-saved-empty",550,460)
+        event(mut scene,mut s,.Key {key:.Escape})
+        assert scene.focused() == button
+    }
+}
+
+fn saved_test_action(mut s:State,op:SavedAction) {
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s,saved_msg(op.clone()),mut cmds)
+}
+
+test "saved search cross bot preview return and open isolates matching chat without provider access" {
+    provide {ui.WindowHost,std.sys.Host} {
+        let root = sub_scratch()?
+        defer {let _ = try std.sys.Fs.remove_tree(root)}
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let a = archive_example()
+        a.chats[0].lines[0].body = "Which launch checklist should we use?"
+        a.chats[0].lines[1].body = "Use the one from the weekly review."
+        assert archive_save(root,"fleet/kata",mut a)
+        let b = archive_example()
+        b.chats[0].lines[0].body = "Who reviews the draft?"
+        b.chats[0].lines[1].body = "Canon reviews the draft."
+        b.chats[0].lines.push(Line {id:3,body:"What happens after approval?"})
+        b.chats[0].lines.push(Line {id:4,parent:3,author:"Bobbin",body:"Loupe checks readiness before launch."})
+        assert archive_save(root,"fleet/bobbin",mut b)
+        let s = fleet_picker_fixture()
+        s.fleet_query = "Kata"
+        s.fleet_skill = .Some(0)
+        s.memory.draft = "Original staged excerpt"
+        let scene = ui.Scene.open<Msg>(4096,550.0,460.0)
+        scene.prefer(.Instant)
+        frame(mut scene,s)
+        let box = ui.key("saved")
+        assert click(mut scene,mut s,saved_button())
+        event(mut scene,mut s,.Commit {text:"LAUNCH"})
+        assert !s.saved.scanning && s.saved.query == "LAUNCH"
+        event(mut scene,mut s,.Key {key:.Enter})
+        assert s.saved.scanning
+        saved_step(mut s,root)
+        assert s.saved.cursor == 1 && s.saved.hits.len() == 1
+        for i in 1..s.fleet.len() {saved_step(mut s,root)}
+        assert !s.saved.scanning && s.saved.failed == 0 && s.saved.hits.len() == 2
+        assert s.saved.hits[1].line == 3 && s.saved.hits[1].id == s.saved.hits[0].id
+        scene.invalidate()
+        frame(mut scene,s)
+        assert capture(s,"plan/cook-saved-results",550,460)
+        assert capture(s,"plan/cook-saved-results",1120,740)
+        let second = box.child("matches-0").child("row-1").child("open")
+        assert click(mut scene,mut s,second)
+        saved_step(mut s,root)
+        scene.invalidate()
+        frame(mut scene,s)
+        assert s.saved.question == b.chats[0].lines[2].body && s.saved.reply == b.chats[0].lines[3].body
+        assert capture(s,"plan/cook-saved-preview",550,460)
+        event(mut scene,mut s,.Key {key:.Escape})
+        assert scene.focused() == second && s.saved.query == "LAUNCH" && s.memory.draft == "Original staged excerpt"
+        assert click(mut scene,mut s,second)
+        saved_step(mut s,root)
+        scene.invalidate()
+        frame(mut scene,s)
+        assert click(mut scene,mut s,box.child("who").child("read"))
+        saved_step(mut s,root)
+        assert !s.saved.open && s.saved.hits.is_empty() && s.saved.query.is_empty()
+        assert s.desk.active == 1 && s.fleet_tab == 6 && s.memory.selected == b.chats[0].id
+        assert s.memory.owner == "fleet/bobbin" && s.fleet_skill.is_none() && s.memory.draft.is_empty()
+        assert s.fleet_query.is_empty() && !s.fleet_session && s.bot.requests == 0
+        scene.invalidate()
+        frame(mut scene,s)
+        assert capture(s,"plan/cook-saved-reader",550,460)
+        assert capture(s,"plan/cook-saved-reader",1120,740)
+        let page=ui.key("fleet").child("reader").child("page-1-6-0")
+        assert inside_output(scene,page,page.child("line-1"))
+        assert click(mut scene,mut s,page.child("nav").child("results"))
+        assert s.saved.open && s.saved.query=="LAUNCH" && scene.focused()==second
+        assert click(mut scene,mut s,second)
+        saved_step(mut s,root)
+        scene.invalidate();frame(mut scene,s)
+        assert click(mut scene,mut s,box.child("who").child("read"))
+        saved_step(mut s,root)
+        scene.invalidate();frame(mut scene,s)
+        assert click(mut scene,mut s,ui.key("fleet").child("reader").child("page-1-6-0").child("resume"))
+        assert s.memory.resume.contains("Loupe") && !s.memory.resume.contains("weekly review")
+        assert std.json.encode(archive_load(root,"fleet/bobbin") ?? FleetArchive {}) == std.json.encode(b)
+    }
+}
+
+test "saved search partial results changed archive cancellation and page boundaries" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let root = sub_scratch()?
+        defer {let _ = try std.sys.Fs.remove_tree(root)}
+        let s = fleet_picker_fixture()
+        let a = archive_example()
+        for i in 1..12u64 {
+            let c = a.chats[0].clone()
+            c.id = output_digest("chat-${i}")
+            a.chats.push(move c)
+        }
+        assert archive_save(root,"fleet/kata",mut a)
+        std.sys.Fs.write("${root}/fleet-chats-bobbin.json",std.bytes.of_str("broken"))?
+        saved_test_action(mut s,.Show)
+        saved_test_action(mut s,.Edit(std.text.repeat("x",121)))
+        saved_test_action(mut s,.Run)
+        assert !s.saved.scanning && !s.saved.note.is_empty()
+        saved_test_action(mut s,.Edit(" Answer "))
+        saved_test_action(mut s,.Run)
+        saved_step(mut s,root)
+        saved_test_action(mut s,.Edit("different"))
+        assert !s.saved.scanning && s.saved.hits.is_empty()
+        saved_test_action(mut s,.Edit("Answer"))
+        saved_test_action(mut s,.Run)
+        for i in 0..s.fleet.len() {saved_step(mut s,root)}
+        assert s.saved.failed == 1 && s.saved.hits.len() == 12
+        assert capture(s,"plan/cook-saved-partial",550,460)
+        saved_test_action(mut s,.Page(1))
+        saved_test_action(mut s,.Page(2))
+        saved_test_action(mut s,.Inspect(0))
+        assert s.saved.page == 1 && s.saved.pending.is_none()
+        saved_test_action(mut s,.Inspect(10))
+        saved_step(mut s,root)
+        assert s.saved.detail == .Some(10)
+        a.chats[10].lines[1].body = "Updated"
+        assert archive_save(root,"fleet/kata",mut a)
+        saved_test_action(mut s,.Read)
+        saved_step(mut s,root)
+        assert s.saved.open && s.saved.hits.is_empty() && !s.saved.note.is_empty() && s.memory.selected.is_empty()
+        saved_test_action(mut s,.Run)
+        saved_test_action(mut s,.Back)
+        saved_step(mut s,root)
+        assert !s.saved.scanning && !s.saved.open && s.saved.hits.is_empty()
+    }
+}

@@ -1,0 +1,73 @@
+namespace substrate
+
+// Explicit one-bot projection. Only this reviewed prefix may pass into the
+// local package. Metadata fields, links and additional instructions are never
+// interpolated into the role. This is not a cloud share or native Orca export.
+const NIB_POLICY:str = "Write one internal draft from a current approved public marketing card only. Preserve audience, claim limits and editorial decision. Hold missing, stale or withdrawn clearance."
+const NIB_TITLE:str = "Marketing Editor"
+const NIB_SOURCE:str = "# Marketing Editor\n\n"
+
+fn nib_pack(name:str,agent:str,policy:str) -> Vec<u8> {
+    let definition = "{\"schemaVersion\":1,\"name\":${std.json.encode(name)},\"purpose\":${std.json.encode(NIB_TITLE)},\"agentHint\":${std.json.encode(agent)},\"skills\":[],\"tools\":[],\"connectors\":[],\"schedules\":[],\"eventSuggestions\":[],\"memory\":[]}"
+    let files:Vec<ImportFile> = [
+        ImportFile {path:"SOUL.md",text:"You are ${name}, the ${NIB_TITLE}. ${policy}"},
+        ImportFile {path:IMPORT_BOT,text:move definition}
+    ]
+    import_pack_manifest(files,import_manifest(files,"local-nib","reviewed-v1","bot-nib",name,NIB_TITLE))
+}
+
+fn nib_project(raw:str,soul:str) -> Option<Vec<u8>> {
+    let meta = try { std.json.decode<std.json.Value>(raw)? } catch { _ => return .None }
+    if !unique_object_tree(meta) { return .None }
+    let name = rpc_text(meta,"name")
+    let agent = rpc_text(meta,"agent")
+    let prefix = "${NIB_SOURCE}${NIB_POLICY}"
+    if name != "Nib" || agent != "codex" || !soul.starts_with(prefix) { return .None }
+    let policy = soul[NIB_SOURCE.len()..prefix.len()]
+    .Some(nib_pack(name,agent,policy))
+}
+
+fn activation_fixture() -> ActivatedBot {
+    let bytes = nib_pack("Nib","codex",NIB_POLICY)
+    let hash = std.enc.hex_str_in(std.crypto.sha256(bytes),.Lower)
+    ActivatedBot {key:"imported/${hash}",name:"Nib",hash:move hash,role:"You are Nib, the ${NIB_TITLE}. ${NIB_POLICY}"}
+}
+
+fn activation_nib() -> Option<ActivatedBot> needs {std.sys.Fs} {
+    let expected = activation_fixture()
+    let .Some(bot) = activation_load(expected.hash) else { return .None }
+    if bot != expected { return .None }
+    .Some(move bot)
+}
+
+fn nib_prepare_at(folder:str,root:str) -> bool needs {std.sys.Fs} {
+    try {
+        if !(std.sys.Fs.lstat(folder)?.kind is .Dir) || std.sys.Fs.resolve(folder)? != folder { return false }
+        let raw = sub_artifact("${folder}/bot.json",65536)?
+        let soul = sub_artifact("${folder}/SOUL.md",65536)?
+        let .Some(bytes) = nib_project(raw,soul) else { return false }
+        let expected = activation_fixture()
+        if !import_store(bytes,expected.hash,root) { return false }
+        activation_candidate(expected.hash,root) == .Some(expected)
+    } catch { _ => false }
+}
+
+fn nib_prepare() -> u8 needs {std.sys.Env,std.sys.Fs,std.sys.Stdio} {
+    let .Some(home) = sub_user_home() else { return 2u8 }
+    if !nib_prepare_at("${home}/.orca/bots/marketing-editor",IMPORT_HOME) { return 2u8 }
+    let bot = activation_fixture()
+    try {
+        up_print("Staged ${bot.name} · ${bot.hash} · reviewed role only · disconnected")?
+        0u8
+    } catch { _ => 3u8 }
+}
+
+// The scripted acceptance action has no general-purpose auto-approve path.
+fn nib_confirm(hash:str) -> u8 needs {std.sys.Fs,std.sys.Stdio} {
+    let bot = activation_fixture()
+    if hash != bot.hash || !activation_save(bot) || activation_nib().is_none() { return 2u8 }
+    try {
+        up_print("Nib activation verified locally · ${hash} · no provider started")?
+        0u8
+    } catch { _ => 3u8 }
+}

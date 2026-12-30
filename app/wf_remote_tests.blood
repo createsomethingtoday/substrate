@@ -1,0 +1,17 @@
+namespace substrate
+
+test "Webflow remote reads expose only one authorized numerical ticket status or discovery count" {
+    let ticket=r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"{\"ok\":true,\"data\":{\"ticket\":{\"id\":73,\"status\":\"hold\",\"subject\":\"private\"}}}"}]}}"#
+    assert wf_remote_summary("zendesk","73",ticket)=="Zendesk ticket 73 · hold"
+    for bad in ["","0","073","-1","1.5","7 3","74","1234567890123456"] {assert wf_remote_summary("zendesk",bad,ticket).is_empty()}
+    assert wf_remote_summary("zendesk","73",ticket.replace("hold","unrecognized")).is_empty()
+    let listing=r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"private","inputSchema":{"type":"object"}}]}}"#
+    assert wf_remote_summary("runlayer","",listing)=="Runlayer tools returned on first page: 1"
+    assert wf_remote_summary("runlayer","73",listing).is_empty()
+    assert wf_remote_summary("runlayer","",listing.replace("\"id\":1","\"id\":2")).is_empty()
+    assert wf_remote_summary("runlayer","",listing.replace("\"tools\":","\"isError\":true,\"tools\":")).is_empty()
+    let m=SpaceProfile {id:"d61f78c3-bf78-47c4-84fe-77bb7d87a0ca",name:"Test",folder:"library-reviewer",model:"claude-opus-5-5",skills:[],connectors:["MCP · webflow-zendesk","MCP · webflow-runlayer"]}
+    assert !wf_remote_endpoint(m,"zendesk").is_empty() && wf_remote_endpoint(m,"runlayer").is_empty()
+    m.folder="jig-tooling-engineer"
+    assert wf_remote_endpoint(m,"zendesk").is_empty() && !wf_remote_endpoint(m,"runlayer").is_empty()
+}

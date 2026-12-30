@@ -1,0 +1,51 @@
+namespace substrate
+
+// A displayed server name never authorizes a read. Only these two Webflow
+// assignments have a bounded Blood GET adapter. No Orca relay credentials,
+// ambient account, fallback slot or user-provided endpoint is consulted.
+fn wf_grant_assigned(m:SpaceProfile,service:str) -> bool {
+    if !claude_model(m.model) || !profile_uuid(m.id) || !m.connectors.contains("MCP · ${service}") {return false}
+    (service=="cloudflare" && m.folder=="marketplace-engineer") ||
+        (service=="composio" && m.folder=="relay-marketplace-coordinator")
+}
+
+fn wf_grant_bot(home:str,m:SpaceProfile,service:str) -> Option<FleetBot> needs {std.sys.Fs} {
+    if !bundle_home_valid(home) || !wf_grant_assigned(m,service) {return .None}
+    let root=wf_folder(home)
+    if (try {std.sys.Fs.resolve(root)?!=root} catch {_=>true}) {return .None}
+    let .Some(copy)=wf_read(root) else {return .None}
+    let .Some(view)=wf_profiles(copy) else {return .None}
+    for i in 0..view.members.len() {
+        if view.members[i].id!=m.id {continue}
+        if std.json.encode(view.members[i])!=std.json.encode(m) || !profile_eligible(copy.bots[i],service) {return .None}
+        return .Some(copy.bots[i].clone())
+    }
+    .None
+}
+
+// Recheck the saved capability before every read. Composio confirms listing
+// access only. A toolkit slug does not identify an authenticated user.
+fn wf_grant_verify(bot:FleetBot,service:str,token:str) -> bool needs {std.sys.Process,std.sys.Clock} {
+    if service!="cloudflare" && service!="composio" {return false}
+    let pool=Vec.new<SlackProbe>()
+    defer {for p in move pool {slack_close(move p)}}
+    if !profile_pipe(mut pool,bot,service,token,profile_command(service),false) {return false}
+    loop {
+        if slack_poll(mut pool[0]) is .Some(result) {return !result.is_empty()}
+        std.sys.Clock.sleep(std.time.millis(15))
+    }
+}
+
+fn wf_grant_read(home:str,m:SpaceProfile,service:str) -> str
+    needs {std.sys.Process,std.sys.Fs,std.sys.Clock,FleetKeychain,std.Unsafe} {
+    let .Some(bot)=wf_grant_bot(home,m,service) else {return ""}
+    let .Some(token)=vault_slot_read(bot.id,service,1) else {return ""}
+    if !wf_grant_verify(bot,service,token) {return ""}
+    let .Some(current)=vault_slot_read(bot.id,service,1) else {return ""}
+    if current!=token || wf_grant_bot(home,m,service).is_none() {return ""}
+    let .Some(names)=mcp_remote_read(service,current) else {return ""}
+    if names.is_empty() || names.len()>1610 || names.contains(current) || !harness_shareable(names) {return ""}
+    let .Some(final_token)=vault_slot_read(bot.id,service,1) else {return ""}
+    if final_token!=current || wf_grant_bot(home,m,service).is_none() {return ""}
+    move names
+}

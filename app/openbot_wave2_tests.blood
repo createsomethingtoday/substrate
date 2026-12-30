@@ -1,0 +1,198 @@
+namespace substrate
+
+test "openbot work steps fold by default and expand on toggle" {
+    let s = openbot_test_state()
+    s.bot.stage = .Completed
+    s.bot.completions = 1
+    let at = current(s.desk)
+    let cmds = ui.Cmds.new<Msg>()
+
+    assert s.bot.work_steps.is_empty() && !s.bot.work_steps_open
+    ob_record_work_step(mut s.bot, "Search local CTX", "Allowed once", true)
+    ob_record_work_step(mut s.bot, "Check release manifest", "3 citations", true)
+    ob_record_work_step(mut s.bot, "Run Mac command", "Denied", false)
+    assert s.bot.work_steps.len() == 3
+    assert ob_work_steps_summary(1) == "Worked through 1 step"
+    assert ob_work_steps_summary(3) == "Worked through 3 steps"
+
+    bot_action(mut s, at, s.service_token, .ToggleWorkSteps, mut cmds)
+    assert s.bot.work_steps_open
+    bot_action(mut s, at, s.service_token, .ToggleWorkSteps, mut cmds)
+    assert !s.bot.work_steps_open
+}
+
+test "openbot scoped conversation approvals enforce strict read-only safety floor" {
+    // Read-only local search and reviewed read snapshots allow conversation scope.
+    assert ob_can_allow_conversation(true, "ctx_search", false, "")
+    assert ob_can_allow_conversation(true, "turbopuffer_search", false, "")
+    assert ob_can_allow_conversation(false, "", false, "slack")
+
+    // High-impact actions NEVER allow conversation scope.
+    assert !ob_can_allow_conversation(true, "mac_command", false, "")
+    assert !ob_can_allow_conversation(true, "mac_pointer", false, "")
+    assert !ob_can_allow_conversation(true, "mac_screen", false, "")
+    assert !ob_can_allow_conversation(true, "save_memory", false, "")
+    assert !ob_can_allow_conversation(true, "ctx_search", true, "")
+
+    // Granting and revoking stays strictly session-local.
+    let s = openbot_test_state()
+    s.bot.read_request = "req-ctx-1"
+    s.bot.host_kind = "ctx_search"
+    let at = current(s.desk)
+    let cmds = ui.Cmds.new<Msg>()
+    bot_action(mut s, at, s.service_token, .AllowConversation("req-ctx-1"), mut cmds)
+    assert s.bot.read_choice == .Some(true)
+    assert ob_has_conversation_allowance(s.bot, true, "ctx_search", false, "")
+    assert !ob_has_conversation_allowance(s.bot, true, "mac_command", false, "")
+
+    // Refuses AllowConversation on mac_command even if invoked directly.
+    s.bot.read_choice = .None
+    s.bot.read_request = "req-cmd-1"
+    s.bot.host_kind = "mac_command"
+    bot_action(mut s, at, s.service_token, .AllowConversation("req-cmd-1"), mut cmds)
+    assert s.bot.read_choice.is_none()
+    assert !s.bot.conversation_allowances.contains("mac_command")
+
+    // Revoking clears the allowance immediately.
+    bot_action(mut s, at, s.service_token, .RevokeAllowance("ctx_search"), mut cmds)
+    assert !ob_has_conversation_allowance(s.bot, true, "ctx_search", false, "")
+}
+
+test "openbot sidebar search matches conversations by their own words, not bot name" {
+    let s = starter_fleet()
+    s.fleet_chat_enabled = true
+    s.parked = [
+        openbot_parked(BotChat {
+            enabled: true, at: .Some(Visit { space: 0, chat: 0 }), session: 21, route: .Codex,
+            key: s.desk.spaces[0].entry.key.clone(), name: s.fleet[0].name.clone(),
+            stage: .Completed, opened: true,
+            lines: [
+                Line { id: 1, author: "", body: "Compare the Q4 enterprise invoice totals." },
+                Line { id: 2, author: s.fleet[0].name.clone(), body: "Invoice total is reconciled." }
+            ]
+        }),
+        openbot_parked(BotChat {
+            enabled: true, at: .Some(Visit { space: 1, chat: 0 }), session: 22, route: .Codex,
+            key: s.desk.spaces[1].entry.key.clone(), name: s.fleet[1].name.clone(),
+            stage: .Ready, opened: true,
+            draft: "Drafting the Acme onboarding checklist"
+        })
+    ]
+
+    // Short queries (<2 chars) do not search conversations.
+    assert ob_search_conversations(s, "i").is_empty()
+    // Searching the Bot's own name does NOT return conversations unless the words appear in chat text.
+    assert ob_search_conversations(s, s.fleet[0].name).is_empty()
+
+    // Searching by message words matches the exact conversation.
+    let hits1 = ob_search_conversations(s, "invoice")
+    assert hits1.len() == 1 && hits1[0].session == 21 && hits1[0].snippet.contains("Invoice")
+
+    // Searching by unsent draft words matches too.
+    let hits2 = ob_search_conversations(s, "acme")
+    assert hits2.len() == 1 && hits2[0].session == 22 && hits2[0].snippet.starts_with("Draft:")
+}
+
+test "openbot routine sentences format schedule, bot and status cleanly" {
+    let active = AutomationJob { id: "j1", name: "Morning brief", bot_id: "canon", bot_name: "Canon", schedule: "0 9 * * 1-5", enabled: true }
+    assert ob_routine_sentence(active) == "Weekdays at 9:00 AM · Canon"
+    assert ob_routine_toggle_label(active) == "Pause"
+
+    let monday = AutomationJob { id: "j2", name: "Weekly audit", bot_id: "loupe", bot_name: "Loupe", schedule: "0 10 * * 1", enabled: false }
+    assert ob_routine_sentence(monday) == "Mondays at 10:00 AM · Loupe"
+    assert ob_routine_toggle_label(monday) == "Enable"
+
+    let blocked = AutomationJob { id: "j3", name: "Blocked job", bot_id: "nib", bot_name: "Nib", schedule: "0 8 * * *", blocked_reason: "Needs grant" }
+    assert ob_routine_sentence(blocked) == "Daily at 8:00 AM · Nib · Blocked"
+}
+
+test "openbot top-left titlebar buttons align vertically with macOS traffic lights and sit evenly" {
+    // 1. Live chat titlebar: Bots, Inbox, and active tab share exact y/h centered at 16pt.
+    let s = openbot_test_state()
+    s.bot.stage = .Completed
+    s.bot.completions = 1
+    let scene = ui.Scene.open<Msg>(4096, 1120.0, 740.0)
+    scene.prefer(.Instant)
+    frame(mut scene, s)
+    let tabs = ui.key("root").child("tabs")
+    let .Some(home) = scene.rect_of(tabs.child("home")) else { assert false; return }
+    let .Some(inbox) = scene.rect_of(tabs.child("inbox")) else { assert false; return }
+    let .Some(tab) = scene.rect_of(tabs.child("tab-1")) else { assert false; return }
+    // Cleared past macOS traffic lights (right edge ~70pt) and centered at y=16pt.
+    assert home.x >= 76.0
+    assert home.y == 2.0 && home.h == 28.0
+    assert inbox.y == home.y && inbox.h == home.h
+    assert tab.y == home.y && tab.h == home.h
+    // Stable centered widths: even rhythm and zero tab shift when unread count appears.
+    assert inbox.x - (home.x + home.w) <= 6.0
+    assert home.w == 46.0 && inbox.w == 68.0
+
+    // 2. Bots Home sidebar heading also centers at y=16pt and clears traffic lights.
+    let sh = starter_fleet()
+    sh.fleet_chat_enabled = true
+    sh.sidebar = true
+    let scene_h = ui.Scene.open<Msg>(4096, 1120.0, 740.0)
+    scene_h.prefer(.Instant)
+    frame(mut scene_h, sh)
+    let .Some(heading) = scene_h.rect_of(ui.key("fleet").child("roster").child("heading")) else { assert false; return }
+    assert heading.y == 2.0 && heading.h == 28.0
+}
+
+test "openbot wave2 renders clean Metal captures for timeline, scoped approval, routines and search" {
+    provide { std.sys.Host, ui.WindowHost } {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+
+        // 1. Expanded folded work timeline + conversation allowance pill.
+        let st = openbot_test_state()
+        st.bot.stage = .Completed
+        st.bot.completions = 1
+        st.bot.lines = [
+            Line { id: 1, author: "", body: "Check our latest brief notes and verify the release checklist." },
+            Line { id: 2, author: st.bot.name.clone(), body: "I searched local CTX for the approved brief and verified the release manifest." }
+        ]
+        ob_record_approval_receipt(mut st.bot, true, "ctx_search", false, false, "CTX", true, true)
+        ob_record_work_step(mut st.bot, "Verify release manifest", "1533 tests green", true)
+        ob_grant_conversation_allowance(mut st.bot, "ctx_search")
+        st.bot.work_steps_open = true
+        assert capture(st, "plan/openbot-timeline", 1120, 740)
+
+        // 2. Scoped approval card with Allow for this chat beside Allow once and Decline.
+        let sa = openbot_test_state()
+        sa.bot.stage = .Sending
+        sa.bot.read_request = "req-ctx-preview"
+        sa.bot.host_kind = "ctx_search"
+        sa.bot.host_input = "Q3 launch brief decisions and rollback criteria"
+        assert capture(sa, "plan/openbot-scoped-approval", 1120, 740)
+
+        // 3. Unified Bots + Conversations search in sidebar.
+        let ss = starter_fleet()
+        ss.fleet_chat_enabled = true
+        ss.sidebar = true
+        ss.instant_ink = true
+        ss.fleet_query = "invoice"
+        ss.parked = [
+            openbot_parked(BotChat {
+                enabled: true, at: .Some(Visit { space: 0, chat: 0 }), session: 21, route: .Codex,
+                key: ss.desk.spaces[0].entry.key.clone(), name: ss.fleet[0].name.clone(),
+                stage: .Completed, opened: true,
+                lines: [
+                    Line { id: 1, author: "", body: "Compare the Q4 enterprise invoice totals." },
+                    Line { id: 2, author: ss.fleet[0].name.clone(), body: "Invoice total is reconciled across both ledgers." }
+                ]
+            })
+        ]
+        assert capture(ss, "plan/openbot-search", 1120, 740)
+
+        // 4. Routines view with single-sentence rows and inline Pause/Enable switches.
+        let sr = starter_fleet()
+        sr.fleet_chat_enabled = true
+        sr.instant_ink = true
+        sr.automations.open = true
+        sr.automations.selected = "j1"
+        sr.automations.registry.jobs = [
+            AutomationJob { id: "j1", name: "Morning brief", bot_id: "canon", bot_name: "Canon", schedule: "0 9 * * 1-5", enabled: true, execution_mode: "read-only" },
+            AutomationJob { id: "j2", name: "Weekly release audit", bot_id: "loupe", bot_name: "Loupe", schedule: "0 10 * * 1", enabled: false, execution_mode: "read-only" }
+        ]
+        assert capture(sr, "plan/openbot-routines", 1120, 740)
+    }
+}

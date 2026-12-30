@@ -1,0 +1,139 @@
+namespace substrate
+
+const ID_SERVICE:str = "com.createsomething.substrate.identity.v1"
+const ID_AUDIENCE:str = "substrate-blood"
+const ID_ISSUER:str = "https://id.createsomething.space"
+
+@derive(std.Json)
+struct IdentityRequest {email:str,password:str,audience:str}
+
+fn identity_body(input:IdentityInput) -> str {
+    let email = input.email.trim()
+    if !email.contains("@") || email.len()>320 || input.password.is_empty() || input.password.len()>2048 {return ""}
+    for c in email.chars() {if c<=32 || c==127 {return ""}}
+    std.json.encode(IdentityRequest {email:email.clone(),password:input.password.clone(),audience:ID_AUDIENCE})
+}
+
+fn identity_command(check:bool) -> std.sys.Command {
+    let cmd = profile_command("unknown")
+    cmd.args = ["-q","--silent","--fail","--proto","=https","--tlsv1.2","--proxy","","--noproxy","*",
+        "--connect-timeout","3","--max-time","6","--max-filesize","16384","--max-redirs","0","--write-out","\n%{http_code}"]
+    if check {
+        for arg in ["--header","@-","https://id.createsomething.space/v1/users/me"] {cmd.args.push(arg.clone())}
+    } else {
+        for arg in ["--header","Content-Type: application/json","--data-binary","@-","https://id.createsomething.space/v1/auth/login"] {cmd.args.push(arg.clone())}
+    }
+    move cmd
+}
+
+fn identity_doc(raw:str) -> Option<std.json.Value> {
+    if raw.len()>16384 || !raw.ends_with("\n200") {return .None}
+    let doc = try {std.json.decode<std.json.Value>(raw[0..raw.len()-4])?} catch {_ => return .None}
+    if !unique_object_tree(doc) || rpc_has(doc,"error") || !(doc is .Object {..}) {return .None}
+    .Some(move doc)
+}
+
+fn identity_part(segment:str) -> Option<std.json.Value> {
+    try {
+        let bytes = std.enc.base64_decode_vec(std.bytes.of_str(segment),.UrlNoPad)?
+        let doc = std.json.decode<std.json.Value>(std.text.from_utf8(bytes)?)?
+        if !unique_object_tree(doc) {return .None}
+        .Some(move doc)
+    } catch {_ => .None}
+}
+
+// Local checks only narrow the response. Identity checks the signature and
+// active account online before storage. The broker checks again on each use.
+fn identity_subject(token:str,email:str,now:i64) -> Option<str> {
+    if !google_token_ascii(token,8192) || now<=0 || now>9999999999 {return .None}
+    try {
+        let first = token.split_once(".")?
+        let rest = first.after.split_once(".")?
+        if std.enc.base64_decode_vec(std.bytes.of_str(rest.after),.UrlNoPad)?.len()!=64 {return .None}
+        let h = identity_part(first.before)?
+        let c = identity_part(rest.before)?
+        let sub = rpc_text(c,"sub")
+        let iat = rpc_field(c,"iat").as_i64()?
+        let exp = rpc_field(c,"exp").as_i64()?
+        if rpc_text(h,"alg")!="ES256" || rpc_text(c,"iss")!=ID_ISSUER || rpc_text(c,"kind")!="identity_access_token" ||
+            std.json.encode(rpc_field(c,"aud"))!=r#"["substrate-blood"]"# || !hosted_id(sub) ||
+            rpc_field(c,"session_version").as_i64()!=.Some(2) || rpc_field(c,"email_verified").as_bool()!=.Some(true) ||
+            email.is_empty() || std.text.ascii_lower_str(rpc_text(c,"email"))!=std.text.ascii_lower_str(email) ||
+            iat<=0 || iat>now+30 || exp<=now+30 || exp!=iat+900 {return .None}
+        .Some(move sub)
+    } catch {_ => .None}
+}
+
+fn identity_token(raw:str,email:str,now:i64) -> Option<str> {
+    let .Some(doc) = identity_doc(raw) else {return .None}
+    let user = rpc_field(doc,"user")
+    let token = rpc_text(doc,"access_token")
+    if rpc_text(doc,"token_type")!="Bearer" || rpc_field(doc,"expires_in").as_i64()!=.Some(900) ||
+        std.text.ascii_lower_str(rpc_text(user,"email"))!=std.text.ascii_lower_str(email) ||
+        identity_subject(token,email,now)!=.Some(rpc_text(user,"id")) {return .None}
+    .Some(move token)
+}
+
+fn identity_confirm(raw:str,token:str,now:i64) -> bool {
+    let .Some(me) = identity_doc(raw) else {return false}
+    rpc_field(me,"email_verified").as_bool()==.Some(true) &&
+        identity_subject(token,rpc_text(me,"email"),now)==.Some(rpc_text(me,"id"))
+}
+
+fn identity_pipe(mut pool:Vec<SlackProbe>,a:ConnectorAccess,body:str,email:str,token:str,prior:str) -> bool needs {std.sys.Process,std.sys.Clock} {
+    if !pool.is_empty() || body.is_empty() || body.len()>16384 {return false}
+    try {
+        let child = std.sys.spawn_io(identity_command(!token.is_empty()),std.sys.SpawnOptions {
+            stdin:.Pipe,stdout:.Capture,stderr:.Null,own_group:true,reset_sigpipe:true
+        })?
+        pool.push(SlackProbe {provider:a.provider.clone(),owner:a.owner.clone(),account_slot:a.pending_slot,
+            candidate_id:email.clone(),pending_secret:token.clone(),prior_digest:prior.clone(),
+            listing:false,child:move child,start:std.sys.Clock.now()})
+        pool[0].child.write_all(std.bytes.of_str(body))?
+        pool[0].child.close_stdin()
+        true
+    } catch {_ => false}
+}
+
+fn identity_step(mut pool:Vec<SlackProbe>,mut s:State) -> bool
+    needs {ConnectorPrompt,FleetKeychain,std.Unsafe,std.sys.Process,std.sys.Clock,std.sys.Fs,std.os.Libc} {
+    let a = s.memory.access
+    if pool.is_empty() {
+        if !broker_pinned(BROKER_PATH) {s.memory.access.hosted = BrokerResult {status:"setup"};return false}
+        let prior = if hosted_session() is .Some(old) {output_digest(old)} else {""}
+        let .Some(input) = private_prompt("Sign in to CREATE SOMETHING","Substrate will verify your account at id.createsomething.space and save a 15-minute session in this Mac’s Keychain for all managed connectors. This replaces any previous Substrate session.","Sign in",true) else {
+            s.memory.access.hosted = BrokerResult {status:"identity_cancelled"}
+            return false
+        }
+        if identity_pipe(mut pool,a,identity_body(input),input.email.trim(),"",prior) {return true}
+    } else {
+        let .Some(confirmed) = identity_progress(mut pool,a) else {return true}
+        if confirmed {
+            let prior = pool[0].prior_digest.clone()
+            let service = std.bytes.of_str(ID_SERVICE)
+            let account = std.bytes.of_str(ID_AUDIENCE)
+            let value = std.bytes.of_str(pool[0].pending_secret)
+            let saved = if prior.is_empty() {vault_native_add(service,account,value)} else {vault_native_replace(service,account,prior,value)}
+            s.memory.access.hosted = BrokerResult {status:if saved {"identity_ready"} else {"identity_storage"}}
+            return false
+        }
+    }
+    s.memory.access.hosted = BrokerResult {status:"identity_failed"}
+    false
+}
+
+// The UI and the one-shot verifier share both legs. Only the UI has the
+// Keychain capability. None means the exchange is still in flight.
+fn identity_progress(mut pool:Vec<SlackProbe>,a:ConnectorAccess) -> Option<bool> needs {std.sys.Process,std.sys.Clock} {
+    if pool.len()!=1 {return .Some(false)}
+    let .Some(raw) = drive_poll(mut pool[0]) else {return .None}
+    let now = std.sys.Clock.wall().ns/1000000000
+    if !pool[0].pending_secret.is_empty() {
+        return .Some(identity_confirm(raw,pool[0].pending_secret,now))
+    }
+    let .Some(token) = identity_token(raw,pool[0].candidate_id,now) else {return .Some(false)}
+    let prior = pool[0].prior_digest.clone()
+    try {slack_close(pool.swap_remove(0)?)} catch {_ => return .Some(false)}
+    if !identity_pipe(mut pool,a,"Authorization: Bearer ${token}\n","",token,prior) {return .Some(false)}
+    .None
+}

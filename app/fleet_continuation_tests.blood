@@ -1,0 +1,57 @@
+namespace substrate
+
+test "fleet resume with Slack opt in uses bounded worker and extends only selected conversation" {
+    provide {ui.WindowHost,std.sys.Host} {
+        let root = sub_scratch()?
+        defer {let _ = try std.sys.Fs.remove_tree(root)}
+        let a = archive_example()
+        a.chats.push(fleet_resume_example())
+        assert archive_save(root,"fleet/kata",mut a)
+        let s = fleet_picker_fixture()
+        fleet_enable(mut s,root)
+        s.fleet[0].connectors = ["Slack"]
+        let key = "fleet/kata"
+        s.fleet_tab = 2
+        memory_action(mut s,key,.Share)
+        assert !s.memory.share
+        s.memory.verified = "T123 · U456"
+        s.memory.channels = "Public channels · First page\n#design"
+        s.memory.status = s.memory.channels.clone()
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        assert capture(s,"plan/cook-grant",550,460)
+        memory_action(mut s,key,.Share)
+        assert s.memory.share && s.fleet_tab == 4
+        memory_action(mut s,key,.Browse)
+        memory_disk(mut s,root)
+        memory_action(mut s,key,.Read(a.chats[1].id.clone()))
+        memory_action(mut s,key,.Resume)
+        assert s.memory.saving && s.memory.prior.len() == 32 && s.bot.requests == 0
+        assert capture(s,"plan/cook-resume",1120,740)
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s,.Fleet(.Continue),mut cmds)
+        bot_test_event(mut s,.Connect)
+        assert bot_target(s) && s.bot.stage == .Connecting
+        let pool = Vec.new<BotWorker>()
+        defer bot_shutdown(move pool)
+        let cmd = bot_fixture_command(std.sys.Fs.resolve("substrate")?,"fleet-review")
+        assert cmd.program == SUB_SANDBOX && cmd.args[1].contains("(deny network*)")
+        assert bot_child(mut pool,s.bot,cmd,"")
+        assert daily_wait(mut pool[0],mut s,.Checked)
+        bot_test_event(mut s,.StartChat)
+        assert daily_wait(mut pool[0],mut s,.Ready)
+        assert s.bot.lines.len() == 32 && s.bot.requests == 0
+        assert capture(s,"plan/cook-continuing",550,460)
+        for msg in ["Next question","Follow up"] {
+            bot_test_send(mut s,msg)
+            if msg == "Next question" {assert fleet_test_allow(mut pool[0],mut s)}
+            assert daily_wait(mut pool[0],mut s,.Completed)
+            memory_commit(mut s,root)
+            assert !s.memory.failed
+        }
+        assert pool[0].wire.tool.request_ids.len() == 1
+        let .Some(saved) = archive_load(root,key) else {assert false;return}
+        assert saved.chats.len() == 2 && saved.chats[0].id == a.chats[1].id
+        assert saved.chats[0].lines.len() == 36 && saved.chats[0].lines[32].body == "Next question"
+        assert saved.chats[1].lines.len() == 2 && saved.chats[0].lines[34].body == "Follow up"
+    }
+}

@@ -1,0 +1,418 @@
+namespace substrate
+
+// Canonical, zero-trust migration schema for importing Orca.dev and
+// CopilotKit/OpenBot workspaces into native Substrate Blood.
+// Source files and SQLite databases are strictly read-only. Raw credentials,
+// OAuth tokens, API keys, and MCP env/header values are never copied.
+
+const MIGRATE_DIR: str = "migrations"
+const MIGRATE_RECEIPTS_FILE: str = "receipts-v1.json"
+const MIGRATE_MAX_RECEIPTS: u64 = 32
+const MIGRATE_MAX_ITEMS: u64 = 128
+const MIGRATE_MAX_BYTES: u64 = 524288
+
+@derive(Copy, Eq, std.Json)
+enum MigrateSourceKind {
+    Orca,
+    OpenBot,
+    OrcaArchive,
+    OpenBotBundle,
+}
+
+@derive(Copy, Eq, std.Json)
+enum MigrateItemKind {
+    Bot,
+    Automation,
+    Memory,
+    Connector,
+    Group,
+}
+
+@derive(Copy, Eq, std.Json)
+enum MigrateConflict {
+    New,
+    Exists,
+    Collision,
+}
+
+@derive(Copy, Eq, std.Json)
+enum MigrateCollisionPolicy {
+    Skip,
+    Rename,
+}
+
+@derive(Copy, Eq, std.Json)
+enum MigrateFilter {
+    All,
+    Bots,
+    Automations,
+    Memory,
+    Connectors,
+}
+
+@derive(Copy, Eq, std.Json)
+enum MigrateStage {
+    Discover,
+    Review,
+    Receipt,
+    CustomPath,
+}
+
+@derive(Eq, std.Json)
+struct MigrateItem {
+    id: str = ""
+    source: MigrateSourceKind = .Orca
+    kind: MigrateItemKind = .Bot
+    name: str = ""
+    target_name: str = ""
+    subtitle: str = ""
+    detail: str = ""
+    role_excerpt: str = ""
+    agent_hint: str = "codex"
+    schedule: str = ""
+    timezone: str = "America/Chicago"
+    prompt: str = ""
+    bot_ref: str = ""
+    cwd: str = ""
+    transport: str = ""
+    endpoint: str = ""
+    skills_count: u64 = 0
+    memory_count: u64 = 0
+    redacted_fields: Vec<str> = []
+    warnings: Vec<str> = []
+    conflict: MigrateConflict = .New
+    selected: bool = true
+    paused_default: bool = false
+    reconnect_required: bool = false
+    origin_path: str = ""
+}
+
+@derive(Eq, std.Json)
+struct MigrateSourceSummary {
+    source: MigrateSourceKind = .Orca
+    label: str = ""
+    detected: bool = false
+    root_path: str = ""
+    secondary_path: str = ""
+    bots: u64 = 0
+    automations: u64 = 0
+    memory_rules: u64 = 0
+    connectors: u64 = 0
+    groups: u64 = 0
+    skills: u64 = 0
+    redacted_secrets: u64 = 0
+    note: str = ""
+}
+
+@derive(Eq, std.Json)
+struct MigratePlan {
+    source: MigrateSourceKind = .Orca
+    source_label: str = ""
+    source_path: str = ""
+    items: Vec<MigrateItem> = []
+    redacted_secrets: u64 = 0
+    oauth_reconnects: u64 = 0
+    warnings: Vec<str> = []
+}
+
+@derive(Eq, std.Json)
+struct MigrateReceiptEntry {
+    kind: MigrateItemKind = .Bot
+    source_id: str = ""
+    target_id: str = ""
+    name: str = ""
+    action: str = ""
+    note: str = ""
+}
+
+@derive(Eq, std.Json)
+struct MigrateReceipt {
+    schema: u64 = 1
+    receipt_id: str = ""
+    sha256: str = ""
+    source: MigrateSourceKind = .Orca
+    source_label: str = ""
+    source_path: str = ""
+    space_id: str = ""
+    space_name: str = ""
+    applied_at_s: i64 = 0
+    rolled_back: bool = false
+    rolled_back_at_s: i64 = 0
+    bots_added: u64 = 0
+    automations_added: u64 = 0
+    memory_added: u64 = 0
+    connectors_flagged: u64 = 0
+    skipped: u64 = 0
+    redacted_secrets: u64 = 0
+    bot_ids: Vec<str> = []
+    automation_ids: Vec<str> = []
+    memory_notes: Vec<str> = []
+    entries: Vec<MigrateReceiptEntry> = []
+}
+
+@derive(Eq, std.Json)
+struct MigrateReceiptStore {
+    schema: u64 = 1
+    revision: u64 = 0
+    receipts: Vec<MigrateReceipt> = []
+}
+
+enum MigrateOp {
+    Open,
+    Close,
+    Rescan,
+    PickSource(MigrateSourceKind),
+    Stage(MigrateStage),
+    Filter(MigrateFilter),
+    SelectItem(u64),
+    InspectCompact(bool),
+    ToggleItem(u64),
+    SelectAllNew,
+    SelectAll,
+    ClearSelection,
+    SetPolicy(MigrateCollisionPolicy),
+    CustomPathInput(str),
+    CustomPreset(u64),
+    LoadCustomPath,
+    Apply,
+    ConfirmRollback(bool),
+    Rollback(str),
+    OpenBots,
+    OpenAutomations,
+    OpenConnectors,
+    PickOrcaProfile(str),
+    PickGroup(str),
+    SetTargetSpace(bool),
+    TargetSpaceName(str),
+    OpenMigratedSpace(str),
+}
+
+struct MigrationState {
+    open: bool = false
+    stage: MigrateStage = .Discover
+    active_source: MigrateSourceKind = .Orca
+    active_source_path: str = ""
+    orca_summary: MigrateSourceSummary = MigrateSourceSummary { source: .Orca, label: "Orca.dev" }
+    extra_orca_profiles: Vec<MigrateSourceSummary> = []
+    openbot_summary: MigrateSourceSummary = MigrateSourceSummary { source: .OpenBot, label: "OpenBot" }
+    plan: MigratePlan = MigratePlan {}
+    available_groups: Vec<str> = []
+    selected_group: str = ""
+    target_new_space: bool = false
+    target_space_name: str = ""
+    filter: MigrateFilter = .All
+    cursor: u64 = 0
+    policy: MigrateCollisionPolicy = .Skip
+    custom_path: str = ""
+    custom_error: str = ""
+    pending_scan: bool = false
+    pending_custom: bool = false
+    pending_apply: bool = false
+    pending_rollback: str = ""
+    rollback_confirm: bool = false
+    receipt: Option<MigrateReceipt> = .None
+    history: Vec<MigrateReceipt> = []
+    notice: str = ""
+    notice_error: bool = false
+    compact_inspect: bool = false
+    scanned: bool = false
+}
+
+fn migrate_source_name(src: MigrateSourceKind) -> str {
+    match src {
+        .Orca => "Orca.dev"
+        .OpenBot => "OpenBot"
+        .OrcaArchive => "Orca package (.orca)"
+        .OpenBotBundle => "OpenBot export"
+    }
+}
+
+fn migrate_source_slug(src: MigrateSourceKind) -> str {
+    match src {
+        .Orca => "orca"
+        .OpenBot => "openbot"
+        .OrcaArchive => "orca-archive"
+        .OpenBotBundle => "openbot-bundle"
+    }
+}
+
+fn migrate_kind_label(kind: MigrateItemKind) -> str {
+    match kind {
+        .Bot => "Bot"
+        .Automation => "Automation"
+        .Memory => "Workspace rule"
+        .Connector => "Connector / MCP"
+        .Group => "Team group"
+    }
+}
+
+fn migrate_bytes_to_str(bytes: Vec<u8>) -> str {
+    try { bytes.to_str()?.clone() } catch { _ => "" }
+}
+
+fn migrate_slugify(raw: str, max_len: u64 = 48) -> str {
+    let buf: Vec<u8> = []
+    let prev_dash = true
+    for b in std.bytes.of_str(std.text.ascii_lower_str(raw.trim())) {
+        if buf.len() >= max_len { break }
+        if (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) {
+            buf.push(b)
+            prev_dash = false
+        } else if !prev_dash && (b == 45u8 || b == 95u8 || b == 32u8 || b == 46u8 || b == 47u8) {
+            buf.push(45u8)
+            prev_dash = true
+        }
+    }
+    let out = migrate_bytes_to_str(buf)
+    while out.ends_with("-") { out = out[0..out.len() - 1].clone() }
+    if out.is_empty() { return "item" }
+    move out
+}
+
+// Sanitize a bot name so it satisfies Substrate's `inv_leaf` and 32-char cap.
+fn migrate_clean_bot_name(raw: str) -> str {
+    let buf: Vec<u8> = []
+    for b in std.bytes.of_str(raw.trim()) {
+        if buf.len() >= 32 { break }
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) ||
+            (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 95u8 || b == 46u8 || b == 32u8
+        if ok {
+            buf.push(b)
+        } else if b == 47u8 || b == 58u8 {
+            buf.push(45u8)
+        }
+    }
+    let trimmed = migrate_bytes_to_str(buf).trim().clone()
+    while trimmed.starts_with(".") || trimmed.starts_with("-") {
+        trimmed = trimmed[1..].trim().clone()
+    }
+    if trimmed.is_empty() || !inv_leaf(trimmed) {
+        let fallback = migrate_slugify(raw, 28)
+        if inv_leaf(fallback) { return fallback }
+        return "MigratedBot"
+    }
+    move trimmed
+}
+
+// Collapse a multi-line SOUL.md or persona description into a single plain,
+// verified Substrate role line (<= 220 bytes, passes `daily_role_valid`).
+fn migrate_clean_role(raw: str, fallback: str = "Migrated local specialist.") -> str {
+    let flat = raw.replace("\r\n", " ").replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    let buf: Vec<u8> = []
+    let prev_space = true
+    for ch in flat.chars() {
+        if buf.len() >= 216 { break }
+        if ch == 32 {
+            if !prev_space {
+                buf.push(32u8)
+                prev_space = true
+            }
+        } else if ch >= 33 && ch < 127 {
+            buf.push(ch.to_u8())
+            prev_space = false
+        }
+    }
+    let clean = migrate_bytes_to_str(buf).trim().clone()
+    while clean.starts_with("#") || clean.starts_with("-") || clean.starts_with("*") {
+        clean = clean[1..].trim().clone()
+    }
+    if clean.is_empty() || !daily_role_valid(clean) || !harness_shareable(clean) {
+        return fallback.clone()
+    }
+    move clean
+}
+
+// Extract the first clean single-line workspace rule that passes `workspace_memory_valid_note`.
+fn migrate_clean_memory_note(raw: str) -> str {
+    let flat = raw.replace("\r\n", " ").replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    let buf: Vec<u8> = []
+    let prev_space = true
+    for ch in flat.chars() {
+        if buf.len() >= 480 { break }
+        if ch == 32 {
+            if !prev_space {
+                buf.push(32u8)
+                prev_space = true
+            }
+        } else if ch >= 33 && ch < 127 {
+            buf.push(ch.to_u8())
+            prev_space = false
+        }
+    }
+    let clean = migrate_bytes_to_str(buf).trim().clone()
+    while clean.starts_with("#") || clean.starts_with("-") || clean.starts_with("*") {
+        clean = clean[1..].trim().clone()
+    }
+    if clean.len() < 6 || !workspace_memory_valid_note(clean) { return "" }
+    move clean
+}
+
+// Detect whether a JSON field key or string looks like a secret/credential.
+fn migrate_is_secret_key(key: str) -> bool {
+    let k = std.text.ascii_lower_str(key.trim())
+    k.contains("token") || k.contains("secret") || k.contains("password") ||
+        k.contains("passwd") || k.contains("credential") || k.contains("apikey") ||
+        k.contains("api_key") || k.contains("api-key") || k.contains("authorization") ||
+        k.contains("bearer") || k.contains("cookie") || k.contains("private_key") ||
+        k.contains("client_secret") || k == "key"
+}
+
+// Normalize timezone to Substrate's fail-closed supported set (America/Chicago or UTC).
+fn migrate_normalize_tz(tz: str) -> str {
+    if tz == "UTC" || tz == "Etc/UTC" || tz == "GMT" { return "UTC" }
+    "America/Chicago"
+}
+
+// Normalize Orca RRULE / OpenBot 5-field cron / common interval shorthands into
+// a Substrate-valid schedule expression. Returns (schedule, warning).
+fn migrate_normalize_schedule(raw: str, tz_in: str) -> (str, str) {
+    let tz = migrate_normalize_tz(tz_in)
+    let expr = raw.trim().clone()
+    if expr.starts_with("RRULE:") { expr = expr[6..].trim().clone() }
+    if schedule_valid(expr, tz) {
+        let warn = if tz != tz_in && !tz_in.is_empty() { "Timezone normalized from ${tz_in} to ${tz}." } else { "" }
+        return (move expr, move warn)
+    }
+    let lower = std.text.ascii_lower_str(expr)
+    if lower == "@hourly" || lower == "hourly" { return ("0 * * * *", "") }
+    if lower == "@daily" || lower == "daily" || lower == "mornings" { return ("0 9 * * *", "") }
+    if lower == "@weekdays" || lower == "weekdays" { return ("0 9 * * 1-5", "") }
+    if lower == "@weekly" || lower == "weekly" { return ("0 9 * * 1", "") }
+    if expr.starts_with("FREQ=DAILY") { return ("0 9 * * *", "Simplified RRULE to daily 09:00; verify before enabling.") }
+    if expr.starts_with("FREQ=WEEKLY") { return ("0 9 * * 1", "Simplified RRULE to Mondays 09:00; verify before enabling.") }
+    if expr.starts_with("FREQ=HOURLY") { return ("0 * * * *", "Simplified RRULE to hourly :00; verify before enabling.") }
+    ("0 9 * * 1-5", "Original schedule (${shorten(raw, 48)}) defaulted to weekdays 09:00; verify before enabling.")
+}
+
+fn migrate_filter_matches(item: MigrateItem, filter: MigrateFilter) -> bool {
+    match filter {
+        .All => true
+        .Bots => item.kind == .Bot || item.kind == .Group
+        .Automations => item.kind == .Automation
+        .Memory => item.kind == .Memory
+        .Connectors => item.kind == .Connector
+    }
+}
+
+fn migrate_selected_counts(items: Vec<MigrateItem>, policy: MigrateCollisionPolicy) -> (u64, u64, u64, u64, u64) {
+    let bots = 0u64
+    let autos = 0u64
+    let mem = 0u64
+    let conns = 0u64
+    let skipped = 0u64
+    for item in items {
+        if !item.selected { continue }
+        if item.conflict == .Exists || (item.conflict == .Collision && policy == .Skip) {
+            skipped += 1
+            continue
+        }
+        match item.kind {
+            .Bot => { bots += 1 }
+            .Automation => { autos += 1 }
+            .Memory => { mem += 1 }
+            .Connector => { conns += 1 }
+            .Group => { mem += 1 }
+        }
+    }
+    (bots, autos, mem, conns, skipped)
+}

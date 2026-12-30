@@ -1,0 +1,583 @@
+namespace substrate
+
+fn review_action_view(s:State,mut v:ui.View<Msg>,b:BotChat,side:bool,outer_pad:f32 = 0.0) {
+    let small = v.width()<790.0 || v.height()<600.0
+    let quiet = v.style(ui.Style {color:.Some(rgb(MUTED)),font:font(12.5,false),pad:ui.Insets.xy(outer_pad,0.0)})
+    let quiet_plain = label_style(mut v,12.5,MUTED,false)
+    let normal = label_style(mut v,if small { 13.5 } else { 15.0 },BODY,false)
+    let emphasis = v.style(ui.Style {color:.Some(rgb(INK)),font:font(if small { 15.5 } else { 18.0 },true),pad:ui.Insets.xy(outer_pad,0.0)})
+    let primary = bot_primary(mut v)
+    let secondary = v.style(ui.Style {
+        bg:.Some(rgb(PAPER)),hover_bg:.Some(rgb(WASH)),pressed_bg:.Some(rgb(ACTIVE)),
+        border_w:1.0,border:.Some(rgb(OB_NEUTRAL_BORDER)),color:.Some(rgb(INK)),
+        font:font(12.5,true),radius:8.0,pad:ui.Insets.xy(12.0,7.0)
+    })
+    let at = current(s.desk)
+    let stamp = s.service_token
+    let scope = fleet_tool_scope(s.memory.snapshot_provider,s.memory.detail)
+    let host = s.memory.host
+    let output = !b.host_output.is_empty()
+    let mac = b.host_kind == "mac_command"
+    let turbo = b.host_kind == "turbopuffer_search"
+    let save_mem = b.host_kind == "save_memory"
+    let screen = b.host_kind=="mac_screen"
+    let pointer = b.host_kind=="mac_pointer"
+    let image_ready = !b.device.image.is_empty()
+    let confirm = pointer && image_ready
+    let refine = b.ctx_followup && b.host_kind=="ctx_search"
+    let title = if screen && image_ready {"Share this screen image with Codex?"}
+        else if save_mem {"Save this rule to workspace memory?"}
+        else if confirm {"Confirm ${b.host_input}?"}
+        else if screen && !output {"Capture the main display?"}
+        else if pointer && !output {"Preview the pointer target?"}
+        else if refine {if output {"Share the follow-up result?"} else {"Run a follow-up CTX search?"}}
+        else if output {"Share the result with Codex?"} else if mac {"Run this command on your Mac?"} else if turbo {"Search Turbopuffer repository index?"} else {"Search local CTX?"}
+    let heading = if b.ctx_followup && !refine && !output && !confirm {"After CTX · ${title}"} else {title.clone()}
+    let warning = if screen && image_ready {"Share once sends this JPEG and the display dimensions to OpenAI. Check all visible windows for private information."}
+        else if save_mem {"Saved locally on this Mac. Future chats and specialist consultations will apply this rule and supersede conflicting defaults."}
+        else if confirm {"The ring marks the exact point. Substrate rechecks the area before posting. This action can affect another app immediately."}
+        else if screen && !output {"All visible windows on the main display will be captured locally. Review the image before sharing."}
+        else if pointer && !output {"Capture the main display locally to check the target. Only a local crop is shown. Movement or clicking requires another approval."}
+        else if (b.host_kind=="ctx_search" || turbo) && output {"Share once sends the text below to OpenAI. Withhold result keeps it on this Mac."}
+        else if refine {"This is the last search this turn. You’ll review the result before sharing it with OpenAI."}
+        else if output {"The action was attempted. Share once sends the text below to OpenAI. Withholding cannot undo the action."}
+        else if mac {"Full user access · zsh runs in your home folder. This can change files, control apps or send data immediately. Only run commands you understand."}
+        else if turbo {"Runs Blood-native hybrid semantic + BM25 Turbopuffer search across the pinned repository index (up to 3 citations)."}
+        else {"Search up to three local matches. You’ll review the result before sharing it with OpenAI."}
+    let risk_high = mac || screen || pointer || save_mem
+    v.row("risk-wrap",ui.Box {w:.Fill,pad:ui.Insets {left:outer_pad,right:outer_pad,top:if small {4.0} else {10.0}}}) {mut v =>
+        ob_status_pill(mut v,"risk-pill",if risk_high {"Local Mac"} else {"Read only"},if risk_high {OB_WARNING_FG} else {OB_PROGRESS_FG},if risk_high {OB_WARNING_BG} else {OB_PROGRESS_BG})
+    }
+    v.text_box("read-heading",if host {heading.clone()} else {"${b.name} wants to read the ${scope}"},.Fill,.Hug,emphasis)
+    v.text_box("read-info",if host {warning.clone()} else {"Allow once sends the text below to OpenAI for this turn. No live lookup. The turn times out after 60 seconds."},.Fill,.Hug,quiet)
+    let preview_label = if output {"Tool result"} else if save_mem {"Proposed rule"} else if mac {"Command"} else if !host {"Snapshot scope"} else {"Search query"}
+    let excerpt_style = if mac && !output {v.style(ui.Style {color:.Some(rgb(INK)),font:md_font(.Code,13.0,false)})} else {normal}
+    let preview_h = if small { 76.0f32 } else if b.host_input.len() > 220 { 148.0f32 } else if b.host_input.len() > 140 { 88.0f32 } else { 70.0f32 }
+    v.rect("preview-top-rule",ui.Box {h:.Fixed(1.0),style:surface(mut v,LINE,0.0)})
+    v.decorative()
+    v.scroll("read-preview",ui.Box {h:if image_ready || output {.Fill} else {.Fixed(preview_h)},pad:ui.Insets {left:outer_pad,right:outer_pad,top:12.0,bottom:12.0},gap:6.0,style:surface(mut v,OB_CARD_SURFACE,0.0)}) {mut v =>
+        if !confirm {
+            v.text("preview-kind",preview_label,v.style(ui.Style {color:.Some(rgb(MUTED)),font:md_font(.Code,11.0,true)}))
+        }
+        if image_ready {
+            let t = s.preview_device
+            if device_ready(s,b) {
+                let scale = std.num.min(1.0,std.num.min(std.num.max(180.0,v.width()-240.0)/t.w,std.num.max(140.0,v.height()-300.0)/t.h))
+                v.image_styled("preview",ui.Size {w:t.w*scale,h:t.h*scale},t.handle,surface(mut v,CHROME,0.0))
+            } else {v.text_box("missing","Preview unavailable. Decline this request.",.Fill,.Hug,quiet_plain)}
+        }
+        if !confirm {v.text_box("excerpt",if !host && s.memory.snapshot_provider == LIVE_LINEAR {"Live Linear access · Current assigned issue identifiers and titles only. No Linear writes."} else if !host {s.memory.channels.clone()} else if output {b.host_output.clone()} else {b.host_input.clone()},.Fill,.Hug,excerpt_style)}
+    }
+    v.rect("preview-bot-rule",ui.Box {h:.Fixed(1.0),style:surface(mut v,LINE,0.0)})
+    v.decorative()
+    if b.read_choice.is_none() {
+        v.row("read-actions",ui.Box {gap:8.0,pad:ui.Insets {left:outer_pad,right:outer_pad,top:4.0}}) {mut v =>
+            v.button_styled("deny",if output {"Withhold result"} else {"Decline"},secondary,if side {.Aside(s.bot.session,s.aside.epoch,.Decide(b.read_request.clone(),false))} else {.Bot(at,stamp,.ReadDecision(b.read_request.clone(),false))})
+            if output || confirm {v.space()}
+            if device_ready(s,b) {
+            if !side && ob_can_allow_conversation(host,b.host_kind,output,s.memory.snapshot_provider) {
+                v.button_styled("allow-chat","Allow for this chat",secondary,.Bot(at,stamp,.AllowConversation(b.read_request.clone())))
+                v.describe(0u8,"Allow this read-only action for the rest of this conversation without asking again")
+            }
+            v.button_styled("allow",if output {"Share once"} else if save_mem {"Save rule"} else if confirm {if b.host_input.starts_with("click ") {"Click once"} else {"Move once"}} else if screen {"Capture"} else if pointer {"Preview target"} else if !host {"Allow once"} else if mac {"Run command"} else if turbo {"Search Turbopuffer"} else {"Search CTX"},primary,if side {.Aside(s.bot.session,s.aside.epoch,.Decide(b.read_request.clone(),true))} else {.Bot(at,stamp,.ReadDecision(b.read_request.clone(),true))})}
+        }
+        v.text_box("read-reach",ob_approval_reach_note(host,b.host_kind,output,s.memory.snapshot_provider),.Fill,.Hug,quiet)
+        if !small && !side && !image_ready && !output {
+            ob_approval_policy_card(b,mut v,outer_pad)
+        }
+        if !image_ready && !output {v.space()}
+    } else {v.text("answer",if host && !output && b.read_choice == .Some(true) {"Running locally…"} else {"Sending decision…"},quiet)}
+}
+
+fn bot_primary(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { bg:.Some(rgb(0x171717)),color:.Some(rgb(0xfafafa)),hover_bg:.Some(rgb(0x303030)),
+        pressed_bg:.Some(rgb(0x404040)),font:font(13.0,true),pad:ui.Insets.xy(13.0,7.0),radius:8.0 })
+}
+
+fn bot_connect_card(s: State, mut v: ui.View<Msg>, small: bool) {
+    let at = current(s.desk)
+    let stamp = s.service_token
+    let entry = s.desk.spaces[at.space].entry
+    let allowed = activation_eligible(s,entry)
+    let occupied = s.bot.at.is_some()
+    let pad: f32 = if small { 12.0 } else { 24.0 }
+    let card = v.style(ui.Style {bg:.Some(rgb(PAPER)),radius:14.0,border_w:1.0,border:.Some(rgb(LINE))})
+    let quiet = label_style(mut v,12.5,MUTED,false)
+    let title = label_style(mut v,if small { 16.0 } else { 20.0 },INK,true)
+    let body = label_style(mut v,if small { 13.5 } else { 15.0 },BODY,false)
+    let primary = bot_primary(mut v)
+    let secondary = action_style(mut v,ACTIVE,INK,13.0,true)
+    let link = action_style(mut v,PAPER,LINK,12.5,false)
+    v.col("detail",ui.Box {w:.Fill,pad:ui.Insets.xy(pad,pad),gap:if small { 8.0 } else { 13.0 },style:card}) { mut v =>
+        let host = if s.daily_enabled { "Local Mac · System default · ChatGPT" } else { "OpenAI · ChatGPT subscription" }
+        v.text("company",host,quiet)
+        let heading = if occupied { "Chat open with ${s.bot.name}" }
+            else if allowed { "Chat with ${entry.name}" } else { "Choose a local bot" }
+        v.text_box("account",heading,.Fill,.Hug,title)
+        let info = if occupied { "Return to this temporary chat or end it before connecting another bot." }
+            else if allowed && s.daily_enabled { "${shorten(daily_selection(s.daily),42)}. Check sign-in to choose a model. No files or history are shared." }
+            else if allowed { "Check your Codex sign-in without opening a chat. No files, history or tools are shared." }
+            else { "Open a new chat with a built-in bot such as Kata. Group, project and custom bot chats stay local." }
+        v.text_box("description",info,.Fill,.Hug,body)
+        if occupied {
+            v.button_styled("return-chat","Return to chat",primary,.Bot(at,stamp,.Return))
+        } else if allowed {
+            v.row("actions",ui.Box {align:.Center,gap:8.0}) { mut v =>
+                v.button_styled("connect","Check sign-in",primary,.Bot(at,stamp,.Connect))
+                v.describe(0u8,"Check this Mac’s Codex sign-in with OpenAI. No chat opens and no message is sent.")
+                if s.activation.is_none() {
+                v.button_styled("sample","Try a sample",secondary,.Bot(at,stamp,.Preview))
+                v.describe(0u8,"Start an offline chat without using an account")
+                }
+            }
+        }
+    }
+    if allowed && !occupied {
+        v.text_box("explain","Starting a chat shares the bot’s role. Sending uses your subscription.",.Fill,.Hug,quiet)
+    }
+    if s.activation.is_some() { v.text_box("source","Imported role · Local copy · Tools off",.Fill,.Hug,quiet) }
+    else if s.daily_enabled && allowed && !occupied {
+        v.row("options",ui.Box {gap:5.0,align:.Center}) { mut v =>
+            v.button_styled("role","Bot settings",secondary,.Role(at,stamp,.Open))
+            v.button_styled("records","Past checks",link,.Bot(at,stamp,.Records))
+        }
+    } else { v.button_styled("records","View past connection tests",link,.Bot(at,stamp,.Records)) }
+}
+
+fn bot_issue(b: BotChat) -> str {
+    match b.issue {
+        .None => ""
+        .Unsupported => "This bot is unavailable. Choose a built-in bot in a new chat."
+        .CheckCancelled => "Changing tabs cancelled the sign-in check before it started."
+        .Launch => "Codex couldn’t open."
+        .Version => "The approved Codex installation couldn’t be verified."
+        .SignIn => if b.auth_unconfirmed { "Codex couldn’t verify the sign-in. Check the account in Codex." }
+            else if b.requests == 0 { "Sign in to Codex with ChatGPT on this Mac, then check again." }
+            else { "Codex needs a ChatGPT sign-in. Reconnect after signing in on this Mac." }
+        .DifferentAccount => "Use a ChatGPT sign-in in Codex. This chat can’t use API billing."
+        .AccountChanged => "Codex reported an account update. Check the sign-in again."
+        .Transport => "The connection closed unexpectedly."
+        .Deadline => if b.review_expired {"Review expired. No further action was approved."}
+            else if b.requests > 0 && b.uncertain { "The reply timed out." }
+            else if b.opened { "This chat closed after a period of inactivity." }
+            else if b.open_requested { "Opening the chat timed out." }
+            else if b.account_checked { "The sign-in check expired. Check it again when you’re ready." }
+            else { "The sign-in check timed out." }
+        .BadReply => "This response format couldn’t be verified."
+        .WrongThread => match b.mismatch {
+            .Thread => "Codex sent an update for a different conversation."
+            .Turn => "The Codex update didn’t match the active turn."
+            .Echo => "Codex returned a different copy of your message."
+            .Message => "Part of the reply didn’t match the active message."
+            .Snapshot => "The final Codex update didn’t match the streamed reply."
+            .Usage => "The usage update didn’t match the active turn."
+            .Unknown => "An update couldn’t be matched to this request."
+        }
+        .Tool => if b.fleet_context is .Some(ctx) && !ctx.channels.is_empty() {"The tool request or result didn’t match this chat’s permissions or expected sequence."} else {"A tool request was blocked. This chat accepts text only."}
+        .Retry => match b.retry_cause {
+            .Capacity => "The service reported a limit. This chat stopped without resending."
+            .SignIn => "Codex needs a valid sign-in. This chat stopped without resending."
+            .Offline => "The connection failed. This chat stopped without resending."
+            _ => "The service requested a retry. This chat stopped."
+        }
+        .FailedTurn => "Codex reported a failed turn."
+        .Service => if b.detail != .None && b.requests == 0 && !b.opened { live_diagnostic(b.detail,b.signal,b.reason) }
+            else { "Codex reported an error." }
+        .Capacity => "This conversation reached its limit."
+        .StopUnknown => "Stopped locally. Remote cancellation is unconfirmed."
+        .Offline => "The service could not be reached."
+        .Cleanup => "The temporary folder could not be removed."
+    }
+}
+
+fn bot_status(b: BotChat) -> str {
+    if b.verification_done && b.stage == .Completed {
+        if b.sample_check { return "Sample complete" }
+        return "Reply received · Chat closed"
+    }
+    match b.stage {
+        .Closed => "Closed"
+        .Connecting => if b.route == .Preview { "Starting sample…" } else { "Checking sign-in…" }
+        .Checked => "Signed in"
+        .Starting | .Opening => if b.route == .Preview { "Starting sample…" } else { "Opening chat…" }
+        .Ready | .Completed => if quick_chat(b) && b.requests > 0 {"Quick ask complete"} else if b.requests >= turn_limit(b) || b.lines.len() >= FLEET_ARCHIVE_LINES { "Chat limit reached" }
+            else if b.route == .Preview { "Offline sample" } else { "Connected to Codex" }
+        .Queued => if b.consultation.waiting {"Waiting for team…"} else {"Preparing message…"}
+        .Sending => if b.recovering_stream {"Codex reconnecting…"} else if b.started { "Replying…" } else { "Sending…" }
+        .Stopping => "Stopping…"
+        .Cancelled => "Reply stopped"
+        .Failed => if b.uncertain { "Reply unconfirmed" } else { "Disconnected" }
+    }
+}
+
+fn chat_outline(mut v:ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {bg:.Some(rgb(PAPER)),border_w:1.0,border:.Some(rgb(OB_NEUTRAL_BORDER)),radius:7.0,
+        hover_bg:.Some(rgb(WASH)),pressed_bg:.Some(rgb(ACTIVE)),color:.Some(rgb(INK)),font:font(12.0,false),pad:ui.Insets.xy(10.0,5.0)})
+}
+
+fn bot_view(s: State, mut v: ui.View<Msg>, width: f32, compact: bool) {
+    let b = s.bot
+    let at = current(s.desk)
+    let stamp = s.service_token
+    let small = compact || v.height() < 600.0
+    let dense_usage = small && s.fleet_session && b.route == .Codex
+    let gap: f32 = if dense_usage {4.0} else if small {9.0} else {11.0}
+    // Align the avatar and transcript with the draft text while keeping the 736pt measure ceiling.
+    let pad = std.num.max(composer_card_pad(small) + COMPOSER_FIELD_PAD, (width - CHAT_COLUMN) * 0.5)
+    let quiet = label_style(mut v,12.5,MUTED,false)
+    let normal = label_style(mut v,if small { 13.5 } else { 15.0 },BODY,false)
+    let emphasis = label_style(mut v,if small { 15.0 } else { 17.0 },INK,true)
+    let primary = bot_primary(mut v)
+    let secondary = action_style(mut v,WASH,INK,12.5,true)
+    let attention = label_style(mut v,13.0,ALERT,true)
+    let source = bot_source(b)
+    let active = bot_busy(b)
+    let terminal = b.verification_done || b.stage == .Failed || b.stage == .Cancelled || (b.requests >= turn_limit(b) || b.lines.len() >= FLEET_ARCHIVE_LINES) && !active
+    let saving = s.fleet_session && s.memory.saving
+    let header = chat_outline(mut v)
+    let title = label_style(mut v,if small {16.0} else {18.0},INK,true)
+    let meta = label_style(mut v,12.0,MUTED,false)
+    let face_size = if small {24.0f32} else {26.0f32}
+    v.row("bot-title",ui.Box {align:.Center,gap:8.0,pad:ui.Insets.xy(pad,0.0)}) { mut v =>
+        if quick_chat(b) {chat_badge(mut v,face_size)}
+        else if s.fleet_session && s.desk.spaces[at.space].entry.key == b.key && s.desk.spaces[at.space].entry.name == b.name {
+            fleet_face(s,mut v,at.space,face_size)
+        } else if !small {
+            let entry = s.desk.spaces[at.space].entry
+            if entry.key == b.key && entry.name == b.name {
+                let _ = original_portrait(s,mut v,entry,face_size,false)
+            }
+        }
+        v.text("name",if quick_chat(b) {"Quick ask"} else {b.name.clone()},title)
+        v.text("route",source,meta)
+        v.space()
+        if s.fleet_session && !small && !b.usage_open && usage_available(b) && (b.catalog.session_used.is_some() || b.catalog.week_used.is_some()) {
+            v.text("limits",usage_limits(b),meta)
+        }
+        if !b.lines.is_empty() && !b.leaving && !s.console.open && b.opened {
+            let find_btn = v.style(ui.Style {
+                bg:.Some(rgb(if b.find.open {OB_PROGRESS_BG} else {PAPER})),border_w:1.0,border:.Some(rgb(if b.find.open {OB_PROGRESS_BORDER} else {OB_NEUTRAL_BORDER})),radius:7.0,
+                hover_bg:.Some(rgb(WASH)),pressed_bg:.Some(rgb(ACTIVE)),color:.Some(ui.Color.clear()),font:font(1.0,false),pad:ui.Insets.zero()
+            })
+            v.stack("find-open",ui.Box {w:.Fixed(28.0),h:.Fixed(26.0)}) {mut v =>
+                v.button_box("action","Find in chat (Option Command F)",.Fill,.Fill,find_btn,.Bot(at,stamp,.FindChat(.Op(if b.find.open {.Close} else {.Open}))))
+                v.system_symbol("icon","magnifyingglass",28.0,13.0,2,.Color(rgb(if b.find.open {OB_PROGRESS_FG} else {INK})))
+                v.decorative()
+            }
+        }
+        if console_available(s) && !bot_busy(b) && !s.console.open {
+            let shell_btn = v.style(ui.Style {
+                bg:.Some(rgb(PAPER)),border_w:1.0,border:.Some(rgb(OB_NEUTRAL_BORDER)),radius:7.0,
+                hover_bg:.Some(rgb(WASH)),pressed_bg:.Some(rgb(ACTIVE)),color:.Some(ui.Color.clear()),font:font(1.0,false),pad:ui.Insets.zero()
+            })
+            v.stack("shell-open",ui.Box {w:.Fixed(28.0),h:.Fixed(26.0)}) {mut v =>
+                v.button_box("action","Open interactive terminal",.Fill,.Fill,shell_btn,.Bot(at,stamp,.Console("open","")))
+                v.system_symbol("icon","terminal",28.0,13.5,2,.Color(rgb(INK)))
+                v.decorative()
+            }
+        }
+        if aside_available(s) && !s.console.open {
+            let open = Msg.Aside(b.session,s.aside.epoch,.Show)
+            v.key(.Char(106u32),ui.Mods {cmd:true},open.clone())
+            v.button_styled("aside",aside_title(s.aside),header,move open)
+            v.describe(0u8,"Separate one-question chat with Codex. Command J.")
+        }
+        if !b.leaving && !b.consultation.waiting {
+            let label = if bot_before_chat(b) || b.verification_done { "Close" } else { "End chat" }
+            v.button_styled("end",label,header,.Bot(at,stamp,.Leave))
+            v.describe(0u8,"Close this session without signing out of Codex")
+        }
+    }
+    if !b.leaving && !saving {
+        v.rect("header-rule",ui.Box {h:.Fixed(1.0),style:surface(mut v,0xebebeb,0.0)})
+        v.decorative()
+    }
+    if b.find.open && !b.leaving && !s.console.open && b.opened {
+        let f_hits = chat_find_matches(b.lines, b.find.query)
+        let f_count = f_hits.len()
+        let f_pos = if f_count == 0 { 0u64 } else { std.num.min(b.find.cursor, f_count - 1) + 1 }
+        let f_card = ob_card_style(mut v, OB_CARD_SURFACE, 9.0)
+        let f_input = v.style(ui.Style {
+            bg:.Some(rgb(PAPER)), border_w:1.0, border:.Some(rgb(LINE)),
+            color:.Some(rgb(if b.find.query.is_empty() {0x7c828d} else {INK})),
+            font:font(13.0, false), radius:7.0,
+            pad:ui.Insets { left: 28.0, right: 8.0, top: 4.0, bottom: 4.0 },
+            caret_ink:.Some(rgb(OB_PROGRESS_FG))
+        })
+        let f_btn = v.style(ui.Style {
+            bg:.Some(rgb(PAPER)), hover_bg:.Some(rgb(WASH)), pressed_bg:.Some(rgb(ACTIVE)),
+            border_w:1.0, border:.Some(rgb(LINE)), color:.Some(rgb(BODY)),
+            font:md_font(.Code, 11.0, true), radius:6.0, pad:ui.Insets.xy(7.0, 3.5)
+        })
+        v.row("chat-find-wrap", ui.Box { w:.Fill, pad:ui.Insets { left: pad, right: pad, top: 4.0, bottom: 2.0 } }) { mut v =>
+            v.stack("chat-find-stack", ui.Box { w:.Fill, h:.Fixed(40.0), style:f_card }) { mut v =>
+                v.row("chat-find-bar", ui.Box { w:.Fill, h:.Fill, align:.Center, gap:7.0, pad:ui.Insets.xy(8.0, 6.0) }) { mut v =>
+                    let bar_idx = v.open[v.open.len() - 1].to_u64()
+                    v.decl.id[bar_idx] = bot_page().child("chat-find-bar")
+                    v.field("query", "Find in this conversation…", b.find.query, ui.FieldSpec { w:.Fill, h:.Fixed(28.0), style:f_input }, { move q => Msg.Bot(at, stamp, .FindChat(.Query(move q))) })
+                    v.on_key(.Enter, ui.Mods {}, .Bot(at, stamp, .FindChat(.Op(.Next))))
+                    v.on_key(.Enter, ui.Mods { shift: true }, .Bot(at, stamp, .FindChat(.Op(.Prev))))
+                    v.on_key(.Escape, ui.Mods {}, .Bot(at, stamp, .FindChat(.Op(.Close))))
+                    let count_txt = if b.find.query.trim().is_empty() { "Type to find" }
+                        else if f_count == 0 { "No matches" }
+                        else { "${f_pos} of ${f_count}" }
+                    v.text("count", count_txt, v.style(ui.Style { color:.Some(rgb(if !b.find.query.trim().is_empty() && f_count == 0 { OB_WARNING_FG } else { MUTED })), font:md_font(.Code, 11.5, false) }))
+                    v.button_styled("prev", "↑", f_btn, .Bot(at, stamp, .FindChat(.Op(.Prev))))
+                    v.describe(0u8, "Previous match")
+                    v.button_styled("next", "↓", f_btn, .Bot(at, stamp, .FindChat(.Op(.Next))))
+                    v.describe(0u8, "Next match")
+                    v.button_styled("close", "Esc", f_btn, .Bot(at, stamp, .FindChat(.Op(.Close))))
+                    v.describe(0u8, "Close find bar")
+                }
+                v.row("mark", ui.Box { h:.Fill, align:.Center, pad:ui.Insets { left: 16.0 } }) { mut v =>
+                    v.decorative()
+                    workspace_icon(mut v, "magnifyingglass", 16.0, MUTED)
+                }
+            }
+        }
+    }
+    if console_should_show(s) && !console_docked_agent(s) {console_view(s,mut v,pad,false);return}
+    if s.fleet_session && b.opened && b.requests == 0 && !s.memory.resume.is_empty() {
+        v.text_box("prior","Send includes all ${s.memory.prior.len()/2} previous turns with your message.",.Fill,.Hug,quiet)
+    }
+    if s.fleet_session && s.memory.share {
+        v.text_box("granted",if s.memory.snapshot_provider == LIVE_LINEAR {"Linear · Live assigned issue identifiers and titles · No writes"} else {"${grant_name(s.memory.snapshot_provider)} · Reviewed snapshot only"},.Fill,.Hug,quiet)
+    }
+    if saving {
+        let state = if s.memory.failed {"Save failed. Copy unsaved replies before closing."} else if s.memory.committed == 0 {"Saving completed turns on this Mac"} else {"Saved locally · ${s.memory.committed} turns"}
+        v.col("local-status-row",ui.Box {w:.Fill,gap:6.0}) { mut v =>
+            v.text_box("local-status",state,.Fill,.Hug,if s.memory.failed {attention} else {quiet})
+            if !b.lines.is_empty() && !b.leaving {separator(mut v,"transcript-top-rule",false)}
+        }
+    }
+    if b.leaving {
+        v.text_box("question",if b.recovering_draft && b.issue==.WrongThread && b.mismatch==.Unknown {"Reply unconfirmed · Draft recovered"} else if b.recovering_draft && !b.draft.is_empty() {"Keep your unsent follow-up?"} else if b.recovering_draft {"Carry this question to a new draft?"} else if saving {"End this chat?"} else {"End this temporary chat?"},.Fill,.Hug,emphasis)
+        let effect = if b.recovering_draft && !b.draft.is_empty() {"Only this draft moves to a new chat. The earlier request may still finish. Closing clears the current chat and its source permissions."} else if b.recovering_draft {"The original request may still finish at the provider. Close this chat and carry only your last question to an unsent draft. Replies, history, skills and source permissions will be cleared. Review before sending again."} else if saving {"Saved turns stay on this Mac. Drafts and unsaved replies will be cleared. Pending work may still finish at the provider."} else if active { "This clears the messages and stops listening. A message already sent may still finish at the provider." }
+            else { "Messages and unsent chat text will be cleared. Your local note and Codex sign-in stay unchanged." }
+        v.text_box("discard",if s.aside.exists {"${effect} The side chat will also close and lose its draft and answer."} else {effect.clone()},.Fill,.Hug,normal)
+        if b.recovering_draft {
+            v.text_box("carried-question",quoted_excerpt(recovery_text(s),400),.Fill,.Hug,normal)
+        }
+        v.row("end-actions",ui.Box {align:.Center,gap:8.0}) { mut v =>
+            v.button_styled("keep","Keep chat",secondary,.Bot(at,stamp,.Keep))
+            if b.recovering_draft {
+                v.button_styled("confirm-draft",if b.draft.is_empty() {"Carry question"} else {"Keep draft"},primary,.Bot(at,stamp,.ConfirmDraft))
+            } else {v.button_styled("discard",if saving {"End chat"} else {"End and clear"},primary,.Bot(at,stamp,.Discard))}
+        }
+        v.space()
+        return
+    }
+    if s.fleet_session && (!s.autonomous || b.host_kind == "save_memory") && b.stage == .Sending && !b.read_request.is_empty() {
+        review_action_view(s,mut v,b,false,pad)
+        return
+    }
+    if direct_pending(b) {
+        v.space()
+        let phase=if bot_starting(b) {1.0f32} else if b.account_checked {0.64f32} else {0.28f32}
+        let progress=v.spring("connecting",phase,motion.SWIFT)
+        v.col("opening",ui.Box {gap:9.0,pad:ui.Insets.xy(pad,12.0)}) {mut v =>
+            v.text("label",if bot_starting(b) {"Opening chat…"} else {"Connecting to Codex…"},emphasis)
+            v.stack("track",ui.Box {w:.Fixed(180.0),h:.Fixed(3.0),style:surface(mut v,LINE,2.0)}) {mut v =>
+                v.rect("progress",ui.Box {w:.Fixed(180.0*std.num.clamp(progress,0.0,1.0)),h:.Fill,style:surface(mut v,LINK,2.0)})
+            }
+        }
+        v.space()
+        return
+    }
+    if bot_before_chat(b) {
+        bot_connection_view(s,mut v,small)
+        return
+    }
+    let panel_open = b.picker.open || s.branch.mode != .Closed
+    let inspect_reveal = if s.instant_ink {if panel_open {1.0f32} else {0.0f32}} else {std.num.clamp(v.spring("inspect-reveal",if panel_open {1.0} else {0.0},motion.SWIFT),0.0,1.0)}
+    if b.picker.open {
+        v.row("split",ui.Box {w:.Fill,h:.Fill,gap:12.0}) {mut v =>
+            if width>=780.0 {v.col("chat",ui.Box {w:.Fill,h:.Fill}) {mut v =>
+                transcript_view(s,mut v,width-394.0,small,terminal,gap,pad)
+            }}
+            v.col("inspect",ui.Box {w:if width>=780.0 {.Fixed(382.0)} else {.Fill},h:.Fill}) {mut v => picker_view(s,mut v,if width>=780.0 {382.0} else {width},inspect_reveal)}
+        }
+    } else if s.branch.mode != .Closed {
+        v.row("split",ui.Box {w:.Fill,h:.Fill,gap:12.0}) {mut v =>
+            if width>=780.0 {v.col("chat",ui.Box {w:.Fill,h:.Fill}) {mut v =>
+                transcript_view(s,mut v,width-394.0,small,terminal,gap,pad)
+            }}
+            v.col("inspect",ui.Box {w:if width>=780.0 {.Fixed(382.0)} else {.Fill},h:.Fill}) {mut v => branch_drawer(s,mut v,if width>=780.0 {382.0} else {width},inspect_reveal)}
+        }
+    }
+    else {transcript_view(s,mut v,width,small,terminal,gap,pad)}
+    // A long response must not obscure the delivery or cancellation state.
+    if (b.stage == .Failed && b.requests > 0) || b.stage == .Cancelled {
+        v.col("outcome",ui.Box {w:.Fill,gap:5.0}) { mut v =>
+            if b.stage == .Cancelled {
+                v.text_box("delivery","Cancellation confirmed. The reply is incomplete.",.Fill,.Hug,normal)
+            } else {
+                if inline_recovery(s) {
+                    v.col("recovery",ui.Box {gap:6.0,pad:ui.Insets.xy(13.0,11.0),style:v.style(ui.Style {bg:.Some(rgb(OB_WARNING_BG)),border_w:1.0,border:.Some(rgb(OB_WARNING_BORDER)),radius:11.0})}) {mut v =>
+                        v.text("status","Delivery unconfirmed",attention)
+                        v.text_box("why","Codex sent an unmatched update. The request may still finish. Nothing was resent.",.Fill,.Hug,normal)
+                        v.row("choices",ui.Box {gap:8.0,align:.Center}) {mut v =>
+                            if tab_navigable(s) && s.parked.len()<4 {
+                                v.button_styled("park","Keep open in Inbox",bot_primary(mut v),.Inbox(stamp,.Show))
+                                v.describe(0u8,"Keep the transcript and draft in this window. Return from Inbox.")
+                            }
+                            v.button_styled("review",if b.draft.is_empty() {"Review recovered question"} else {"Review unsent draft"},secondary,.Bot(at,stamp,.RecoverDraft))
+                        }
+                    }
+                } else {v.text_box("issue",bot_issue(b),.Fill,.Hug,attention)}
+                if b.uncertain && !inline_recovery(s) {
+                    let label = if b.route == .Preview { "Your text stayed on this Mac. Nothing was resent." }
+                        else { "Delivery may have occurred. Nothing will be resent automatically." }
+                    v.text_box("delivery",label,.Fill,.Hug,normal)
+                    if reconnect_allowed(s) {
+                        v.row("options",ui.Box {gap:8.0}) {mut v =>
+                            v.button_styled("continue","Continue chat",bot_primary(mut v),.Compact(s.service_token,s.compact.epoch,.Reconnect))
+                            v.button_styled("recover-draft",if b.draft.is_empty() {"Review new draft"} else {"Review unsent draft"},secondary,.Bot(at,stamp,.RecoverDraft))
+                        }
+                    } else if !recovery_text(s).is_empty() {
+                        v.button_styled("recover-draft",if b.draft.is_empty() {"Review new draft"} else {"Review unsent draft"},secondary,.Bot(at,stamp,.RecoverDraft))
+                    }
+                }
+            }
+        }
+    }
+    if s.fleet_session {studio_view(s,mut v);tool_activity(s,b,mut v)}
+    if s.page > 0 {
+        v.row("offscreen-jump",ui.Box {w:.Fill,pad:ui.Insets.xy(pad,2.0),align:.Center}) {mut v =>
+            v.space()
+            jump_latest_bar(mut v,offscreen_needs_you(b,s.page,s.autonomous),.Latest,.Latest)
+        }
+    }
+    if !b.consultation.problem.is_empty() {
+        v.text_box("team-problem",b.consultation.problem,.Fill,.Hug,attention)
+    }
+    if console_docked_agent(s) {
+        console_view(s,mut v,pad,true)
+    } else {
+        if s.console.open && s.console.session==b.session && console_available(s) && !console_should_show(s) {
+            console_grace_ribbon(s,mut v,pad)
+        }
+        bot_composer(s,mut v,small,terminal,width)
+    }
+}
+
+fn bot_record_card(s: State, mut v: ui.View<Msg>, small: bool) {
+    if !s.bot.review_earlier && s.live_history.kind != .Missing { live_history_view(s,mut v,small); return }
+    if s.account_record.kind != .Missing { account_record_view(s,mut v,small); return }
+    let at = current(s.desk)
+    let quiet = label_style(mut v,12.5,MUTED,false)
+    let title = label_style(mut v,if small { 15.0 } else { 18.0 },INK,true)
+    let body = label_style(mut v,if small { 13.5 } else { 15.0 },BODY,false)
+    let card = v.style(ui.Style {bg:.Some(rgb(PAPER)),radius:14.0,border_w:1.0,border:.Some(rgb(LINE))})
+    let link = action_style(mut v,PAPER,LINK,12.5,false)
+    let pad: f32 = if small { 12.0 } else { 24.0 }
+    v.col("detail",ui.Box {w:.Fill,pad:ui.Insets.xy(pad,pad),gap:if small { 7.0 } else { 13.0 },style:card}) { mut v =>
+        v.text("account","Bot chat test",title)
+        v.text_box("record",bot_evidence_label(s.saved_chat),.Fill,.Hug,body)
+        separator(mut v,"earlier-line",false)
+        v.text("earlier","Earlier connection tests",quiet)
+        if s.saved_probe == .TurnError {
+            v.text_box("first","1. Thread opened. No turn confirmed.",.Fill,.Hug,body)
+            v.text_box("second","2. Turn started. No reply confirmed.",.Fill,.Hug,body)
+        } else { v.text_box("first","Earlier test records unavailable.",.Fill,.Hug,body) }
+    }
+    v.text_box("explain","Saved results only. Opening this view sends nothing.",.Fill,.Hug,quiet)
+    v.button_styled("records","Back to connection",link,.Bot(at,s.service_token,.Records))
+}
+
+fn transcript_scroll_key(b:BotChat,end:u64) -> str {
+    if end!=0 && end==b.replaced_review_end {return "bot-lines-${b.session}-${end}-replaced"}
+    "bot-lines-${b.session}-${end}"
+}
+
+fn transcript_view(s:State,mut v:ui.View<Msg>,width:f32,small:bool,terminal:bool,gap:f32,pad:f32) {
+    let b=s.bot
+    let dense_usage=small && s.fleet_session && b.route==.Codex
+    let normal=label_style(mut v,if small {13.5} else {15.0},BODY,false)
+    let emphasis=label_style(mut v,if small {15.0} else {17.0},INK,true)
+    let secondary=action_style(mut v,WASH,INK,12.5,true)
+    let attention=label_style(mut v,13.0,ALERT,true)
+    let room = width - 2.0 * pad
+    let settled = b.stage == .Completed && b.completions > 0
+    let reply_settle = if s.instant_ink {if settled {1.0f32} else {0.0f32}} else {std.num.clamp(v.spring("reply-settle",if settled {1.0} else {0.0},motion.SETTLE),0.0,1.0)}
+    let slice = history_slice(b.lines,s.page,room,v.height(),gap)
+    if slice.page==0 && !b.passage.is_empty() && b.passage==passage_source(s) {
+        v.col("passage-review",ui.Box {w:.Fill,h:.Fill,pad:ui.Insets.xy(pad,8.0)}) {mut v =>
+            passage_view(s,mut v,small)
+        }
+        return
+    }
+    v.scroll(transcript_scroll_key(b,slice.end),ui.Box {h:.Fill,gap,pad:ui.Insets {top:if dense_usage {8.0} else if small {8.0} else {14.0},right:pad,bottom:if dense_usage {10.0} else {24.0},left:pad}}) { mut v =>
+        if b.branch_origin is .Some(origin) {
+            branch_origin_banner(s,mut v,origin,room)
+        }
+        if slice.start > 0 || slice.page > 0 {
+            v.row("paging",ui.Box {align:.Center,gap:8.0}) { mut v =>
+                if slice.start > 0 { v.button_styled("older","Earlier",secondary,.Older) }
+                if slice.page > 1 { v.button_styled("next","Newer",secondary,.Newer(slice.page - 1)) }
+                if slice.page > 0 { v.button_styled("latest","Latest",secondary,.Latest) }
+            }
+        }
+        if b.lines.is_empty() && !terminal && !b.consultation.waiting && b.consultation.notes.is_empty() && b.stage != .Queued {
+            let title = if quick_chat(b) {"Ask one question"} else if b.route == .Preview { "Try a sample message" } else { "Your chat with ${b.name} is ready" }
+            let hint = if quick_chat(b) {"Codex receives your question without the bot’s role, history or tools. This answer won’t be saved. Sending uses your subscription."} else if b.route == .Preview { "This example echoes what you write. It stays on this Mac and uses no subscription." }
+                else if b.fleet_context is .Some(c) && c.provider == "host" {entry_scope(c.channels)}
+                else if creative_chat(b) {CREATIVE_SCOPE}
+                else if s.fleet_session && s.memory.share && s.memory.snapshot_provider == LIVE_LINEAR {"Current assigned Linear issue identifiers and titles are sent automatically to OpenAI, once per turn. No Linear writes. Sending uses your subscription."}
+                else if s.fleet_session && s.memory.share {"This bot can look up only the ${grant_name(s.memory.snapshot_provider)} snapshot you reviewed. Sending uses your subscription."}
+                else if b.fleet_context.is_some() { "${b.name} is using the instructions you reviewed. This temporary chat has no tools or connectors. Sending uses your subscription." }
+                else if b.config.role.is_empty() { "${b.name} uses a built-in role. No private history, files or tools are connected. Sending uses your ChatGPT subscription." }
+                else { "This chat uses the role you reviewed. No private history, files or tools are connected. Sending uses your ChatGPT subscription." }
+            if !quick_chat(b) && b.route != .Preview && b.follow_excerpt.is_empty() && s.fleet_session {
+                ob_empty_starters_view(s, mut v, current(s.desk), s.service_token, room, normal, hint)
+                if b.fleet_context.is_some() {
+                    let sr_only = v.style(ui.Style { color:.Some(ui.Color.clear()), font:font(1.0, false) })
+                    v.text_box("context", hint, .Fixed(1.0), .Fixed(1.0), sr_only)
+                }
+            } else {
+                if !b.follow_excerpt.is_empty() && b.requests==0 {graph_follow_reference(s,mut v,small)}
+                else {v.text_box("greeting",title,.Fill,.Hug,emphasis)}
+                v.text_box("context",hint,.Fill,.Hug,normal)
+            }
+        }
+        for i in slice.start..slice.end {
+            message(s,mut v,b.lines[i],room)
+            if b.lines[i].author.is_empty() {
+                for r in b.receipts {
+                    if r.line==b.lines[i].id {
+                        let status=if r.accepted {"Accepted"} else if b.stage==.Sending {"Sent · awaiting confirmation"} else {"Unconfirmed"}
+                        v.row("receipt-${r.line}",ui.Box {justify:.End}) {mut v =>
+                            v.text("label",fit(mut v,"${r.title} · ${status}",room,12.5,false),label_style(mut v,12.5,MUTED,false))
+                        }
+                    }
+                }
+            }
+            if !b.lines[i].author.is_empty() {
+                if slice.page == 0 && i + 1 == slice.end {ob_work_steps_view(s,b,mut v,room)}
+                let settle = if i + 1 == slice.end && settled && b.settled_line == b.lines[i].id {reply_settle} else {1.0f32}
+                reply_tools(s,mut v,b.lines[i],slice.start > 0,i + 1 == slice.end,settle)
+            }
+        }
+        if slice.page==0 && b.follow_parent!=0 && b.stage==.Completed {
+            passage_view(s,mut v,small)
+        }
+        if slice.page==0 && !b.search_limit_note.is_empty() {
+            v.text_box("search-limit",b.search_limit_note,.Fill,.Hug,attention)
+        }
+        if slice.page==0 && (slice.end == 0 || b.lines[slice.end-1].author.is_empty()) {ob_work_steps_view(s,b,mut v,room)}
+        if slice.page==0 {ob_approval_receipts_view(s,b,mut v,room)}
+        if slice.page==0 && !console_docked_agent(s) {bot_thinking_view(s,b,mut v,false)}
+        if slice.page==0 {team_review_view(s,mut v,small,room)}
+        if slice.page==0 && graph_history_visible(s) {
+            if small && return_current(b) {v.rect("history-gap",ui.Box {h:.Fixed(12.0)});v.decorative()}
+            graph_history_view(s,mut v,small)
+        }
+        if slice.page==0 && (!b.consultation.notes.is_empty() || b.consultation.waiting) {
+            v.spacer("transcript-tail",.Fixed(1.0),.Fixed(if dense_usage {6.0} else {12.0}))
+        }
+        if b.stage == .Failed && b.requests == 0 {
+            v.text_box("issue",bot_issue(b),.Fill,.Hug,attention)
+            v.text_box("delivery","No message was sent.",.Fill,.Hug,normal)
+        }
+    }
+}

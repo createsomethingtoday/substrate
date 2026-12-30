@@ -1,0 +1,91 @@
+namespace substrate
+
+fn fleet_picker_fixture() -> State {
+    let source = fleet_sample_ui()
+    for i in 0..source.fleet.len() {source.fleet[i].agent = "codex"}
+    let s = fleet_state(source.fleet)
+    s.fleet_chat_enabled = true
+    move s
+}
+
+test "fleet picker synthetic clicks review optional bundled skill and explicit continuation" {
+    provide {ui.WindowHost,std.sys.Host} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for size in [(550u64,460u64),(1120u64,740u64)] {
+            let (w,h) = size
+            let s = fleet_picker_fixture()
+            let scene = ui.Scene.open<Msg>(1024,w.to_f32(),h.to_f32())
+            scene.prefer(.Instant)
+            let reader = ui.key("fleet").child("reader")
+            let tabs = reader.child("tabs")
+            let review = reader.child("page-0-4-0")
+            frame(mut scene,s)
+            assert s.fleet_skill.is_none()
+            assert click(mut scene,mut s,tabs.child("tab-4"))
+            let toggle = review.child("task-context").child("heading").child("toggle")
+            assert scene.rect_of(review.child("instructions")).is_none()
+            assert click(mut scene,mut s,toggle)
+            assert native_label(scene,review.child("instructions")) == fleet_instructions(s.fleet[0],.None)
+            assert native_label(scene,review.child("scope")).contains("No connectors, tools or history")
+            assert inside_output(scene,reader,reader.child("chat-actions").child("continue"))
+            assert capture(s,"plan/cook-chat-picker-soul",w,h)
+            assert click(mut scene,mut s,tabs.child("tab-1"))
+            assert click(mut scene,mut s,reader.child("page-0-1-0").child("skill-1").child("read"))
+            assert click(mut scene,mut s,reader.child("page-0-3-1").child("choose-skill"))
+            assert s.fleet_skill == .Some(1)
+            assert click(mut scene,mut s,toggle)
+            assert native_label(scene,review.child("instructions")) == fleet_instructions(s.fleet[0],.Some(1))
+            assert click(mut scene,mut s,toggle)
+            assert capture(s,"plan/cook-chat-picker-bundled",w,h)
+            assert click(mut scene,mut s,review.child("clear-skill"))
+            assert s.fleet_skill.is_none()
+            assert !s.fleet_session && s.bot.requests == 0
+            assert click(mut scene,mut s,reader.child("chat-actions").child("continue"))
+            assert s.fleet_session && s.service == .Some(.Codex)
+            assert s.bot.at.is_none() && s.bot.requests == 0
+        }
+    }
+}
+
+test "fleet picker resets skill on bot pick and blocks unsupported and disabled entry" {
+    let s = fleet_picker_fixture()
+    let cmds = ui.Cmds.new<Msg>()
+    fleet_action(mut s,.UseSkill(1),mut cmds)
+    assert s.fleet_skill == .Some(1)
+    fleet_action(mut s,.UseSkill(0),mut cmds)
+    assert s.fleet_skill == .Some(0)
+    fleet_action(mut s,.UseSkill(999),mut cmds)
+    assert s.fleet_skill == .Some(0)
+    fleet_action(mut s,.Pick(1),mut cmds)
+    assert s.fleet_skill.is_none() && s.desk.active == 1
+    s.fleet[1].agent = "unsupported"
+    fleet_action(mut s,.Tab(4),mut cmds)
+    assert fleet_instructions(s.fleet[1],s.fleet_skill).is_empty()
+    fleet_action(mut s,.Continue,mut cmds)
+    assert !s.fleet_session && s.bot.requests == 0
+    s.fleet_chat_enabled = false
+    fleet_action(mut s,.UseSkill(0),mut cmds)
+    assert s.fleet_skill.is_none()
+    fleet_action(mut s,.Continue,mut cmds)
+    assert !s.fleet_session && s.bot.requests == 0
+}
+
+test "fleet picker unsupported and disabled synthetic views" {
+    provide {ui.WindowHost,std.sys.Host} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let s = fleet_picker_fixture()
+        s.fleet_tab = 4
+        s.fleet[0].agent = "unsupported"
+        let scene = ui.Scene.open<Msg>(1024,550.0,460.0)
+        frame(mut scene,s)
+        let reader = ui.key("fleet").child("reader")
+        assert scene.rect_of(reader.child("chat-actions").child("continue")).is_none()
+        assert capture(s,"plan/cook-chat-picker-unsupported",550,460)
+        s.fleet_tab = 0
+        s.fleet_chat_enabled = false
+        scene.invalidate()
+        frame(mut scene,s)
+        assert scene.rect_of(reader.child("tabs").child("tab-4")).is_none()
+        assert capture(s,"plan/cook-chat-picker-disabled",550,460)
+    }
+}

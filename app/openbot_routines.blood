@@ -1,0 +1,102 @@
+namespace substrate
+
+// Single-sentence routine summary and inline switch helpers
+// (inspired by CopilotKit/OpenBot docs/routines.md and
+// app/src/components/routines/routine-row.tsx).
+
+fn ob_clock_12h(hour: i64, minute: i64) -> str {
+    let suffix = if hour < 12 { "AM" } else { "PM" }
+    let h12 = if hour % 12 == 0 { 12i64 } else { hour % 12 }
+    if minute == 0 { return "${h12}:00 ${suffix}" }
+    let mpad = if minute < 10 { "0${minute}" } else { "${minute}" }
+    "${h12}:${mpad} ${suffix}"
+}
+
+fn ob_dow_short(day: str) -> str {
+    match day {
+        "0" | "7" => "Sun"
+        "1" => "Mon"
+        "2" => "Tue"
+        "3" => "Wed"
+        "4" => "Thu"
+        "5" => "Fri"
+        "6" => "Sat"
+        _ => ""
+    }
+}
+
+fn ob_dow_label(field: str) -> str {
+    match field {
+        "*" => "Daily"
+        "1-5" => "Weekdays"
+        "0,6" | "6,0" => "Weekends"
+        "0" | "7" => "Sundays"
+        "1" => "Mondays"
+        "2" => "Tuesdays"
+        "3" => "Wednesdays"
+        "4" => "Thursdays"
+        "5" => "Fridays"
+        "6" => "Saturdays"
+        _ => {
+            if !field.contains(",") { return "" }
+            let parts = field.split(",")
+            if parts.len() < 2 || parts.len() > 6 { return "" }
+            let names: Vec<str> = []
+            for p in parts {
+                let s = ob_dow_short(p.trim())
+                if s.is_empty() { return "" }
+                names.push(move s)
+            }
+            std.text.join(names, ", ")
+        }
+    }
+}
+
+// Convert common 5-field cron expressions into calm human phrases
+// (e.g. "0 9 * * 1-5" -> "Weekdays at 9:00 AM"). Falls back to schedule_human().
+fn ob_schedule_sentence(raw: str) -> str {
+    let trimmed = raw.trim()
+    let parts = trimmed.split(" ")
+    if parts.len() == 5 {
+        let min_f = parts[0]
+        let hr_f = parts[1]
+        let dom_f = parts[2]
+        let mon_f = parts[3]
+        let dow_f = parts[4]
+        if dom_f == "*" && mon_f == "*" {
+            if min_f.starts_with("*/") && hr_f == "*" && dow_f == "*" {
+                if parse_uint_range(min_f[2..min_f.len()].clone(), 1, 59) is .Some(n) {
+                    return if n == 1 { "Every minute" } else { "Every ${n} min" }
+                }
+            }
+            if parse_uint_range(min_f.clone(), 0, 59) is .Some(m) {
+                if hr_f.starts_with("*/") && dow_f == "*" {
+                    if parse_uint_range(hr_f[2..hr_f.len()].clone(), 1, 23) is .Some(h_step) {
+                        return if h_step == 1 { "Every hour" } else { "Every ${h_step} hours" }
+                    }
+                }
+                if hr_f == "*" && dow_f == "*" {
+                    return if m == 0 { "Every hour" } else { "Hourly at :${if m < 10 {"0${m}"} else {"${m}"}}" }
+                }
+                if parse_uint_range(hr_f.clone(), 0, 23) is .Some(h) {
+                    let day = ob_dow_label(dow_f)
+                    if !day.is_empty() {
+                        return "${day} at ${ob_clock_12h(h, m)}"
+                    }
+                }
+            }
+        }
+    }
+    schedule_human(raw)
+}
+
+fn ob_routine_sentence(j: AutomationJob) -> str {
+    let sched = ob_schedule_sentence(j.schedule)
+    if j.retired { return "${sched} · ${j.bot_name} · Retired" }
+    if !j.blocked_reason.trim().is_empty() { return "${sched} · ${j.bot_name} · Blocked" }
+    "${sched} · ${j.bot_name}"
+}
+
+fn ob_routine_toggle_label(j: AutomationJob) -> str {
+    if j.enabled { "Pause" } else { "Enable" }
+}

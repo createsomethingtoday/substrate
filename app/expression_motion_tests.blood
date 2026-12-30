@@ -1,0 +1,75 @@
+namespace substrate
+
+test "expressive motion has distinct bounded envelopes and settles exactly" {
+    let (gx,gy)=expression_offset(.Glide,0.0)
+    let (px,py)=expression_offset(.Pulse,0.5)
+    let (wx,wy)=expression_offset(.Wave,0.0)
+    assert gx==8.0 && gy==0.0
+    assert px==0.0 && py==5.0
+    assert wx==0.0 && wy==2.25
+    for mode in [ReplyExpression.Glide,ReplyExpression.Pulse,ReplyExpression.Wave] {
+        let (x,y)=expression_offset(mode,1.0)
+        assert x==0.0 && y==0.0
+    }
+}
+
+test "expressive boundary does not split the leading word at 22 bytes" {
+    for mode in [ReplyExpression.Glide,ReplyExpression.Pulse] {
+        let s=markdown_fixture("Start with the team brief.")
+        s.bot.expression=mode
+        s.bot.stage=.Sending
+        stream_step(mut s,0)
+        assert ink_progress(s.ink,24)==0.0
+        assert ink_progress(s.ink,20)==0.0
+        stream_step(mut s,80)
+        assert ink_progress(s.ink,24)==ink_progress(s.ink,20)
+        assert ink_progress(s.ink,0)<1.0
+        assert s.bot.lines[1].body=="Start with the team brief."
+        stream_step(mut s,INK_MS)
+        assert s.ink.batches.is_empty()
+    }
+}
+
+test "expressive words preserve shaping accessible source and layout while moving" {
+    provide {ui.WindowHost} {
+        for mode in [ReplyExpression.Glide,ReplyExpression.Pulse] {
+            let s=markdown_fixture("Start with the team brief.")
+            s.bot.expression=mode
+            s.bot.stage=.Sending
+            stream_step(mut s,0)
+            let scene=ui.Scene.open<Msg>(2048,550.0,460.0)
+            scene.prefer(.Instant)
+            frame(mut scene,s)
+            let answer=bot_page().child("bot-lines-${s.bot.session}-2").child("reply-2").child("answer")
+            let run=answer.child("item-0").child("text").child("row-0").child("run-0")
+            assert native_label(scene,run.child("source"))==s.bot.lines[1].body
+            assert native_label(scene,run.child("word-0").child("word")).is_empty()
+            let .Some(before)=scene.rect_of(run.child("source")) else {assert false;return}
+            let .Some(first)=scene.rect_of(run.child("word-0").child("word")) else {assert false;return}
+            stream_step(mut s,80)
+            scene.invalidate()
+            frame(mut scene,s)
+            let .Some(after)=scene.rect_of(run.child("source")) else {assert false;return}
+            let .Some(next)=scene.rect_of(run.child("word-0").child("word")) else {assert false;return}
+            assert before.x==after.x && before.y==after.y && before.w==after.w && before.h==after.h
+            if mode==.Glide {assert next.x<first.x && next.y==first.y} else {assert next.x==first.x && next.y>first.y}
+            assert inside_output(scene,bot_page(),bot_field())
+            s.instant_ink=true
+            stream_step(mut s,90)
+            assert s.ink.batches.is_empty()
+            scene.invalidate()
+            frame(mut scene,s)
+            assert native_label(scene,answer)==s.bot.lines[1].body
+        }
+    }
+}
+
+test "expressive final item resets a reused provisional line" {
+    let s=markdown_fixture("Working")
+    s.bot.stage=.Sending
+    stream_step(mut s,10)
+    s.bot.expression=.Glide
+    s.bot.lines[1].body="The final answer"
+    stream_step(mut s,60)
+    assert s.ink.expression==.Glide && s.ink.batches.len()==1 && s.ink.batches[0].start==0
+}

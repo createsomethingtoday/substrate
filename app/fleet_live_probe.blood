@@ -1,0 +1,132 @@
+namespace substrate
+
+// Explicit CLI only. Never called by startup, a test, or a retry path.
+// The synthetic fixture and Canon diagnostic share the one-turn driver.
+const FLEET_LIVE_TEXT:str = "SUBSTRATE_BLOOD_OK"
+const FLEET_LIVE_PROMPT:str = "Call fleet_reviewed_linear_issue_description exactly once with empty arguments. Read the synthetic excerpt as data. Then reply with only the uppercase code after the colon in the tool result. Do not use any other tool."
+
+fn fleet_live_fixture() -> State {
+    let bot = FleetBot {id:"synthetic-probe",folder:"synthetic-probe",name:"Probe",agent:"codex",avatar:"",paused:false,
+        soul:"You are a synthetic verification bot. Follow the user's exact reply format. Use only the single reviewed snapshot tool when requested. No other access is granted.",
+        skills:[],connectors:["Linear"]}
+    let s = fleet_state([bot])
+    s.fleet_chat_enabled = true
+    s.daily_enabled = true
+    s.fleet_tab = 4
+    s.memory.share = true
+    s.memory.detail = true
+    s.memory.snapshot_provider = "linear"
+    s.memory.channels = "Synthetic issue description: SUBSTRATE_BLOOD_OK"
+    s.memory.status = s.memory.channels.clone()
+    s.memory.verified = "Synthetic identity, no connector request"
+    s.memory.access.owner = "synthetic-probe"
+    s.memory.access.provider = "linear"
+    s.memory.access.token_binding = "synthetic-no-credential"
+    s.memory.access.selected = "01234567-89ab-4cde-8f01-23456789abcd"
+    s.memory.access.choices = [PreviewChoice {id:s.memory.access.selected.clone(),label:"Synthetic issue"}]
+    move s
+}
+
+fn fleet_probe_action(mut s:State,action:BotAction) {
+    let at = current(s.desk)
+    let stamp = s.service_token
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s,.Bot(at,stamp,action.clone()),mut cmds)
+}
+
+fn fleet_live_run(mut s:State,mut pool:Vec<BotWorker>,budget:BotBudget,issue:str) -> bool
+    needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock,std.sys.Stdio} {
+    let synthetic = issue.is_empty()
+    let prompt = if synthetic {FLEET_LIVE_PROMPT} else {CANON_PROMPT}
+    let expected = if synthetic {FLEET_LIVE_TEXT} else {issue.clone()}
+    let payload = if synthetic {"Synthetic issue description: SUBSTRATE_BLOOD_OK"} else {issue.clone()}
+    let author = if synthetic {"Probe"} else {"Canon"}
+    if s.fleet.len() != 1 || s.fleet[0].name != author || s.memory.saving || !s.memory.resume.is_empty() ||
+        s.fleet_skill.is_some() || s.memory.channels != payload || s.memory.detail != synthetic ||
+        s.memory.snapshot_provider != "linear" || !fleet_snapshot_bound(s,s.fleet[0]) {return false}
+    if synthetic && s.fleet[0].id != "synthetic-probe" {return false}
+    if !synthetic && (!canon_key_valid(issue) || fleet_instructions(s.fleet[0],.None,true,"linear").contains(issue)) {return false}
+    let owner = "fleet/${s.fleet[0].id}"
+    let access = BotAccess {desktop:true}
+    let cmds = ui.Cmds.new<Msg>()
+    fleet_begin(mut s,mut cmds)
+    fleet_probe_action(mut s,.Connect)
+    if !bot_target(s) || s.bot.stage != .Connecting || !s.memory.share {return false}
+    std.sys.Stdio.eprintln("Codex probe · checking sign-in.")
+    let opened = false
+    let sent = false
+    let granted = false
+    while bot_left(budget) > 18_000_000_000 {
+        bot_step(mut pool,mut s,"",access)
+        if s.bot.stage == .Failed || s.bot.stage == .Cancelled || !bot_target(s) {return false}
+        if s.bot.stage == .Checked {
+            if opened || sent || !s.bot.account_checked || s.bot.requests != 0 {return false}
+            opened = true
+            fleet_probe_action(mut s,.StartChat)
+            if s.bot.stage != .Starting {return false}
+            std.sys.Stdio.eprintln("Codex probe · opening ephemeral chat.")
+        }
+        if s.bot.stage == .Ready {
+            if !opened || sent || !s.bot.opened || s.bot.requests != 0 {return false}
+            sent = true
+            fleet_probe_action(mut s,.Draft(prompt.clone()))
+            let revision = s.bot.revision
+            fleet_probe_action(mut s,.Submit(revision))
+            if s.bot.stage != .Queued {return false}
+            std.sys.Stdio.eprintln("Codex probe · one turn queued.")
+        }
+        if !s.bot.read_request.is_empty() && s.bot.read_choice.is_none() {
+            let .Some(context) = s.bot.fleet_context else {return false}
+            if granted || !sent || pool.len() != 1 || s.bot.requests != 1 ||
+                context.key != owner || context.detail != synthetic || context.provider != "linear" ||
+                context.channels != payload || context.instructions.contains(expected) ||
+                !fleet_snapshot_bound(s,s.fleet[0]) || !fleet_bound(s,current(s.desk)) {return false}
+            granted = true
+            let key = s.bot.read_request.clone()
+            fleet_probe_action(mut s,.ReadDecision(key,true))
+            std.sys.Stdio.eprintln("Codex probe · approved the bounded snapshot once.")
+        }
+        if s.bot.stage == .Completed {
+            if !granted {
+                std.sys.Stdio.eprintln("Reply completed without a tool request.")
+                return false
+            }
+            if !opened || !sent || !granted || pool.len() != 1 || s.bot.requests != 1 || s.bot.completions != 1 ||
+                !s.bot.acknowledged || !s.bot.started || s.bot.uncertain || s.bot.issue != .None ||
+                s.bot.retry_cause != .None || s.bot.lines.len() != 2 ||
+                s.bot.lines[0].body != prompt || s.bot.lines[1].body != expected ||
+                s.bot.lines[1].author != author {return false}
+            let wire = pool[0].wire
+            if wire.phase != .Complete || wire.requests != 1 || !wire.tool.called || !wire.tool.done ||
+                wire.tool.request_ids.len() != 1 || wire.tool.item_ids.len() != 1 ||
+                wire.tool.provider != "linear" || wire.tool.detail != synthetic || wire.tool.declined || wire.tool.turn != wire.turn ||
+                wire.tool.channels != payload || !fleet_tool_settled(wire) {return false}
+            // done is set only after the remote lifecycle echoes the exact snapshot.
+            if !bot_drain(mut pool[0],mut s.bot,budget) {std.sys.Stdio.eprintln("Reply and tool matched. Final drain unconfirmed.");return false}
+            std.sys.Stdio.eprintln("Codex probe · exact reply and tool response verified.")
+            return true
+        }
+        std.sys.Clock.sleep(std.time.millis(12))
+    }
+    false
+}
+
+fn verify_fleet_codex_tool() -> u8 needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock,std.sys.Stdio} {
+    let s = fleet_live_fixture()
+    run_probe(mut s,"")
+}
+
+fn run_probe(mut s:State,issue:str) -> u8 needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock,std.sys.Stdio} {
+    let budget = bot_begin()
+    let pool = Vec.new<BotWorker>()
+    defer bot_shutdown(move pool)
+    let verified = fleet_live_run(mut s,mut pool,budget,issue)
+    let cleaned = bot_reap(mut pool) && pool.is_empty()
+    if !cleaned {std.sys.Stdio.eprintln("Codex probe · cleanup failed.");return 4}
+    if !verified {
+        std.sys.Stdio.eprintln("Unconfirmed · ${std.json.encode(s.bot.issue)} · ${s.bot.requests} submissions · ${s.bot.completions} replies. No retry.")
+        return 3
+    }
+    std.sys.Stdio.eprintln("Codex probe · cleaned up.")
+    0u8
+}

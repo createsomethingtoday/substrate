@@ -1,0 +1,128 @@
+namespace substrate
+
+// Routed before workspace startup. No desktop runner, stored desk or user input.
+struct TrialOptions {out:str="",live:bool=false,swarm:bool=false,help:bool=false}
+
+fn trial_options(args:[str]) -> Option<TrialOptions> {
+    if args.is_empty() || args[0]!="--test-ui" {return .None}
+    if args.len()==2 && args[1]=="--help" {return .Some(TrialOptions {help:true})}
+    let options=TrialOptions {}
+    let i=1u64
+    while i<args.len() {
+        if args[i]=="--out" && options.out.is_empty() && i+1<args.len() {
+            i+=1
+            let path=args[i]
+            if path.trim().is_empty() || path.starts_with("-") || path.contains("\n") || path.contains("\r") {return .None}
+            options.out=path.clone()
+        } else if args[i]=="--live-codex" && !options.live && !options.swarm {
+            options.live=true
+        } else if args[i]=="--live-swarm" && !options.live && !options.swarm {
+            options.swarm=true
+        } else {return .None}
+        i+=1
+    }
+    .Some(move options)
+}
+
+fn trial_directory(path:str) -> Option<str> needs {std.sys.Fs} {
+    try {
+        if path.is_empty() {return .Some(sub_scratch()?)}
+        // Exclusive creation also prevents two processes from sharing evidence.
+        std.sys.Fs.create_dir_mode(path,448u32)?
+        .Some(std.sys.Fs.resolve(path)?)
+    } catch {_ => .None}
+}
+
+@derive(std.Json) struct TrialReport {
+    schema:str="substrate.test-ui.v1"
+    directory:str
+    headless:bool=true
+    portraits_compact:bool
+    portraits_wide:bool
+    composer_compact:bool
+    composer_wide:bool
+    return_compact:bool
+    return_wide:bool
+    codex:str="disabled"
+    swarm:str="disabled"
+    exit_code:u8=0
+}
+
+fn trial_cli(args:[str],exe:str) -> u8
+    needs {std.sys.Fs,std.sys.Stdio,std.sys.Clock,std.sys.Env,std.sys.Process,ui.WindowHost} {
+    let usage="Usage: SubstrateBlood --test-ui [--out NEW_DIRECTORY] [--live-codex | --live-swarm]"
+    let .Some(opts)=trial_options(args) else {
+        std.sys.Stdio.eprintln(usage)
+        return 2
+    }
+    if opts.help {
+        return try {
+            up_print(usage)?
+            up_print("Runs compact and wide portrait, composer, scroll, return and Undo checks offscreen.")?
+            up_print("Offline by default. Saves PNGs and report.json in a new private directory (temporary by default).")?
+            up_print("--live-codex adds one signed-in Codex turn with a synthetic snapshot after UI checks pass. No automatic retry.")?
+            up_print("--live-swarm runs three signed-in specialists and one coordinator on fixed synthetic text after UI checks pass. No automatic retry.")?
+            0u8
+        } catch {_ => 3u8}
+    }
+    let .Some(out)=trial_directory(opts.out) else {
+        std.sys.Stdio.eprintln("Choose an unused output directory with an existing writable parent.")
+        return 2
+    }
+    let fonts="${desktop_assets(exe)}/fonts"
+    let result=TrialReport {
+        directory:out.clone(),
+        portraits_compact:trial_portraits(550,460,desktop_assets(exe),out),
+        portraits_wide:trial_portraits(1120,740,desktop_assets(exe),out),
+        composer_compact:trial_scene(550,460,fonts,out),
+        composer_wide:trial_scene(1120,740,fonts,out),
+        return_compact:trial_return(550,460,fonts,out),
+        return_wide:trial_return(1120,740,fonts,out)
+    }
+    if !result.portraits_compact || !result.portraits_wide || !result.composer_compact || !result.composer_wide || !result.return_compact || !result.return_wide {
+        result.exit_code=1
+        if opts.live {result.codex="skipped"}
+        if opts.swarm {result.swarm="skipped"}
+    } else if opts.swarm {
+        result.exit_code=trial_swarm(exe,out)
+        result.swarm=if result.exit_code==0 {"verified"} else if result.exit_code==1 {"overlap_failed"} else if result.exit_code==4 {"cleanup_failed"} else {"unconfirmed"}
+    } else if opts.live {
+        // Confirm evidence is writable before a billable turn. Never resume a previous run.
+        if !sub_write_once(out,"before-codex.json","${std.json.encode(result)}\n") {
+            std.sys.Stdio.eprintln("Could not record UI checks. Codex was not started.")
+            return 3
+        }
+        result.exit_code=verify_fleet_codex_tool()
+        result.codex=if result.exit_code==0 {"verified"} else if result.exit_code==4 {"cleanup_failed"} else {"unconfirmed"}
+    }
+    let data=std.json.encode(result)
+    if !sub_write_once(out,"report.json","${data}\n") {
+        std.sys.Stdio.eprintln("Cannot save the final report. Do not retry a live run automatically.")
+        std.sys.Stdio.eprintln(data)
+        return 3
+    }
+    try {up_print(data)?} catch {_ => return 3u8}
+    result.exit_code
+}
+
+// Render the portable roster from the same assets the installed desktop resolves.
+fn trial_portraits(w:u64,h:u64,base:str,out:str) -> bool needs {std.sys.Fs,ui.WindowHost} {
+    let win=ui.Window.open(w.to_f32(),h.to_f32(),"Starter portraits",.Light,.Headless {scale:.Scale1x})
+    defer win.close()
+    if !win.is_open() || !desktop_fonts(mut win,"${base}/fonts") {return false}
+    let s=starter_fleet()
+    s.sidebar=true
+    s.instant_ink=true
+    s.autonomous=true
+    s.onboarding.enabled=true
+    s.software=UpdateDesk {enabled:true}
+    s.portraits=starter_portraits(s,mut win,base)
+    if s.portraits.len()!=4 {return false}
+    let scene=ui.Scene.open<Msg>(4096,w.to_f32(),h.to_f32())
+    scene.prefer(.Instant)
+    let shown=scene.step_host_with(s,mut win,review_draw)
+    let _=win.flush_offscreen(scene.slab.v.decl.bytes.view_of(),shown,false)
+    let pixels=Vec.filled<u8>(w*h*4,0u8)
+    let wrote={let dst:[u8]=std.buf.slice_u8_mut(mut pixels.items,0u64,w*h*4);win.read_pixels(mut dst)}
+    wrote==w*h*4 && save_frame_png("${out}/portraits-${w}x${h}.png",w,h,pixels.view_of())
+}

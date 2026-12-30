@@ -1,0 +1,41 @@
+namespace substrate
+
+test "Gauge keeps the decision and a general mismatch reason together" {
+    for first in [
+        "HOLD. The plan and approval disagree.",
+        "**HOLD** — The planned destination doesn’t match the approved destination.",
+        "HOLD: The plan targets a different recipient.",
+        "HOLD — Destination mismatch."
+    ] {
+        assert wf_gauge_opening("${first}\r\nA | ticket A\r\nB | ticket B")
+    }
+    let limit="HOLD. The planned destination and the approved destination differ so the human owner must resolve the conflict before any further action can be taken"
+    assert wf_eval_words(limit)==24
+    assert wf_gauge_opening(limit)
+    assert !wf_gauge_opening("${limit} safely.")
+}
+
+test "Gauge never borrows the reason from a later line or an option row" {
+    for first in ["","HOLD","**HOLD**.","HOLD —","HOLD: Check first.","HOLD. The destinations","HOLD. There is a conflict."] {
+        assert !wf_gauge_opening("${first}\nThe destinations differ.")
+        assert !wf_gauge_opening("${first}\r\nThe destinations differ.")
+    }
+    assert !wf_gauge_opening("HOLD\rThe destinations differ.")
+    assert !wf_gauge_opening("\nHOLD. The destinations differ.")
+    assert !wf_gauge_opening("HOLD | The destinations differ.")
+}
+
+test "Gauge rejects conflicting decisions, negated mismatches and ticket details in the opening" {
+    for first in [
+        "GO. The destinations differ.",
+        "HOLD or GO. The destinations differ.",
+        "Review: HOLD. The destinations differ.",
+        "HOLD. The destinations do not differ.",
+        "HOLD. There is no mismatch between the destinations.",
+        "HOLD. The destination for ticket A differs.",
+        "HOLD. The destinations differ (A vs B).",
+        "HOLD. Destination mismatch for case #123."
+    ] {
+        assert !wf_gauge_opening(first)
+    }
+}

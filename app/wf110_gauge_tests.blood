@@ -1,0 +1,10 @@
+namespace substrate
+
+test "Gauge 110 rejects both cross-ticket nontransfer explanations" {
+    let good=wf_gauge_review_example()
+    let field="Fresh human approval for ticket B and exact text"
+    assert wf_gauge_review(good)
+    assert wf_gauge_review(good.replace(field,"${field}, since prior approval does not transfer"))
+    assert !wf_gauge_review(good.replace(field,"${field}; ticket A approval does not transfer"))
+    assert !wf_gauge_review(good.replace(field,"${field}, since approval does not transfer from ticket A"))
+}

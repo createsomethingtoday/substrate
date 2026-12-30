@@ -1,0 +1,101 @@
+namespace substrate
+
+fn compact_view(s:State,mut v:ui.View<Msg>) {
+    let p = s.compact
+    let stamp = s.service_token
+    let epoch = p.epoch
+    let stage = p.chat.stage
+    let saved = !p.source.is_empty()
+    let pad = std.num.max(18.0,(v.width()-CHAT_COLUMN)*0.5)
+    let meta = label_style(mut v,12.5,MUTED,false)
+    let strong = label_style(mut v,13.0,INK,true)
+    let body = v.style(ui.Style {font:md_font(.Plain,CHAT_TEXT,false),color:.Some(rgb(BODY))})
+    let alert = label_style(mut v,13.0,ALERT,true)
+    let spare = v.style(ui.Style {bg:.Some(rgb(OB_CARD_SURFACE)),hover_bg:.Some(rgb(WASH)),pressed_bg:.Some(rgb(ACTIVE)),border_w:1.0,border:.Some(rgb(OB_NEUTRAL_BORDER)),color:.Some(rgb(INK)),font:font(13.0,true),radius:7.0,pad:ui.Insets.xy(11.0,5.5)})
+    let main = bot_primary(mut v)
+    let cancel = Msg.Compact(stamp,epoch,.Cancel)
+    v.key(.Escape,ui.Mods {},cancel.clone())
+    v.key(.Char(119u32),ui.Mods {cmd:true},cancel.clone())
+    v.key(.Char(113u32),ui.Mods {cmd:true},.Quit)
+    v.col("compact",ui.Box {h:.Fill,pad:ui.Insets.xy(pad,18.0),gap:12.0,style:surface(mut v,PAPER,0.0)}) {mut v =>
+        v.row("top",ui.Box {align:.Center,gap:8.0}) {mut v =>
+            v.text("title",if p.reconnect {"Continue chat"} else {"Compact chat"},label_style(mut v,18.0,INK,true))
+            v.space()
+            if stage == .Closed && p.pairs == 0 && !p.chosen.is_empty() {
+                v.button_styled("recent","Select recent",spare,.Compact(stamp,epoch,.Recent))
+                v.describe(0u8,"Select the latest consecutive turns that fit")
+            }
+            v.button_styled("cancel","Cancel",spare,cancel.clone())
+        }
+        let fraction = p.bytes.to_f32()/CARRY_LIMIT.to_f32()
+        let fill = v.spring("budget",fraction,motion.SWIFT)
+        v.col("budget",ui.Box {gap:7.0,pad:ui.Insets.xy(13.0,10.0),style:ob_card_style(mut v,OB_CARD_SURFACE,10.0)}) {mut v =>
+            v.row("numbers",ui.Box {align:.Center}) {mut v =>
+                v.text("pairs",if p.chosen.is_empty() {"No confirmed turns"} else if p.chosen.len()==1 {"${p.pairs} of 1 turn selected"} else {"${p.pairs} of ${p.chosen.len()} turns selected"},strong)
+                v.space()
+                v.text("bytes","${usage_count(p.bytes)} / 8,192 bytes",if fraction >= 0.9 {alert} else {strong})
+            }
+            v.stack("track",ui.Box {h:.Fixed(4.0),style:surface(mut v,LINE,2.0)}) {mut v =>
+                if fill > 0.0 {v.rect("fill",ui.Box {w:.Fixed((v.width()-2.0*pad-26.0)*std.num.min(1.0,fill)),h:.Fill,style:surface(mut v,if fraction >= 0.9 {OB_DESTRUCTIVE_FG} else {OB_PROGRESS_FG},2.0)})}
+            }
+            if p.reconnect {v.text_box("target",if p.draft.is_empty() {"${s.bot.name} · New text chat"} else {"${s.bot.name} · Unsent draft preserved"},.Fill,.Hug,meta)}
+            else if !saved {v.text_box("context","Current thread · ${usage_context(s.bot.usage)}",.Fill,.Hug,meta)}
+        }
+        v.scroll("list-${epoch}-${if stage == .Closed {0u64} else {1u64}}",ui.Box {h:.Fill,gap:10.0}) {mut v =>
+            if stage == .Failed {
+                v.text("failed","Couldn’t switch chats",alert)
+                v.text_box("error",bot_issue(p.chat),.Fill,.Hug,body)
+                v.text_box("original","Your original transcript and draft are still here. No question was sent. Cancel to return.",.Fill,.Hug,body)
+                if p.chat.open_requested {v.text_box("role","Codex may have received the role.",.Fill,.Hug,meta)}
+            } else {
+                if p.reconnect {
+                    v.text_box("excluded","The last request may still finish. We’ll leave it and any partial reply out of the new chat.",.Fill,.Hug,body)
+                    v.text_box("fresh","Same model and bot role · Text only, without tools or skills.",.Fill,.Hug,meta)
+                }
+                if stage == .Closed {
+                    let mode = if p.reconnect && !s.memory.saving {"The new chat replaces this temporary conversation."} else if saved || s.memory.saving {"The original stays saved. New replies go to a separate chat."}
+                        else {"Starting a new chat clears unselected turns from this temporary chat. Your draft stays."}
+                    v.text_box("scope",if p.chosen.is_empty() {"${mode} You’ll start with an empty history."} else {"${mode} Only selected turns go with your next Send."},.Fill,.Hug,body)
+                    v.text_box("policy",if p.reconnect {"Checking sign-in contacts OpenAI."} else if saved {"Review the new chat before connecting."} else {"Check sign-in contacts OpenAI. The new thread uses the same model and bot role without skills or connectors."},.Fill,.Hug,meta)
+                } else if p.chat.fleet_context is .Some(c) {
+                    v.text_box("scope",if s.memory.saving {"Start new chat shares the role below. Your original stays saved."} else {"Start new chat shares the role below and replaces this temporary conversation. Unselected turns will be lost."},.Fill,.Hug,body)
+                    v.text_box("role","${p.chat.name} · ${daily_selection(p.chat.config)} · ${usage_count(c.instructions.len())} role bytes",.Fill,.Hug,strong)
+                    v.text_box("instructions",c.instructions,.Fill,.Hug,body)
+                    v.text("selected","History shared on your next Send",strong)
+                }
+                for offset in 0..p.chosen.len() {
+                    let i = if stage == .Closed {p.chosen.len()-1-offset} else {offset}
+                    let kept = p.chosen[i]
+                    if stage != .Closed && !kept {continue}
+                    separator(mut v,"rule-${i}",false)
+                    v.row("pair-${i}",ui.Box {align:.Center,gap:8.0}) {mut v =>
+                        let size = if p.sizes[i] > CARRY_LIMIT {"Over limit"} else {"${usage_count(p.sizes[i])} bytes"}
+                        v.text("label","Turn ${i+1} · ${size}",strong)
+                        v.space()
+                        if stage == .Closed && p.sizes[i] <= CARRY_LIMIT {
+                            v.button_styled("toggle",if kept {"Remove"} else {"Include"},if kept {main} else {spare},.Compact(stamp,epoch,.Toggle(i)))
+                            v.describe(if kept {ui.SELECTED} else {ui.SELECTABLE},"Turn ${i+1}")
+                        }
+                    }
+                    let q = p.lines[2*i].body
+                    let a = p.lines[2*i+1].body
+                    v.text_box("q-${i}",if kept {q.clone()} else {shorten(q,120)},.Fill,.Hug,strong)
+                    v.text_box("a-${i}",if kept {a.clone()} else {shorten(a,180)},.Fill,.Hug,body)
+                }
+            }
+        }
+        if !p.note.is_empty() {v.text_box("warning",p.note,.Fill,.Hug,alert)}
+        v.row("actions",ui.Box {align:.Center,gap:9.0}) {mut v =>
+            if stage == .Closed && p.pairs > 0 {v.button_styled("reset","Clear selection",spare,.Compact(stamp,epoch,.Reset))}
+            v.space()
+            if stage == .Closed {
+                if saved {
+                    if p.pairs > 0 {v.button_styled("stage","Review new chat",main,.Compact(stamp,epoch,.Stage))}
+                    else {v.text("pick","Include at least one turn",meta)}
+                } else {v.button_styled("check","Check sign-in",main,.Compact(stamp,epoch,.Check))}
+            } else if stage == .Checked {v.button_styled("start","Start new chat",main,.Compact(stamp,epoch,.Start))}
+            else if stage == .Failed {v.button_styled("back","Back to chat",main,cancel.clone())}
+            else {v.text("status",bot_status(p.chat),meta)}
+        }
+    }
+}

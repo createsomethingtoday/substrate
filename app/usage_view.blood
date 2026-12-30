@@ -1,0 +1,122 @@
+namespace substrate
+
+fn usage_available(b:BotChat) -> bool {
+    b.route == .Codex && b.opened && !b.sample_check && !b.verification_done &&
+        b.read_request.is_empty() && !b.leaving && b.stage != .Failed
+}
+fn usage_button() -> ui.Id {
+    bot_page().child("bot-input").child("buttons").child("usage").child("toggle")
+}
+
+fn usage_count(n:u64) -> str {
+    let digits = "${n}"
+    let result = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len()-i)%3 == 0 {result.push(",")}
+        result.push(digits[i..i+1])
+    }
+    move result
+}
+fn usage_optional(n:Option<u64>) -> str {
+    if n is .Some(value) {return usage_count(value)}
+    "—"
+}
+fn usage_limits(b:BotChat) -> str {
+    let c = b.catalog
+    if c.session_used.is_none() && c.week_used.is_none() {return "Usage not reported"}
+    if c.session_used.is_none() {return "Week ${daily_percent(c.week_used)} used"}
+    if c.week_used.is_none() {return "5h ${daily_percent(c.session_used)} used"}
+    "5h ${daily_percent(c.session_used)}  ·  Week ${daily_percent(c.week_used)} used"
+}
+fn usage_percent(u:ChatUsage) -> u64 {
+    if u.window == 0 || u.used == 0 {return 0}
+    // Clamp the dial only. Preserve the actual counts in the expanded view.
+    if u.used >= u.window {return 100}
+    (u.used.to_f64()/u.window.to_f64()*100.0+0.5).to_u64()
+}
+fn usage_context(u:ChatUsage) -> str {
+    if u.used == 0 {return "Waiting for Codex to report token usage"}
+    if u.window == 0 {return "${usage_count(u.used)} tokens · Window unknown"}
+    "${usage_count(u.used)} of ${usage_count(u.window)} tokens"
+}
+fn usage_meter(mut v:ui.View<Msg>,b:BotChat,at:Visit,stamp:u64,still:bool = false) {
+    let u = b.usage
+    let pct = usage_percent(u)
+    let known = u.window > 0 && u.used > 0
+    let label = if !known {"Usage"} else if pct == 100 && u.used < u.window {">99%"} else if pct == 0 {"<1%"} else {"${pct}%"}
+    let color = if pct >= 90 {ALERT} else {MUTED}
+    // Keep the reported count and warning state current while the dial catches up.
+    let sweep = if still {pct.to_f32()} else {std.num.clamp(v.spring("usage-percent",pct.to_f32(),motion.SETTLE),0.0,100.0)}
+    let warn = if still {if pct >= 90 {1.0f32} else {0.0f32}} else {std.num.clamp(v.spring("usage-warn",if pct >= 90 {1.0} else {0.0},motion.SWIFT),0.0,1.0)}
+    let hovered = v.is_hovered(usage_button())
+    let lit = b.usage_open || hovered
+    let emphasis = if still {if lit {1.0f32} else {0.0f32}} else {std.num.clamp(v.spring("usage-toggle",if lit {1.0} else {0.0},motion.SWIFT),0.0,1.0)}
+    let fill = if pct >= 90 {motion_mix(OB_DESTRUCTIVE_BG,0xffe4d6,emphasis)} else if b.usage_open {rgb(OB_PROGRESS_BG)} else {ui.Color.from_rgb(WASH,emphasis)}
+    let border_col = if pct >= 90 {rgb(OB_DESTRUCTIVE_BORDER)} else if b.usage_open {rgb(OB_PROGRESS_BORDER)} else {ui.Color.clear()}
+    let style = v.style(ui.Style {bg:.Some(fill),
+        border_w:if b.usage_open || pct >= 90 {1.0} else {0.0},border:.Some(border_col),
+        pressed_bg:.Some(rgb(ACTIVE)),color:.Some(rgb(if b.usage_open && pct < 90 {OB_PROGRESS_FG} else {color})),font:font(11.5,pct >= 90 || b.usage_open),radius:8.0,pad:ui.Insets {left:29.0,top:6.0,bottom:6.0}})
+    v.stack("usage",ui.Box {w:.Fixed(126.0),h:.Fixed(29.0)}) {mut v =>
+        v.button_box("toggle",if known {"Context  ${label}"} else {"Context  —"},.Fill,.Fill,style,.Bot(at,stamp,.Usage))
+        v.describe(if b.usage_open {ui.EXPANDED} else {0u8},"Context · ${usage_context(u)}. Toggle usage details.")
+        v.canvas("meter",ui.Size {w:28.0,h:29.0},|mut c,_| {
+            let center = ui.canvas.Pt.new(14.0,14.5)
+            let start = -1.5707964f32
+            c.arc(center,6.0,start,4.712389,ui.canvas.StrokeStyle {width:1.75,ink:rgb(0xd1d5db)})
+            if known && sweep > 0.0 {
+                let stroke = motion_mix(OB_PROGRESS_FG,OB_DESTRUCTIVE_FG,warn)
+                c.arc(center,6.0,start,start+6.2831853*sweep/100.0,ui.canvas.StrokeStyle {width:1.75,ink:stroke,caps:ui.CAP_ROUND})
+            }
+        })
+        v.decorative()
+    }
+}
+fn usage_detail(mut v:ui.View<Msg>,b:BotChat,small:bool,width:f32,still:bool = false) {
+    let u = b.usage
+    let pct = usage_percent(u)
+    let caption = label_style(mut v,12.0,0x525252,false)
+    let strong = label_style(mut v,13.0,if pct >= 90 {ALERT} else {INK},true)
+    let value = label_style(mut v,13.0,BODY,true)
+    let pad = if small {10.0} else {14.0}
+    v.col("detail",ui.Box {style:ob_card_style(mut v,OB_CARD_SURFACE,10.0),pad:ui.Insets.xy(pad,if small {7.0} else {10.0}),gap:if small {4.0} else {8.0}}) {mut v =>
+        v.row("context",ui.Box {align:.Center}) {mut v =>
+            v.text("title",if u.window > 0 && u.used >= u.window {"Context full"} else if pct >= 90 {"Context nearly full"} else {"Context window"},strong)
+            v.space()
+            v.text("count",usage_context(u),strong)
+        }
+        if u.used > 0 && u.window > 0 {
+            let fraction = std.num.min(1.0f32,u.used.to_f32()/u.window.to_f32())
+            let fill = if still {fraction} else {std.num.clamp(v.spring("capacity",fraction,motion.SETTLE),0.0,1.0)}
+            let track = width-2.0*pad-(if small {22.0} else {26.0})
+            v.stack("capacity-bar",ui.Box {h:.Fixed(5.0),w:.Fill,style:surface(mut v,0xe5e7eb,2.5)}) {mut v =>
+                v.decorative()
+                v.rect("used",ui.Box {w:.Fixed(std.num.max(2.0,track*fill)),h:.Fill,style:surface(mut v,if pct >= 90 {OB_DESTRUCTIVE_FG} else {OB_PROGRESS_FG},2.5)})
+            }
+            let available = if u.window > u.used {u.window-u.used} else {0u64}
+            v.row("summary",ui.Box {pad:ui.Insets {top:if small {4.0} else {0.0}}}) {mut v =>
+                v.text("remaining",if available == 1 {"1 token left"} else {"${usage_count(available)} tokens left"},caption)
+                v.space()
+                v.text("thread","Thread total  ${usage_optional(u.total)}",caption)
+            }
+        } else if u.total.is_some() {v.text("thread","Thread total  ${usage_optional(u.total)}",caption)}
+        if u.input.is_some() || u.output.is_some() || u.cached.is_some() || u.reasoning.is_some() {
+            let num_style = v.style(ui.Style {color:.Some(rgb(INK)),font:md_font(.Code,13.5,true)})
+            v.row("last",ui.Box {gap:10.0,pad:ui.Insets {top:2.0,bottom:2.0}}) {mut v =>
+                for item in [("Input",u.input),("Cached input",u.cached),("Output",u.output),("Reasoning",u.reasoning)] {
+                    let (name,n) = item
+                    v.col(name,ui.Box {w:.Fill,gap:2.0}) {mut v =>
+                        v.text("name",name,caption)
+                        v.text("count",usage_optional(n),num_style)
+                    }
+                }
+            }
+        }
+        separator(mut v,"line",false)
+        v.row("quota",ui.Box {align:.Center}) {mut v =>
+            v.system_symbol("plan","chart.bar.fill",17.0,12.0,1,.Color(rgb(MUTED)))
+            v.text("title"," ChatGPT plan",value)
+            v.space()
+            v.text("limits",usage_limits(b),caption)
+        }
+    }
+}

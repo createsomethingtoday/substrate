@@ -1,0 +1,52 @@
+namespace substrate
+
+// Single-page projection. IDs are positive local handles, zero means no parent.
+@derive(std.Json)
+struct Line { id: u64, parent: u64 = 0, root_sequence: u64 = 0, author: str = "", body: str, images: Vec<str> = [] }
+const ROOM: [Line; 4] = [
+    Line { id: 1, body: "What changed?" },
+    Line { id: 2, body: "What remains?" },
+    Line { id: 3, parent: 1, author: "Mira", body: "The layout is ready for review." },
+    Line { id: 4, parent: 2, author: "Ash", body: "We still need to review the copy." },
+]
+
+// Input is in storage sequence order. ID doubles as sequence for this fixture.
+// Earlier-page continuations precede loaded posts, grouped by their first line.
+fn earlier_groups(lines: [Line]) -> Vec<Line> {
+    let groups: Vec<Line> = []
+    for line in lines {
+        if line.parent == 0 { continue }
+        let known = false
+        for root in lines { if root.id == line.parent { known = true } }
+        for first in groups { if first.parent == line.parent { known = true } }
+        if known { continue }
+        let first = line.clone()
+        if first.root_sequence == 0 { first.root_sequence = first.id }
+        let pos = groups.len()
+        groups.push(move first)
+        while pos > 0 && groups[pos - 1].root_sequence > groups[pos].root_sequence {
+            groups.swap(pos - 1, pos)
+            pos -= 1
+        }
+    }
+    move groups
+}
+
+fn reading_order(lines: [Line]) -> Vec<Line> {
+    let out: Vec<Line> = []
+    for first in earlier_groups(lines) {
+        for line in lines {
+            if line.parent == first.parent { out.push(line.clone()) }
+        }
+    }
+    for root in lines {
+        if root.parent == 0 || root.parent == root.id {
+            out.push(root.clone())
+            for child in lines {
+                if child.parent == root.id && child.id != root.id { out.push(child.clone()) }
+            }
+        }
+    }
+    move out
+}
+

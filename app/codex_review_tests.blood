@@ -1,0 +1,78 @@
+namespace substrate
+
+// Native views captured from the same compiled peer used by the desktop.
+// Wait for a specific journal state, never a wall-time screenshot guess.
+fn await_kind(mut pool: Vec<Worker>, mut s: State, exe: str, kind: PacketType) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let at = current(s.desk)
+    for _ in 0..150u64 {
+        pump_once(mut pool, mut s, exe)
+        let c = s.desk.spaces[at.space].chats[at.chat]
+        if c.opening.is_some() { continue }
+        if !running(c) { return false }
+        let t = c.turns[c.turns.len() - 1]
+        if t.events[t.events.len() - 1].kind == kind { return true }
+    }
+    false
+}
+
+test "native frames for the Codex adapter across streaming, tool, retry, context and stop" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let workers = Vec.new<Worker>()
+        defer shutdown(move workers)
+        let s = State { desk: new_desk() }
+        toggle_group(mut s.desk, "local/client")
+        toggle_group(mut s.desk, "local/ops")
+        open_space(mut s.desk, "local/bobbin")
+        new_chat(mut s.desk)
+        draft(mut s.desk, "/codex ")
+        assert capture(s, "codex-examples", 550, 460)
+        draft(mut s.desk, "/codex Check the launch brief.")
+        assert submit(mut s.desk) == .Started
+        assert drain_processes(mut workers, mut s, exe)
+        let at = current(s.desk)
+        assert start_turn(mut s.desk, "task Review the launch checklist", .Codex) == .Started
+        let .Some(tool) = await_request(mut workers, mut s, exe, at) else { assert false; return }
+        assert capture(s, "codex-approval", 1120, 740)
+        assert capture(s, "codex-approval", 550, 460)
+        decide_tool(mut s, tool, true)
+        assert drain_processes(mut workers, mut s, exe)
+        assert s.desk.items.len() == 1
+        s.panel = .Items
+        assert capture(s, "codex-item", 880, 540)
+        open_log(mut s, 1)
+        assert capture(s, "codex-replay", 550, 460)
+        s.log = .None
+        s.panel = .Bots
+        new_chat(mut s.desk)
+        assert start_turn(mut s.desk, "retry", .Codex) == .Started
+        assert await_kind(mut workers, mut s, exe, .Retry)
+        assert capture(s, "codex-retry", 550, 460)
+        assert drain_processes(mut workers, mut s, exe)
+        assert capture(s, "codex-recovered", 880, 540)
+        assert run_dialogue(mut workers, mut s, exe, .Codex, "limit")
+        assert capture(s, "codex-limit", 550, 460)
+        new_chat(mut s.desk)
+        assert start_turn(mut s.desk, "slow Stop this reply to verify cancellation.", .Codex) == .Started
+        assert await_kind(mut workers, mut s, exe, .Delta)
+        assert capture(s, "codex-stream", 1120, 740)
+        stop_pending(mut s.desk)
+        assert capture(s, "codex-stopping", 550, 460)
+        assert drain_processes(mut workers, mut s, exe)
+        let here = current(s.desk)
+        assert s.desk.spaces[here.space].chats[here.chat].turns[0].end == .Cancelled
+        assert capture(s, "codex-stopped", 880, 540)
+        open_log(mut s, 0)
+        if s.log is .Some(cursor) {
+            let frame = cursor.frame - 1
+            s.log = .Some(LogCursor { turn: 0, frame })
+        }
+        assert capture(s, "codex-ack", 550, 460)
+        s.log = .None
+        assert start_turn(mut s.desk, "Stop before connection", .Codex) == .Started
+        stop_pending(mut s.desk)
+        pump_once(mut workers, mut s, exe)
+        assert workers.is_empty() && valid_desk(s.desk)
+        assert capture(s, "codex-local-stop", 550, 460)
+    }
+}

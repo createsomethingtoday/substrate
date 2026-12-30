@@ -1,0 +1,1764 @@
+namespace substrate
+
+// Read-only, zero-trust scanners for Orca.dev, OpenBot, .orca archives,
+// OpenBot JSON exports, and user-supplied custom paths.
+// Source SQLite databases are opened strictly via `file:<path>?mode=ro&immutable=1`.
+// Files are read with bounded nofollow reads. Credentials, OAuth tokens, API keys,
+// and MCP env/header values are never copied into any MigrateItem or plan.
+
+const MIGRATE_SQLITE_TIMEOUT_NS: u64 = 5000000000
+const MIGRATE_OPENBOT_BUNDLE_MAX: u64 = 262144
+const MIGRATE_DIR_ENTRY_CAP: u64 = 256
+
+const MIGRATE_ORCA_BOTS_SQL: str = r#"SELECT payload FROM profile_state_documents WHERE domain='bots';"#
+const MIGRATE_ORCA_AUTOS_SQL: str = r#"SELECT payload FROM profile_state_documents WHERE domain='automations';"#
+const MIGRATE_ORCA_GROUPS_SQL: str = r#"SELECT json_group_array(json_object('name', json_extract(record,'$.name'), 'count', json_array_length(record,'$.members'))) FROM bot_groups;"#
+
+const MIGRATE_OPENBOT_AGENTS_SQL: str = r#"SELECT json_group_array(json_object('id', id, 'agent_json', agent_json)) FROM projection_agents;"#
+const MIGRATE_OPENBOT_AGENTS_ALT_SQL: str = r#"SELECT json_group_array(json_object('id', agent_id, 'agent_json', agent_json)) FROM projection_agents;"#
+const MIGRATE_OPENBOT_AGENTS_FLAT_SQL: str = r#"SELECT json_group_array(json_object('id', id, 'name', name, 'description', description, 'provider', provider, 'model', model)) FROM projection_agents;"#
+const MIGRATE_OPENBOT_AGENTS_FLAT_ALT_SQL: str = r#"SELECT json_group_array(json_object('id', agent_id, 'name', name, 'description', description, 'provider', provider, 'model', model)) FROM projection_agents;"#
+
+const MIGRATE_OPENBOT_ROUTINES_SQL: str = r#"SELECT json_group_array(json_object('id', id, 'agent_id', agent_id, 'name', name, 'prompt', prompt, 'schedule', schedule, 'timezone', timezone, 'enabled', enabled)) FROM projection_agent_routines;"#
+const MIGRATE_OPENBOT_ROUTINES_ALT_SQL: str = r#"SELECT json_group_array(json_object('id', id, 'agent_id', agent_id, 'name', name, 'prompt', prompt, 'schedule', schedule)) FROM projection_agent_routines;"#
+
+const MIGRATE_OPENBOT_MCP_SQL: str = r#"SELECT json_group_array(json_object('id', mcp_server_id, 'name', name, 'transport', transport, 'enabled', enabled, 'command', command, 'url', url, 'env_json', env_json, 'headers_json', headers_json)) FROM projection_mcp_servers;"#
+const MIGRATE_OPENBOT_MCP_ALT_SQL: str = r#"SELECT json_group_array(json_object('id', id, 'name', name, 'transport', transport, 'enabled', enabled, 'command', command, 'url', url, 'env_json', env_json, 'headers_json', headers_json)) FROM projection_mcp_servers;"#
+
+const MIGRATE_OPENBOT_CHANNELS_SQL: str = r#"SELECT json_group_array(json_object('id', id, 'name', name)) FROM projection_channels;"#
+
+// 1. Strict read-only SQLite query over a canonical regular file (no symlinks).
+fn migrate_sqlite_readonly(db_path: str, sql: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    if db_path.is_empty() || db_path.contains("?") || db_path.contains("#") ||
+        db_path.contains("\n") || db_path.contains("\r") {
+        return .None
+    }
+    try {
+        if !(std.sys.Fs.lstat(db_path)?.kind is .File) || std.sys.Fs.resolve(db_path)? != db_path {
+            return .None
+        }
+        let cmd = std.sys.command("/usr/bin/sqlite3")
+        cmd.args = ["-batch", "-init", "/dev/null", "file:${db_path}?mode=ro&immutable=1", sql.clone()]
+        cmd.env = .Some(["HOME=/var/empty", "PATH=/usr/bin:/bin", "LC_ALL=C"])
+        cmd.stdout = .Capture
+        cmd.stderr = .Capture
+        cmd.timeout_ns = MIGRATE_SQLITE_TIMEOUT_NS
+        let out = std.sys.Process.run(cmd)?
+        if out.timed_out || out.stdout.len() > MIGRATE_MAX_BYTES {
+            return .None
+        }
+        .Some(out.stdout.trim().clone())
+    } catch { _ => .None }
+}
+
+// 2. Bounded regular-file text read that never follows symlinks.
+fn migrate_read_text(path: str, max_bytes: u64 = 131072) -> Option<str> needs { std.sys.Fs } {
+    if path.is_empty() { return .None }
+    try {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes)?
+        .Some(bytes.to_str()?.clone())
+    } catch { _ => .None }
+}
+
+// --- Internal helpers ---
+
+fn migrate_s_trim_slash(path: str) -> str {
+    let out = path.trim().clone()
+    while out.len() > 1 && out.ends_with("/") {
+        out = out[0..out.len() - 1].clone()
+    }
+    move out
+}
+
+fn migrate_s_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    try { std.sys.Fs.lstat(path)?.kind is .Dir } catch { _ => false }
+}
+
+fn migrate_s_is_file(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    try { std.sys.Fs.lstat(path)?.kind is .File } catch { _ => false }
+}
+
+fn migrate_s_list_dir_sorted(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    if !migrate_s_is_dir(dir) { return move names }
+    try {
+        for entry in std.sys.Fs.list(dir)? {
+            if names.len() >= MIGRATE_DIR_ENTRY_CAP { break }
+            if entry.name.is_empty() || entry.name == "." || entry.name == ".." { continue }
+            names.push(entry.name.clone())
+        }
+    } catch { _ => {} }
+    names.sort()
+    move names
+}
+
+fn migrate_s_json_parse(raw: str) -> Option<std.json.Value> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .None }
+    try { .Some(std.json.decode<std.json.Value>(trimmed)?) } catch { _ => .None }
+}
+
+fn migrate_s_json_has_value(v: std.json.Value) -> bool {
+    if v is .Null { return false }
+    if v.as_str() is .Some(s) { return !s.trim().is_empty() }
+    if v.as_bool() is .Some(b) { return b }
+    if v is .List { items } { return items.len() > 0 }
+    if v is .Object { keys, .. } { return keys.len() > 0 }
+    true
+}
+
+fn migrate_s_json_bool(v: std.json.Value, key: str, fallback: bool = false) -> bool {
+    let f = rpc_field(v, key)
+    if f.as_bool() is .Some(b) { return b }
+    if f.as_u64() is .Some(n) { return n != 0u64 }
+    if f.as_str() is .Some(s) {
+        let lower = std.text.ascii_lower_str(s.trim())
+        if lower == "true" || lower == "1" { return true }
+        if lower == "false" || lower == "0" { return false }
+    }
+    fallback
+}
+
+fn migrate_s_json_u64(v: std.json.Value, key: str) -> u64 {
+    if rpc_field(v, key).as_u64() is .Some(n) { return n }
+    0u64
+}
+
+fn migrate_s_first_text(v: std.json.Value, keys: Vec<str>) -> str {
+    for i in 0..keys.len() {
+        let val = rpc_text(v, keys[i]).trim().clone()
+        if !val.is_empty() { return move val }
+    }
+    ""
+}
+
+fn migrate_s_push_unique(mut list: Vec<str>, value: str) {
+    let clean = value.trim().clone()
+    if clean.is_empty() || list.contains(clean) { return }
+    list.push(move clean)
+}
+
+fn migrate_s_push_item(mut plan: MigratePlan, item: MigrateItem) -> bool {
+    if plan.items.len() >= MIGRATE_MAX_ITEMS {
+        migrate_s_push_unique(mut plan.warnings, "Reached item cap (${MIGRATE_MAX_ITEMS}); additional source items were omitted.")
+        return false
+    }
+    plan.items.push(item.clone())
+    true
+}
+
+fn migrate_s_agent_hint(provider: str, model: str = "") -> str {
+    let p = std.text.ascii_lower_str(provider.trim())
+    let m = std.text.ascii_lower_str(model.trim())
+    if p.contains("claude") || p.contains("anthropic") || m.contains("claude") { return "claude" }
+    if p.contains("codex") || p.contains("openai") || m.contains("codex") || m.contains("gpt") { return "codex" }
+    if p.contains("gemini") || p.contains("google") || m.contains("gemini") { return "gemini" }
+    if p.contains("cursor") { return "cursor" }
+    if p.contains("opencode") { return "opencode" }
+    if p.contains("copilot") { return "copilot" }
+    if p.contains("goose") { return "goose" }
+    if p.contains("grok") { return "grok" }
+    if p == "pi" { return "pi" }
+    if !p.is_empty() && p.len() <= 24 && inv_leaf(p) { return move p }
+    "codex"
+}
+
+fn migrate_s_resolve_bot_ref(bot_ids: Vec<str>, bot_names: Vec<str>, raw_ref: str) -> str {
+    let clean = raw_ref.trim().clone()
+    if clean.is_empty() { return "" }
+    for i in 0..bot_ids.len() {
+        if bot_ids[i] == clean && i < bot_names.len() {
+            return bot_names[i].clone()
+        }
+    }
+    if bot_names.contains(clean) { return move clean }
+    move clean
+}
+
+fn migrate_s_safe_endpoint(raw: str) -> (str, bool) {
+    let flat = raw.replace("\r\n", " ").replace("\r", " ").replace("\n", " ").trim().clone()
+    if flat.is_empty() { return ("", false) }
+    let redacted = false
+    let out = flat.clone()
+    let lower = std.text.ascii_lower_str(out)
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        let prefix_len = if lower.starts_with("https://") { 8u64 } else { 7u64 }
+        let scheme = out[0..prefix_len].clone()
+        let rest = out[prefix_len..out.len()].clone()
+        // Strip embedded userinfo credentials (user:pass@host) before path/query.
+        let host_part = rest.split("/")[0].split("?")[0].split("#")[0]
+        if host_part.contains("@") {
+            let at_parts = rest.split("@")
+            if at_parts.len() >= 2 {
+                let tail = at_parts[1].clone()
+                for i in 2..at_parts.len() {
+                    tail.push("@")
+                    tail.push(at_parts[i])
+                }
+                rest = move tail
+                redacted = true
+            }
+        }
+        // Strip query string if it holds credential-like keys or secret markers.
+        if rest.contains("?") {
+            let qparts = rest.split("?")
+            let base = qparts[0].clone()
+            let query = qparts[1]
+            let query_secret = !harness_shareable(query)
+            if !query_secret {
+                for pair in query.split("&") {
+                    let kv = pair.split("=")
+                    if kv.len() >= 2 && migrate_is_secret_key(kv[0]) {
+                        query_secret = true
+                    }
+                }
+            }
+            if query_secret {
+                rest = move base
+                redacted = true
+            }
+        }
+        out = "${scheme}${rest}"
+    }
+    if !harness_shareable(out) {
+        return ("", true)
+    }
+    (shorten(out, 200), redacted)
+}
+
+// Inspect a JSON field (either a JSON object or a string containing JSON) and
+// collect key names only. Values are never copied. Returns number of stripped entries.
+fn migrate_s_redact_kv_field(val: std.json.Value, container: str, include_container: bool, mut redacted: Vec<str>) -> u64 {
+    if val is .Null { return 0u64 }
+    let parsed = val.clone()
+    if val.as_str() is .Some(raw) {
+        let trimmed = raw.trim()
+        if trimmed.is_empty() || trimmed == "{}" || trimmed == "null" { return 0u64 }
+        let .Some(doc) = migrate_s_json_parse(trimmed.clone()) else {
+            if include_container { migrate_s_push_unique(mut redacted, container) }
+            return 1u64
+        }
+        parsed = move doc
+    }
+    if parsed is .Null { return 0u64 }
+    if parsed is .Object { keys, values } {
+        let count = 0u64
+        for i in 0..keys.len() {
+            if migrate_s_json_has_value(values[i]) {
+                migrate_s_push_unique(mut redacted, keys[i])
+                count += 1
+            }
+        }
+        if count > 0 && include_container {
+            migrate_s_push_unique(mut redacted, container)
+        }
+        return count
+    }
+    if parsed is .List { items } {
+        if items.len() == 0 { return 0u64 }
+        if include_container { migrate_s_push_unique(mut redacted, container) }
+        return items.len()
+    }
+    if migrate_s_json_has_value(parsed) {
+        if include_container { migrate_s_push_unique(mut redacted, container) }
+        return 1u64
+    }
+    0u64
+}
+
+// Scan an arbitrary JSON object for any keys matching `migrate_is_secret_key`
+// (and optional env/headers containers). Returns stripped secret count.
+fn migrate_s_redact_object_secrets(v: std.json.Value, include_containers: bool, record_container_name: bool, mut redacted: Vec<str>) -> u64 {
+    let .Object { keys, values } = v else { return 0u64 }
+    let count = 0u64
+    for i in 0..keys.len() {
+        let key = keys[i]
+        let lower = std.text.ascii_lower_str(key.trim())
+        let is_container = lower == "env" || lower == "headers" || lower == "env_json" ||
+            lower == "headers_json" || lower == "headervalues" || lower == "auth" ||
+            lower == "credentials"
+        if include_containers && is_container {
+            count += migrate_s_redact_kv_field(values[i], key, record_container_name, mut redacted)
+        } else if migrate_is_secret_key(key) {
+            if values[i] is .Object { .. } {
+                count += migrate_s_redact_kv_field(values[i], key, true, mut redacted)
+            } else if migrate_s_json_has_value(values[i]) {
+                migrate_s_push_unique(mut redacted, key)
+                count += 1
+            }
+        }
+    }
+    count
+}
+
+fn migrate_s_strip_list_prefix(raw: str) -> (str, bool) {
+    let s = raw.trim().clone()
+    if s.starts_with("- ") || s.starts_with("* ") || s.starts_with("+ ") {
+        return (s[2..s.len()].trim().clone(), true)
+    }
+    // Match numbered list items such as "1. rule" or "12) rule".
+    let bytes = std.bytes.of_str(s)
+    let idx = 0u64
+    while idx < bytes.len() && idx < 4 && bytes[idx] >= 48u8 && bytes[idx] <= 57u8 {
+        idx += 1
+    }
+    if idx > 0 && idx + 1 < bytes.len() && (bytes[idx] == 46u8 || bytes[idx] == 41u8) && bytes[idx + 1] == 32u8 {
+        return (s[idx + 2..s.len()].trim().clone(), true)
+    }
+    (move s, false)
+}
+
+fn migrate_s_extract_memory_rules(md: str, max_rules: u64) -> Vec<str> {
+    let rules: Vec<str> = []
+    if md.trim().is_empty() || max_rules == 0 { return move rules }
+    let lines = md.split("\n")
+    let in_fence = false
+    // Pass 1: bullet and numbered rule lines.
+    for i in 0..lines.len() {
+        if rules.len() >= max_rules { break }
+        let raw = lines[i].trim()
+        if raw.starts_with("```") {
+            in_fence = !in_fence
+            continue
+        }
+        if in_fence || raw.is_empty() || raw.starts_with("#") || raw == "---" || raw == "***" { continue }
+        let (candidate, is_bullet) = migrate_s_strip_list_prefix(raw.clone())
+        if !is_bullet { continue }
+        let clean = migrate_clean_memory_note(candidate)
+        if !clean.is_empty() && !rules.contains(clean) {
+            rules.push(move clean)
+        }
+    }
+    // Pass 2: plain non-heading prose lines if no bullet rules were present.
+    if rules.is_empty() {
+        in_fence = false
+        for i in 0..lines.len() {
+            if rules.len() >= max_rules { break }
+            let raw = lines[i].trim()
+            if raw.starts_with("```") {
+                in_fence = !in_fence
+                continue
+            }
+            if in_fence || raw.is_empty() || raw.starts_with("#") || raw.starts_with(">") ||
+                raw.starts_with("|") || raw == "---" || raw == "***" {
+                continue
+            }
+            let clean = migrate_clean_memory_note(raw.clone())
+            if !clean.is_empty() && !rules.contains(clean) {
+                rules.push(move clean)
+            }
+        }
+    }
+    move rules
+}
+
+fn migrate_s_count_skills(skills_dir: str) -> u64 needs { std.sys.Fs } {
+    if !migrate_s_is_dir(skills_dir) { return 0u64 }
+    let count = 0u64
+    for name in migrate_s_list_dir_sorted(skills_dir) {
+        if name.starts_with(".") { continue }
+        let child = "${skills_dir}/${name}"
+        if migrate_s_is_dir(child) {
+            if migrate_s_is_file("${child}/SKILL.md") {
+                count += 1
+            } else {
+                // Count nested skill subfolders one level deep.
+                let nested = 0u64
+                for sub in migrate_s_list_dir_sorted(child) {
+                    if sub.starts_with(".") { continue }
+                    if migrate_s_is_file("${child}/${sub}/SKILL.md") { nested += 1 }
+                }
+                count += if nested > 0 { nested } else { 1u64 }
+            }
+        } else if migrate_s_is_file(child) && std.text.ascii_lower_str(name).ends_with(".md") {
+            count += 1
+        }
+    }
+    count
+}
+
+fn migrate_s_count_memory(bot_dir: str) -> u64 needs { std.sys.Fs } {
+    let count = 0u64
+    if migrate_s_is_file("${bot_dir}/MEMORY.md") { count += 1 }
+    let mem_dir = "${bot_dir}/memory"
+    if migrate_s_is_dir(mem_dir) {
+        for name in migrate_s_list_dir_sorted(mem_dir) {
+            if name.starts_with(".") { continue }
+            if migrate_s_is_file("${mem_dir}/${name}") && std.text.ascii_lower_str(name).ends_with(".md") {
+                count += 1
+            }
+        }
+    }
+    count
+}
+
+fn migrate_s_orca_conn_count(bot_val: std.json.Value, primary: str, plural: str) -> u64 {
+    let count = 0u64
+    let arr = rpc_field(bot_val, plural)
+    if arr is .List { items } {
+        if items.len() > count { count = items.len() }
+    }
+    let val = rpc_field(bot_val, primary)
+    if val is .List { items } {
+        if items.len() > count { count = items.len() }
+    } else if val is .Object { .. } {
+        if count == 0 { count = 1u64 }
+    } else if val.as_u64() is .Some(n) {
+        if n > count { count = n }
+    } else if val.as_bool() == .Some(true) {
+        if count == 0 { count = 1u64 }
+    } else if val.as_str() is .Some(s) {
+        if !s.trim().is_empty() && count == 0 { count = 1u64 }
+    }
+    count
+}
+
+fn migrate_s_unwrap_list(doc: std.json.Value, keys: Vec<str>) -> Option<Vec<std.json.Value>> {
+    if doc is .List { items } {
+        let out: Vec<std.json.Value> = []
+        for i in 0..items.len() { out.push(items[i].clone()) }
+        return .Some(move out)
+    }
+    if doc is .Object { .. } {
+        for i in 0..keys.len() {
+            let field = rpc_field(doc, keys[i])
+            if field is .List { items } {
+                let out: Vec<std.json.Value> = []
+                for j in 0..items.len() { out.push(items[j].clone()) }
+                return .Some(move out)
+            }
+        }
+    }
+    .None
+}
+
+fn migrate_s_summary_from_plan(
+    plan: MigratePlan,
+    detected: bool,
+    root_path: str,
+    secondary_path: str,
+    note: str
+) -> MigrateSourceSummary {
+    let bots = 0u64
+    let automations = 0u64
+    let memory_rules = 0u64
+    let connectors = 0u64
+    let groups = 0u64
+    let skills = 0u64
+    for i in 0..plan.items.len() {
+        let item = plan.items[i]
+        match item.kind {
+            .Bot => {
+                bots += 1
+                skills += item.skills_count
+            }
+            .Automation => { automations += 1 }
+            .Memory => { memory_rules += 1 }
+            .Connector => { connectors += 1 }
+            .Group => { groups += 1 }
+        }
+    }
+    MigrateSourceSummary {
+        source: plan.source,
+        label: migrate_source_name(plan.source),
+        detected: detected,
+        root_path: root_path.clone(),
+        secondary_path: secondary_path.clone(),
+        bots: bots,
+        automations: automations,
+        memory_rules: memory_rules,
+        connectors: connectors,
+        groups: groups,
+        skills: skills,
+        redacted_secrets: plan.redacted_secrets,
+        note: note.clone(),
+    }
+}
+
+fn migrate_s_scan_orca_bot_tools(
+    mut plan: MigratePlan,
+    bot_dir: str,
+    bot_name: str,
+    bot_slug: str
+) needs { std.sys.Fs } {
+    let tools_path = "${bot_dir}/.orca/bot-tools.json"
+    let .Some(raw) = migrate_read_text(tools_path, 131072) else { return }
+    let .Some(doc) = migrate_s_json_parse(raw) else { return }
+    let servers_val = if rpc_has(doc, "servers") {
+        rpc_field(doc, "servers")
+    } else if rpc_has(doc, "mcpServers") {
+        rpc_field(doc, "mcpServers")
+    } else {
+        std.json.Value.Null
+    }
+    let .List { items } = servers_val else { return }
+    for i in 0..items.len() {
+        let srv = items[i]
+        if !(srv is .Object { .. }) { continue }
+        let sname = migrate_s_first_text(srv, ["name", "id"])
+        if sname.is_empty() { sname = "mcp-server-${i + 1}" }
+        let raw_transport = std.text.ascii_lower_str(rpc_text(srv, "transport").trim())
+        let raw_url = migrate_s_first_text(srv, ["url", "endpoint"])
+        let raw_cmd = rpc_text(srv, "command").trim().clone()
+        let transport = if raw_transport == "stdio" || (raw_transport.is_empty() && !raw_cmd.is_empty() && raw_url.is_empty()) {
+            "stdio"
+        } else {
+            "http"
+        }
+        let raw_ep = if transport == "stdio" { raw_cmd.clone() } else { raw_url.clone() }
+        let (endpoint, ep_redacted) = migrate_s_safe_endpoint(raw_ep)
+        let redacted_fields: Vec<str> = []
+        let stripped = migrate_s_redact_object_secrets(srv, true, true, mut redacted_fields)
+        if ep_redacted {
+            migrate_s_push_unique(mut redacted_fields, "endpoint")
+            stripped += 1
+        }
+        plan.redacted_secrets += stripped
+        let warnings: Vec<str> = []
+        if stripped > 0 {
+            warnings.push("Stripped ${stripped} credential/secret field(s); reconnect in Substrate.")
+        }
+        let detail = if endpoint.is_empty() {
+            "MCP (${transport}) server for ${bot_name}. Reconnect required in Substrate."
+        } else {
+            "MCP (${transport}) · ${endpoint} · Reconnect required in Substrate."
+        }
+        let _ = migrate_s_push_item(mut plan, MigrateItem {
+            id: "orca-mcp-${bot_slug}-${migrate_slugify(sname, 32)}-${i}",
+            source: .Orca,
+            kind: .Connector,
+            name: "${bot_name} · ${sname}",
+            target_name: sname.clone(),
+            subtitle: "MCP (${transport}) · reconnect required",
+            detail: move detail,
+            bot_ref: bot_name.clone(),
+            transport: move transport,
+            endpoint: move endpoint,
+            redacted_fields: move redacted_fields,
+            warnings: move warnings,
+            conflict: .New,
+            selected: true,
+            reconnect_required: true,
+            origin_path: tools_path.clone(),
+        })
+    }
+}
+
+fn migrate_s_add_orca_bot(
+    mut plan: MigratePlan,
+    mut bot_ids: Vec<str>,
+    mut bot_names: Vec<str>,
+    bot_val: std.json.Value,
+    support_root: str,
+    bots_root: str,
+    fallback_folder: str,
+    explicit_dir: str
+) needs { std.sys.Fs } {
+    let raw_id = rpc_text(bot_val, "id").trim().clone()
+    let raw_folder = rpc_text(bot_val, "folder").trim().clone()
+    if raw_folder.is_empty() { raw_folder = fallback_folder.clone() }
+    let raw_name = migrate_s_first_text(bot_val, ["name", "displayName"])
+    if raw_name.is_empty() { raw_name = if !raw_folder.is_empty() { raw_folder.clone() } else { raw_id.clone() } }
+    if raw_name.is_empty() { raw_name = "OrcaBot" }
+    let target_name = migrate_clean_bot_name(raw_name)
+    let bot_slug = migrate_slugify(if !raw_id.is_empty() { raw_id.clone() } else { target_name.clone() }, 36)
+    let agent = migrate_s_agent_hint(migrate_s_first_text(bot_val, ["agent", "agentHint", "provider"]))
+    let paused = migrate_s_json_bool(bot_val, "paused", false)
+
+    // Locate bot directory without following path traversal.
+    let bot_dir = ""
+    if !explicit_dir.is_empty() && migrate_s_is_dir(explicit_dir) {
+        bot_dir = explicit_dir.clone()
+    } else if !raw_folder.is_empty() && inv_leaf(raw_folder) {
+        if !bots_root.is_empty() && migrate_s_is_dir("${bots_root}/${raw_folder}") {
+            bot_dir = "${bots_root}/${raw_folder}"
+        } else if !support_root.is_empty() && migrate_s_is_dir("${support_root}/bots/${raw_folder}") {
+            bot_dir = "${support_root}/bots/${raw_folder}"
+        }
+    }
+
+    let soul_text = if !bot_dir.is_empty() {
+        match migrate_read_text("${bot_dir}/SOUL.md", 131072) {
+            .Some(s) => s
+            .None => migrate_s_first_text(bot_val, ["purpose", "description", "role"])
+        }
+    } else {
+        migrate_s_first_text(bot_val, ["purpose", "description", "role"])
+    }
+    let role_excerpt = migrate_clean_role(soul_text, "Migrated from Orca.dev.")
+    let skills_count = if !bot_dir.is_empty() {
+        migrate_s_count_skills("${bot_dir}/skills")
+    } else {
+        migrate_s_orca_conn_count(bot_val, "skills", "skills")
+    }
+    let memory_count = if !bot_dir.is_empty() {
+        migrate_s_count_memory(bot_dir)
+    } else {
+        migrate_s_orca_conn_count(bot_val, "memory", "memory")
+    }
+
+    let redacted_fields: Vec<str> = []
+    let stripped = migrate_s_redact_object_secrets(bot_val, false, true, mut redacted_fields)
+    plan.redacted_secrets += stripped
+
+    let sub = if paused {
+        "${agent} · ${skills_count} skills · ${memory_count} memory · paused"
+    } else {
+        "${agent} · ${skills_count} skills · ${memory_count} memory"
+    }
+    let item_id = if !raw_id.is_empty() { raw_id.clone() } else { "orca-bot-${bot_slug}" }
+    let added = migrate_s_push_item(mut plan, MigrateItem {
+        id: item_id.clone(),
+        source: .Orca,
+        kind: .Bot,
+        name: raw_name.clone(),
+        target_name: target_name.clone(),
+        subtitle: move sub,
+        detail: role_excerpt.clone(),
+        role_excerpt: move role_excerpt,
+        agent_hint: move agent,
+        skills_count: skills_count,
+        memory_count: memory_count,
+        redacted_fields: move redacted_fields,
+        conflict: .New,
+        selected: true,
+        paused_default: paused,
+        origin_path: if !bot_dir.is_empty() { bot_dir.clone() } else { support_root.clone() },
+    })
+    if added {
+        bot_ids.push(if !raw_id.is_empty() { raw_id.clone() } else { bot_slug.clone() })
+        bot_names.push(target_name.clone())
+    }
+
+    // Extract up to 2 clean bullet rules from MEMORY.md as .Memory items.
+    if !bot_dir.is_empty() {
+        let mem_path = "${bot_dir}/MEMORY.md"
+        if migrate_read_text(mem_path, 131072) is .Some(mem_md) {
+            let rules = migrate_s_extract_memory_rules(mem_md, 2u64)
+            for r in 0..rules.len() {
+                let rule = rules[r]
+                let _ = migrate_s_push_item(mut plan, MigrateItem {
+                    id: "orca-mem-${bot_slug}-${r}",
+                    source: .Orca,
+                    kind: .Memory,
+                    name: shorten(rule, 64),
+                    target_name: rule.clone(),
+                    subtitle: "From ${target_name} · MEMORY.md",
+                    detail: rule.clone(),
+                    bot_ref: target_name.clone(),
+                    conflict: .New,
+                    selected: true,
+                    origin_path: mem_path.clone(),
+                })
+            }
+        }
+        // Scan .orca/bot-tools.json MCP servers without copying credentials.
+        migrate_s_scan_orca_bot_tools(mut plan, bot_dir, target_name, bot_slug)
+    }
+
+    // Emit OAuth connector summary items (fresh OAuth sign-in required in Substrate).
+    let slack_n = migrate_s_orca_conn_count(bot_val, "slack", "slackApps")
+    let linear_n = migrate_s_orca_conn_count(bot_val, "linear", "linearWorkspaces")
+    let google_n = migrate_s_orca_conn_count(bot_val, "google", "googleAccounts")
+    let github_n = migrate_s_orca_conn_count(bot_val, "github", "githubInstallations")
+    for pair in [("Slack", slack_n), ("Linear", linear_n), ("Google", google_n), ("GitHub", github_n)] {
+        let (provider, count) = pair
+        if count == 0 { continue }
+        plan.oauth_reconnects += 1
+        let pslug = std.text.ascii_lower_str(provider)
+        let detail = if count == 1 {
+            "${provider} configured on ${target_name}. Fresh OAuth sign-in is required in Substrate; tokens are never copied."
+        } else {
+            "${count} ${provider} connections configured on ${target_name}. Fresh OAuth sign-in is required in Substrate; tokens are never copied."
+        }
+        let _ = migrate_s_push_item(mut plan, MigrateItem {
+            id: "orca-oauth-${bot_slug}-${pslug}",
+            source: .Orca,
+            kind: .Connector,
+            name: "${target_name} · ${provider}",
+            target_name: provider.clone(),
+            subtitle: "OAuth · reconnect required",
+            detail: move detail,
+            bot_ref: target_name.clone(),
+            transport: "oauth",
+            conflict: .New,
+            selected: true,
+            reconnect_required: true,
+            origin_path: if !bot_dir.is_empty() { bot_dir.clone() } else { support_root.clone() },
+        })
+    }
+}
+
+fn migrate_s_add_automation_item(
+    mut plan: MigratePlan,
+    source: MigrateSourceKind,
+    id: str,
+    name: str,
+    raw_sched: str,
+    raw_tz: str,
+    raw_prompt: str,
+    bot_ref: str,
+    cwd: str,
+    origin_path: str,
+    extra_redacted: Vec<str>,
+    extra_warnings: Vec<str>
+) {
+    let tz = migrate_normalize_tz(raw_tz)
+    let (sched, sched_warn) = migrate_normalize_schedule(raw_sched, raw_tz)
+    let warnings = extra_warnings.clone()
+    let redacted_fields = extra_redacted.clone()
+    if !sched_warn.is_empty() { warnings.push(move sched_warn) }
+    let prompt = ""
+    let clean_raw = raw_prompt.trim().clone()
+    if !clean_raw.is_empty() {
+        if !harness_shareable(clean_raw) {
+            plan.redacted_secrets += 1
+            migrate_s_push_unique(mut redacted_fields, "prompt")
+            warnings.push("Prompt contained credential-like markers and was omitted; re-enter before enabling.")
+        } else {
+            prompt = shorten(clean_raw, 24000)
+        }
+    }
+    let clean_name = if name.trim().is_empty() { "Migrated Automation" } else { shorten(name.trim().clone(), 80) }
+    let detail = if !prompt.is_empty() {
+        shorten(prompt, 160)
+    } else {
+        "Paused by default on import; review schedule and prompt before enabling."
+    }
+    let _ = migrate_s_push_item(mut plan, MigrateItem {
+        id: id.clone(),
+        source: source,
+        kind: .Automation,
+        name: clean_name.clone(),
+        target_name: move clean_name,
+        subtitle: "${sched} · ${tz} · paused on import",
+        detail: move detail,
+        schedule: move sched,
+        timezone: move tz,
+        prompt: move prompt,
+        bot_ref: bot_ref.clone(),
+        cwd: cwd.clone(),
+        redacted_fields: move redacted_fields,
+        warnings: move warnings,
+        conflict: .New,
+        selected: true,
+        paused_default: true,
+        origin_path: origin_path.clone(),
+    })
+}
+
+// 3. Scan an Orca.dev support directory and bots directory (strictly read-only).
+fn migrate_scan_orca(support_root: str, bots_root: str) -> MigratePlan needs { std.sys.Fs, std.sys.Process } {
+    let support = migrate_s_trim_slash(support_root)
+    let bots_dir = migrate_s_trim_slash(bots_root)
+    let source_path = if !support.is_empty() && migrate_s_is_dir(support) { support.clone() } else { bots_dir.clone() }
+    let plan = MigratePlan {
+        source: .Orca,
+        source_label: migrate_source_name(.Orca),
+        source_path: move source_path,
+    }
+    let bot_ids: Vec<str> = []
+    let bot_names: Vec<str> = []
+
+    let profile_db = if !support.is_empty() { "${support}/profiles/local-default/profile-state.db" } else { "" }
+    let orch_db = if !support.is_empty() { "${support}/orchestration.db" } else { "" }
+
+    // 3a. Bots from profile-state.db
+    let found_db_bots = false
+    if !profile_db.is_empty() {
+        if migrate_sqlite_readonly(profile_db, MIGRATE_ORCA_BOTS_SQL) is .Some(raw_bots) {
+            if migrate_s_json_parse(raw_bots) is .Some(doc) {
+                if migrate_s_unwrap_list(doc, ["bots", "items"]) is .Some(items) {
+                    if !items.is_empty() { found_db_bots = true }
+                    for i in 0..items.len() {
+                        if plan.items.len() >= MIGRATE_MAX_ITEMS { break }
+                        migrate_s_add_orca_bot(mut plan, mut bot_ids, mut bot_names, items[i], support, bots_dir, "", "")
+                    }
+                }
+            }
+        }
+    }
+
+    // 3b. Fallback: scan ${bots_root}/* (or ${support_root}/bots/*) dirs with bot.json
+    if !found_db_bots {
+        let scan_dir = if !bots_dir.is_empty() && migrate_s_is_dir(bots_dir) {
+            bots_dir.clone()
+        } else if !support.is_empty() && migrate_s_is_dir("${support}/bots") {
+            "${support}/bots"
+        } else {
+            ""
+        }
+        if !scan_dir.is_empty() {
+            for folder in migrate_s_list_dir_sorted(scan_dir) {
+                if plan.items.len() >= MIGRATE_MAX_ITEMS { break }
+                if folder.starts_with(".") || !inv_leaf(folder) { continue }
+                let child_dir = "${scan_dir}/${folder}"
+                if !migrate_s_is_dir(child_dir) { continue }
+                let .Some(raw_bot) = migrate_read_text("${child_dir}/bot.json", 65536) else { continue }
+                let .Some(bot_val) = migrate_s_json_parse(raw_bot) else { continue }
+                migrate_s_add_orca_bot(mut plan, mut bot_ids, mut bot_names, bot_val, support, scan_dir, folder, child_dir)
+            }
+        }
+    }
+
+    // 3c. Automations from profile-state.db
+    if !profile_db.is_empty() {
+        if migrate_sqlite_readonly(profile_db, MIGRATE_ORCA_AUTOS_SQL) is .Some(raw_autos) {
+            if migrate_s_json_parse(raw_autos) is .Some(doc) {
+                if migrate_s_unwrap_list(doc, ["automations", "items"]) is .Some(items) {
+                    for i in 0..items.len() {
+                        if plan.items.len() >= MIGRATE_MAX_ITEMS { break }
+                        let a = items[i]
+                        if !(a is .Object { .. }) { continue }
+                        let aid = rpc_text(a, "id").trim().clone()
+                        if aid.is_empty() { aid = "orca-auto-${i}" }
+                        let aname = migrate_s_first_text(a, ["name", "title"])
+                        if aname.is_empty() { aname = "Automation ${i + 1}" }
+                        let raw_sched = migrate_s_first_text(a, ["rrule", "cron", "schedule"])
+                        let raw_tz = migrate_s_first_text(a, ["timezone", "tz"])
+                        let raw_prompt = migrate_s_first_text(a, ["prompt", "instructions", "message"])
+                        let cwd = migrate_s_first_text(a, ["cwd", "workingDirectory", "workdir"])
+                        let bot_obj = rpc_field(a, "bot")
+                        let raw_bot_id = migrate_s_first_text(bot_obj, ["botId", "id", "name"])
+                        if raw_bot_id.is_empty() {
+                            raw_bot_id = migrate_s_first_text(a, ["botId", "bot_id", "botName"])
+                        }
+                        let bot_ref = migrate_s_resolve_bot_ref(bot_ids, bot_names, raw_bot_id)
+                        let redacted_fields: Vec<str> = []
+                        let stripped = migrate_s_redact_object_secrets(a, false, true, mut redacted_fields)
+                        plan.redacted_secrets += stripped
+                        let warnings: Vec<str> = []
+                        migrate_s_add_automation_item(
+                            mut plan, .Orca, aid, aname, raw_sched, raw_tz,
+                            raw_prompt, bot_ref, cwd, profile_db.clone(),
+                            redacted_fields, warnings
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    // 3d. Bot groups from orchestration.db
+    if !orch_db.is_empty() {
+        if migrate_sqlite_readonly(orch_db, MIGRATE_ORCA_GROUPS_SQL) is .Some(raw_groups) {
+            if migrate_s_json_parse(raw_groups) is .Some(doc) {
+                if doc is .List { items } {
+                    for i in 0..items.len() {
+                        if plan.items.len() >= MIGRATE_MAX_ITEMS { break }
+                        let g = items[i]
+                        let gname = rpc_text(g, "name").trim().clone()
+                        if gname.is_empty() { continue }
+                        let count = migrate_s_json_u64(g, "count")
+                        let rule = migrate_clean_memory_note("Team group ${gname} (${count} members) migrated from Orca.dev.")
+                        if rule.is_empty() { continue }
+                        let _ = migrate_s_push_item(mut plan, MigrateItem {
+                            id: "orca-group-${migrate_slugify(gname, 36)}-${i}",
+                            source: .Orca,
+                            kind: .Group,
+                            name: gname.clone(),
+                            target_name: rule.clone(),
+                            subtitle: "${count} members · imports as workspace rule",
+                            detail: move rule,
+                            conflict: .New,
+                            selected: true,
+                            origin_path: orch_db.clone(),
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    move plan
+}
+
+// 4. Detect local Orca.dev installation and build a MigrateSourceSummary.
+fn migrate_detect_orca(home: str) -> MigrateSourceSummary needs { std.sys.Fs, std.sys.Process } {
+    let clean_home = migrate_s_trim_slash(home)
+    if clean_home.is_empty() {
+        return MigrateSourceSummary {
+            source: .Orca,
+            label: "Orca.dev",
+            detected: false,
+            note: "Home directory unavailable.",
+        }
+    }
+    let support = "${clean_home}/Library/Application Support/orca"
+    let bots = "${clean_home}/.orca/bots"
+    if !migrate_s_is_dir(support) && !migrate_s_is_dir(bots) {
+        return MigrateSourceSummary {
+            source: .Orca,
+            label: "Orca.dev",
+            detected: false,
+            root_path: move support,
+            secondary_path: move bots,
+            note: "No local Orca.dev workspace detected.",
+        }
+    }
+    let plan = migrate_scan_orca(support, bots)
+    let note = if plan.items.is_empty() {
+        "Orca.dev folder detected with no importable items."
+    } else {
+        "Detected local Orca.dev workspace (read-only scan)."
+    }
+    migrate_s_summary_from_plan(plan, true, support, bots, note)
+}
+
+// --- OpenBot helpers ---
+
+fn migrate_s_openbot_agent_role_file(agent_dir: str) -> str needs { std.sys.Fs } {
+    for fname in ["SOUL.md", "PERSONA.md", "INSTRUCTIONS.md"] {
+        if migrate_read_text("${agent_dir}/${fname}", 131072) is .Some(text) {
+            if !text.trim().is_empty() { return text.clone() }
+        }
+    }
+    ""
+}
+
+fn migrate_s_add_openbot_agent(
+    mut plan: MigratePlan,
+    mut agent_ids: Vec<str>,
+    mut agent_names: Vec<str>,
+    source: MigrateSourceKind,
+    raw_id: str,
+    agent_obj: std.json.Value,
+    workspace_root: str,
+    origin_path: str
+) needs { std.sys.Fs } {
+    let id = raw_id.trim().clone()
+    if id.is_empty() { id = migrate_s_first_text(agent_obj, ["id", "agent_id", "agentId"]) }
+    let raw_name = migrate_s_first_text(agent_obj, ["name", "displayName", "title"])
+    if raw_name.is_empty() { raw_name = if !id.is_empty() { id.clone() } else { "OpenBotAgent" } }
+    let target_name = migrate_clean_bot_name(raw_name)
+    let slug = migrate_slugify(if !id.is_empty() { id.clone() } else { target_name.clone() }, 36)
+    let hidden = migrate_s_json_bool(agent_obj, "hidden", false)
+    let provider = migrate_s_first_text(agent_obj, ["provider", "agent", "agentHint", "modelProvider"])
+    let model = rpc_text(agent_obj, "model").trim().clone()
+    let agent_hint = migrate_s_agent_hint(provider, model)
+    let raw_role = migrate_s_first_text(agent_obj, ["description", "role", "systemPrompt", "instructions", "bio"])
+
+    let agent_dir = ""
+    if !workspace_root.is_empty() && !id.is_empty() && inv_leaf(id) && migrate_s_is_dir("${workspace_root}/Agents/${id}") {
+        agent_dir = "${workspace_root}/Agents/${id}"
+    } else if !workspace_root.is_empty() && inv_leaf(target_name) && migrate_s_is_dir("${workspace_root}/Agents/${target_name}") {
+        agent_dir = "${workspace_root}/Agents/${target_name}"
+    }
+
+    let file_role = if !agent_dir.is_empty() { migrate_s_openbot_agent_role_file(agent_dir) } else { "" }
+    let role_source = if !file_role.is_empty() { file_role.clone() } else { raw_role.clone() }
+    let fallback_role = if source == .OpenBotBundle { "Migrated from OpenBot export." } else { "Migrated from OpenBot." }
+    let role_excerpt = migrate_clean_role(role_source, fallback_role)
+
+    let skills_count = if !agent_dir.is_empty() {
+        migrate_s_count_skills("${agent_dir}/.agents/skills") + migrate_s_count_skills("${agent_dir}/skills")
+    } else {
+        migrate_s_orca_conn_count(agent_obj, "skills", "skills")
+    }
+    let memory_count = if !agent_dir.is_empty() {
+        migrate_s_count_memory(agent_dir)
+    } else {
+        migrate_s_orca_conn_count(agent_obj, "memory", "memory")
+    }
+
+    let redacted_fields: Vec<str> = []
+    let stripped = migrate_s_redact_object_secrets(agent_obj, false, true, mut redacted_fields)
+    plan.redacted_secrets += stripped
+
+    let warnings: Vec<str> = []
+    if hidden { warnings.push("Marked hidden in OpenBot; unselected by default.") }
+    let sub = if hidden {
+        "${agent_hint} · ${skills_count} skills · ${memory_count} memory · hidden"
+    } else {
+        "${agent_hint} · ${skills_count} skills · ${memory_count} memory"
+    }
+    let item_id = if !id.is_empty() { id.clone() } else { "openbot-agent-${slug}" }
+    let added = migrate_s_push_item(mut plan, MigrateItem {
+        id: move item_id,
+        source: source,
+        kind: .Bot,
+        name: raw_name.clone(),
+        target_name: target_name.clone(),
+        subtitle: move sub,
+        detail: role_excerpt.clone(),
+        role_excerpt: move role_excerpt,
+        agent_hint: move agent_hint,
+        skills_count: skills_count,
+        memory_count: memory_count,
+        redacted_fields: move redacted_fields,
+        warnings: move warnings,
+        conflict: .New,
+        selected: !hidden,
+        origin_path: if !agent_dir.is_empty() { agent_dir.clone() } else { origin_path.clone() },
+    })
+    if added {
+        agent_ids.push(if !id.is_empty() { id.clone() } else { slug.clone() })
+        agent_names.push(target_name.clone())
+    }
+
+    // Extract up to 2 clean rules from agent-local MEMORY.md if present.
+    if !agent_dir.is_empty() {
+        let mem_path = "${agent_dir}/MEMORY.md"
+        if migrate_read_text(mem_path, 131072) is .Some(mem_md) {
+            let rules = migrate_s_extract_memory_rules(mem_md, 2u64)
+            for r in 0..rules.len() {
+                let rule = rules[r]
+                let _ = migrate_s_push_item(mut plan, MigrateItem {
+                    id: "openbot-mem-${slug}-${r}",
+                    source: source,
+                    kind: .Memory,
+                    name: shorten(rule, 64),
+                    target_name: rule.clone(),
+                    subtitle: "From ${target_name} · MEMORY.md",
+                    detail: rule.clone(),
+                    bot_ref: target_name.clone(),
+                    conflict: .New,
+                    selected: true,
+                    origin_path: mem_path.clone(),
+                })
+            }
+        }
+    }
+}
+
+fn migrate_s_add_openbot_mcp(
+    mut plan: MigratePlan,
+    source: MigrateSourceKind,
+    srv: std.json.Value,
+    fallback_name: str,
+    idx: u64,
+    origin_path: str
+) {
+    let sid = migrate_s_first_text(srv, ["id", "mcp_server_id", "mcpServerId"])
+    let sname = migrate_s_first_text(srv, ["name", "id", "mcp_server_id"])
+    if sname.is_empty() { sname = if !fallback_name.is_empty() { fallback_name.clone() } else { "mcp-server-${idx + 1}" } }
+    let raw_transport = std.text.ascii_lower_str(rpc_text(srv, "transport").trim())
+    let raw_url = migrate_s_first_text(srv, ["url", "endpoint"])
+    let raw_cmd = rpc_text(srv, "command").trim().clone()
+    let transport = if raw_transport == "stdio" || (raw_transport.is_empty() && !raw_cmd.is_empty() && raw_url.is_empty()) {
+        "stdio"
+    } else {
+        "http"
+    }
+    let raw_ep = if transport == "stdio" { raw_cmd.clone() } else { raw_url.clone() }
+    let (endpoint, ep_redacted) = migrate_s_safe_endpoint(raw_ep)
+
+    // Strip env_json, headers_json, env, headers, and any secret keys — keys only, never values.
+    let redacted_fields: Vec<str> = []
+    let stripped = migrate_s_redact_object_secrets(srv, true, false, mut redacted_fields)
+    if ep_redacted {
+        migrate_s_push_unique(mut redacted_fields, "endpoint")
+        stripped += 1
+    }
+    plan.redacted_secrets += stripped
+    let warnings: Vec<str> = []
+    if stripped > 0 {
+        warnings.push("Stripped ${stripped} secret env/header value(s); reconnect in Substrate.")
+    }
+    let detail = if endpoint.is_empty() {
+        "MCP (${transport}) server. Reconnect required in Substrate."
+    } else {
+        "MCP (${transport}) · ${endpoint} · Reconnect required in Substrate."
+    }
+    let item_id = if !sid.is_empty() { "openbot-mcp-${migrate_slugify(sid, 36)}" } else { "openbot-mcp-${migrate_slugify(sname, 36)}-${idx}" }
+    let _ = migrate_s_push_item(mut plan, MigrateItem {
+        id: move item_id,
+        source: source,
+        kind: .Connector,
+        name: sname.clone(),
+        target_name: move sname,
+        subtitle: "MCP (${transport}) · reconnect required",
+        detail: move detail,
+        transport: move transport,
+        endpoint: move endpoint,
+        redacted_fields: move redacted_fields,
+        warnings: move warnings,
+        conflict: .New,
+        selected: true,
+        reconnect_required: true,
+        origin_path: origin_path.clone(),
+    })
+}
+
+fn migrate_s_scan_openbot_workspace_memory(
+    mut plan: MigratePlan,
+    workspace_root: str
+) needs { std.sys.Fs } {
+    if !migrate_s_is_dir(workspace_root) { return }
+    let seen_rules: Vec<str> = []
+    for fname in ["MEMORY.md", "RULES.md", "POLICIES.md"] {
+        let fpath = "${workspace_root}/${fname}"
+        let .Some(md) = migrate_read_text(fpath, 131072) else { continue }
+        let rules = migrate_s_extract_memory_rules(md, 4u64)
+        for r in 0..rules.len() {
+            if plan.items.len() >= MIGRATE_MAX_ITEMS { return }
+            let rule = rules[r]
+            if seen_rules.contains(rule) { continue }
+            seen_rules.push(rule.clone())
+            let _ = migrate_s_push_item(mut plan, MigrateItem {
+                id: "openbot-ws-${migrate_slugify(fname, 16)}-${r}",
+                source: .OpenBot,
+                kind: .Memory,
+                name: shorten(rule, 64),
+                target_name: rule.clone(),
+                subtitle: "From workspace · ${fname}",
+                detail: rule.clone(),
+                conflict: .New,
+                selected: true,
+                origin_path: fpath.clone(),
+            })
+        }
+    }
+}
+
+// 5. Scan an OpenBot support directory (openbot.db) and workspace directory.
+fn migrate_scan_openbot(support_root: str, workspace_root: str) -> MigratePlan needs { std.sys.Fs, std.sys.Process } {
+    let support = migrate_s_trim_slash(support_root)
+    let workspace = migrate_s_trim_slash(workspace_root)
+    let source_path = if !support.is_empty() && migrate_s_is_dir(support) { support.clone() } else { workspace.clone() }
+    let plan = MigratePlan {
+        source: .OpenBot,
+        source_label: migrate_source_name(.OpenBot),
+        source_path: move source_path,
+    }
+    let agent_ids: Vec<str> = []
+    let agent_names: Vec<str> = []
+    let db_path = if !support.is_empty() { "${support}/openbot.db" } else { "" }
+
+    // 5a. projection_agents
+    if !db_path.is_empty() {
+        let raw_agents = migrate_sqlite_readonly(db_path, MIGRATE_OPENBOT_AGENTS_SQL)
+        if raw_agents.is_none() { raw_agents = migrate_sqlite_readonly(db_path, MIGRATE_OPENBOT_AGENTS_ALT_SQL) }
+        if raw_agents.is_none() { raw_agents = migrate_sqlite_readonly(db_path, MIGRATE_OPENBOT_AGENTS_FLAT_SQL) }
+        if raw_agents.is_none() { raw_agents = migrate_sqlite_readonly(db_path, MIGRATE_OPENBOT_AGENTS_FLAT_ALT_SQL) }
+        if raw_agents is .Some(raw) {
+            if migrate_s_json_parse(raw) is .Some(doc) {
+                if doc is .List { items } {
+                    for i in 0..items.len() {
+                        if plan.items.len() >= MIGRATE_MAX_ITEMS { break }
+                        let row = items[i]
+                        if !(row is .Object { .. }) { continue }
+                        let rid = rpc_text(row, "id").trim().clone()
+                        let aj_field = rpc_field(row, "agent_json")
+                        let agent_obj = if aj_field.as_str() is .Some(aj_str) {
+                            match migrate_s_json_parse(aj_str) {
+                                .Some(parsed) => parsed
+                                .None => row.clone()
+                            }
+                        } else if aj_field is .Object { .. } {
+                            aj_field.clone()
+                        } else {
+                            row.clone()
+                        }
+                        migrate_s_add_openbot_agent(mut plan, mut agent_ids, mut agent_names, .OpenBot, rid, agent_obj, workspace, db_path)
+                    }
+                }
+            }
+        }
+    }
+
+    // 5b. Fallback: scan ${workspace_root}/Agents/* if DB had no agents
+    if agent_ids.is_empty() && !workspace.is_empty() && migrate_s_is_dir("${workspace}/Agents") {
+        let agents_dir = "${workspace}/Agents"
+        for folder in migrate_s_list_dir_sorted(agents_dir) {
+            if plan.items.len() >= MIGRATE_MAX_ITEMS { break }
+            if folder.starts_with(".") || !inv_leaf(folder) { continue }
+            let child = "${agents_dir}/${folder}"
+            if !migrate_s_is_dir(child) { continue }
+            let agent_obj = match migrate_read_text("${child}/agent.json", 65536) {
+                .Some(raw) => match migrate_s_json_parse(raw) {
+                    .Some(parsed) => parsed
+                    .None => std.json.Value.Null
+                }
+                .None => std.json.Value.Null
+            }
+            migrate_s_add_openbot_agent(mut plan, mut agent_ids, mut agent_names, .OpenBot, folder, agent_obj, workspace, child)
+        }
+    }
+
+    // 5c. projection_agent_routines
+    if !db_path.is_empty() {
+        let raw_routines = migrate_sqlite_readonly(db_path, MIGRATE_OPENBOT_ROUTINES_SQL)
+        if raw_routines.is_none() { raw_routines = migrate_sqlite_readonly(db_path, MIGRATE_OPENBOT_ROUTINES_ALT_SQL) }
+        if raw_routines is .Some(raw) {
+            if migrate_s_json_parse(raw) is .Some(doc) {
+                if doc is .List { items } {
+                    for i in 0..items.len() {
+                        if plan.items.len() >= MIGRATE_MAX_ITEMS { break }
+                        let r = items[i]
+                        if !(r is .Object { .. }) { continue }
+                        let rid = rpc_text(r, "id").trim().clone()
+                        if rid.is_empty() { rid = "openbot-routine-${i}" }
+                        let rname = migrate_s_first_text(r, ["name", "title"])
+                        if rname.is_empty() { rname = "Routine ${i + 1}" }
+                        let raw_agent_id = migrate_s_first_text(r, ["agent_id", "agentId"])
+                        let bot_ref = migrate_s_resolve_bot_ref(agent_ids, agent_names, raw_agent_id)
+                        let raw_sched = migrate_s_first_text(r, ["schedule", "cron", "rrule"])
+                        let raw_tz = migrate_s_first_text(r, ["timezone", "tz"])
+                        let raw_prompt = migrate_s_first_text(r, ["prompt", "instructions"])
+                        let cwd = migrate_s_first_text(r, ["cwd", "workingDirectory"])
+                        let redacted_fields: Vec<str> = []
+                        let stripped = migrate_s_redact_object_secrets(r, false, true, mut redacted_fields)
+                        plan.redacted_secrets += stripped
+                        let warnings: Vec<str> = []
+                        migrate_s_add_automation_item(
+                            mut plan, .OpenBot, rid, rname, raw_sched, raw_tz,
+                            raw_prompt, bot_ref, cwd, db_path.clone(),
+                            redacted_fields, warnings
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    // 5d. projection_mcp_servers (keys only from env_json/headers_json; never copy values)
+    if !db_path.is_empty() {
+        let raw_mcp = migrate_sqlite_readonly(db_path, MIGRATE_OPENBOT_MCP_SQL)
+        if raw_mcp.is_none() { raw_mcp = migrate_sqlite_readonly(db_path, MIGRATE_OPENBOT_MCP_ALT_SQL) }
+        if raw_mcp is .Some(raw) {
+            if migrate_s_json_parse(raw) is .Some(doc) {
+                if doc is .List { items } {
+                    for i in 0..items.len() {
+                        if plan.items.len() >= MIGRATE_MAX_ITEMS { break }
+                        let srv = items[i]
+                        if !(srv is .Object { .. }) { continue }
+                        migrate_s_add_openbot_mcp(mut plan, .OpenBot, srv, "", i, db_path.clone())
+                    }
+                }
+            }
+        }
+    }
+
+    // 5e. projection_channels
+    if !db_path.is_empty() {
+        if migrate_sqlite_readonly(db_path, MIGRATE_OPENBOT_CHANNELS_SQL) is .Some(raw) {
+            if migrate_s_json_parse(raw) is .Some(doc) {
+                if doc is .List { items } {
+                    for i in 0..items.len() {
+                        if plan.items.len() >= MIGRATE_MAX_ITEMS { break }
+                        let ch = items[i]
+                        let cname = rpc_text(ch, "name").trim().clone()
+                        if cname.is_empty() { continue }
+                        let cid = rpc_text(ch, "id").trim().clone()
+                        let rule = migrate_clean_memory_note("Team channel ${cname} migrated from OpenBot.")
+                        if rule.is_empty() { continue }
+                        let _ = migrate_s_push_item(mut plan, MigrateItem {
+                            id: if !cid.is_empty() { "openbot-ch-${migrate_slugify(cid, 36)}" } else { "openbot-ch-${migrate_slugify(cname, 36)}-${i}" },
+                            source: .OpenBot,
+                            kind: .Group,
+                            name: cname.clone(),
+                            target_name: rule.clone(),
+                            subtitle: "Channel · imports as workspace rule",
+                            detail: move rule,
+                            conflict: .New,
+                            selected: true,
+                            origin_path: db_path.clone(),
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    // 5f. Workspace-level MEMORY.md / RULES.md / POLICIES.md
+    if !workspace.is_empty() {
+        migrate_s_scan_openbot_workspace_memory(mut plan, workspace)
+    }
+
+    move plan
+}
+
+fn migrate_detect_openbot_at(home: str, support_override: str = "", workspace_override: str = "") -> MigrateSourceSummary needs { std.sys.Fs, std.sys.Process } {
+    let clean_home = migrate_s_trim_slash(home)
+    let support = if !support_override.trim().is_empty() {
+        migrate_s_trim_slash(support_override)
+    } else if !clean_home.is_empty() {
+        "${clean_home}/Library/Application Support/OpenBot"
+    } else { "" }
+    let workspace = if !workspace_override.trim().is_empty() {
+        migrate_s_trim_slash(workspace_override)
+    } else if !clean_home.is_empty() {
+        "${clean_home}/OpenBot"
+    } else { "" }
+    let has_support = !support.is_empty() && (migrate_s_is_dir(support) || migrate_s_is_file("${support}/openbot.db"))
+    let has_workspace = !workspace.is_empty() && migrate_s_is_dir(workspace)
+    if !has_support && !has_workspace {
+        return MigrateSourceSummary {
+            source: .OpenBot,
+            label: "OpenBot",
+            detected: false,
+            root_path: move support,
+            secondary_path: move workspace,
+            note: "No local OpenBot workspace detected.",
+        }
+    }
+    let plan = migrate_scan_openbot(support, workspace)
+    let note = if plan.items.is_empty() {
+        "OpenBot folder detected with no importable items."
+    } else {
+        "Detected local OpenBot workspace (read-only scan)."
+    }
+    migrate_s_summary_from_plan(plan, true, support, workspace, note)
+}
+
+// 6. Detect local OpenBot installation respecting OPENBOT_ROOT_DIRECTORY / WORKSPACE_ROOT.
+fn migrate_detect_openbot(home: str) -> MigrateSourceSummary needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let sup = match std.sys.Env.var("OPENBOT_ROOT_DIRECTORY") { .Some(v) => v, .None => "" }
+    let ws = match std.sys.Env.var("WORKSPACE_ROOT") { .Some(v) => v, .None => "" }
+    migrate_detect_openbot_at(home, sup, ws)
+}
+
+// 7. Convert a verified .orca bot-sharing archive into a MigratePlan.
+fn migrate_scan_orca_archive(path: str) -> Option<MigratePlan> needs { std.sys.Fs } {
+    let .Some(info) = import_read(path) else { return .None }
+    let excerpt = import_excerpt(path, info.sha256)
+    let excerpt_ok = !excerpt.is_empty() && excerpt != "Role unavailable" &&
+        excerpt != "No role text supplied" &&
+        !excerpt.starts_with("Package changed") &&
+        !excerpt.starts_with("Hidden because")
+    let raw_role = if excerpt_ok { excerpt.clone() } else { info.bot.purpose.clone() }
+    let role_excerpt = migrate_clean_role(raw_role, "Migrated from Orca package.")
+
+    let plan = MigratePlan {
+        source: .OrcaArchive,
+        source_label: migrate_source_name(.OrcaArchive),
+        source_path: path.clone(),
+    }
+    let bot_name = migrate_clean_bot_name(info.bot.name)
+    let sha_short = if info.sha256.len() >= 12 { info.sha256[0..12].clone() } else { info.sha256.clone() }
+    let agent_hint = migrate_s_agent_hint(info.bot.agent)
+    let _ = migrate_s_push_item(mut plan, MigrateItem {
+        id: "orca-pkg-${sha_short}",
+        source: .OrcaArchive,
+        kind: .Bot,
+        name: info.bot.name.clone(),
+        target_name: bot_name.clone(),
+        subtitle: "${agent_hint} · ${info.bot.skills.len()} skills · ${info.bot.memory.len()} memory",
+        detail: role_excerpt.clone(),
+        role_excerpt: move role_excerpt,
+        agent_hint: move agent_hint,
+        skills_count: info.bot.skills.len(),
+        memory_count: info.bot.memory.len(),
+        conflict: .New,
+        selected: true,
+        origin_path: path.clone(),
+    })
+
+    // Rebind archive bytes against verified sha256 to inspect schedules, tools, and memory topics.
+    let files: Vec<ImportFile> = []
+    if path == "@example" {
+        let ex = import_example()
+        if std.enc.hex_str_in(std.crypto.sha256(ex.view_of()), .Lower) == info.sha256 {
+            if import_archive(ex.view_of()) is .Some(entries) { files = entries.clone() }
+        }
+    } else {
+        try {
+            let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, IMPORT_ARCHIVE_MAX)?
+            if std.enc.hex_str_in(std.crypto.sha256(bytes.view_of()), .Lower) == info.sha256 {
+                if import_archive(bytes.view_of()) is .Some(entries) { files = entries.clone() }
+            }
+        } catch { _ => {} }
+    }
+
+    let bot_doc = std.json.Value.Null
+    for i in 0..files.len() {
+        if files[i].path == IMPORT_BOT {
+            if migrate_s_json_parse(files[i].text) is .Some(parsed) {
+                bot_doc = parsed.clone()
+            }
+        }
+    }
+
+    // Schedules (paused by default)
+    let added_schedules = false
+    if rpc_field(bot_doc, "schedules") is .List { items } {
+        for i in 0..items.len() {
+            if plan.items.len() >= MIGRATE_MAX_ITEMS { break }
+            let sc = items[i]
+            let sid = rpc_text(sc, "id").trim().clone()
+            let sname = rpc_text(sc, "name").trim().clone()
+            let rrule = migrate_s_first_text(sc, ["rrule", "cron", "schedule"])
+            let tz = rpc_text(sc, "timezone").trim().clone()
+            let prompt = rpc_text(sc, "prompt")
+            let empty_red: Vec<str> = []
+            let empty_warn: Vec<str> = []
+            migrate_s_add_automation_item(
+                mut plan, .OrcaArchive,
+                if !sid.is_empty() { "orca-pkg-sched-${sid}" } else { "orca-pkg-sched-${i}" },
+                sname, rrule, tz, prompt, bot_name.clone(), "", path.clone(),
+                empty_red, empty_warn
+            )
+            added_schedules = true
+        }
+    }
+    if !added_schedules {
+        for i in 0..info.bot.schedules.len() {
+            if plan.items.len() >= MIGRATE_MAX_ITEMS { break }
+            let sname = info.bot.schedules[i]
+            let empty_red: Vec<str> = []
+            let empty_warn: Vec<str> = []
+            migrate_s_add_automation_item(
+                mut plan, .OrcaArchive, "orca-pkg-sched-${i}", sname, "", "",
+                "", bot_name.clone(), "", path.clone(), empty_red, empty_warn
+            )
+        }
+    }
+
+    // Tools (MCP HTTP endpoints flagged reconnect required; header names recorded only)
+    let added_tools = false
+    if rpc_field(bot_doc, "tools") is .List { items } {
+        for i in 0..items.len() {
+            if plan.items.len() >= MIGRATE_MAX_ITEMS { break }
+            let t = items[i]
+            let tname = rpc_text(t, "name").trim().clone()
+            let (endpoint, ep_redacted) = migrate_s_safe_endpoint(rpc_text(t, "url"))
+            let redacted_fields: Vec<str> = []
+            if rpc_field(t, "headerNames") is .List { items: hitems } {
+                for h in 0..hitems.len() {
+                    if hitems[h].as_str() is .Some(hn) {
+                        migrate_s_push_unique(mut redacted_fields, hn)
+                    }
+                }
+            }
+            if ep_redacted {
+                migrate_s_push_unique(mut redacted_fields, "url")
+                plan.redacted_secrets += 1
+            }
+            let warnings: Vec<str> = []
+            if !redacted_fields.is_empty() {
+                warnings.push("Header credentials are not bundled; reconnect in Substrate.")
+            }
+            let _ = migrate_s_push_item(mut plan, MigrateItem {
+                id: "orca-pkg-tool-${migrate_slugify(tname, 32)}-${i}",
+                source: .OrcaArchive,
+                kind: .Connector,
+                name: "${bot_name} · ${tname}",
+                target_name: tname.clone(),
+                subtitle: "MCP (http) · reconnect required",
+                detail: if endpoint.is_empty() { "MCP tool from package; reconnect required." } else { "MCP (http) · ${endpoint} · Reconnect required." },
+                bot_ref: bot_name.clone(),
+                transport: "http",
+                endpoint: move endpoint,
+                redacted_fields: move redacted_fields,
+                warnings: move warnings,
+                conflict: .New,
+                selected: true,
+                reconnect_required: true,
+                origin_path: path.clone(),
+            })
+            added_tools = true
+        }
+    }
+    if !added_tools {
+        for i in 0..info.bot.tools.len() {
+            if plan.items.len() >= MIGRATE_MAX_ITEMS { break }
+            let tname = info.bot.tools[i]
+            let _ = migrate_s_push_item(mut plan, MigrateItem {
+                id: "orca-pkg-tool-${migrate_slugify(tname, 32)}-${i}",
+                source: .OrcaArchive,
+                kind: .Connector,
+                name: "${bot_name} · ${tname}",
+                target_name: tname.clone(),
+                subtitle: "MCP (http) · reconnect required",
+                detail: "MCP tool from Orca package; reconnect required in Substrate.",
+                bot_ref: bot_name.clone(),
+                transport: "http",
+                conflict: .New,
+                selected: true,
+                reconnect_required: true,
+                origin_path: path.clone(),
+            })
+        }
+    }
+
+    // OAuth connectors declared in package
+    for i in 0..info.bot.connectors.len() {
+        if plan.items.len() >= MIGRATE_MAX_ITEMS { break }
+        let kind_name = info.bot.connectors[i]
+        plan.oauth_reconnects += 1
+        let _ = migrate_s_push_item(mut plan, MigrateItem {
+            id: "orca-pkg-conn-${migrate_slugify(kind_name, 24)}-${i}",
+            source: .OrcaArchive,
+            kind: .Connector,
+            name: "${bot_name} · ${kind_name}",
+            target_name: kind_name.clone(),
+            subtitle: "OAuth · reconnect required",
+            detail: "Fresh ${kind_name} OAuth sign-in is required in Substrate.",
+            bot_ref: bot_name.clone(),
+            transport: "oauth",
+            conflict: .New,
+            selected: true,
+            reconnect_required: true,
+            origin_path: path.clone(),
+        })
+    }
+
+    // Memory topic notes from memory/<topic>.md
+    for i in 0..files.len() {
+        if plan.items.len() >= MIGRATE_MAX_ITEMS { break }
+        let f = files[i]
+        if !f.path.starts_with("memory/") || !f.path.ends_with(".md") { continue }
+        let rules = migrate_s_extract_memory_rules(f.text, 2u64)
+        for r in 0..rules.len() {
+            if plan.items.len() >= MIGRATE_MAX_ITEMS { break }
+            let rule = rules[r]
+            let _ = migrate_s_push_item(mut plan, MigrateItem {
+                id: "orca-pkg-mem-${migrate_slugify(f.path, 28)}-${r}",
+                source: .OrcaArchive,
+                kind: .Memory,
+                name: shorten(rule, 64),
+                target_name: rule.clone(),
+                subtitle: "From ${bot_name} · ${f.path}",
+                detail: rule.clone(),
+                bot_ref: bot_name.clone(),
+                conflict: .New,
+                selected: true,
+                origin_path: path.clone(),
+            })
+        }
+    }
+
+    .Some(move plan)
+}
+
+// 8. Scan a bounded OpenBot JSON export bundle (agents, routines, mcpServers, rules).
+fn migrate_scan_openbot_bundle(path: str) -> Option<MigratePlan> needs { std.sys.Fs } {
+    let .Some(raw) = migrate_read_text(path, MIGRATE_OPENBOT_BUNDLE_MAX) else { return .None }
+    let .Some(doc) = migrate_s_json_parse(raw) else { return .None }
+    if !(doc is .Object { .. }) { return .None }
+    let recognized = rpc_has(doc, "agents") || rpc_has(doc, "routines") ||
+        rpc_has(doc, "mcpServers") || rpc_has(doc, "mcp_servers") ||
+        rpc_has(doc, "rules") || rpc_has(doc, "channels")
+    if !recognized { return .None }
+
+    let plan = MigratePlan {
+        source: .OpenBotBundle,
+        source_label: migrate_source_name(.OpenBotBundle),
+        source_path: path.clone(),
+    }
+    let root_redacted: Vec<str> = []
+    plan.redacted_secrets += migrate_s_redact_object_secrets(doc, true, false, mut root_redacted)
+    if !root_redacted.is_empty() {
+        plan.warnings.push("Stripped ${root_redacted.len()} top-level credential key(s) from export.")
+    }
+
+    let agent_ids: Vec<str> = []
+    let agent_names: Vec<str> = []
+
+    // Agents
+    if rpc_field(doc, "agents") is .List { items } {
+        for i in 0..items.len() {
+            if plan.items.len() >= MIGRATE_MAX_ITEMS { break }
+            let a = items[i]
+            if !(a is .Object { .. }) { continue }
+            let aid = migrate_s_first_text(a, ["id", "agent_id", "agentId"])
+            migrate_s_add_openbot_agent(mut plan, mut agent_ids, mut agent_names, .OpenBotBundle, aid, a, "", path)
+        }
+    }
+
+    // Routines (paused by default)
+    if rpc_field(doc, "routines") is .List { items } {
+        for i in 0..items.len() {
+            if plan.items.len() >= MIGRATE_MAX_ITEMS { break }
+            let r = items[i]
+            if !(r is .Object { .. }) { continue }
+            let rid = rpc_text(r, "id").trim().clone()
+            if rid.is_empty() { rid = "bundle-routine-${i}" }
+            let rname = migrate_s_first_text(r, ["name", "title"])
+            if rname.is_empty() { rname = "Routine ${i + 1}" }
+            let raw_agent = migrate_s_first_text(r, ["agent_id", "agentId", "bot_ref", "botId"])
+            let bot_ref = migrate_s_resolve_bot_ref(agent_ids, agent_names, raw_agent)
+            let raw_sched = migrate_s_first_text(r, ["schedule", "cron", "rrule"])
+            let raw_tz = migrate_s_first_text(r, ["timezone", "tz"])
+            let raw_prompt = migrate_s_first_text(r, ["prompt", "instructions"])
+            let cwd = migrate_s_first_text(r, ["cwd", "workingDirectory"])
+            let redacted_fields: Vec<str> = []
+            let stripped = migrate_s_redact_object_secrets(r, false, true, mut redacted_fields)
+            plan.redacted_secrets += stripped
+            let warnings: Vec<str> = []
+            migrate_s_add_automation_item(
+                mut plan, .OpenBotBundle, rid, rname, raw_sched, raw_tz,
+                raw_prompt, bot_ref, cwd, path.clone(), redacted_fields, warnings
+            )
+        }
+    }
+
+    // MCP servers (list or keyed object map)
+    let mcp_field = if rpc_has(doc, "mcpServers") { rpc_field(doc, "mcpServers") } else { rpc_field(doc, "mcp_servers") }
+    if mcp_field is .List { items } {
+        for i in 0..items.len() {
+            if plan.items.len() >= MIGRATE_MAX_ITEMS { break }
+            let srv = items[i]
+            if !(srv is .Object { .. }) { continue }
+            migrate_s_add_openbot_mcp(mut plan, .OpenBotBundle, srv, "", i, path.clone())
+        }
+    } else if mcp_field is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if plan.items.len() >= MIGRATE_MAX_ITEMS { break }
+            if !(values[i] is .Object { .. }) { continue }
+            migrate_s_add_openbot_mcp(mut plan, .OpenBotBundle, values[i], keys[i], i, path.clone())
+        }
+    }
+
+    // Rules
+    if rpc_field(doc, "rules") is .List { items } {
+        let seen: Vec<str> = []
+        for i in 0..items.len() {
+            if plan.items.len() >= MIGRATE_MAX_ITEMS { break }
+            let entry = items[i]
+            let raw_rule = if entry.as_str() is .Some(s) {
+                s.clone()
+            } else if entry is .Object { .. } {
+                let dummy_red: Vec<str> = []
+                plan.redacted_secrets += migrate_s_redact_object_secrets(entry, false, true, mut dummy_red)
+                migrate_s_first_text(entry, ["text", "rule", "content", "note", "body"])
+            } else {
+                ""
+            }
+            if raw_rule.trim().is_empty() { continue }
+            if !harness_shareable(raw_rule) {
+                plan.redacted_secrets += 1
+                migrate_s_push_unique(mut plan.warnings, "Skipped rule containing credential-like markers.")
+                continue
+            }
+            let clean = migrate_clean_memory_note(raw_rule)
+            if clean.is_empty() || seen.contains(clean) { continue }
+            seen.push(clean.clone())
+            let _ = migrate_s_push_item(mut plan, MigrateItem {
+                id: "bundle-rule-${i}",
+                source: .OpenBotBundle,
+                kind: .Memory,
+                name: shorten(clean, 64),
+                target_name: clean.clone(),
+                subtitle: "From OpenBot export · rules",
+                detail: clean.clone(),
+                conflict: .New,
+                selected: true,
+                origin_path: path.clone(),
+            })
+        }
+    }
+
+    // Optional channels
+    if rpc_field(doc, "channels") is .List { items } {
+        for i in 0..items.len() {
+            if plan.items.len() >= MIGRATE_MAX_ITEMS { break }
+            let entry = items[i]
+            let cname = if entry.as_str() is .Some(s) {
+                s.trim().clone()
+            } else {
+                rpc_text(entry, "name").trim().clone()
+            }
+            if cname.is_empty() { continue }
+            let rule = migrate_clean_memory_note("Team channel ${cname} migrated from OpenBot export.")
+            if rule.is_empty() { continue }
+            let _ = migrate_s_push_item(mut plan, MigrateItem {
+                id: "bundle-ch-${migrate_slugify(cname, 36)}-${i}",
+                source: .OpenBotBundle,
+                kind: .Group,
+                name: cname.clone(),
+                target_name: rule.clone(),
+                subtitle: "Channel · imports as workspace rule",
+                detail: move rule,
+                conflict: .New,
+                selected: true,
+                origin_path: path.clone(),
+            })
+        }
+    }
+
+    .Some(move plan)
+}
+
+// Helper for custom path pointing directly at a single Orca bot folder (containing bot.json).
+fn migrate_s_scan_single_orca_bot_dir(bot_dir: str) -> Option<MigratePlan> needs { std.sys.Fs } {
+    let .Some(raw_bot) = migrate_read_text("${bot_dir}/bot.json", 65536) else { return .None }
+    let .Some(bot_val) = migrate_s_json_parse(raw_bot) else { return .None }
+    let plan = MigratePlan {
+        source: .Orca,
+        source_label: migrate_source_name(.Orca),
+        source_path: bot_dir.clone(),
+    }
+    let bot_ids: Vec<str> = []
+    let bot_names: Vec<str> = []
+    let parts = bot_dir.split("/")
+    let folder = if parts.is_empty() { "" } else { parts[parts.len() - 1].clone() }
+    migrate_s_add_orca_bot(mut plan, mut bot_ids, mut bot_names, bot_val, "", "", folder, bot_dir)
+    .Some(move plan)
+}
+
+fn migrate_s_dir_has_orca_bots(dir: str) -> bool needs { std.sys.Fs } {
+    for name in migrate_s_list_dir_sorted(dir) {
+        if name.starts_with(".") || !inv_leaf(name) { continue }
+        if migrate_s_is_file("${dir}/${name}/bot.json") { return true }
+    }
+    false
+}
+
+// 9. Expand ~/ and auto-route a user-supplied file or directory to the right scanner.
+fn migrate_scan_custom(raw_path: str, home: str) -> Option<MigratePlan> needs { std.sys.Fs, std.sys.Process } {
+    let trimmed = raw_path.trim().clone()
+    if trimmed.is_empty() { return .None }
+    if trimmed == "@example" { return migrate_scan_orca_archive("@example") }
+
+    let clean_home = migrate_s_trim_slash(home)
+    let path = if trimmed == "~" && !clean_home.is_empty() {
+        clean_home.clone()
+    } else if trimmed.starts_with("~/") && !clean_home.is_empty() {
+        "${clean_home}/${trimmed[2..trimmed.len()]}"
+    } else {
+        trimmed.clone()
+    }
+    path = migrate_s_trim_slash(path)
+    let lower = std.text.ascii_lower_str(path)
+
+    // File routing
+    if migrate_s_is_file(path) {
+        if lower.ends_with(".json") {
+            return migrate_scan_openbot_bundle(path)
+        }
+        if lower.ends_with(".orca") || lower.ends_with(".tgz") ||
+            lower.ends_with(".tar.gz") || lower.ends_with(".package") {
+            return migrate_scan_orca_archive(path)
+        }
+        if lower.ends_with("/openbot.db") || lower == "openbot.db" {
+            let parent = try { std.path.parent(path)? } catch { _ => return .None }
+            return .Some(migrate_scan_openbot(parent, parent))
+        }
+        if lower.ends_with("/orchestration.db") {
+            let parent = try { std.path.parent(path)? } catch { _ => return .None }
+            let bots = if migrate_s_is_dir("${parent}/bots") { "${parent}/bots" } else { "" }
+            return .Some(migrate_scan_orca(parent, bots))
+        }
+        return .None
+    }
+
+    // Directory routing
+    if migrate_s_is_dir(path) {
+        if migrate_s_is_file("${path}/openbot.db") || migrate_s_is_dir("${path}/Agents") {
+            return .Some(migrate_scan_openbot(path, path))
+        }
+        if migrate_s_is_file("${path}/bot.json") {
+            return migrate_s_scan_single_orca_bot_dir(path)
+        }
+        if migrate_s_is_dir("${path}/profiles") || migrate_s_is_file("${path}/orchestration.db") {
+            let bots = if migrate_s_is_dir("${path}/bots") {
+                "${path}/bots"
+            } else if !clean_home.is_empty() && migrate_s_is_dir("${clean_home}/.orca/bots") {
+                "${clean_home}/.orca/bots"
+            } else {
+                ""
+            }
+            return .Some(migrate_scan_orca(path, bots))
+        }
+        if migrate_s_dir_has_orca_bots(path) {
+            return .Some(migrate_scan_orca("", path))
+        }
+        return .None
+    }
+
+    .None
+}

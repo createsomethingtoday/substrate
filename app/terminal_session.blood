@@ -1,0 +1,623 @@
+namespace substrate
+
+// The UI owns only transient presentation. The PTY process is never cloned,
+// parked, archived or inherited by another conversation.
+struct Console {
+    open:bool=false
+    session:u64=0
+    started:bool=false
+    ended:bool=false
+    native:bool=false
+    draft:str=""
+    pending:str=""
+    output:str=""
+    display:TermDisplay=TermDisplay {}
+    cmd_history:Vec<str>=[]
+    history_pos:i64=-1
+    history_saved_draft:str=""
+    copy_pending:bool=false
+    notice:str=""
+    escape:u8=0
+    history:bool=false
+    started_at:u64=0
+    opened_at:u64=0
+    expanded:bool=false
+    cwd_display:str="~"
+    osc_buf:str=""
+    step:u64=1
+    preview:str=""
+    command:str=""
+    clipped:bool=false
+    request:str=""
+    result:str=""
+    decline:bool=false
+}
+
+fn console_available(s:State) -> bool {
+    s.autonomous && s.fleet_session && !s.aside.shown && !s.inbox.open && !s.bot.leaving &&
+        s.bot.opened && bot_watching(s.bot) && !s.bot.sample_check && !quick_chat(s.bot) &&
+        s.bot.fleet_context is .Some(c) && c.provider=="host" && c.channels==HOST_MARK && !c.worker
+}
+
+fn console_should_show(s:State) -> bool {
+    let c = s.console
+    if !c.open || c.session != s.bot.session || !console_available(s) { return false }
+    if c.request.is_empty() || c.expanded || c.opened_at == 0 { return true }
+    s.observed_at >= c.opened_at + CONSOLE_AGENT_REVEAL_NS
+}
+
+fn console_docked_agent(s:State) -> bool {
+    console_should_show(s) && !s.console.request.is_empty() && !s.console.expanded
+}
+
+fn console_spawn(mut jobs:Vec<HostJob>,home:str,session:u64,command:str="",root:str="") -> bool needs {std.sys.Process,std.sys.Clock} {
+    if !jobs.is_empty() || !home.starts_with("/") {return false}
+    let cmd = std.sys.command("/usr/bin/script")
+    // Disable PROMPT_SP on interactive zsh so it never pads 78 spaces + \r before the prompt.
+    cmd.args = ["-q","/dev/null","/bin/zsh","-f","+Z","-o","no_prompt_sp","-i"]
+    if !command.is_empty() {cmd.args = ["-q","/dev/null","/bin/zsh","-f","-c",command.clone()]}
+    cmd.cwd = home.clone()
+    let environment:Vec<str> = ["HOME=${home}","PATH=${home}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin","LC_ALL=en_US.UTF-8","PS1=› ","PROMPT_EOL_MARK=","HISTFILE=/dev/null"]
+    if command.is_empty() {
+        environment.push("TERM=xterm-256color")
+        environment.push("CLICOLOR=1")
+        environment.push("CLICOLOR_FORCE=1")
+    } else {
+        // Automatic commands stay plain text and never block on pager input.
+        environment.push("TERM=dumb")
+        environment.push("NO_COLOR=1")
+        environment.push("GIT_PAGER=cat")
+        environment.push("PAGER=cat")
+    }
+    if !root.is_empty() {environment.push("SUBSTRATE_PREVIEW=${root}/render.png")}
+    cmd.env=.Some(move environment)
+    let child = try {std.sys.spawn_io(cmd,std.sys.SpawnOptions {
+        stdin:.Pipe,stdout:.Capture,stderr:.Null,own_group:true,reset_sigpipe:true
+    })?} catch {_ => return false}
+    jobs.push(HostJob {preview_root:root.clone(),child:move child,key:"${session}",started:std.sys.Clock.now()})
+    true
+}
+
+fn console_flush_pending(mut c:Console,mut pending:Vec<u8>) {
+    let n = pending.len()
+    if n == 0 { return }
+    for tail in 0..std.num.min(n,4u64) {
+        let part = try {std.text.from_utf8_slice(pending.view_of()[0..n-tail])?} catch {_ => continue}
+        c.output.push(part)
+        term_display_push_text(mut c.display, part)
+        let rest:Vec<u8> = []
+        for j in n-tail..n {rest.push(pending[j])}
+        pending = move rest
+        if c.output.len()>32768 {
+            c.clipped=true
+            let i = c.output.floor_char_boundary(c.output.len()-24576)
+            c.output = c.output[i..c.output.len()].clone()
+        }
+        return
+    }
+    if n>3 {
+        pending.clear()
+        c.output.push("[Binary output omitted]\n")
+        term_display_push_text(mut c.display, "[Binary output omitted]")
+        term_display_newline(mut c.display)
+    }
+}
+
+// Discard terminal control sequences from Console.output (including OSC
+// clipboard and title data) while preserving ANSI SGR colors, OSC 7 cwd
+// display updates, and \r/\x08 semantics in Console.display.
+fn console_bytes(mut c:Console,mut pending:Vec<u8>,bytes:[u8]) {
+    for b in bytes {
+        if c.escape==3 {
+            if b==7 {
+                if term_cwd_from_osc(c.osc_buf) is .Some(dir) { c.cwd_display = dir }
+                c.osc_buf=""
+                c.escape=0
+            } else if b==27 {
+                c.escape=4
+            } else if c.osc_buf.len() < 256 && b>=32 && b!=127 {
+                let ch = try {std.text.from_utf8([b])?} catch {_ => ""}
+                c.osc_buf.push(ch)
+            }
+            continue
+        }
+        if c.escape==4 {
+            if b==92 {
+                if term_cwd_from_osc(c.osc_buf) is .Some(dir) { c.cwd_display = dir }
+                c.osc_buf=""
+                c.escape=0
+            } else {
+                c.escape=3
+            }
+            continue
+        }
+        if c.escape==1 {
+            if b==91 {c.escape=2;c.display.sgr_buf=""}
+            else if b==93 {c.escape=3;c.osc_buf=""}
+            else {c.escape=0}
+            continue
+        }
+        if c.escape==2 {
+            if b>=64 && b<=126 {
+                if b==109 {
+                    console_flush_pending(mut c, mut pending)
+                    let sgr = c.display.sgr_buf.clone()
+                    term_apply_sgr(mut c.display, sgr)
+                }
+                c.display.sgr_buf=""
+                c.escape=0
+            } else if c.display.sgr_buf.len() < 64 && ((b>=48 && b<=57) || b==58 || b==59) {
+                let ch = try {std.text.from_utf8([b])?} catch {_ => ""}
+                c.display.sgr_buf.push(ch)
+            }
+            continue
+        }
+        if b==27 {c.escape=1;continue}
+        if b==13 {
+            console_flush_pending(mut c, mut pending)
+            c.display.cr_pending=true
+            continue
+        }
+        if b==8 {
+            console_flush_pending(mut c, mut pending)
+            term_display_backspace(mut c.display)
+            continue
+        }
+        if b==10 {
+            console_flush_pending(mut c, mut pending)
+            c.output.push("\n")
+            term_display_newline(mut c.display)
+            continue
+        }
+        if b==9 || (b>=32 && b!=127) {pending.push(b)}
+    }
+    console_flush_pending(mut c, mut pending)
+}
+
+fn console_io(mut c:Console,mut job:HostJob) needs {std.sys.Process} {
+    if !c.pending.is_empty() {
+        let input = c.pending.clone()
+        c.pending = ""
+        try {job.child.write_all(std.bytes.of_str(input))?} catch {_ => {c.ended=true;return}}
+    }
+    for i in 0..4 {
+        let bytes = std.bytes.Bytes.new()
+        let n = try {job.child.read_stdout_within(mut bytes,0)?} catch {
+            std.sys.IoError {kind:.TimedOut,..} => return
+            _ => {c.ended=true;return}
+        }
+        if n==0 {c.ended=true;return}
+        console_bytes(mut c,mut job.data,bytes.view_of())
+    }
+}
+
+fn console_stop(mut jobs:Vec<HostJob>) needs {std.sys.Process,std.sys.Fs} {
+    if jobs.is_empty() {return}
+    let root=jobs[0].preview_root.clone()
+    host_stop(mut jobs)
+    if !root.is_empty() {let _=try std.sys.Fs.remove_tree(root)}
+}
+
+fn console_step(mut s:State,mut jobs:Vec<HostJob>) needs {std.sys.Process,std.sys.Clock,std.sys.Env,std.sys.Fs} {
+    if !s.console.open || s.console.session!=s.bot.session || !console_available(s) || (!s.console.request.is_empty() && s.console.request!=s.bot.read_request) {
+        console_stop(mut jobs)
+        s.console = Console {}
+        return
+    }
+    let home = sub_user_home() ?? ""
+    if s.console.native {
+        s.console.native=false
+        let cmd = std.sys.command("/usr/bin/open")
+        cmd.args=["-a","/System/Applications/Utilities/Terminal.app",home.clone()]
+        cmd.timeout_ns=2000000000
+        let ok = try {std.sys.Process.run_status(cmd)?.status==.Code(0u8)} catch {_=>false}
+        s.console.notice=if ok {"Opened a separate Terminal window."} else {"Could not open Terminal."}
+        s.refresh=true
+    }
+    if s.console.decline {console_stop(mut jobs);return}
+    if !s.console.started {
+        console_stop(mut jobs)
+        s.console.started=true
+        s.console.started_at=std.sys.Clock.now()
+        let render=!s.console.request.is_empty() && preview_requested(s.console.command)
+        let root=if render {try {sub_scratch()?} catch {_=>""}} else {""}
+        s.console.ended=(render && root.is_empty()) || !console_spawn(mut jobs,home,s.console.session,s.console.command,root)
+        if s.console.ended && !root.is_empty() {let _=try std.sys.Fs.remove_tree(root)}
+        s.refresh=true
+    }
+    if !jobs.is_empty() {
+        let before=s.console.output.clone()
+        console_io(mut s.console,mut jobs[0])
+        if (!s.console.request.is_empty() && !s.instant_ink) || s.console.ended || s.console.output!=before {s.refresh=true}
+        if s.console.ended {
+            if !jobs[0].preview_root.is_empty() && !s.console.clipped {
+                s.console.preview=render_preview(jobs[0].preview_root)
+            }
+            console_stop(mut jobs)
+        }
+    }
+}
+
+fn console_key() -> ui.Id {bot_page().child("shell-wrap").child("shell").child("dock").child("prompt-bar").child("line")}
+
+fn console_action(mut s:State,op:str,value:str,mut cmds:ui.Cmds<Msg>) {
+    if !console_available(s) || !bot_target(s) {return}
+    if op=="open" && !s.console.open && !bot_busy(s.bot) {
+        s.console=Console {open:true,session:s.bot.session}
+        cmds.focus(console_key())
+    } else if !s.console.open || s.console.session!=s.bot.session {return}
+    else if op=="close" {
+        if !s.console.request.is_empty() {s.console.decline=true}
+        else {s.console=Console {};cmds.focus(bot_field())}
+    } else if op=="native" {s.console.native=true}
+    else if op=="history" {s.console.history=!s.console.history}
+    else if op=="expand" {s.console.expanded=!s.console.expanded}
+    else if op=="reveal" {s.console.opened_at=0}
+    else if op=="clear" {
+        s.console.output=""
+        s.console.display=TermDisplay {}
+        s.console.clipped=false
+        s.console.notice=""
+    } else if op=="copy" {
+        if !s.console.output.trim().is_empty() {
+            s.console.copy_pending=true
+            s.console.notice="Copied terminal output."
+        }
+    } else if op=="restart" && s.console.ended && s.console.request.is_empty() {
+        let kept_hist = s.console.cmd_history.clone()
+        s.console=Console {open:true,session:s.bot.session,cmd_history:move kept_hist}
+        cmds.focus(console_key())
+    } else if !s.console.ended && s.console.pending.is_empty() {
+        if op=="edit" {
+            s.console.draft=value.clone()
+            s.console.history_pos=-1
+        } else if op=="hist-up" {
+            term_history_step(mut s.console,true)
+            cmds.focus(console_key())
+        } else if op=="hist-down" {
+            term_history_step(mut s.console,false)
+            cmds.focus(console_key())
+        } else if op=="quick" && s.console.request.is_empty() {
+            let line=value.trim().clone()
+            if line.is_empty() || line.len()>512 || !single_line("x${line}x",514) {return}
+            term_history_push(mut s.console,line)
+            s.console.cwd_display = term_observe_cd(s.console.cwd_display, line)
+            s.console.pending="${line}\n"
+            s.console.draft=""
+            s.console.notice=""
+            cmds.focus(console_key())
+        } else if op=="run" {
+            let line=s.console.draft.clone()
+            if s.console.request.is_empty() && line.trim().is_empty() {
+                cmds.focus(console_key())
+                return
+            }
+            if line.len()>512 || !single_line("x${line}x",514) {
+                s.console.notice="Enter one line up to 512 bytes."
+                s.refresh=true
+                return
+            }
+            term_history_push(mut s.console,line)
+            if s.console.request.is_empty() {
+                s.console.cwd_display = term_observe_cd(s.console.cwd_display, line)
+            }
+            s.console.pending="${line}\n"
+            s.console.draft=""
+            s.console.notice=""
+            cmds.focus(console_key())
+        } else if op=="interrupt" {
+            s.console.pending="\u{3}"
+            term_push_signal_marker(mut s.console.display, "^C · Interrupted")
+        } else if op=="eof" {
+            s.console.pending="\u{4}"
+            term_push_signal_marker(mut s.console.display, "^D · EOF")
+        }
+    }
+    s.refresh=true
+}
+
+// Only a bound foreground model call can transfer a proposed command
+// into a new local shell. Bounded output is bound to that exact tool call.
+fn console_request(mut w:BotWorker,mut s:State,front:bool) -> bool needs {std.sys.Process,std.sys.Clock} {
+    if !front || !console_available(s) || s.bot.host_kind!="mac_command" ||
+        s.bot.read_request.is_empty() || w.observe_only || !w.turn_written || !w.pending.is_empty() ||
+        !host_decision_matches(w,s.bot) || s.bot.requests!=s.bot.completions+1 ||
+        s.bot.lines.len()<=s.bot.completions*2 ||
+        bot_expired(s.bot,w.since,w.wall,std.sys.Clock.now(),std.sys.Clock.wall().ns) {return false}
+    if harness_command(s.bot.host_input) || !harness_shell_turn(s.bot) {return false}
+    if !s.console.open {
+        if preview_requested(s.bot.host_input) && preview_count(w.wire.tool)>=2 {return false}
+        s.console=Console {open:true,opened_at:std.sys.Clock.now(),step:w.wire.tool.commands.len()+1,session:s.bot.session,request:s.bot.read_request.clone(),command:s.bot.host_input.clone()}
+        s.refresh=true
+        return true
+    }
+    if s.console.session!=s.bot.session || s.console.request!=s.bot.read_request {return false}
+    if !s.console.decline && !s.console.ended {return true}
+    let render=preview_requested(s.console.command)
+    let image_ok=render && !s.console.preview.is_empty()
+    let disclosed = (!render || image_ok) && !s.console.decline && !s.console.clipped && s.console.output.len()<=4096 && (harness_shareable(s.console.output) || (image_ok && s.console.output.is_empty()))
+    if disclosed {
+        s.console.result="Terminal output (exit status unknown)\n${s.console.output}"
+    } else if !s.console.decline {
+        s.console.result=if render {"Preview withheld or unavailable. Do not infer visual success or retry."} else {"No shareable terminal output. Outcome unknown. Do not repeat."}
+    }
+    let share=!s.console.decline && s.console.result.len()<=4300 && harness_shareable(s.console.result)
+    if share {
+        if disclosed && image_ok {
+            w.wire.tool.device=DeviceReview {image:s.console.preview.clone()}
+            s.bot.device=w.wire.tool.device.clone()
+            s.console.result.push("\nRendered preview attached (scaled JPEG).")
+        }
+        w.wire.tool.output=s.console.result.clone()
+        s.bot.host_output=s.console.result.clone()
+        s.bot.read_request=fleet_read_key(w)
+    }
+    w.wire.tool.can_continue=share && disclosed
+    s.bot.read_choice=.Some(share)
+    fleet_answer_read(mut w,mut s.bot,share)
+    if s.bot.stage==.Sending && s.bot.read_request.is_empty() {
+        s.bot.beat=ToolBeat {name:if s.console.decline {"Terminal stopped"} else if disclosed && image_ok {"Preview shared"} else if disclosed {"Terminal"} else {"Terminal output withheld"},turn:s.bot.requests,at:std.sys.Clock.now()/1000000,shared:disclosed}
+        s.bot.host_phase=.Some(bot_begin())
+    }
+    s.console=Console {}
+    s.refresh=true
+    true
+}
+
+// Calm single-line inline activity ribbon shown during the 900ms anti-flash
+// grace window so quick agent commands never flash a full-screen dark terminal.
+fn console_grace_ribbon(s:State,mut v:ui.View<Msg>,outer_pad:f32) {
+    let c = s.console
+    let at = current(s.desk)
+    let stamp = s.service_token
+    let pill = v.style(ui.Style {
+        bg: .Some(rgb(OB_CARD_SURFACE)), border_w: 1.0, border: .Some(rgb(LINE)), radius: 9.0
+    })
+    let show_btn = v.style(ui.Style {
+        bg: .Some(rgb(PAPER)), hover_bg: .Some(rgb(WASH)), pressed_bg: .Some(rgb(ACTIVE)),
+        border_w: 1.0, border: .Some(rgb(OB_NEUTRAL_BORDER)), color: .Some(rgb(INK)),
+        font: ui.Font.sized(11.5, CHROME_SEMIBOLD), radius: 6.0, pad: ui.Insets.xy(9.0, 3.5)
+    })
+    let static_wave = [0.35f32, 0.85f32, 0.55f32]
+    v.row("agent-cmd-grace-wrap", ui.Box { w: .Fill, pad: ui.Insets { left: outer_pad, right: outer_pad, top: 4.0, bottom: 4.0 } }) { mut v =>
+        v.row("agent-cmd-grace", ui.Box { w: .Fill, align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0, 7.0), style: pill }) { mut v =>
+            v.row("wave", ui.Box { w: .Hug, gap: 2.0, align: .Center, h: .Fixed(13.0) }) { mut v =>
+                for i in 0..3u64 {
+                    let pulse = if s.instant_ink { static_wave[i] } else { tool_wave(s.observed_at / 1000000, i) }
+                    v.rect("b-${i}", ui.Box { w: .Fixed(2.0), h: .Fixed(3.5 + 8.5 * pulse), style: surface(mut v, OB_PROGRESS_FG, 1.0) })
+                }
+            }
+            v.text("who", "${s.bot.name} running", medium_style(mut v, 12.0, INK))
+            v.text_box("cmd", shorten(c.command, 64), .Fill, .Hug, v.style(ui.Style { color: .Some(rgb(MUTED)), font: md_font(.Code, 12.0, false) }))
+            v.button_styled("show-shell", "Show terminal", show_btn, .Bot(at, stamp, .Console("reveal", "")))
+        }
+    }
+}
+
+fn console_view(s:State,mut v:ui.View<Msg>,outer_pad:f32 = 0.0,docked:bool = false) {
+    let c=s.console
+    let at=current(s.desk)
+    let stamp=s.service_token
+    let pending=!c.request.is_empty()
+    let compact=v.width()<660.0
+    let very_narrow=v.width()<460.0
+    let display_lines = c.display.lines
+    let total_lines = display_lines.len()
+    let limit=if docked { if compact { 2u64 } else { 12u64 } } else if v.height()<550.0 { 10u64 } else { 26u64 }
+    let start_idx = if c.history || total_lines <= limit { 0u64 } else { total_lines - limit }
+    let has_visible_output = false
+    for i in 0..total_lines {
+        let pt = term_line_plain(display_lines[i]).trim()
+        if !pt.is_empty() && pt != "›" { has_visible_output = true; break }
+    }
+    let has_draft = !c.draft.trim().is_empty()
+
+    let shell_card = v.style(ui.Style {
+        bg:.Some(rgb(TERM_BG)), border_w:1.0, border:.Some(rgb(TERM_BORDER)), radius:12.0,
+        shadow_dy:if docked { 4.0 } else { 2.0 }, shadow_blur:if docked { 14.0 } else { 8.0 },
+        shadow_alpha:if docked { 0.14 } else { 0.08 }
+    })
+    let ghost = term_ghost_btn(mut v, true)
+    let ghost_off = term_ghost_btn(mut v, false)
+    let btn = term_btn_style(mut v, TERM_FG_MUTED, TERM_BTN_BG, TERM_BTN_HOVER, TERM_BORDER)
+    let keycap = term_btn_style(mut v, TERM_KEYCAP_FG, TERM_KEYCAP_BG, TERM_BTN_HOVER, TERM_KEYCAP_BORDER)
+    let danger_btn = term_btn_style(mut v, TERM_DANGER_FG, TERM_DANGER_BG, TERM_DANGER_HOVER, TERM_DANGER_BORDER)
+    let run_btn = term_primary_btn(mut v, has_draft)
+    let restart_btn = term_primary_btn(mut v, true)
+    let prompt_dock = v.style(ui.Style {
+        bg:.Some(rgb(TERM_INPUT_BG)), border_w:1.0,
+        border:.Some(rgb(if has_draft { TERM_BORDER_ACTIVE } else { TERM_BORDER })), radius:9.0
+    })
+    // Lower placeholder ink (~40% luminance) when empty so it never masquerades as real input.
+    let dark_field = v.style(ui.Style {
+        bg:.Some(rgb(TERM_INPUT_BG)), color:.Some(rgb(if has_draft { TERM_FG_STRONG } else { TERM_PLACEHOLDER })),
+        font:md_font(.Code, TERM_CODE_SIZE, false), radius:6.0,
+        pad:ui.Insets.xy(2.0, 5.0), caret_ink:.Some(rgb(TERM_PROMPT))
+    })
+    let scope_meta = label_style(mut v, 11.5, TERM_FG_DIM, false)
+    let shortcut_meta = label_style(mut v, 11.5, TERM_FG_MUTED, false)
+    let status_dot = if c.ended { TERM_FG_DIM } else if pending { TERM_PROGRESS_DOT } else { TERM_LIVE_DOT }
+    let status_word = if c.ended { "Ended" } else if pending { if compact { "Step ${c.step}" } else if preview_requested(c.command) { "Preview · Step ${c.step}" } else { "Running · Step ${c.step}" } } else { "Live" }
+    let status_pill_style = v.style(ui.Style { bg:.Some(rgb(TERM_BTN_BG)), border_w:1.0, border:.Some(rgb(TERM_BORDER_SUBTLE)), radius:6.0 })
+    let header_h = if docked || compact { 36.0f32 } else { 40.0f32 }
+    // Unified 16pt (wide) / 14pt (compact) left rail across header, sub-bar, viewport, prompt, and footer.
+    let gutter = if compact { 14.0f32 } else { 16.0f32 }
+    let dock_outer = if compact { 8.0f32 } else { 10.0f32 }
+    let dock_inner = gutter - dock_outer
+    let room = std.num.max(220.0, v.width() - 2.0 * outer_pad - (if compact { 56.0 } else { 320.0 }))
+    let wrap_pad = if docked { ui.Insets { left: outer_pad, right: outer_pad, top: if compact { 10.0 } else { 8.0 }, bottom: if compact { 8.0 } else { 12.0 } } } else { ui.Insets.xy(outer_pad, 0.0) }
+
+    if !pending {
+        v.key(.Char(107u32), ui.Mods { cmd: true }, .Bot(at, stamp, .Console("clear", "")))
+        v.key(.Char(108u32), ui.Mods { ctrl: true }, .Bot(at, stamp, .Console("clear", "")))
+    }
+
+    v.col("shell-wrap", ui.Box { h: if docked { .Fixed(if compact { 236.0 } else { 316.0 }) } else { .Fill }, pad: wrap_pad }) { mut v =>
+    v.col("shell", ui.Box { h:.Fill, style:shell_card }) { mut v =>
+        // Frameless obsidian header (transparent bg keeps all 4 card corners crisp 12pt).
+        v.row("head", ui.Box { h:.Fixed(header_h), align:.Center, gap:if compact { 6.0 } else { 8.0 }, pad:ui.Insets.xy(gutter, 0.0) }) { mut v =>
+            term_header_badge(mut v)
+            v.text("title", if pending { if compact { "Shell" } else { "Agent shell" } } else { "zsh" }, label_style(mut v, 13.0, TERM_FG_STRONG, true))
+            v.row("status-pill", ui.Box { w:.Hug, align:.Center, gap:5.0, pad:ui.Insets.xy(8.0, 3.0), style:status_pill_style }) { mut v =>
+                v.rect("dot", ui.Box { w:.Fixed(6.0), h:.Fixed(6.0), style:surface(mut v, status_dot, 3.0) })
+                v.text("state", status_word, label_style(mut v, 11.5, if pending { TERM_FG } else { TERM_FG_MUTED }, false))
+            }
+            if !pending && !very_narrow {
+                v.text("cwd-sep", "·", label_style(mut v, 11.5, TERM_FG_MUTED, false))
+                v.text("cwd", if c.cwd_display.is_empty() { "~" } else { c.cwd_display.clone() }, v.style(ui.Style { color:.Some(rgb(0xd0d7e2)), font:md_font(.Code, 12.0, false) }))
+            }
+            v.space()
+            if total_lines > limit && !(docked && compact && !c.history) {
+                v.button_styled("history", if c.history { "Latest ↓" } else { "All (${total_lines})" }, ghost, .Bot(at, stamp, .Console("history", "")))
+            }
+            if pending {
+                v.button_styled("expand", if c.expanded { "Dock" } else { "Expand" }, ghost, .Bot(at, stamp, .Console("expand", "")))
+                v.describe(0u8, if c.expanded { "Dock terminal below chat transcript" } else { "Expand terminal to full height" })
+            }
+            if has_visible_output {
+                v.button_styled("copy", "Copy", ghost, .Bot(at, stamp, .Console("copy", "")))
+                v.describe(0u8, "Copy terminal output to clipboard")
+            } else if !pending && !compact {
+                v.button_styled("copy", "Copy", ghost_off, .Locked)
+                v.describe(ui.DISABLED, "No terminal output to copy")
+            }
+            if !pending {
+                if has_visible_output {
+                    v.button_styled("clear", "Clear", ghost, .Bot(at, stamp, .Console("clear", "")))
+                    v.describe(0u8, "Clear terminal output (Command K)")
+                } else if !compact {
+                    v.button_styled("clear", "Clear", ghost_off, .Locked)
+                    v.describe(ui.DISABLED, "Terminal output is already clear")
+                }
+                if c.ended {
+                    v.button_styled("restart", "New shell", restart_btn, .Bot(at, stamp, .Console("restart", "")))
+                }
+                v.button_styled("native", if very_narrow { "Term ↗" } else { "Terminal ↗" }, ghost, .Bot(at, stamp, .Console("native", "")))
+                v.describe(0u8, "Open a separate macOS Terminal session")
+            }
+            v.rect("head-sep", ui.Box { w:.Fixed(1.0), h:.Fixed(14.0), style:surface(mut v, TERM_BORDER, 0.0) })
+            v.decorative()
+            v.button_styled("close", if pending { if compact { "Stop" } else { "Stop command" } } else { "Close" }, if pending { danger_btn } else { btn }, .Bot(at, stamp, .Console("close", "")))
+            v.describe(0u8, if pending { "End this shell and withhold its output and preview from Codex. The chat stays open." } else { "End this local shell and return to chat." })
+        }
+        v.rect("head-rule", ui.Box { h:.Fixed(1.0), style:surface(mut v, TERM_BORDER_SUBTLE, 0.0) })
+        v.decorative()
+
+        // Active bot command sub-bar: left-aligned staggered waveform + right-aligned elapsed telemetry.
+        if pending {
+            let static_wave = [0.32f32, 0.88f32, 0.54f32, 0.96f32]
+            v.row("running", ui.Box { align:.Center, gap:8.0, pad:ui.Insets.xy(gutter, 9.0), style:surface(mut v, TERM_SUB_BG, 0.0) }) { mut v =>
+                v.row("wave", ui.Box { w:.Hug, gap:2.5, align:.Center, h:.Fixed(16.0) }) { mut v =>
+                    for i in 0..4u64 {
+                        let pulse=if s.instant_ink {static_wave[i]} else {tool_wave(s.observed_at/1000000,i)}
+                        v.rect("wave-${i}", ui.Box { w:.Fixed(2.5), h:.Fixed(4.0+10.0*pulse), style:surface(mut v, TERM_PROGRESS_DOT, 1.5) })
+                    }
+                }
+                v.text("actor", "${s.bot.name}", label_style(mut v, 12.0, TERM_FG_STRONG, true))
+                v.text("cmd-glyph", "❯", v.style(ui.Style { color:.Some(rgb(TERM_PROGRESS_DOT)), font:md_font(.Code, 12.5, true) }))
+                v.text_box("command", c.command, .Fill, .Hug, v.style(ui.Style { color:.Some(rgb(TERM_FG)), font:md_font(.Code, 12.5, false) }))
+                v.text("elapsed", term_elapsed_text(s.observed_at, c.started_at), v.style(ui.Style { color:.Some(rgb(0xb6bfcc)), font:md_font(.Code, 11.5, false) }))
+            }
+            v.rect("cmd-rule", ui.Box { h:.Fixed(1.0), style:surface(mut v, TERM_BORDER_SUBTLE, 0.0) })
+            v.decorative()
+        }
+
+        // Scrollable obsidian terminal output viewport.
+        v.scroll("log", ui.Box { h:.Fill, gap:3.0, pad:ui.Insets { left: gutter, right: gutter, top: if docked { 9.0 } else if compact { 12.0 } else { 14.0 }, bottom: if docked { 10.0 } else { 12.0 } } }) { mut v =>
+            if total_lines > limit && !c.history {
+                let hidden = total_lines - limit
+                v.row("scrollback-hint", ui.Box { w:.Fill, pad:ui.Insets { bottom: 4.0 } }) { mut v =>
+                    v.button_styled("view-earlier", "↑ ${hidden} earlier lines · View all", ghost, .Bot(at, stamp, .Console("history", "")))
+                }
+            }
+            let rendered_any = false
+            for i in start_idx..total_lines {
+                let ln = display_lines[i]
+                let plain = term_line_plain(ln)
+                if !pending && !c.ended && i + 1 == total_lines && (plain.trim() == "›" || plain.trim().is_empty()) {
+                    continue
+                }
+                term_render_line(mut v, "ln-${i}", ln, room, !rendered_any)
+                rendered_any = true
+            }
+            if pending && rendered_any {
+                v.row("stream-cursor", ui.Box { align:.Center, gap:6.0, pad:ui.Insets { top: 4.0 } }) { mut v =>
+                    v.rect("bar", ui.Box { w:.Fixed(2.0), h:.Fixed(13.0), style:surface(mut v, TERM_PROGRESS_DOT, 1.0) })
+                    v.text("listening", "Streaming output…", label_style(mut v, 11.5, TERM_FG_DIM, false))
+                }
+            }
+            if !rendered_any && !pending {
+                v.col("empty-state", ui.Box { gap:5.0, pad:ui.Insets { top: 4.0 } }) { mut v =>
+                    v.row("ready-line", ui.Box { align:.Center, gap:7.0 }) { mut v =>
+                        v.text("glyph", "❯", v.style(ui.Style { color:.Some(rgb(TERM_PROMPT)), font:md_font(.Code, TERM_CODE_SIZE, true) }))
+                        v.text("meta", "zsh interactive · ~", label_style(mut v, 12.5, 0xb8c0cc, false))
+                    }
+                    v.text("tip", "Local PTY in your home directory. Output stays on this Mac unless you share it.", label_style(mut v, 12.0, TERM_FG_DIM, false))
+                }
+            }
+        }
+
+        // Bottom dock: Orca-inspired quick commands (personal zsh only) + integrated dark OpenMono prompt bar + balanced footer.
+        v.col("dock", ui.Box { gap:7.0, pad:ui.Insets { left: dock_outer, right: dock_outer, top: if compact { 8.0 } else { 8.0 }, bottom: if compact { 12.0 } else { 14.0 } } }) { mut v =>
+            if !pending && !c.ended && !compact {
+                let chip = v.style(ui.Style {
+                    bg:.Some(rgb(0x1b1f27)), hover_bg:.Some(rgb(0x252b36)), pressed_bg:.Some(rgb(0x2f3644)),
+                    border_w:1.0, border:.Some(rgb(0x323846)),
+                    color:.Some(rgb(0xdce2ec)), pressed_color:.Some(rgb(TERM_FG_STRONG)),
+                    font:md_font(.Code, 11.5, false), radius:6.0, pad:ui.Insets.xy(8.5, 4.0)
+                })
+                v.row("quick-cmds", ui.Box { align:.Center, gap:6.0, pad:ui.Insets.xy(dock_inner, 0.0) }) { mut v =>
+                    v.text("label", "Quick", label_style(mut v, 11.0, 0x828b99, true))
+                    for item in [("q-status", "git status -sb"), ("q-diff", "git diff --stat"), ("q-check", "blood check"), ("q-test", "blood test")] {
+                        let (qid, qcmd) = item
+                        v.button_styled(qid, qcmd, chip, .Bot(at, stamp, .Console("quick", qcmd.clone())))
+                        v.describe(0u8, "Run ${qcmd} in local zsh")
+                    }
+                }
+            }
+            if !c.ended {
+                v.row("prompt-bar", ui.Box { align:.Center, gap:7.0, pad:ui.Insets { left: dock_inner, right: 6.0, top: 3.5, bottom: 3.5 }, style:prompt_dock }) { mut v =>
+                    v.text("prompt-glyph", "❯", v.style(ui.Style { color:.Some(rgb(TERM_PROMPT)), font:md_font(.Code, 13.5, true) }))
+                    v.field("line", if pending { "Send stdin to command…" } else { "Type a command…" }, c.draft, ui.FieldSpec { style:dark_field, h:.Fixed(28.0) }, { move value => Msg.Bot(at, stamp, .Console("edit", move value)) })
+                    v.on_key(.Enter, ui.Mods {}, .Bot(at, stamp, .Console("run", "")))
+                    v.on_key(.Up, ui.Mods {}, .Bot(at, stamp, .Console("hist-up", "")))
+                    v.on_key(.Down, ui.Mods {}, .Bot(at, stamp, .Console("hist-down", "")))
+                    v.on_key(.Char(99u32), ui.Mods { ctrl: true }, .Bot(at, stamp, .Console("interrupt", "")))
+                    v.on_key(.Char(100u32), ui.Mods { ctrl: true }, .Bot(at, stamp, .Console("eof", "")))
+                    if pending {
+                        v.button_styled("interrupt", "⌃C", keycap, .Bot(at, stamp, .Console("interrupt", "")))
+                        v.describe(0u8, "Send Ctrl-C to interrupt the command. Output may still go to Codex.")
+                        if !compact {
+                            v.button_styled("eof", "⌃D", keycap, .Bot(at, stamp, .Console("eof", "")))
+                            v.describe(0u8, "Send Ctrl-D to signal end of input.")
+                        }
+                        v.rect("sig-sep", ui.Box { w:.Fixed(1.0), h:.Fixed(16.0), style:surface(mut v, TERM_BORDER, 0.0) })
+                        v.decorative()
+                    }
+                    v.button_styled("run", if pending { "Send" } else { "Run ↵" }, run_btn, .Bot(at, stamp, .Console("run", "")))
+                    if !has_draft { v.describe(ui.DISABLED, if pending { "Type input to send" } else { "Type a command to run" }) }
+                }
+            } else if !pending {
+                v.row("ended-bar", ui.Box { align:.Center, gap:8.0, pad:ui.Insets.xy(12.0, 7.0), style:prompt_dock }) { mut v =>
+                    v.text("ended-msg", "Shell session ended.", label_style(mut v, 12.5, TERM_FG_MUTED, false))
+                    v.space()
+                    v.button_styled("restart", "Start new shell", restart_btn, .Bot(at, stamp, .Console("restart", "")))
+                }
+            }
+            v.row("footer", ui.Box { align:.Center, gap:8.0, pad:ui.Insets.xy(dock_inner, 0.0) }) { mut v =>
+                let left_copy = if !c.notice.is_empty() { c.notice.clone() }
+                    else if pending && preview_requested(c.command) { "Preview & output go to Codex · Stop ends shell & withholds output" }
+                    else if pending { "Output goes to Codex · Stop ends shell & withholds output" }
+                    else { "Local shell" }
+                v.text("scope", left_copy, if pending { scope_meta } else { shortcut_meta })
+                v.space()
+                if c.clipped {
+                    v.text("clipped", "Trimmed to recent", label_style(mut v, 11.0, TERM_WARN_DOT, false))
+                } else if !pending {
+                    v.text("shortcuts", if compact { "↑ ↓ history · ⌘K clear · ⌃C stop" } else { "↑ ↓ history · ⌘K clear · ⌃C interrupt" }, shortcut_meta)
+                }
+            }
+        }
+    }
+    }
+}

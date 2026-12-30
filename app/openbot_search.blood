@@ -1,0 +1,106 @@
+namespace substrate
+
+// Unified Bots + Conversations search in the Bots sidebar
+// (inspired by CopilotKit/OpenBot docs/using-openbot.md and
+// app/src/components/app-sidebar/bots-panel-conversations.tsx).
+//
+// A conversation matches by its OWN words (messages or unsent draft), not
+// solely because its Bot's name matches. Requires >= 2 characters.
+
+const OB_CONV_SEARCH_MAX: u64 = 5
+
+@derive(Eq)
+struct ConvSearchHit {
+    session: u64 = 0
+    space: u64 = 0
+    bot_name: str = ""
+    snippet: str = ""
+}
+
+fn ob_match_conversation_text(b: BotChat, q_low: str) -> str {
+    if !b.draft.trim().is_empty() && saved_match_span(std.text.ascii_lower_str(b.draft), q_low).is_some() {
+        return "Draft: ${shorten(b.draft.replace("\n", " ").trim().clone(), 72)}"
+    }
+    let n = b.lines.len()
+    let i = n
+    while i > 0 {
+        i -= 1
+        let body = b.lines[i].body
+        if saved_match_span(std.text.ascii_lower_str(body), q_low).is_some() {
+            return shorten(body.replace("\n", " ").trim().clone(), 72)
+        }
+    }
+    ""
+}
+
+fn ob_search_conversations(s: State, query: str) -> Vec<ConvSearchHit> {
+    let q = std.text.ascii_lower_str(query.trim())
+    if q.len() < 2 { return [] }
+    let hits: Vec<ConvSearchHit> = []
+    for t in s.parked {
+        let excerpt = ob_match_conversation_text(t.bot, q)
+        if excerpt.is_empty() { continue }
+        let space = if t.bot.at is .Some(at) { at.space } else { 0u64 }
+        hits.push(ConvSearchHit {
+            session: t.bot.session,
+            space,
+            bot_name: session_label(s, t.bot),
+            snippet: move excerpt
+        })
+        if hits.len() >= OB_CONV_SEARCH_MAX { break }
+    }
+    move hits
+}
+
+fn ob_sidebar_conversations_view(s: State, mut v: ui.View<Msg>, width: f32) -> u64 {
+    ob_sidebar_conversations_view_query(s, mut v, width, s.fleet_query)
+}
+
+fn ob_sidebar_conversations_view_query(s: State, mut v: ui.View<Msg>, width: f32, query: str) -> u64 {
+    if !s.fleet_chat_enabled { return 0 }
+    let hits = ob_search_conversations(s, query)
+    if hits.is_empty() { return 0 }
+    let stamp = s.service_token
+    let can_switch = if s.fleet_session { tab_navigable(s) } else { s.memory.draft.is_empty() && !s.memory.missing_thread }
+    let section = medium_style(mut v, 11.5, MUTED)
+    let title_style = label_style(mut v, 12.5, INK, true)
+    let snip_style = label_style(mut v, 11.5, MUTED, false)
+    let hit_style = v.style(ui.Style {
+        bg: .Some(rgb(CHROME)), hover_bg: .Some(rgb(WASH)), pressed_bg: .Some(rgb(ACTIVE)),
+        radius: 8.0, color: .Some(ui.Color.clear()), font: font(1.0, false), pad: ui.Insets.zero()
+    })
+    v.row("conv-search-head", ui.Box { align: .Center, pad: ui.Insets { left: 8.0, right: 8.0, top: 8.0, bottom: 2.0 } }) { mut v =>
+        v.text("label", "Conversations (${hits.len()})", section)
+    }
+    for k in 0..hits.len() {
+        let h = hits[k]
+        let room = std.num.max(40.0, width - 74.0)
+        v.stack("conv-hit-${h.session}", ui.Box { w: .Fill, h: .Fixed(46.0) }) { mut v =>
+            v.button_box("open", "${h.bot_name}: ${h.snippet}", .Fill, .Fill, hit_style, if can_switch { Msg.Tabs(stamp, .Switch(h.session)) } else { .Locked })
+            v.describe(if can_switch { ui.SELECTABLE } else { ui.DISABLED }, if can_switch { "Open conversation with ${h.bot_name}: ${h.snippet}" } else { "Finish or remove your current draft before switching" })
+            v.row("row-body", ui.Box { h: .Fill, align: .Center, gap: 8.0, pad: ui.Insets.xy(8.0, 4.0) }) { mut v =>
+                v.decorative()
+                if h.space < s.desk.spaces.len() { fleet_face(s, mut v, h.space, 22.0) }
+                v.col("copy", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                    v.text("bot", fit(mut v, h.bot_name, room, 12.5, true), title_style)
+                    saved_match(mut v, h.snippet, std.text.ascii_lower_str(query.trim()), room)
+                }
+            }
+        }
+    }
+    if !s.fleet_session && query.trim().len() >= 2 {
+        let q_trim = query.trim()
+        let ws_n = saved_workspace_hits(s, std.text.ascii_lower_str(q_trim), .None).len()
+        let cta_txt = if ws_n > hits.len() { "All ${ws_n} matches for “${q_trim}” →" } else { "Search all for “${q_trim}” →" }
+        let deep_btn = v.style(ui.Style {
+            bg: .Some(rgb(PAPER)), hover_bg: .Some(rgb(WASH)), pressed_bg: .Some(rgb(ACTIVE)),
+            border_w: 1.0, border: .Some(rgb(LINE)), color: .Some(rgb(OB_PROGRESS_FG)),
+            font: ui.Font.sized(11.5, CHROME_SEMIBOLD), radius: 7.0, pad: ui.Insets.xy(8.0, 5.0)
+        })
+        v.row("conv-search-deep", ui.Box { w: .Fill, pad: ui.Insets { left: 4.0, right: 4.0, top: 6.0 } }) { mut v =>
+            v.button_styled("deep-search", fit(mut v, cta_txt, std.num.max(80.0, width - 36.0), 11.5, true), deep_btn, saved_msg(.PickQuery(q_trim.clone())))
+            v.describe(0u8, "Open full workspace search for ${q_trim}")
+        }
+    }
+    hits.len()
+}

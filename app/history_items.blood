@@ -1,0 +1,151 @@
+namespace substrate
+
+// The opening question and final reply retain their original handles. The
+// ordered items between them are inert records, never journal packets.
+const HISTORY_MIDDLE: u64 = 6
+@derive(Copy, Eq, std.Json)
+enum HistoryKind { User, Agent, Completed, Failed }
+
+@derive(std.Json)
+struct HistoryPart {
+    id: str
+    kind: HistoryKind
+    tool: str = ""
+    scope: str = ""
+    duration_ms: Option<u64> = .None
+    input_json: str = ""
+    text: Vec<str> = []
+}
+
+@derive(std.Json)
+struct HistoryEntry {
+    id: str
+    prompt: str
+    answer: str
+    started: u64
+    middle: Vec<HistoryPart> = []
+}
+
+fn history_message_text(v: std.json.Value, user: bool) -> Option<str> {
+    if !history_object_size(v,3) { return .None }
+    if !user {
+        if rpc_text(v,"type") != "agentMessage" { return .None }
+        let text = rpc_text(v,"text")
+        if text.trim().is_empty() || text.len() > MAX_OUTPUT { return .None }
+        return .Some(move text)
+    }
+    if rpc_text(v,"type") != "userMessage" { return .None }
+    let .List { items: body } = rpc_field(v, "content") else { return .None }
+    if body.len() != 1 || !history_object_size(body[0],3) || rpc_text(body[0],"type") != "text" { return .None }
+    let .List { items: spans } = rpc_field(body[0],"text_elements") else { return .None }
+    if spans.len() != 0 { return .None }
+    let text = rpc_text(body[0],"text")
+    if text.trim().is_empty() || text.len() > 1024 { return .None }
+    .Some(move text)
+}
+
+// Input is opaque JSON for display. No value is read as a command, URL,
+// permission or path. The enclosing decoder already rejects duplicate keys.
+const HISTORY_INPUT_BYTES: u64 = 512
+fn bounded_argument(v: std.json.Value, depth: u64 = 0) -> bool {
+    if depth > 5 { return false }
+    match v {
+        .Object { values, .. } => {
+            if values.len() > 16 { return false }
+            for i in 0..values.len() { if !bounded_argument(values[i],depth+1) { return false } }
+        }
+        .List { items } => {
+            if items.len() > 16 { return false }
+            for i in 0..items.len() { if !bounded_argument(items[i],depth+1) { return false } }
+        }
+        _ => {}
+    }
+    true
+}
+
+fn history_part(v: std.json.Value, expected: str) -> Option<HistoryPart> {
+    if rpc_text(v,"id") != expected { return .None }
+    let tag = rpc_text(v,"type")
+    if tag == "userMessage" || tag == "agentMessage" {
+        let user = tag == "userMessage"
+        let .Some(text) = history_message_text(v,user) else { return .None }
+        let part = HistoryPart { id: expected.clone(), kind: if user { .User } else { .Agent } }
+        part.text.push(move text)
+        return .Some(move part)
+    }
+    terminal_tool_part(v,expected,1024)
+}
+
+// The long-output inspector has its own bounded envelope. The ordinary
+// archive and peer still require at most 1,024 bytes in each tool fragment.
+fn terminal_tool_part(v: std.json.Value, expected: str, fragment_limit: u64) -> Option<HistoryPart> {
+    let .Some(part) = terminal_header(v,expected) else { return .None }
+    let .List { items } = rpc_field(v,"contentItems") else { return .None }
+    if items.len() == 0 || items.len() > 3 { return .None }
+    for i in 0..items.len() {
+        let item = items[i]
+        if !history_object_size(item,2) || rpc_text(item,"type") != "inputText" { return .None }
+        let text = rpc_text(item,"text")
+        if text.len() > fragment_limit || text.trim().is_empty() { return .None }
+        part.text.push(move text)
+    }
+    .Some(move part)
+}
+
+// Validate only the shared invocation. The caller owns the content rules.
+// Only a separate later observation may omit the contentItems field.
+fn terminal_header(v: std.json.Value, expected: str, sparse: bool = false) -> Option<HistoryPart> {
+    if rpc_text(v,"type") != "dynamicToolCall" || rpc_text(v,"id") != expected || !rpc_has(v,"arguments") { return .None }
+    let name = rpc_text(v,"tool")
+    if !wire_identifier(name) { return .None }
+    if !sparse && !rpc_has(v,"contentItems") { return .None }
+    let fields = if rpc_has(v,"contentItems") { 7u64 } else { 6u64 }
+    let scope = ""
+    let elapsed_ms: Option<u64> = .None
+    if rpc_has(v,"namespace") {
+        fields += 1
+        if !(rpc_field(v,"namespace") is .Null) {
+            scope = rpc_text(v,"namespace")
+            if !wire_identifier(scope) { return .None }
+        }
+    }
+    if rpc_has(v,"durationMs") {
+        fields += 1
+        let value = rpc_field(v,"durationMs")
+        if !(value is .Null) {
+            let .Some(ms) = value.as_u64() else { return .None }
+            if ms > 9223372036854775807u64 { return .None }
+            elapsed_ms = .Some(ms)
+        }
+    }
+    if !history_object_size(v,fields) { return .None }
+    let args = rpc_field(v,"arguments")
+    if !bounded_argument(args) { return .None }
+    let input = args.encode()
+    if input.len() > HISTORY_INPUT_BYTES { return .None }
+    let status = rpc_text(v,"status")
+    if status != "completed" && status != "failed" { return .None }
+    let ok = status == "completed"
+    if rpc_field(v,"success").as_bool() != .Some(ok) { return .None }
+    .Some(HistoryPart { id: expected.clone(), kind: if ok { .Completed } else { .Failed },
+        tool: move name, scope: move scope, duration_ms: elapsed_ms, input_json: move input })
+}
+
+fn history_entry(row: std.json.Value, stamp: TurnStamp) -> Option<HistoryEntry> {
+    let .List { items } = rpc_field(row,"items") else { return .None }
+    if items.len() < 2 || items.len() > 2 + HISTORY_MIDDLE { return .None }
+    let last = items.len() - 1
+    if rpc_text(items[0],"id") != "u_${stamp.id}" || rpc_text(items[last],"id") != "a_${stamp.id}" { return .None }
+    let .Some(prompt) = history_message_text(items[0],true) else { return .None }
+    let .Some(answer) = history_message_text(items[last],false) else { return .None }
+    let bytes = prompt.len() + answer.len()
+    let entry = HistoryEntry { id: stamp.id.clone(), started: stamp.started, prompt: move prompt, answer: move answer }
+    for i in 1..last {
+        let .Some(part) = history_part(items[i],"i_${stamp.id}_${i}") else { return .None }
+        bytes += part.input_json.len()
+        for text in part.text { bytes += text.len() }
+        if bytes > MAX_INPUT { return .None }
+        entry.middle.push(move part)
+    }
+    .Some(move entry)
+}

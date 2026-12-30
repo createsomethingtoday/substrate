@@ -1,0 +1,50 @@
+namespace substrate
+
+// No Keychain capability. Synthetic account identities and values only.
+test "Webflow vault uses existing profile slots and refuses unassigned or managed routes" {
+    let id="d61f78c3-bf78-47c4-84fe-77bb7d87a0ca"
+    let m=SpaceProfile {id:id.clone(),name:"Fixture",model:"claude-opus-5-5",
+        folder:"marketplace-engineer",skills:[],connectors:["MCP · cloudflare","MCP · webflow-runlayer","MCP · composio","GitHub"]}
+    let .Some((name,key))=wf_vault_address(m,"cloudflare") else {assert false;return}
+    assert name==vault_service() && vault_slot_account(id,"cloudflare",1)==.Some(key.clone())
+    let .Some((domain,account))=wf_vault_address(m,"runlayer") else {assert false;return}
+    assert domain=="com.createsomething.substrate.webflow.readonly.v1" && account=="${id}:runlayer"
+    for bad in ["","templates","composio","zendesk","github","cloudflare:slot-2","runlayer/other"] {
+        assert wf_vault_address(m,bad).is_none()
+    }
+    m.folder="relay-marketplace-coordinator"
+    assert wf_vault_address(m,"composio").is_some() && wf_vault_address(m,"github").is_some()
+    m.model="claude-opus-5-5 · Paused"
+    assert wf_vault_address(m,"github").is_none()
+    m.model="claude-opus-5-5"
+    m.id="${id}:other"
+    assert wf_vault_address(m,"github").is_none()
+    m.id="06c469de-2156-490d-96b9-1e4fff95773c"
+    m.folder="template-reviewer"
+    m.name="Swatch · Template Reviewer"
+    m.connectors=["MCP · templatereviewmcpaccess-wf"]
+    assert wf_allowed(m,"templates") && wf_vault_address(m,"templates").is_none()
+}
+
+test "Webflow vault lifecycle denies stale replacement and revoke on synthetic state" {
+    let old="synthetic-grant-for-tests-1"
+    let fresh="synthetic-grant-for-tests-2"
+    for service in ["zendesk","github","runlayer","composio","cloudflare"] {
+        let state=""
+        assert !wf_vault_transition(service,.None,"",old)
+        assert !wf_vault_transition(service,.Some(state.clone()),"","")
+        assert wf_vault_transition(service,.Some(state.clone()),"",old)
+        state=old.clone()
+        assert !wf_vault_transition(service,.Some(state.clone()),"",fresh)
+        assert !wf_vault_transition(service,.Some(state.clone()),old,old)
+        for malformed in ["short","two words","bad\nheader","invalid-credential-with-a-quote-\""] {
+            assert !wf_vault_transition(service,.Some(state.clone()),old,malformed)
+        }
+        assert wf_vault_transition(service,.Some(state.clone()),old,fresh)
+        state=fresh.clone()
+        assert !wf_vault_transition(service,.Some(state.clone()),old,"")
+        assert !wf_vault_transition(service,.Some(state.clone()),old,"synthetic-stale-token-3")
+        assert !wf_vault_transition(service,.None,fresh,"")
+        assert wf_vault_transition(service,.Some(state.clone()),fresh,"")
+    }
+}

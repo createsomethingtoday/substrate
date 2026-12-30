@@ -1,0 +1,174 @@
+namespace substrate
+
+fn polish_cook_chat_state() -> State {
+    let s = terminal_cook_base()
+    s.console = Console {}
+    s.bot.stage = .Completed
+    s.bot.completions = 1
+    s.bot.catalog.week_used = .Some(16.0)
+    move s
+}
+
+test "polish cook harness renders all eight flagship shots" {
+    provide { std.sys.Host, ui.WindowHost } {
+        std.sys.Fs.make_dir_all(".blood/plan/polish")?
+
+        // R01 (1120x740): Agent running local shell command mid-turn (anti-flash docked drawer).
+        let s1 = terminal_cook_base()
+        s1.bot.stage = .Sending
+        s1.bot.completions = 0
+        s1.bot.lines = [
+            Line { id: 1, author: "", body: "Verify the OpenBot polish tests and check git status." },
+            Line { id: 2, author: s1.bot.name.clone(), body: "Running the native Blood test shard for `openbot` now — I’ll summarize the failures if any appear." }
+        ]
+        s1.console.request = "cook-agent-cmd"
+        s1.console.step = 2
+        s1.console.command = "blood test -k openbot"
+        s1.console.started_at = 1000000000
+        s1.observed_at = 5200000000
+        let b1 = Vec.new<u8>()
+        console_bytes(mut s1.console, mut b1, std.bytes.of_str(
+            "Compiling substrate (0.0.19)...\nRunning 14 native tests...\n\u{1b}[32m✓\u{1b}[0m openbot mid-turn queue\n\u{1b}[32m✓\u{1b}[0m openbot slash skill picker\n\u{1b}[32m✓\u{1b}[0m openbot scoped approvals\n"
+        ))
+        assert capture(s1, "plan/polish/R01", 1120, 740)
+
+        // R02 (1120x740): Rich chat transcript with markdown heading, blockquote, fenced code, table & inline code.
+        let s2 = polish_cook_chat_state()
+        s2.bot.lines = [
+            Line { id: 1, author: "", body: "Summarize the ANSI SGR parser upgrade and show the key verification check." },
+            Line { id: 2, author: s2.bot.name.clone(), body: "## Terminal SGR Upgrade\n\nAll extended sequences now parse cleanly inside `term_apply_sgr` without leaking into plain `Console.output`.\n\n> Keep plain output strictly stripped so provider sharing never carries raw terminal control bytes.\n\n```blood\nfn term_pack_rgb(r: i64, g: i64, b: i64) -> u32 {\n    ((r & 255) << 16) | ((g & 255) << 8) | (b & 255)\n}\n```\n\n| Sequence | Mode | Result |\n| --- | --- | --- |\n| `38;5;31` | 256-color fg | `#0087af` |\n| `48;2;16;32;48` | Truecolor bg | `#102030` |\n| `32;7` | Inverse | Swapped fg/bg |\n\nVerified with `blood test -k terminal` across all 1,550 native checks." }
+        ]
+        assert capture(s2, "plan/polish/R02", 1120, 740)
+
+        // R03 (1120x740): Active turn with mid-turn follow-up queue strip + slash skill picker open.
+        let s3 = polish_cook_chat_state()
+        s3.bot.stage = .Sending
+        s3.bot.completions = 0
+        s3.bot.lines = [
+            Line { id: 1, author: "", body: "Audit the Build 128 release checklist before we stage Build 129." },
+            Line { id: 2, author: s3.bot.name.clone(), body: "Inspecting the signed bundle hashes and rollback slots now…" }
+        ]
+        s3.bot.followup_queue = FollowupQueue {
+            messages: ["Also verify Gatekeeper assessment on the extracted zip.", "Keep the summary to 4 bullets."],
+            send_now: false
+        }
+        s3.bot.draft = "/"
+        assert capture(s3, "plan/polish/R03", 1120, 740)
+
+        // R04 (1120x740): Multi-tab bar + unified sidebar search (Bots + Conversations hits).
+        let s4 = polish_cook_chat_state()
+        s4.bot.lines = [
+            Line { id: 1, author: "", body: "Compare the Q4 enterprise invoice totals across workspaces." },
+            Line { id: 2, author: s4.bot.name.clone(), body: "Reconciled all four invoice exports — zero discrepancy found." }
+        ]
+        s4.parked = [
+            openbot_parked(BotChat {
+                enabled: true, at: .Some(Visit { space: 1, chat: 0 }), session: 21, route: .Codex,
+                key: s4.desk.spaces[1].entry.key.clone(), name: s4.fleet[1].name.clone(),
+                stage: .Sending, opened: true,
+                lines: [
+                    Line { id: 1, author: "", body: "Check invoice reconciliation for Acme." },
+                    Line { id: 2, author: s4.fleet[1].name.clone(), body: "Working through the Acme invoice ledger…" }
+                ]
+            }),
+            openbot_parked(BotChat {
+                enabled: true, at: .Some(Visit { space: 2, chat: 0 }), session: 22, route: .Codex,
+                key: s4.desk.spaces[2].entry.key.clone(), name: s4.fleet[2].name.clone(),
+                stage: .Completed, opened: true,
+                lines: [
+                    Line { id: 1, author: "", body: "Draft the invoice approval note." },
+                    Line { id: 2, author: s4.fleet[2].name.clone(), body: "Invoice approval draft is ready for review." }
+                ]
+            })
+        ]
+        s4.fleet_query = "invoice"
+        s4.rail_query = "invoice"
+        assert capture(s4, "plan/polish/R04", 1120, 740)
+
+        // R05 (1120x740): Home Workspace with NeedsYouStrip, WorkingNowPill & Bot Profile.
+        let s5 = starter_fleet()
+        s5.fleet_chat_enabled = true
+        s5.daily_enabled = true
+        s5.sidebar = true
+        s5.instant_ink = true
+        s5.fleet_tab = 0
+        s5.parked = [
+            openbot_parked(BotChat {
+                enabled: true, at: .Some(Visit { space: 0, chat: 0 }), session: 31, route: .Codex,
+                key: s5.desk.spaces[0].entry.key.clone(), name: s5.fleet[0].name.clone(),
+                stage: .Sending, opened: true, read_request: "req-ctx-home", host_kind: "ctx_search",
+                host_input: "release-checklist",
+                lines: [Line { id: 1, author: "", body: "Check release notes" }]
+            }),
+            openbot_parked(BotChat {
+                enabled: true, at: .Some(Visit { space: 1, chat: 0 }), session: 32, route: .Codex,
+                key: s5.desk.spaces[1].entry.key.clone(), name: s5.fleet[1].name.clone(),
+                stage: .Sending, opened: true,
+                lines: [Line { id: 1, author: "", body: "Render felt material preview" }]
+            })
+        ]
+        assert capture(s5, "plan/polish/R05", 1120, 740)
+
+        // R06 (1120x740): Expanded folded work timeline + inline approval receipts + conversation allowance.
+        let s6 = polish_cook_chat_state()
+        s6.bot.lines = [
+            Line { id: 1, author: "", body: "Check our latest brief notes and verify the release checklist." },
+            Line { id: 2, author: s6.bot.name.clone(), body: "I searched local CTX for the approved brief and verified the release manifest against Build 128." }
+        ]
+        ob_record_approval_receipt(mut s6.bot, true, "ctx_search", false, false, "CTX", true, true)
+        ob_record_work_step(mut s6.bot, "Verify release manifest", "1,550 tests green", true)
+        ob_record_work_step(mut s6.bot, "Check Gatekeeper staple", "Notarized", true)
+        ob_grant_conversation_allowance(mut s6.bot, "ctx_search")
+        s6.bot.work_steps_open = true
+        assert capture(s6, "plan/polish/R06", 1120, 740)
+
+        // R07 (1120x740): Automations (Routines) split view with single-sentence schedules & inline switches.
+        let s7 = starter_fleet()
+        s7.fleet_chat_enabled = true
+        s7.daily_enabled = true
+        s7.sidebar = true
+        s7.instant_ink = true
+        s7.automations.open = true
+        s7.automations.registry.jobs = [
+            AutomationJob { id: "j1", name: "Morning release brief", bot_id: "canon", bot_name: "Canon", schedule: "0 9 * * 1-5", enabled: true, execution_mode: "read-only", prompt: "Summarize overnight PRs and Linear blockers." },
+            AutomationJob { id: "j2", name: "Weekly design audit", bot_id: "loupe", bot_name: "Loupe", schedule: "0 10 * * 1", enabled: false, execution_mode: "read-only", prompt: "Audit spacing and contrast regressions." },
+            AutomationJob { id: "j3", name: "Telemetry digest", bot_id: "nib", bot_name: "Nib", schedule: "0 8 * * *", enabled: true, blocked_reason: "Needs connector grant", execution_mode: "read-only", prompt: "Collect daily error rate summary." }
+        ]
+        s7.automations.selected = "j1"
+        assert capture(s7, "plan/polish/R07", 1120, 740)
+
+        // R08 (550x460): Compact responsive stress (active chat + docked agent terminal).
+        let s8 = s1.clone()
+        assert capture(s8, "plan/polish/R08", 550, 460)
+
+        // Wide 1440x850 measure check on Home + Rich Chat.
+        assert capture(s2, "plan/polish/R02-wide", 1440, 850)
+        assert capture(s5, "plan/polish/R05-wide", 1440, 850)
+    }
+}
+
+test "polish 129 invariants cron sentences, mid-turn slash picker and unified sidebar search" {
+    // 1. Extended human cron sentences.
+    assert ob_schedule_sentence("0 */4 * * *") == "Every 4 hours"
+    assert ob_schedule_sentence("0 */1 * * *") == "Every hour"
+    assert ob_schedule_sentence("0 9 * * 1,3,5") == "Mon, Wed, Fri at 9:00 AM"
+    assert ob_schedule_sentence("30 14 * * 0,6") == "Weekends at 2:30 PM"
+
+    // 2. Slash skill picker works while composing a follow-up during an active turn.
+    let s = openbot_test_state()
+    s.bot.stage = .Sending
+    s.bot.draft = "/"
+    assert !ob_slash_matches_for_state(s).is_empty()
+
+    // 3. Unified sidebar conversation search matches across parked conversations.
+    s.parked = [
+        openbot_parked(BotChat {
+            enabled: true, at: .Some(Visit { space: 1, chat: 0 }), session: 51, route: .Codex,
+            key: s.desk.spaces[1].entry.key.clone(), name: s.fleet[1].name.clone(),
+            stage: .Completed, opened: true,
+            lines: [Line { id: 1, author: "", body: "Verify build 129 Gatekeeper ticket." }]
+        })
+    ]
+    let hits = ob_search_conversations(s, "gatekeeper")
+    assert hits.len() == 1 && hits[0].session == 51
+}

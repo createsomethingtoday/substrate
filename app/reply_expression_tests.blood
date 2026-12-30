@@ -1,0 +1,53 @@
+namespace substrate
+
+test "reply expression fragmented cues stay out of chat and settle without replay" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for (name,mode) in [("glide",ReplyExpression.Glide),("pulse",ReplyExpression.Pulse),("still",ReplyExpression.Still)] {
+            let s=markdown_fixture("")
+            s.bot.stage=.Sending
+            s.bot.requests=1
+            s.bot.completions=0
+            s.bot.fleet_context=.Some(FleetContext {provider:"host",key:"fleet/canon",name:"Canon",instructions:"Demo",checksum:"demo"})
+            let wire=ChatWire {phase:.Streaming,requests:1,started:true,accepted:true}
+            let cue="[[${name}]]\n"
+            for n in 1..cue.len()+1 {
+                wire.text=cue[0..n].clone()
+                bot_progress(mut s.bot,wire)
+                assert s.bot.lines[1].body.is_empty()
+            }
+            let answer="Start with the team brief."
+            wire.text="${cue}${answer}"
+            bot_progress(mut s.bot,wire)
+            assert s.bot.lines[1].body==answer && s.bot.expression==mode
+            for t in [0u64,80u64,160u64,280u64] {
+                stream_step(mut s,t)
+                assert s.ink.batches.is_empty()==(mode==.Still || t==280)
+                assert capture(s,"plan/express-${name}-${t}",550,460)
+            }
+            wire.phase=.Complete
+            bot_progress(mut s.bot,wire)
+            assert s.bot.lines[1].body==answer && s.bot.stage==.Completed
+            assert reply_text(s,reply_target(s,s.bot.lines[1]))==.Some(answer)
+        }
+    }
+}
+
+test "reply expression literal fallback and reduced motion" {
+    for text in ["[[unknown]]\nMore","[[pulse]]\n","[[gli","Code [[still]]\nExample"] {
+        let (mode,n)=reply_expression(text,true)
+        assert mode==.Wave && n==0
+    }
+    let s=markdown_fixture("Hello")
+    s.bot.stage=.Sending
+    s.bot.expression=.Glide
+    s.instant_ink=true
+    stream_step(mut s,0)
+    assert s.ink.batches.is_empty()
+}
+
+test "reply expression literal escape preserves leading instructions verbatim" {
+    let raw="[[literal]]\n[[pulse]]\ncafé 東京"
+    let (mode,n)=reply_expression(raw,true)
+    assert mode==.Wave && raw[n..raw.len()]=="[[pulse]]\ncafé 東京"
+}

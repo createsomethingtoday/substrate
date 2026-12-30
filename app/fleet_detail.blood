@@ -1,0 +1,96 @@
+namespace substrate
+
+fn detail_id_valid(provider:str,id:str) -> bool {
+    if provider == "linear" || provider == "notion" {return profile_uuid(id)}
+    provider == "slack" && fleet_slack_id(id,"C")
+}
+
+// Credentials use profile_header through the existing stdin pipe. Callers must
+// additionally require that this ID came from this bot's successful prior list.
+// Docs: linear.app/developers/graphql; developers.notion.com/reference/get-block-children;
+// docs.slack.dev/reference/methods/conversations.history/ . No recursion/pagination.
+fn detail_command(provider:str,id:str) -> std.sys.Command {
+    let cmd = profile_command("unknown")
+    if !detail_id_valid(provider,id) {return move cmd}
+    cmd.args = ["-q","--config","-","--silent","--fail","--proto","=https","--proto-redir","=https",
+        "--tlsv1.2","--proxy","","--noproxy","*","--connect-timeout","3","--max-time","6",
+        "--max-filesize","131072","--max-redirs","0","--write-out","\n%{http_code}"]
+    if provider == "linear" {
+        let body = "{\"query\":\"{ issue(id: \\\"${id}\\\") { id description } }\"}"
+        for arg in ["--request","POST","--header","Content-Type: application/json","--data-binary",body,"https://api.linear.app/graphql"] {cmd.args.push(arg.clone())}
+    } else if provider == "notion" {
+        for arg in ["--request","GET","--header","Notion-Version: 2026-12-01","https://api.notion.com/v1/blocks/${id}/children?page_size=10"] {cmd.args.push(arg.clone())}
+    } else {
+        for arg in ["--request","GET","https://slack.com/api/conversations.history?channel=${id}&limit=5"] {cmd.args.push(arg.clone())}
+    }
+    move cmd
+}
+
+// Render as inert text. Reject controls (except ordinary line breaks and tabs),
+// terminal escapes, bidi overrides/isolates and oversized text rather than slicing UTF-8.
+fn detail_text_valid(value:str) -> bool {
+    if value.len() > 5000 {return false}
+    for c in value.chars() {
+        if (c < 32 && c != 10 && c != 9) || (c >= 127 && c <= 159) || (c >= 8234 && c <= 8238) || (c >= 8294 && c <= 8297) {return false}
+    }
+    true
+}
+
+fn detail_response(provider:str,id:str,raw:str) -> Option<str> {
+    if !detail_id_valid(provider,id) || raw.len() > 131072 || !raw.ends_with("\n200") {return .None}
+    try {
+        let data = std.json.decode<std.json.Value>(raw[0..raw.len()-4])?
+        if !unique_object_tree(data) || !(data is .Object {..}) || rpc_has(data,"errors") || rpc_has(data,"error") {return .None}
+        let out = ""
+        if provider == "linear" {
+            let issue = rpc_field(rpc_field(data,"data"),"issue")
+            if rpc_text(issue,"id") != id || !rpc_has(issue,"description") {return .None}
+            let description = rpc_field(issue,"description")
+            if description is .Null {return .Some("")}
+            let .Some(text) = description.as_str() else {return .None}
+            if !detail_text_valid(text) {return .None}
+            return .Some(text.clone())
+        }
+        if provider == "slack" {
+            if rpc_field(data,"ok").as_bool() != .Some(true) {return .None}
+            let .List {items} = rpc_field(data,"messages") else {return .None}
+            if items.len() > 5 {return .None}
+            for i in 0..items.len() {
+                let item = items[i]
+                if !(item is .Object {..}) {return .None}
+                // Exclude events, attachments, files, bot and edited-message subtypes.
+                if rpc_text(item,"type") != "message" || rpc_has(item,"subtype") {continue}
+                let .Some(text) = rpc_field(item,"text").as_str() else {return .None}
+                if !detail_text_valid(text) {return .None}
+                if !out.is_empty() {out = "${out}\n"}
+                out = "${out}${text}"
+            }
+        } else {
+            if rpc_text(data,"object") != "list" {return .None}
+            let .List {items} = rpc_field(data,"results") else {return .None}
+            if items.len() > 10 {return .None}
+            for i in 0..items.len() {
+                let item = items[i]
+                if rpc_text(item,"object") != "block" || !profile_uuid(rpc_text(item,"id")) {return .None}
+                let kind = rpc_text(item,"type")
+                // Only text-bearing top-level blocks. Never read captions, URLs,
+                // nested children, mentions, metadata, attachments or properties.
+                if !(kind == "paragraph" || kind == "heading_1" || kind == "heading_2" || kind == "heading_3" || kind == "bulleted_list_item" || kind == "numbered_list_item" || kind == "to_do" || kind == "toggle" || kind == "quote" || kind == "callout" || kind == "code") {continue}
+                let .List {items:spans} = rpc_field(rpc_field(item,kind),"rich_text") else {return .None}
+                let line = ""
+                for j in 0..spans.len() {
+                    let span = spans[j]
+                    if rpc_text(span,"type") != "text" {continue}
+                    let .Some(text) = rpc_field(span,"plain_text").as_str() else {return .None}
+                    if !detail_text_valid(text) {return .None}
+                    line = "${line}${text}"
+                    if line.len() > 5000 {return .None}
+                }
+                if !out.is_empty() {out = "${out}\n"}
+                out = "${out}${line}"
+            }
+        }
+        if !detail_text_valid(out) {return .None}
+        .Some(out.clone())
+    } catch {_ => .None}
+}

@@ -1,0 +1,90 @@
+namespace substrate
+
+fn type_fixture() -> State {
+    let s = markdown_fixture("The **review** is ready. Check the team brief before sharing it with the group.\n\n- **Canon** reviews the creative direction and checks that the draft, supporting references and final presentation agree with the approved brief.\n- **Loupe** checks technical readiness.\n\nRun `blood check` to verify the local build.\n\nCafé · 東京 · 42% · 9:37 AM")
+    s.bot.draft = "Show me the checklist."
+    move s
+}
+
+test "typography native compact and wide reading samples" {
+    provide {ui.WindowHost,std.sys.Host} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let s = type_fixture()
+        assert capture(s,"plan/cook-type",550,460)
+        assert capture(s,"plan/cook-type",910,600)
+        assert capture(s,"plan/cook-type",1440,850)
+        let live = markdown_fixture("")
+        stream_fixture(mut live,0)
+        stream_fixture(mut live,1310)
+        stream_fixture(mut live,1360)
+        assert capture(live,"plan/cook-type-stream",910,600)
+        stream_fixture(mut live,4010)
+        assert capture(live,"plan/cook-type-rest",910,600)
+    }
+}
+
+test "typography proportional reading and OpenMono code" {
+    assert md_font(.Plain,13.0,false).face == ui.FACE_REGULAR
+    assert md_font(.Strong,13.0,false).face == ui.FACE_BOLD
+    assert md_font(.Code,13.0,false).effective_pt() == 12.0
+    assert md_font(.Code,13.0,false).face == ui.FACE_USER
+    let s = type_fixture()
+    for w in [550.0f32,910.0,1440.0] {
+        let scene = ui.Scene.open<Msg>(4096,w,850.0)
+        frame(mut scene,s)
+        let answer = bot_page().child("bot-lines-${s.bot.session}-2").child("reply-2").child("answer")
+        let .Some(box) = scene.rect_of(answer) else {assert false;return}
+        assert box.w <= 737.0
+        let .Some(field) = scene.rect_of(bot_field()) else {assert false;return}
+        assert field.w <= 802.0
+        let text = answer.child("item-1").child("text")
+        let .Some(first) = scene.rect_of(text.child("row-0")) else {assert false;return}
+        let .Some(second) = scene.rect_of(text.child("row-1")) else {assert false;return}
+        let pitch = second.y-first.y
+        assert first.h >= CHAT_LEADING && pitch >= first.h-0.01 && pitch <= first.h+0.01
+        assert reply_text(s,reply_target(s,s.bot.lines[1])) == .Some(s.bot.lines[1].body.clone())
+    }
+}
+
+test "typography wraps compact answers and keeps the exact accessible text" {
+    let s=trial_composer_state()
+    let scene=ui.Scene.open<Msg>(4096,550.0,460.0)
+    frame(mut scene,s)
+    let answer=bot_page().child(transcript_scroll_key(s.bot,2)).child("reply-2").child("answer")
+    let .Some(box)=scene.rect_of(answer) else {assert false;return}
+    assert box.h>=2.0*CHAT_LEADING && native_label(scene,answer)==s.bot.lines[1].body
+    assert scene.a11y.speak(answer).contains(s.bot.lines[1].body)
+}
+
+
+test "typography 125 reading and editing share size and rhythm" {
+    assert CHAT_TEXT == 13.0 && CHAT_LEADING == 20.0
+    assert composer_reading_font().face == ui.FACE_REGULAR
+    assert composer_reading_font().effective_pt() == md_font(.Plain,CHAT_TEXT,false).effective_pt()
+    assert reading_leading(CHAT_TEXT) == CHAT_LEADING
+    let blocks=md_blocks("First paragraph.\n\nSecond paragraph.\n\n- First item\n- Second item\n\nLast paragraph.")
+    assert blocks.len() == 5
+    assert md_block_gap(blocks[0],blocks[1]) == 10.0
+    assert md_block_gap(blocks[1],blocks[2]) == 10.0
+    assert md_block_gap(blocks[2],blocks[3]) == 3.0
+    assert md_block_gap(blocks[3],blocks[4]) == 10.0
+    for width in [550.0f32,910.0,1440.0] {
+        let s=markdown_fixture("First paragraph.\n\nSecond paragraph.\n\n- First item\n- Second item\n\nLast paragraph.")
+        s.bot.draft="First line.\nSecond line."
+        let scene=ui.Scene.open<Msg>(4096,width,850.0)
+        frame(mut scene,s)
+        let answer=bot_page().child(transcript_scroll_key(s.bot,2)).child("reply-2").child("answer")
+        let .Some(first)=scene.rect_of(answer.child("item-0")) else {assert false;return}
+        let .Some(second)=scene.rect_of(answer.child("item-1")) else {assert false;return}
+        let .Some(item)=scene.rect_of(answer.child("item-2")) else {assert false;return}
+        let .Some(next)=scene.rect_of(answer.child("item-3")) else {assert false;return}
+        assert std.f32.abs(second.y-first.y-first.h-10.0)<0.1
+        assert std.f32.abs(next.y-item.y-item.h-3.0)<0.1
+        let .Some(editor)=scene.rect_of(bot_page().child("bot-input").child("editor")) else {assert false;return}
+        assert editor.h == 2.0*CHAT_LEADING+14.0
+        let rows=bot_page().child("bot-input").child("editor").child("lines")
+        let .Some(line0)=scene.rect_of(rows.child("line-0")) else {assert false;return}
+        let .Some(line1)=scene.rect_of(rows.child("line-1")) else {assert false;return}
+        assert line0.h == CHAT_LEADING && line1.y-line0.y == CHAT_LEADING
+    }
+}

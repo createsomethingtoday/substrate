@@ -1,0 +1,12 @@
+namespace substrate
+
+// Read the sealed observation only. The predecessor's account-only rehearsal
+// and launcher are intentionally absent from this package.
+fn live_previous_report() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let h = live_previous_account()
+    if h.kind != .Saved || h.outcome != .AccountFailure { return 2u8 }
+    try {
+        up_print("Earlier sign-in check · ${h.when} · AccountFailure. Cause unknown. No role or message sent.")?
+        1u8
+    } catch { _ => 2u8 }
+}

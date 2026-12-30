@@ -1,0 +1,200 @@
+namespace substrate
+
+fn terminal_cook_base() -> State {
+    let s = starter_fleet()
+    s.fleet_chat_enabled = true
+    s.daily_enabled = true
+    s.fleet_session = true
+    s.autonomous = true
+    s.sidebar = true
+    s.instant_ink = true
+    s.memory.host = true
+    s.memory.ctx_only = false
+    let at = current(s.desk)
+    let bot = s.fleet[at.space]
+    let key = s.desk.spaces[at.space].entry.key.clone()
+    let instr = session_instructions(bot, .None, s.memory)
+    s.bot = BotChat {
+        enabled: true,
+        at: .Some(at),
+        session: 1,
+        route: .Codex,
+        key: key.clone(),
+        name: bot.name.clone(),
+        stage: .Completed,
+        opened: true,
+        account_checked: true,
+        requests: 1,
+        completions: 1,
+        fleet_context: .Some(FleetContext {
+            provider: "host",
+            key: key.clone(),
+            name: bot.name.clone(),
+            instructions: instr.clone(),
+            checksum: output_digest(instr),
+            channels: HOST_MARK
+        }),
+        lines: [
+            Line { id: 1, author: "", body: "Open a shell to verify the local Blood build." },
+            Line { id: 2, author: bot.name.clone(), body: "Ready when you are." }
+        ]
+    }
+    s.console = Console { open: true, session: 1, started: true }
+    move s
+}
+
+test "terminal sgr supports 256-color, truecolor, background, inverse and colon syntax without leaking" {
+    let c = Console {}
+    let b = Vec.new<u8>()
+    // 1. 256-color fg (38;5;31 -> teal 0x0087af, NOT red 31!) + 256-color bg (48;5;236 -> 0x303030)
+    console_bytes(mut c, mut b, std.bytes.of_str("\u{1b}[38;5;31;48;5;236mteal\u{1b}[0m"))
+    // 2. 24-bit truecolor fg (38;2;0;1;34 -> 0x000122, NOT reset 0 / bold 1 / blue 34!) + truecolor bg
+    console_bytes(mut c, mut b, std.bytes.of_str("\u{1b}[38;2;0;1;34;48;2;16;32;48mrgb\u{1b}[0m"))
+    // 3. Colon-separated ISO-8613-6 truecolor + 58 underline color safely skipped
+    console_bytes(mut c, mut b, std.bytes.of_str("\u{1b}[38:2::255:128:64;58;5;31miso\u{1b}[49m\u{1b}[0m"))
+    // 4. Inverse video swaps fg/bg cleanly
+    console_bytes(mut c, mut b, std.bytes.of_str("\u{1b}[32;7minv\u{1b}[27;0m\n"))
+
+    // Plain output stays 100% stripped.
+    assert c.output == "tealrgbisoinv\n"
+    let spans = c.display.lines[0].spans
+    assert spans.len() == 4
+    // 256-color index 31 = 16 + 0*36 + 2*6 + 3 -> RGB(0, 135, 175) = 0x0087af; 236 = 8+4*10=48 = 0x303030
+    assert spans[0].text == "teal" && spans[0].fg == 0x0087af && spans[0].bg == .Some(0x303030) && !spans[0].bold
+    // Truecolor RGB(0,1,34) = 0x000122, bg RGB(16,32,48) = 0x102030, bold still false!
+    assert spans[1].text == "rgb" && spans[1].fg == 0x000122 && spans[1].bg == .Some(0x102030) && !spans[1].bold
+    // Colon-separated RGB(255,128,64) = 0xff8040, 58;5;31 did NOT leak into fg or bg!
+    assert spans[2].text == "iso" && spans[2].fg == 0xff8040 && spans[2].bg.is_none()
+    // Inverse swapped green fg (0x46c278) to bg and TERM_BG (0x0e0f11) to fg.
+    assert spans[3].text == "inv" && spans[3].fg == TERM_BG && spans[3].bg == .Some(0x46c278)
+}
+
+test "terminal ergonomics history ansi carriage-return copy and restart" {
+    let s = terminal_cook_base()
+    let at = current(s.desk)
+    let cmds = ui.Cmds.new<Msg>()
+
+    // 1. Carriage return clears zsh PROMPT_SP leading spaces while keeping plain output valid.
+    let b = Vec.new<u8>()
+    console_bytes(mut s.console, mut b, std.bytes.of_str("                                        \r\u{1b}[32mok\u{1b}[0m done\n"))
+    assert s.console.display.lines.len() >= 2
+    assert term_line_plain(s.console.display.lines[0]) == "ok done"
+    assert s.console.display.lines[0].spans[0].fg == 0x46c278
+
+    // 2. Command history push + Up/Down navigation preserves unsent draft.
+    bot_action(mut s, at, s.service_token, .Console("edit", "git status"), mut cmds)
+    bot_action(mut s, at, s.service_token, .Console("run", ""), mut cmds)
+    s.console.pending = ""
+    bot_action(mut s, at, s.service_token, .Console("edit", "blood check"), mut cmds)
+    bot_action(mut s, at, s.service_token, .Console("run", ""), mut cmds)
+    s.console.pending = ""
+    bot_action(mut s, at, s.service_token, .Console("edit", "wip draft"), mut cmds)
+    bot_action(mut s, at, s.service_token, .Console("hist-up", ""), mut cmds)
+    assert s.console.draft == "blood check"
+    bot_action(mut s, at, s.service_token, .Console("hist-up", ""), mut cmds)
+    assert s.console.draft == "git status"
+    bot_action(mut s, at, s.service_token, .Console("hist-down", ""), mut cmds)
+    assert s.console.draft == "blood check"
+    bot_action(mut s, at, s.service_token, .Console("hist-down", ""), mut cmds)
+    assert s.console.draft == "wip draft"
+
+    // 3. Copy marks copy_pending and sets quiet confirmation notice.
+    bot_action(mut s, at, s.service_token, .Console("copy", ""), mut cmds)
+    assert s.console.copy_pending && s.console.notice == "Copied terminal output."
+
+    // 4. Restart preserves command history after shell exits.
+    s.console.ended = true
+    bot_action(mut s, at, s.service_token, .Console("restart", ""), mut cmds)
+    assert !s.console.ended && !s.console.started && s.console.cmd_history.len() == 2
+}
+
+test "terminal cook capture harness renders all four shots" {
+    provide { std.sys.Host, ui.WindowHost } {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+
+        // S01: Wide rich interactive shell with ANSI output and active command draft.
+        let s1 = terminal_cook_base()
+        let b1 = Vec.new<u8>()
+        console_bytes(mut s1.console, mut b1, std.bytes.of_str(
+            "› git status -sb\n\u{1b}[32m## main...origin/main\u{1b}[0m\n \u{1b}[33mM\u{1b}[0m terminal_session.blood\n\u{1b}[36m??\u{1b}[0m terminal_style.blood\n\n› blood test -k terminal\n\u{1b}[1;32mok\u{1b}[0m listed=0 picked=8 executed=8 \u{1b}[32mpassed=8\u{1b}[0m failed=0\n\n› "
+        ))
+        s1.console.draft = "blood check --all"
+        assert capture(s1, "plan/term-S01", 1120, 740)
+
+        // S02: Wide freshly opened empty shell (tests stray leading-spaces + \r cleanup).
+        let s2 = terminal_cook_base()
+        let b2 = Vec.new<u8>()
+        console_bytes(mut s2.console, mut b2, std.bytes.of_str(
+            "                                                                            \r› "
+        ))
+        assert capture(s2, "plan/term-S02", 1120, 740)
+
+        // S03: Wide bot-running command state.
+        let s3 = terminal_cook_base()
+        s3.console.request = "cook-cmd-1"
+        s3.console.step = 2
+        s3.console.command = "blood test -k openbot"
+        s3.console.started_at = 1000000000
+        s3.observed_at = 5000000000
+        let b3 = Vec.new<u8>()
+        console_bytes(mut s3.console, mut b3, std.bytes.of_str(
+            "Compiling substrate (0.0.19)...\nRunning 14 native tests...\n\u{1b}[32m✓\u{1b}[0m openbot mid-turn queue\n\u{1b}[32m✓\u{1b}[0m openbot slash skill picker\n"
+        ))
+        assert capture(s3, "plan/term-S03", 1120, 740)
+
+        // S04: Compact interactive shell (550x460).
+        let s4 = terminal_cook_base()
+        let b4 = Vec.new<u8>()
+        console_bytes(mut s4.console, mut b4, std.bytes.of_str(
+            "› pwd\n/Users/createsomething/Code/create-something-monorepo\n› blood check\n\u{1b}[1;32mok: check\u{1b}[0m\n› "
+        ))
+        s4.console.draft = "git diff --stat"
+        assert capture(s4, "plan/term-S04", 550, 460)
+    }
+}
+
+test "terminal anti-flash grace, docked agent shell, live cwd and signal markers" {
+    let s = terminal_cook_base()
+    let at = current(s.desk)
+    let cmds = ui.Cmds.new<Msg>()
+
+    // 1. Live agent command stays hidden during the 900ms anti-flash grace period.
+    s.console = Console {
+        open: true, session: 1, request: "req-quick", command: "git status -sb",
+        opened_at: 1000000000, started_at: 1000000000
+    }
+    s.observed_at = 1400000000 // +400ms (< 900ms)
+    assert !console_should_show(s) && !console_docked_agent(s)
+
+    // Clicking "Show terminal" (reveal) opens it immediately in docked mode.
+    bot_action(mut s, at, s.service_token, .Console("reveal", ""), mut cmds)
+    assert console_should_show(s) && console_docked_agent(s)
+
+    // Past 900ms grace period reveals in docked mode automatically.
+    s.console.opened_at = 1000000000
+    s.observed_at = 2000000000 // +1000ms (>= 900ms)
+    assert console_should_show(s) && console_docked_agent(s)
+
+    // Expand / Dock toggles full-height vs docked drawer cleanly.
+    bot_action(mut s, at, s.service_token, .Console("expand", ""), mut cmds)
+    assert console_should_show(s) && !console_docked_agent(s)
+    bot_action(mut s, at, s.service_token, .Console("expand", ""), mut cmds)
+    assert console_docked_agent(s)
+
+    // 2. Live cwd tracking via OSC 7 and interactive `cd` without polluting Console.output.
+    let c = Console { open: true, session: 1, started: true }
+    let buf = Vec.new<u8>()
+    console_bytes(mut c, mut buf, std.bytes.of_str("\u{1b}]7;file://mac.local/Users/createsomething/Code/create-something-monorepo\u{7}ready\n"))
+    assert c.output == "ready\n"
+    assert c.cwd_display == "~/Code/create-something-monorepo"
+    assert term_format_cwd("/Users/createsomething/Code/org/deep/create-something-monorepo") == "~/…/create-something-monorepo"
+    assert term_observe_cd("~", "cd Code") == "~/Code"
+    assert term_observe_cd("~/Code/app", "cd ..") == "~/Code"
+    assert term_observe_cd("~/Code", "cd ~") == "~"
+
+    // 3. Interrupt / EOF record dimmed inline markers in display only (Console.output stays pure).
+    s.console = Console { open: true, session: 1, started: true }
+    bot_action(mut s, at, s.service_token, .Console("interrupt", ""), mut cmds)
+    assert s.console.pending == "\u{3}" && s.console.output.is_empty()
+    assert term_line_plain(s.console.display.lines[0]) == "^C · Interrupted"
+}

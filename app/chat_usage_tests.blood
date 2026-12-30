@@ -1,0 +1,52 @@
+namespace substrate
+
+test "chat usage separates context from cumulative thread spend after compaction" {
+    let w = ChatWire {phase:.Streaming,thread:"t",turn:"v"}
+    assert chat_wire_frame(mut w,r#"{"method":"thread/tokenUsage/updated","params":{"threadId":"t","turnId":"v","tokenUsage":{"last":{"totalTokens":900,"inputTokens":800,"cachedInputTokens":0,"outputTokens":100,"reasoningOutputTokens":20},"modelContextWindow":1000,"total":{"totalTokens":2500}}}}"#).is_empty()
+    assert w.usage.used == 900 && w.usage.window == 1000 && w.usage.total == .Some(2500)
+    assert w.usage.input == .Some(800) && w.usage.cached == .Some(0)
+    assert w.usage.output == .Some(100) && w.usage.reasoning == .Some(20)
+    chat_wire_frame(mut w,r#"{"method":"thread/tokenUsage/updated","params":{"threadId":"t","turnId":"v","tokenUsage":{"last":{"totalTokens":110},"modelContextWindow":1000,"total":{"totalTokens":2610}}}}"#)
+    assert w.phase == .Streaming && w.usage.used == 110 && w.usage.total == .Some(2610)
+    assert w.usage.input.is_none() && w.usage.cached.is_none() && w.usage.output.is_none() && w.usage.reasoning.is_none()
+}
+test "chat usage ignores missing malformed and zero readings and clears unknown windows" {
+    let w = ChatWire {phase:.Streaming,thread:"t",turn:"v",usage:ChatUsage {used:90,window:100}}
+    let prior = w.usage
+    chat_wire_frame(mut w,r#"{"method":"thread/tokenUsage/updated","params":{"threadId":"t","turnId":"v","tokenUsage":{}}}"#)
+    chat_wire_frame(mut w,r#"{"method":"thread/tokenUsage/updated","params":{"threadId":"t","turnId":"v","tokenUsage":{"last":{"totalTokens":"bad"}}}}"#)
+    chat_wire_frame(mut w,r#"{"method":"thread/tokenUsage/updated","params":{"threadId":"t","turnId":"v","tokenUsage":{"last":{"totalTokens":0}}}}"#)
+    assert w.usage == prior && w.phase == .Streaming
+    chat_wire_frame(mut w,r#"{"method":"thread/tokenUsage/updated","params":{"threadId":"t","turnId":"v","tokenUsage":{"last":{"totalTokens":11,"inputTokens":-1},"modelContextWindow":null}}}"#)
+    assert w.phase == .Streaming && w.usage.used == 11 && w.usage.window == 0 && w.usage.input.is_none()
+}
+test "chat usage rejects mismatched identities and ignores incomplete attribution" {
+    for frame in [
+        r#"{"method":"thread/tokenUsage/updated","params":{"threadId":"other","turnId":"v","tokenUsage":{"last":{"totalTokens":1}}}}"#,
+        r#"{"method":"thread/tokenUsage/updated","params":{"threadId":"t","turnId":"other","tokenUsage":{"last":{"totalTokens":1}}}}"#] {
+        let w = ChatWire {phase:.Streaming,thread:"t",turn:"v"}
+        chat_wire_frame(mut w,frame)
+        assert w.fault == .Mismatch && w.usage.used == 0
+    }
+    let w = ChatWire {phase:.Streaming,thread:"t",turn:"v"}
+    chat_wire_frame(mut w,r#"{"method":"thread/tokenUsage/updated","params":{"threadId":"t","tokenUsage":{"last":{"totalTokens":1}}}}"#)
+    assert w.phase == .Streaming && w.usage.used == 0
+}
+test "chat usage accepts late readings until close and keeps them between turns" {
+    let w = ChatWire {phase:.Complete,thread:"t",turn:"v"}
+    let frame = r#"{"method":"thread/tokenUsage/updated","params":{"threadId":"t","turnId":"v","tokenUsage":{"last":{"totalTokens":50}}}}"#
+    chat_wire_frame(mut w,frame)
+    assert w.usage.used == 50 && chat_wire_send(mut w,"next").is_some()
+    assert w.usage.used == 50 && w.turn.is_empty()
+    let closed = ChatWire {phase:.Complete,thread:"t",turn:"v",closed:true}
+    chat_wire_frame(mut closed,frame)
+    assert closed.usage.used == 0
+}
+test "chat usage accepts rate windows by duration and rejects partial malformed updates" {
+    let w = ChatWire {phase:.Ready,thread:"t"}
+    chat_wire_frame(mut w,r#"{"method":"account/rateLimits/updated","params":{"rateLimits":{"primary":{"usedPercent":72,"windowDurationMins":10080},"secondary":{"usedPercent":9.5,"windowDurationMins":300}}}}"#)
+    assert w.limits_changed && w.session_used == .Some(9.5) && w.week_used == .Some(72.0)
+    w.limits_changed = false
+    chat_wire_frame(mut w,r#"{"method":"account/rateLimits/updated","params":{"rateLimits":{"primary":{"usedPercent":50,"windowDurationMins":300},"secondary":{"usedPercent":101,"windowDurationMins":10080}}}}"#)
+    assert w.phase == .Ready && !w.limits_changed && w.session_used == .Some(9.5) && w.week_used == .Some(72.0)
+}

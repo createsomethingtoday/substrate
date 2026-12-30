@@ -1,0 +1,157 @@
+namespace substrate
+
+// Display metadata only. Never add a cross-profile identity to the chat fleet.
+@derive(std.Json)
+struct SpaceProfile {role:str="",folder:str="",avatar:str="",id:str,name:str,model:str="",groups:Vec<str> = [],skills:Vec<str>,connectors:Vec<str>}
+@derive(std.Json)
+struct SpaceOverview {id:str,name:str,members:Vec<SpaceProfile>}
+@derive(std.Json)
+struct WebflowGroup {name:str,ids:Vec<str>}
+@derive(std.Json)
+struct WebflowRecord {bot:FleetRecord,model:str,host:bool,look:bool}
+@derive(std.Json)
+struct WebflowCopy {bots:Vec<FleetBot>,records:Vec<WebflowRecord>,groups:Vec<WebflowGroup>}
+
+const WF_GROUPS:str=r#"SELECT json_group_array(json_object('name',record->>'name','ids',(SELECT json_group_array(value->>'botId') FROM json_each(record,'$.members')))) FROM bot_groups ORDER BY rowid;"#
+const WF_BOTS:str=r#"SELECT json_group_array(json_object('bot',json_object(
+'id',b.value->>'id','folder',b.value->>'folder','name',b.value->>'name','agent',b.value->>'agent','avatar',b.value->>'avatar',
+'paused',json(iif(b.value->>'paused','true','false')),
+'slack',max(ifnull(json_array_length(b.value,'$.slackApps'),0),iif(json_type(b.value,'$.slack')='object',1,0)),
+'linear',max(ifnull(json_array_length(b.value,'$.linearWorkspaces'),0),iif(json_type(b.value,'$.linear')='object',1,0)),
+'google',max(ifnull(json_array_length(b.value,'$.googleAccounts'),0),iif(json_type(b.value,'$.google')='object',1,0)),
+'github',iif(json_type(b.value,'$.github')='object',1,0)),
+'model',json_extract(b.value,'$.launch.model'),'host',json(iif(b.value->>'hostMcpServers','true','false')),
+'look',json(iif(json_extract(b.value,'$.lookAround.on'),'true','false'))))
+FROM profile_state_documents d,json_each(d.payload) b WHERE d.domain='bots';"#
+
+fn wf_query(path:str,groups:bool) -> Option<str> needs {std.sys.Fs,std.sys.Process} {
+    try {
+        if !(std.sys.Fs.lstat(path)?.kind is .File) || std.sys.Fs.resolve(path)?!=path {return .None}
+        let wal=std.sys.Fs.exists("${path}-wal")?
+        if wal && !std.sys.Fs.exists("${path}-shm")? {return .None}
+        let cmd=std.sys.command("/usr/bin/sqlite3")
+        cmd.args=["-batch","-init","/dev/null","-readonly",if wal {path.clone()} else {"file:${path}?immutable=1"},if groups {WF_GROUPS} else {WF_BOTS}]
+        cmd.env=.Some(["HOME=/var/empty","PATH=/usr/bin:/bin","LC_ALL=C"])
+        cmd.stdout=.Capture
+        cmd.stderr=.Capture
+        cmd.timeout_ns=5000000000
+        let out=std.sys.Process.run(cmd)?
+        if out.timed_out || out.status!=.Code(0u8) || out.stdout.len()>262144 || wal!=std.sys.Fs.exists("${path}-wal")? {return .None}
+        .Some(out.stdout.trim().clone())
+    } catch {_=>.None}
+}
+
+fn wf_folder(home:str) -> str {"${home}/Library/Application Support/Substrate Blood Webflow"}
+fn wf_profiles(copy:WebflowCopy) -> Option<SpaceOverview> {
+    if copy.bots.is_empty() || copy.bots.len()>MAX_SPACES || copy.records.len()!=copy.bots.len() || copy.groups.is_empty() {return .None}
+    let members:Vec<SpaceProfile> = []
+    let ids:Vec<str> = []
+    let folders:Vec<str> = []
+    for i in 0..copy.bots.len() {
+        let b=copy.bots[i]
+        let r=copy.records[i]
+        if !inv_leaf(b.id) || !inv_leaf(b.folder) || ids.contains(b.id) || folders.contains(b.folder) ||
+            r.bot.id!=b.id || r.bot.folder!=b.folder || r.bot.name!=b.name || b.name.trim().is_empty() ||
+            r.bot.agent!=b.agent || r.bot.avatar!="upload:${b.avatar}" || r.bot.paused!=b.paused ||
+            b.soul.trim().is_empty() || !inv_leaf(r.model) {return .None}
+        ids.push(b.id.clone())
+        folders.push(b.folder.clone())
+        let m=space_profile(b)
+        m.role=b.soul.clone()
+        m.model=if b.paused {"${r.model} · Paused"} else {r.model.clone()}
+        for g in copy.groups {if g.ids.contains(b.id) {m.groups.push(g.name.clone())}}
+        members.push(move m)
+    }
+    for g in copy.groups {
+        let seen:Vec<str> = []
+        for id in g.ids {if !ids.contains(id) || seen.contains(id) {return .None};seen.push(id.clone())}
+    }
+    .Some(SpaceOverview {id:"webflow",name:"Webflow Marketplace",members})
+}
+
+fn space_profile(b:FleetBot) -> SpaceProfile {
+    let skills:Vec<str> = []
+    for skill in b.skills {skills.push(profile_skill_title(skill.path))}
+    SpaceProfile {folder:b.folder.clone(),avatar:b.avatar.clone(),id:b.id.clone(),name:b.name.clone(),skills,connectors:b.connectors.clone()}
+}
+
+fn wf_read(root:str) -> Option<WebflowCopy> needs {std.sys.Fs} {
+    if !archive_directory(root) {return .None}
+    try {
+        let raw=sub_artifact("${root}/inventory.json",16777216)?
+        if output_digest(raw)!=sub_artifact("${root}/inventory.sha256",64)? {return .None}
+        let copy=std.json.decode<WebflowCopy>(raw)?
+        if wf_profiles(copy).is_none() {return .None}
+        for b in copy.bots {if read_portrait(root,b.folder,b.avatar).is_none() {return .None}}
+        .Some(move copy)
+    } catch {_=>.None}
+}
+
+fn space_catalog(mut s:State,home:str) needs {std.sys.Fs} {
+    let members:Vec<SpaceProfile> = []
+    for b in s.fleet {members.push(space_profile(b))}
+    s.spaces=[SpaceOverview {id:"create-something",name:"Create Something",members}]
+    if bundle_home_valid(home) && wf_read(wf_folder(home)) is .Some(copy) && wf_profiles(copy) is .Some(view) {s.webflow_root=wf_folder(home);s.spaces.push(move view)}
+    for migrated in migrate_spaces_read_all(home) {s.spaces.push(migrated.clone())}
+}
+
+fn wf_copy(home:str,root:str) -> bool needs {std.sys.Fs,std.sys.Process} {
+    let source="${home}/Library/Application Support/orca-webflow-marketplace"
+    let db="${source}/profiles/local-default/profile-state.db"
+    let group_db="${source}/orchestration.db"
+    let .Some(data)=wf_query(db,false) else {return false}
+    let .Some(team)=wf_query(group_db,true) else {return false}
+    try {
+        let records=std.json.decode<Vec<WebflowRecord>>(data)?
+        let groups=std.json.decode<Vec<WebflowGroup>>(team)?
+        let bots:Vec<FleetBot> = []
+        if records.is_empty() || records.len()>MAX_SPACES {return false}
+        std.sys.Fs.create_dir_mode(root,448u32)?
+        let done=false
+        defer {if !done {let _=try std.sys.Fs.remove_tree(root)}}
+        std.sys.Fs.create_dir_mode("${root}/portraits",448u32)?
+        for r in records {
+            let b=r.bot
+            if !inv_leaf(b.folder) || !b.avatar.starts_with("upload:") || b.avatar.len()!=23 {return false}
+            let folder="${source}/bots/${b.folder}"
+            if std.sys.Fs.resolve(folder)?!=folder {return false}
+            let meta=std.json.decode<std.json.Value>(sub_artifact("${folder}/bot.json",65536)?)?
+            if rpc_text(meta,"id")!=b.id || rpc_text(meta,"name")!=b.name || rpc_text(meta,"avatar")!=b.avatar || rpc_text(meta,"agent")!=b.agent {return false}
+            let soul=sub_artifact("${folder}/SOUL.md",262144)?
+            let .Some(skills)=fleet_skills(folder) else {return false}
+            // This particular shared skill is linked into two reviewed profiles.
+            // Never follow arbitrary links discovered by the skill scanner.
+            let link="${folder}/skills/ego-browser"
+            if std.sys.Fs.exists(link)? && std.sys.Fs.lstat(link)?.kind is .Symlink {
+                let target="${home}/.local/share/ego/ego-skills"
+                let resolved=std.sys.Fs.resolve(target)?
+                if std.sys.Fs.read_link(link)?!=target || std.sys.Fs.resolve(link)?!=resolved ||
+                    !resolved.starts_with("/Applications/ego lite.app/Contents/Frameworks/ego Framework.framework/Versions/") ||
+                    !resolved.ends_with("/Resources/ego-skills/ego-browser") {return false}
+                skills.push(FleetSkill {path:"skills/ego-browser/SKILL.md",body:sub_artifact("${resolved}/SKILL.md",1048576)?,nested:false})
+            }
+            let .Some(labels)=fleet_connectors(folder,b) else {return false}
+            if r.host {labels.push("Host MCP servers")}
+            let bytes=std.sys.Fs.read_regular_bounded_nofollow("${folder}/avatar.png",2097152)?
+            std.sys.Fs.write_atomic("${root}/portraits/${std.text.ascii_lower_str(b.folder)}.png",bytes.view_of())?
+            bots.push(FleetBot {id:b.id.clone(),folder:b.folder.clone(),name:b.name.clone(),agent:b.agent.clone(),avatar:b.avatar[7..].clone(),soul,skills,connectors:labels,paused:b.paused})
+        }
+        if wf_query(db,false)!=.Some(data.clone()) || wf_query(group_db,true)!=.Some(team.clone()) {return false}
+        let raw=std.json.encode(WebflowCopy {bots,records,groups})
+        std.sys.Fs.write_atomic("${root}/inventory.json",std.bytes.of_str(raw))?
+        std.sys.Fs.write_atomic("${root}/inventory.sha256",std.bytes.of_str(output_digest(raw)))?
+        done=wf_read(root).is_some()
+        done
+    } catch {_=>false}
+}
+
+fn webflow_command(home:str,create:bool) -> u8 needs {std.sys.Fs,std.sys.Process,std.sys.Stdio} {
+    if !bundle_home_valid(home) {return 2}
+    let root=wf_folder(home)
+    if create && !wf_copy(home,root) {std.sys.Stdio.eprintln("Webflow snapshot unavailable or already present.");return 2}
+    let .Some(copy)=wf_read(root) else {return 2}
+    let count=0u64
+    for g in copy.groups {count+=g.ids.len()}
+    std.sys.Stdio.eprintln("Webflow Marketplace · ${copy.groups.len()} groups · ${count} memberships · inventory only")
+    fleet_check(fleet_state(copy.bots))
+}

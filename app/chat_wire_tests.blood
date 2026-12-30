@@ -1,0 +1,53 @@
+namespace substrate
+
+test "chat wire initialization requires a substantive welcome" {
+    let w = ChatWire {}
+    assert chat_wire_frame(mut w,r#"{"id":1,"result":{}}"#).is_empty()
+    assert w.phase == .Failed && w.fault == .Protocol
+    assert chat_wire_send(mut w,"never").is_none()
+}
+test "chat wire welcome requests account without user text" {
+    let w = ChatWire {}
+    let writes = chat_wire_frame(mut w,r#"{"id":1,"result":{"userAgent":"fixture"}}"#)
+    assert writes.len() == 2 && writes[0] == CODEX_READY && writes[1] == PLAN_ACCOUNT
+    assert w.phase == .Account && w.requests == 0
+    assert chat_wire_send(mut w,"draft").is_none()
+    chat_wire_frame(mut w,r#"{"id":1,"result":{"userAgent":"duplicate"}}"#)
+    assert w.phase == .Failed
+}
+test "chat wire sends only explicitly and uses fresh sequential ids" {
+    let w = ChatWire {phase:.Ready,thread:"thread-fixture"}
+    let .Some(first) = chat_wire_send(mut w,"héllo") else { assert false; return }
+    assert rpc_field(std.json.decode<std.json.Value>(first)?,"id").as_u64() == .Some(4)
+    assert w.phase == .Sending && w.requests == 1
+    assert chat_wire_send(mut w,"duplicate").is_none()
+    assert chat_wire_stop(mut w).is_none()
+}
+test "chat wire interrupt acknowledgement alone is not cancellation" {
+    let w = ChatWire {phase:.Streaming,thread:"t",turn:"v",accepted:true,started:true,pending:4,next_id:5}
+    assert chat_wire_stop(mut w).is_some()
+    chat_wire_frame(mut w,r#"{"id":5,"result":{}}"#)
+    assert w.phase == .Stopping && w.interrupt_ack
+    chat_wire_frame(mut w,r#"{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"v","status":"interrupted"}}}"#)
+    assert w.phase == .Cancelled && w.fault == .Interrupted
+}
+test "chat wire rejects stale ids and executable items without retaining diagnostics" {
+    let w = ChatWire {phase:.Streaming,thread:"t",turn:"v",accepted:true,started:true}
+    chat_wire_frame(mut w,r#"{"method":"item/started","params":{"threadId":"t","turnId":"v","item":{"type":"commandExecution","id":"x","command":"secret"}}}"#)
+    assert w.phase == .Failed && w.fault == .Tool && w.text.is_empty()
+    let stale = ChatWire {phase:.Streaming,thread:"t",turn:"v"}
+    chat_wire_frame(mut stale,r#"{"method":"item/agentMessage/delta","params":{"threadId":"other","turnId":"v","delta":"private"}}"#)
+    assert stale.phase == .Failed && stale.fault == .Mismatch && stale.text.is_empty()
+}
+test "chat wire full completion reconciles deltas without duplication" {
+    let w = ChatWire {phase:.Streaming,thread:"t",turn:"v",accepted:true,started:true}
+    for frame in [
+        r#"{"method":"item/started","params":{"threadId":"t","turnId":"v","item":{"type":"agentMessage","id":"m","text":""}}}"#,
+        r#"{"method":"item/agentMessage/delta","params":{"threadId":"t","turnId":"v","itemId":"m","delta":"hello"}}"#,
+        r#"{"method":"item/completed","params":{"threadId":"t","turnId":"v","item":{"type":"agentMessage","id":"m","text":"hello!"}}}"#,
+        r#"{"method":"item/completed","params":{"threadId":"t","turnId":"v","item":{"type":"agentMessage","id":"m","text":"hello!"}}}"#,
+        r#"{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"v","status":"completed","error":null}}}"#
+    ] { assert chat_wire_frame(mut w,frame).is_empty() }
+    assert w.phase == .Complete && w.text == "hello!" && w.deltas == 1
+    assert chat_wire_send(mut w,"second").is_some() && w.turn.is_empty() && w.text.is_empty()
+}

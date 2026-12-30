@@ -1,0 +1,286 @@
+namespace substrate
+
+test "polish 131 cook harness renders all ten flagship shots" {
+    provide { std.sys.Host, ui.WindowHost } {
+        std.sys.Fs.make_dir_all(".blood/plan/polish131")?
+
+        // R01 (1120x740): Docked agent shell mid-turn + multi-tab live status dots + consistent palette chrome.
+        let s1 = terminal_cook_base()
+        s1.bot.stage = .Sending
+        s1.bot.completions = 0
+        s1.bot.lines = [
+            Line { id: 1, author: "", body: "Verify the OpenBot polish tests and check git status." },
+            Line { id: 2, author: s1.bot.name.clone(), body: "Running the native Blood test shard for `openbot` now — I’ll summarize any failures." }
+        ]
+        s1.parked = [
+            openbot_parked(BotChat {
+                enabled: true, at: .Some(Visit { space: 1, chat: 0 }), session: 102, route: .Codex,
+                key: s1.desk.spaces[1].entry.key.clone(), name: s1.fleet[1].name.clone(),
+                stage: .Sending, opened: true, requests: 1, read_request: "req-tab-1",
+                host_kind: "ctx_search", host_input: "typography scale"
+            }),
+            openbot_parked(BotChat {
+                enabled: true, at: .Some(Visit { space: 2, chat: 0 }), session: 103, route: .Codex,
+                key: s1.desk.spaces[2].entry.key.clone(), name: s1.fleet[2].name.clone(),
+                stage: .Completed, opened: true, requests: 2, completions: 2
+            })
+        ]
+        s1.parked[1].unread = true
+        s1.console.request = "cook131-cmd"
+        s1.console.step = 2
+        s1.console.command = "blood test -k openbot"
+        s1.console.started_at = 1000000000
+        s1.observed_at = 5200000000
+        let b1 = Vec.new<u8>()
+        console_bytes(mut s1.console, mut b1, std.bytes.of_str(
+            "Compiling substrate (0.0.19)...\nRunning 14 native tests...\n\u{1b}[32m✓\u{1b}[0m openbot mid-turn queue\n\u{1b}[32m✓\u{1b}[0m openbot slash skill picker\n\u{1b}[32m✓\u{1b}[0m openbot scoped approvals\n"
+        ))
+        assert capture(s1, "plan/polish131/R01", 1120, 740)
+
+        // R02 (1120x740): Rich markdown (fenced code block with Copy + line count + syntax tint) + expanded OpenBot Work Steps.
+        let s2 = polish_cook_chat_state()
+        s2.bot.lines = [
+            Line { id: 1, author: "", body: "Summarize the Build 131 code block & tool step ergonomics." },
+            Line { id: 2, author: s2.bot.name.clone(), body: "## Anti-Flash Terminal & Code Ergonomics\n\n- **Grace window**: commands under `900ms` show only a calm inline ribbon.\n- **One-click copy**: every fenced code block exposes a `Copy` action and line count.\n\n> Plain `Console.output` remains strictly OSC/CSI stripped so provider boundaries never drift.\n\n```blood\n// Dock longer agent runs beneath visible chat\nfn console_docked_agent(s: State) -> bool {\n    console_should_show(s) && !s.console.request.is_empty() && !s.console.expanded\n}\n```" }
+        ]
+        s2.bot.work_steps = [
+            WorkStep { turn: 1, label: "Search local CTX · \"anti-flash terminal\"", outcome: "3 matches", ok: true },
+            WorkStep { turn: 1, label: "Run Mac command · blood test -k terminal", outcome: "14/14 passed", ok: true },
+            WorkStep { turn: 1, label: "Save workspace rule · Keep Build 131 in Blood", outcome: "Saved locally", ok: true }
+        ]
+        s2.bot.work_steps_open = true
+        assert capture(s2, "plan/polish131/R02", 1120, 740)
+
+        // R03 (1120x740): Composer with interactive effort/model pill + Context Usage popover.
+        let s3 = polish_cook_chat_state()
+        s3.bot.config = DailyConfig { agent: .Codex, model: "gpt-6.3-astra", effort: "medium" }
+        s3.bot.catalog = DailyCatalog {
+            ready: true,
+            week_used: .Some(16.0),
+            models: [DailyModel { id: "gpt-6.3-astra", label: "gpt-6.3-astra", default_effort: "medium", efforts: ["low", "medium", "high", "xhigh"], is_default: true }]
+        }
+        s3.bot.lines = [
+            Line { id: 1, author: "", body: "Check our token budget and reasoning effort before starting the next polish chapter." },
+            Line { id: 2, author: s3.bot.name.clone(), body: "You are at 38% of the active context window with plenty of headroom for the full audit." }
+        ]
+        s3.bot.usage = ChatUsage {
+            used: 76400, window: 200000,
+            total: .Some(142800), input: .Some(61200), cached: .Some(48900),
+            output: .Some(11400), reasoning: .Some(3800)
+        }
+        s3.bot.usage_open = true
+        assert capture(s3, "plan/polish131/R03", 1120, 740)
+
+        // R04 (1120x740): Activity Inbox with Mark all read + inline filter + Attention, Unread, Working rows.
+        let s4 = starter_fleet()
+        s4.fleet_chat_enabled = true
+        s4.daily_enabled = true
+        s4.instant_ink = true
+        s4.inbox.open = true
+        s4.parked = [
+            openbot_parked(BotChat {
+                enabled: true, at: .Some(Visit { space: 0, chat: 0 }), session: 41, route: .Codex,
+                key: s4.desk.spaces[0].entry.key.clone(), name: s4.fleet[0].name.clone(),
+                stage: .Sending, opened: true, requests: 2, read_request: "req-inbox-1",
+                host_kind: "ctx_search", host_input: "release notes"
+            }),
+            openbot_parked(BotChat {
+                enabled: true, at: .Some(Visit { space: 1, chat: 0 }), session: 42, route: .Codex,
+                key: s4.desk.spaces[1].entry.key.clone(), name: s4.fleet[1].name.clone(),
+                stage: .Completed, opened: true, requests: 3, completions: 3, draft: "Follow up on felt lighting"
+            }),
+            openbot_parked(BotChat {
+                enabled: true, at: .Some(Visit { space: 2, chat: 0 }), session: 43, route: .Codex,
+                key: s4.desk.spaces[2].entry.key.clone(), name: s4.fleet[2].name.clone(),
+                stage: .Sending, opened: true, requests: 1
+            })
+        ]
+        s4.parked[1].unread = true
+        assert capture(s4, "plan/polish131/R04", 1120, 740)
+
+        // R05 (1120x740): Home Workspace with Workspace Memory rules + NeedsYouStrip + WorkingNowPill + Skills.
+        let s5 = starter_fleet()
+        s5.fleet_chat_enabled = true
+        s5.daily_enabled = true
+        s5.sidebar = true
+        s5.instant_ink = true
+        s5.fleet_tab = 1
+        s5.workspace_memory = WorkspaceMemory {
+            schema: 1,
+            revision: 3,
+            notes: [
+                WorkspaceMemoryNote { text: "Keep Substrate desktop implementation 100% native Blood with zero webviews.", saved_by: "Canon" },
+                WorkspaceMemoryNote { text: "Use Geist Variable for chrome, System for reading, and OpenMono for code and metadata.", saved_by: "Loupe" },
+                WorkspaceMemoryNote { text: "Hold signing and notarization until private Cook comparison stills are approved.", saved_by: "Canon" }
+            ]
+        }
+        s5.parked = [
+            openbot_parked(BotChat {
+                enabled: true, at: .Some(Visit { space: 0, chat: 0 }), session: 51, route: .Codex,
+                key: s5.desk.spaces[0].entry.key.clone(), name: s5.fleet[0].name.clone(),
+                stage: .Sending, opened: true, read_request: "req-home-1", host_kind: "ctx_search",
+                host_input: "release checklist"
+            }),
+            openbot_parked(BotChat {
+                enabled: true, at: .Some(Visit { space: 1, chat: 0 }), session: 52, route: .Codex,
+                key: s5.desk.spaces[1].entry.key.clone(), name: s5.fleet[1].name.clone(),
+                stage: .Sending, opened: true
+            })
+        ]
+        assert capture(s5, "plan/polish131/R05", 1120, 740)
+
+        // R06 (1120x740): Active Approval Gate card (review_action_view) + live amber tab dot + Approval Policy clarity.
+        let s6 = openbot_test_state()
+        s6.bot.stage = .Sending
+        s6.bot.read_request = "req-approve-ctx"
+        s6.bot.host_kind = "ctx_search"
+        s6.bot.host_input = "Substrate Blood Build 130 typography, anti-flash terminal, and release sign-off notes"
+        assert capture(s6, "plan/polish131/R06", 1120, 740)
+
+        // R07 (1120x740): Automations with Standing Instruction prompt card + populated Recent Runs.
+        let s7 = starter_fleet()
+        s7.fleet_chat_enabled = true
+        s7.daily_enabled = true
+        s7.sidebar = true
+        s7.instant_ink = true
+        s7.automations.open = true
+        s7.automations.registry.jobs = [
+            AutomationJob {
+                id: "j1", name: "Morning release brief", bot_id: "canon", bot_name: "Canon",
+                schedule: "0 9 * * 1-5", enabled: true, execution_mode: "read-only",
+                prompt: "Summarize open Linear blockers, overnight native Blood test status, and any pending notarization receipts. Keep it under 6 bullets and never mutate state.",
+                last_status: "completed", total_runs: 14,
+                last_summary: "All 1,555 native tests passed and Build 130 is notarized."
+            },
+            AutomationJob { id: "j2", name: "Weekly design audit", bot_id: "loupe", bot_name: "Loupe", schedule: "0 10 * * 1", enabled: false, execution_mode: "read-only", last_status: "completed", total_runs: 6 },
+            AutomationJob { id: "j3", name: "Telemetry digest", bot_id: "nib", bot_name: "Nib", schedule: "0 8 * * *", enabled: true, blocked_reason: "Needs Slack connector grant", execution_mode: "read-only", last_status: "failed", total_runs: 2 }
+        ]
+        s7.automations.runs.runs = [
+            AutomationRun { run_id: "run-130", job_id: "j1", job_name: "Morning release brief", bot_name: "Canon", started_s: 1798552800, finished_s: 1798552814, status: "completed", precheck_exit: 0, summary: "Verified Build 130 notarization receipt and rollback slot 29.", unread: true },
+            AutomationRun { run_id: "run-129", job_id: "j1", job_name: "Morning release brief", bot_name: "Canon", started_s: 1798466400, finished_s: 1798466411, status: "completed", precheck_exit: 0, summary: "Obsidian terminal 256-color and truecolor SGR checks green.", unread: false },
+            AutomationRun { run_id: "run-128", job_id: "j1", job_name: "Morning release brief", bot_name: "Canon", started_s: 1798380000, finished_s: 1798380006, status: "failed", precheck_exit: 1, summary: "Keychain locked during notarization check; retried after unlock.", unread: false }
+        ]
+        s7.automations.selected = "j1"
+        assert capture(s7, "plan/polish131/R07", 1120, 740)
+
+        // R08 (1120x740): Command Palette (Cmd+Shift+P) with Workspace Memory entry & shortcut keycaps.
+        let s8 = starter_fleet()
+        s8.fleet_chat_enabled = true
+        s8.daily_enabled = true
+        s8.instant_ink = true
+        s8.workspace_memory = WorkspaceMemory {
+            schema: 1, revision: 2,
+            notes: [
+                WorkspaceMemoryNote { text: "Keep Substrate desktop implementation 100% native Blood.", saved_by: "Canon" },
+                WorkspaceMemoryNote { text: "Use Geist + System + OpenMono hierarchy.", saved_by: "Loupe" }
+            ]
+        }
+        s8.parked = [
+            openbot_parked(BotChat {
+                enabled: true, at: .Some(Visit { space: 0, chat: 0 }), session: 61, route: .Codex,
+                key: s8.desk.spaces[0].entry.key.clone(), name: s8.fleet[0].name.clone(),
+                stage: .Completed, opened: true, requests: 1, completions: 1
+            })
+        ]
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s8, palette_msg(s8, .Open), mut cmds)
+        assert capture(s8, "plan/polish131/R08", 1120, 740)
+
+        // R09 (1120x740): Personal Interactive Obsidian zsh with Orca Terminal Quick Commands bar + ANSI 256/truecolor/bg.
+        let s9 = terminal_cook_base()
+        s9.console.cwd_display = "~/Code/create-something-monorepo"
+        let b9 = Vec.new<u8>()
+        console_bytes(mut s9.console, mut b9, std.bytes.of_str(
+            "› git status -sb\n\u{1b}[32m## main...origin/main\u{1b}[0m\n \u{1b}[33mM\u{1b}[0m terminal_session.blood\n \u{1b}[33mM\u{1b}[0m automations_view.blood\n\n› blood test -k terminal\n\u{1b}[1;32m PASS \u{1b}[0m \u{1b}[38;5;39mterminal_cook_tests.blood\u{1b}[0m  \u{1b}[48;5;236;38;2;120;220;160m 4/4 green \u{1b}[0m  142ms\n\n› "
+        ))
+        s9.console.draft = "blood check --all"
+        assert capture(s9, "plan/polish131/R09", 1120, 740)
+
+        // R10 (550x460): Compact Responsive Stress (active chat + docked agent shell + tab status dot).
+        let s10 = s1.clone()
+        assert capture(s10, "plan/polish131/R10", 550, 460)
+    }
+}
+
+test "polish 131 orca and openbot invariants workspace memory code copy quick commands inbox mark read" {
+    // 1. Workspace memory panel open/remove/close marks dirty and updates prompt cleanly.
+    let s = starter_fleet()
+    s.fleet_chat_enabled = true
+    s.workspace_memory = WorkspaceMemory {
+        schema: 1,
+        revision: 2,
+        notes: [
+            WorkspaceMemoryNote { text: "Rule alpha", saved_by: "Canon" },
+            WorkspaceMemoryNote { text: "Rule beta", saved_by: "Loupe" }
+        ]
+    }
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, .WorkspaceMemory(s.service_token, .Open), mut cmds)
+    assert s.workspace_memory_panel.open
+    on(mut s, .WorkspaceMemory(s.service_token, .Remove(0)), mut cmds)
+    assert s.workspace_memory.notes.len() == 1
+    assert s.workspace_memory.notes[0].text == "Rule beta"
+    assert s.workspace_memory_panel.dirty
+    assert !s.memory.workspace_memory.contains("Rule alpha") && s.memory.workspace_memory.contains("Rule beta")
+    on(mut s, .WorkspaceMemory(s.service_token, .Close), mut cmds)
+    assert !s.workspace_memory_panel.open
+
+    // 2. Code block Copy action stages exact snippet and tracks copied key without touching clipboard in reducer.
+    on(mut s, .CopyCode("code-0-12", "fn main() {}"), mut cmds)
+    assert s.code_copy_pending == "fn main() {}"
+    assert s.code_copied_key == "code-0-12"
+
+    // 3. Activity inbox MarkAllRead clears unread replies and non-failed unread automation runs, leaving failures intact.
+    s.inbox.open = true
+    s.parked = [
+        openbot_parked(BotChat { enabled: true, at: .Some(Visit { space: 0, chat: 0 }), session: 71, route: .Codex, key: s.desk.spaces[0].entry.key.clone(), name: s.fleet[0].name.clone(), stage: .Completed, opened: true })
+    ]
+    s.parked[0].unread = true
+    s.automations.runs.runs = [
+        AutomationRun { run_id: "r1", job_id: "j1", status: "completed", unread: true },
+        AutomationRun { run_id: "r2", job_id: "j1", status: "failed", unread: true }
+    ]
+    on(mut s, .Inbox(s.service_token, .Query("canon")), mut cmds)
+    assert s.inbox.query == "canon"
+    on(mut s, .Inbox(s.service_token, .MarkAllRead), mut cmds)
+    assert !s.parked[0].unread
+    assert !s.automations.runs.runs[0].unread
+    assert s.automations.runs.runs[1].unread
+
+    // 4. Personal zsh quick commands execute cleanly and never fire during agent turns; empty personal Run is ignored.
+    let term = terminal_cook_base()
+    let at = current(term.desk)
+    let stamp = term.service_token
+    term.console.draft = "   "
+    on(mut term, .Bot(at, stamp, .Console("run", "")), mut cmds)
+    assert term.console.pending.is_empty()
+    on(mut term, .Bot(at, stamp, .Console("quick", "git status -sb")), mut cmds)
+    assert term.console.pending == "git status -sb\n"
+    assert term.console.cmd_history.len() == 1 && term.console.cmd_history[0] == "git status -sb"
+    // Blocked during an agent command turn:
+    term.console.pending = ""
+    term.console.request = "agent-turn-1"
+    on(mut term, .Bot(at, stamp, .Console("quick", "blood check")), mut cmds)
+    assert term.console.pending.is_empty()
+
+    // 5. Tab semantic status colors and OpenBot work-step icon classification.
+    assert tab_status_color("Approval") == .Some(OB_WARNING_FG)
+    assert tab_status_color("Working") == .Some(OB_PROGRESS_FG)
+    assert tab_status_color("Replied") == .Some(OB_SUCCESS_FG)
+    assert tab_status_color("Failed") == .Some(OB_DESTRUCTIVE_FG)
+    assert ob_work_step_icon("Search local CTX · foo") == "magnifyingglass"
+    assert ob_work_step_icon("Run Mac command · blood check") == "terminal"
+    assert ob_work_step_icon("Save workspace rule · x") == "bookmark"
+
+    // 6. Clicking the interactive composer effort pill cycles cleanly through advertised efforts and wraps.
+    let eb = BotChat {
+        route: .Codex, stage: .Ready, opened: true,
+        config: DailyConfig { agent: .Codex, model: "gpt-6.3-astra", effort: "high" },
+        catalog: DailyCatalog {
+            ready: true,
+            models: [DailyModel { id: "gpt-6.3-astra", label: "gpt-6.3-astra", default_effort: "medium", efforts: ["low", "medium", "high"], is_default: true }]
+        }
+    }
+    let next1 = effort_cycle(eb)
+    assert next1 is .Some(c1) && c1.effort == "low"
+}

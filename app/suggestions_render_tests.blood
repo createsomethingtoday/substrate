@@ -1,0 +1,43 @@
+namespace substrate
+
+test "composer repository relevance hides unrelated paths and retains requested files" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let win=ui.Window.open(1120.0,740.0,"Blood suggestions",.Light,.Headless {scale:.Scale1x})
+        defer win.close()
+        assert win.is_open()
+        assert win.font(ui.FACE_USER,std.sys.Fs.resolve("fonts/OpenMono-Regular.ttf")?,0u8)
+        assert win.font(ui.FACE_USER+1u8,std.sys.Fs.resolve("fonts/OpenMono-Bold.ttf")?,0u8)
+        for code in [true,false] {
+            let s=team_picker_ready_fixture()
+            s.instant_ink=true
+            s.bot.stage=.Completed
+            s.bot.requests=1
+            s.bot.completions=1
+            s.bot.draft=""
+            let prompt=if code {"Review team_first.blood for duplicate mentions."} else {"@Flick @Nib @Loupe Each give one short label for the retry button. Canon, credit each and choose one. Private text only."}
+            let reply=if code {"The duplicate mention check needs verification."} else {"Flick, Nib and Loupe all chose Try again."}
+            s.bot.lines=[Line {id:1,body:prompt.clone()},Line {id:2,parent:1,author:"Canon",body:reply.clone()}]
+            let req=SuggestRequest {bot_name:"Canon",user_prompt:prompt.clone(),assistant_reply:reply.clone()}
+            let query=suggest_extract_query(prompt,reply,"Canon")
+            let path=if code {"team_first.blood"} else {"packages/private-pcn/src/lib/enrollment.ts"}
+            let turbo=TurbopufferResult {hits:[TurbopufferHit {path:path.clone(),citation:path.clone(),snippet:if code {"duplicate mentions"} else {"Enrollment records"}}]}
+            let items=suggest_build_items(req,query,"none",[],turbo,[])
+            s.bot.suggestions=BotSuggestionState {session:s.bot.session,turn:1,items:items.clone()}
+            let scene=ui.Scene.open<Msg>(4096,1120.0,740.0)
+            scene.prefer(.Instant)
+            s.portraits=cook_workspace_faces(s,mut win)
+            let frame=scene.step_host_with(s,mut win,review_draw)
+            let _=win.flush_offscreen(scene.slab.v.decl.bytes.view_of(),frame,false)
+            let label=if code {"code"} else {"chat"}
+            assert team_scroll_save(win,".blood/plan/suggestions-${label}.png",1120,740)
+            assert scene.rect_of(bot_page().child("bot-input").child("suggestion")).is_some()==code
+            if code {
+                assert suggest_visible(s,s.bot,false) && items[0].text.contains(path)
+                assert !items[0].text.contains("mention mentions")
+            } else {
+                for item in items {assert !suggest_source_has(item,"turbopuffer") && !item.text.contains(path)}
+            }
+        }
+    }
+}

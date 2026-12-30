@@ -1,0 +1,240 @@
+namespace substrate
+
+fn team_router_fixture() -> State {
+    let s=team_picker_ready_fixture()
+    s.bot.draft=""
+    move s
+}
+
+test "team router automatically dispatches approved campaign direction to Flick Nib and Loupe" {
+    let s=team_router_fixture()
+    let .Some(context)=s.bot.fleet_context else {assert false;return}
+    s.bot.requests=1
+    s.bot.completions=1
+    s.bot.lines=[
+        Line {id:1,body:"Draft our launch campaign for rewriting Orca in Blood."},
+        Line {id:2,parent:1,author:"Canon",body:"Approved. Building Substrate with Blood is the campaign direction.\n- Independent CREATE SOMETHING project.\n- Explicit credit to Anomaly.\n- Engineering-led, build-in-public storytelling.\n- Verified demonstrations and technical claims.\nTeam dispatch remains blocked by the unavailable routing service. No assignments have been delivered or posts published."}
+    ]
+    s.bot.draft="approved"
+    s.bot.submitted_task=.Some(thread_brief(s.bot,task_pin(context)))
+    let .Some(batch)=consultation_plan(s) else {assert false;return}
+    assert batch.jobs.len()==3
+    assert batch.name.contains("Flick") && batch.name.contains("Nib") && batch.name.contains("Loupe")
+    for job in batch.jobs {
+        assert job.brief.contains("Building Substrate with Blood")
+        let .Some(c)=job.child.fleet_context else {assert false;return}
+        assert c.worker && !c.team && c.history.is_empty() && c.channels==CTX_MARK
+    }
+    // Check explicit named routing inside last_reply overrides auto-scoring.
+    s.bot.lines[1].body="Recommend Loupe and Scout audit the release checklist before we ship."
+    s.bot.draft="approved"
+    s.bot.submitted_task=.Some(thread_brief(s.bot,task_pin(context)))
+    let .Some(named)=consultation_plan(s) else {assert false;return}
+    assert named.name=="Loupe, Scout" && named.jobs.len()==2
+    // Solo approval must NOT hijack ordinary non-team replies or false substring hits.
+    for pair in [
+        ("Fix the typo in line 4.","Fixed the typo in line 4."),
+        ("I updated Loupe's config file.","Updated Loupe's config file cleanly."),
+        ("Check Scout.","Scout isn't needed here; fixed line 4."),
+        ("Note on Steam release","Steam update looks great."),
+        ("Check routing table comment","Fixed the routing table comment."),
+        ("Update launch script","Updated launch script."),
+        ("Summarize team offsite notes","Summarized team offsite notes.")
+    ] {
+        let (u,r)=pair
+        s.bot.lines=[Line {id:1,body:u.clone()},Line {id:2,parent:1,author:"Canon",body:r.clone()}]
+        s.bot.draft="approved"
+        s.bot.submitted_task=.Some(thread_brief(s.bot,task_pin(context)))
+        assert consultation_plan(s).is_none()
+    }
+    // Completed consultation acknowledgment must NOT re-dispatch specialists.
+    s.bot.lines=[Line {id:1,body:"Draft our Building Substrate with Blood launch campaign."},Line {id:2,parent:1,author:"Canon",body:"Combined launch campaign direction with Flick, Nib, and Loupe."}]
+    s.bot.consultation=Consultation {started:true,notes:[TeamNote {name:"Flick",body:"Visual ready."}]}
+    s.bot.draft="looks good"
+    s.bot.submitted_task=.Some(thread_brief(s.bot,task_pin(context)))
+    assert consultation_plan(s).is_none()
+    s.bot.consultation=Consultation {}
+    // Overbroad phrases and negation exclusions must NOT dispatch.
+    for skip in [
+        "I met with the team about the budget; clean up this markdown table",
+        "Please do not dispatch the team for this",
+        "Draft this without the team",
+        "Don't use the team here"
+    ] {
+        s.bot.draft=skip.clone()
+        s.bot.submitted_task=.Some(thread_brief(s.bot,task_pin(context)))
+        assert consultation_plan(s).is_none()
+    }
+    // Named approval in space 1 must NOT auto-dispatch.
+    s.bot.lines=[Line {id:1,body:"Audit release"},Line {id:2,parent:1,author:"Canon",body:"Recommend Loupe and Scout audit the release checklist."}]
+    s.bot.draft="approved"
+    s.space_index=1
+    s.bot.submitted_task=.Some(thread_brief(s.bot,task_pin(context)))
+    assert consultation_plan(s).is_none()
+    s.space_index=0
+    // Resumed Turn 0 pre-flight budget blocks oversized history before launching workers.
+    let huge=context.clone()
+    huge.history=std.text.repeat("a",76000)
+    huge.checksum=output_digest(huge.instructions)
+    s.bot.fleet_context=.Some(move huge)
+    s.bot.requests=0
+    s.bot.draft="Work with the team on our Building Substrate with Blood campaign."
+    let .Some(hctx)=s.bot.fleet_context else {assert false;return}
+    s.bot.submitted_task=.Some(thread_brief(s.bot,task_pin(hctx)))
+    assert consultation_plan(s).is_none()
+}
+
+test "team router supports resumed chat approvals explicit directives and space isolation" {
+    let s=team_router_fixture()
+    let .Some(base)=s.bot.fleet_context else {assert false;return}
+    let resumed=base.clone()
+    resumed.history=fleet_resume_context(FleetRecordChat {id:output_digest("resumed"),lines:[
+        Line {id:1,body:"Plan the Building Substrate with Blood campaign."},
+        Line {id:2,parent:1,author:"Canon",body:"Ready to dispatch our campaign for build-in-public storytelling and verified technical claims."}
+    ]})
+    resumed.checksum=output_digest(resumed.instructions)
+    s.bot.fleet_context=.Some(move resumed)
+    s.bot.requests=0
+    s.bot.completions=0
+    s.bot.lines=[
+        Line {id:1,body:"Plan the Building Substrate with Blood campaign."},
+        Line {id:2,parent:1,author:"Canon",body:"Ready to dispatch our campaign for build-in-public storytelling and verified technical claims."}
+    ]
+    assert team_picker_eligible(s)
+    s.bot.draft="approved"
+    let .Some(ctx)=s.bot.fleet_context else {assert false;return}
+    s.bot.submitted_task=.Some(thread_brief(s.bot,task_pin(ctx)))
+    let .Some(batch)=consultation_plan(s) else {assert false;return}
+    assert batch.jobs.len()==3
+    for job in batch.jobs {
+        let .Some(c)=job.child.fleet_context else {assert false;return}
+        assert c.history.is_empty()
+    }
+    // Verify consultation_send carries prior history on resumed Turn 0 and forbids claiming routing unavailable.
+    s.bot.consultation=Consultation {started:true,waiting:false,key:consultation_key(s.bot),report:"Advice from Flick: visual."}
+    let wire=ChatWire {thread:"thr-resumed",phase:.Ready,tool:FleetTool {team:true}}
+    let .Some(sent)=consultation_send(mut wire,s.bot,thread_brief(s.bot,task_pin(ctx))) else {assert false;return}
+    assert sent.contains("Substrate already dispatched this team request through its automatic Blood routing service.")
+    assert sent.contains("Do not claim the routing service is unavailable")
+    assert sent.contains("Prior conversation history (JSON):")
+    // Explicit named routing directives.
+    s.bot.consultation=Consultation {}
+    s.bot.draft="Route this to Flick and Loupe: verify the motion demo"
+    s.bot.submitted_task=.Some(thread_brief(s.bot,task_pin(ctx)))
+    let .Some(dir)=consultation_plan(s) else {assert false;return}
+    assert dir.name=="Flick, Loupe" && dir.jobs.len()==2
+    s.bot.draft="Dispatch Nib, Loupe, and Flick for the launch campaign"
+    s.bot.submitted_task=.Some(thread_brief(s.bot,task_pin(ctx)))
+    let .Some(dir3)=consultation_plan(s) else {assert false;return}
+    assert dir3.name=="Nib, Loupe, Flick" && dir3.jobs.len()==3
+    // 4-name explicit directive plans across 2 waves.
+    s.bot.draft="Dispatch Flick, Nib, Loupe, and Scout for the launch"
+    s.bot.submitted_task=.Some(thread_brief(s.bot,task_pin(ctx)))
+    let .Some(dir4)=consultation_plan(s) else {assert false;return}
+    assert dir4.jobs.len()==4
+    // Fail closed on invalid/paused/self/>6/hypothetical/excluded directives.
+    for bad in [
+        "Route this to Folio and Nib: draft copy",
+        "Route this to Canon and Nib: draft copy",
+        "Route this to Ghost: check this",
+        "Dispatch Flick, Nib, Loupe, Scout, Bobbin, Pennant, and Kata for the launch",
+        "Would you dispatch Flick and Nib for this?",
+        "Route this to Flick and Nib: do not delegate"
+    ] {
+        s.bot.draft=bad.clone()
+        s.bot.submitted_task=.Some(thread_brief(s.bot,task_pin(ctx)))
+        assert consultation_plan(s).is_none()
+    }
+    // Automatic "work with the team" routing works in space 0 and fails closed in space 1.
+    s.bot.draft="Work with the team on our Building Substrate with Blood campaign."
+    s.bot.submitted_task=.Some(thread_brief(s.bot,task_pin(ctx)))
+    let .Some(auto)=consultation_plan(s) else {assert false;return}
+    assert auto.jobs.len()==3 && auto.name.contains("Flick") && auto.name.contains("Nib") && auto.name.contains("Loupe")
+    s.space_index=1
+    assert consultation_plan(s).is_none()
+}
+
+test "team router dispatches 3 parallel workers automatically on approved follow-up and saves notes" {
+    provide {std.sys.Host,ui.WindowHost} {
+        if std.sys.Env.var("SUBSTRATE_PARALLEL_PEER")!=.Some("1") {return}
+        let exe=std.sys.Fs.resolve(".blood/worker-candidate")?
+        let parents=Vec.new<BotWorker>()
+        defer bot_shutdown(move parents)
+        let s=fleet_picker_fixture()
+        s.fleet.push(teammate_fixture("flick","Flick","Motion and visual direction specialist"))
+        s.autonomous=true
+        s.ctx_default=true
+        let cmds=ui.Cmds.new<Msg>()
+        fleet_action(mut s,.Pick(3),mut cmds)
+        fleet_action(mut s,.Tab(4),mut cmds)
+        let root=sub_scratch()?
+        defer {let _=try std.sys.Fs.remove_tree(root)}
+        memory_action(mut s,"fleet/canon",.Save)
+        memory_disk(mut s,root)
+        fleet_action(mut s,.OpenChat(s.service_token,s.desk.active),mut cmds)
+        assert bot_child(mut parents,s.bot,bot_fixture_command(exe,"team-auto-owner"),"")
+        assert daily_wait(mut parents[0],mut s,.Ready)
+        // Turn 1: Canon proposes campaign direction with verified technical claims & storytelling.
+        bot_test_send(mut s,"Draft our Building Substrate with Blood launch campaign.")
+        assert s.bot.stage==.Queued && !s.bot.consultation.waiting
+        let first_deadline=std.sys.Clock.now()+6_000_000_000
+        while std.sys.Clock.now()<first_deadline && s.bot.stage!=.Completed && s.bot.stage!=.Failed {
+            bot_pump(mut parents[0],mut s,BotAccess {desktop:true})
+            std.sys.Clock.sleep(std.time.millis(6))
+        }
+        assert s.bot.stage==.Completed && s.bot.requests==1 && s.bot.completions==1
+        // Turn 2: Operator replies "approved" -> automatic Blood router launches 3 workers in parallel.
+        bot_test_send(mut s,"approved")
+        assert s.bot.stage==.Queued && s.bot.consultation.waiting
+        let kids=Vec.new<BotWorker>()
+        defer bot_shutdown(move kids)
+        let batch=TeamBatch {}
+        team_step(mut batch,mut kids,mut parents,mut s,"",false)
+        assert batch.local && batch.jobs.len()==3 && s.bot.consultation.started
+        for i in 0..3 {
+            let fresh=Vec.new<BotWorker>()
+            assert bot_child(mut fresh,batch.jobs[i].child,bot_fixture_command(exe,"team-auto-peer"),"")
+            for child in move fresh {kids.push(move child)}
+            batch.jobs[i].slot=.Some(i)
+        }
+        let overlap=false
+        let deadline=std.sys.Clock.now()+8_000_000_000
+        while std.sys.Clock.now()<deadline && s.bot.stage!=.Completed && s.bot.stage!=.Failed {
+            bot_pump(mut parents[0],mut s,BotAccess {desktop:true})
+            team_step(mut batch,mut kids,mut parents,mut s,"",false)
+            if batch.jobs.len()==3 && batch.jobs[0].child.stage==.Sending && batch.jobs[1].child.stage==.Sending && batch.jobs[2].child.stage==.Sending {
+                overlap=true
+            }
+            std.sys.Clock.sleep(std.time.millis(6))
+        }
+        assert overlap && kids.is_empty()
+        assert s.bot.stage==.Completed && s.bot.requests==2 && s.bot.completions==2
+        assert s.bot.consultation.notes.len()==3
+        memory_commit(mut s,root)
+        let .Some(saved)=archive_load(root,"fleet/canon") else {assert false;return}
+        assert saved.chats.len()==1 && saved.chats[0].lines.len()==4
+        let .Some(team)=team_archive_load(root,"fleet/canon") else {assert false;return}
+        assert team.records.len()==1 && team.records[0].chat_id==saved.chats[0].id && team.records[0].turn==2
+        assert team.records[0].notes.len()==3
+    }
+}
+
+test "team router honors explicit target in approval and deploy directives" {
+    let s=team_router_fixture()
+    let .Some(ctx)=s.bot.fleet_context else {assert false;return}
+    s.bot.requests=1
+    s.bot.completions=1
+    s.bot.lines=[
+        Line {id:1,body:"Great: let's develop the film for the marketing"},
+        Line {id:2,parent:1,author:"Canon",body:"Creative treatment with Flick (motion), Nib (copy), and Loupe (review) ready for production."}
+    ]
+    s.bot.draft="Approved: let's create the film: deploy to Flick"
+    s.bot.submitted_task=.Some(thread_brief(s.bot,task_pin(ctx)))
+    let .Some(batch)=consultation_plan(s) else {assert false;return}
+    assert batch.jobs.len()==1 && batch.name=="Flick"
+    // Standalone "Deploy to ..." directive routes cleanly to Flick only.
+    s.bot.draft="Deploy to Flick: render the 30s Blood film"
+    s.bot.submitted_task=.Some(thread_brief(s.bot,task_pin(ctx)))
+    let .Some(dep)=consultation_plan(s) else {assert false;return}
+    assert dep.jobs.len()==1 && dep.name=="Flick"
+}

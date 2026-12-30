@@ -1,0 +1,39 @@
+namespace substrate
+
+// OpenBot-calibrated semantic status tokens (inspired by CopilotKit/OpenBot
+// tokens/src/scheme.ts & docs/app-guidelines.md).
+// Every status foreground meets >= 4.5:1 contrast on both PAPER and its tinted
+// pill fill, keeping surfaces calm and reserving color strictly for meaning.
+const OB_SUCCESS_FG: u32 = 0x11654c
+const OB_SUCCESS_BG: u32 = 0xe4f5ee
+const OB_SUCCESS_BORDER: u32 = 0xbfe6d6
+const OB_WARNING_FG: u32 = 0x87511c
+const OB_WARNING_BG: u32 = 0xfff3e5
+const OB_WARNING_BORDER: u32 = 0xeec9a0
+const OB_PROGRESS_FG: u32 = 0x1d4ed8
+const OB_PROGRESS_BG: u32 = 0xeef4ff
+const OB_PROGRESS_BORDER: u32 = 0xc7dafc
+const OB_DESTRUCTIVE_FG: u32 = 0x9b2c2c
+const OB_DESTRUCTIVE_BG: u32 = 0xffeee5
+const OB_DESTRUCTIVE_BORDER: u32 = 0xf0c9c6
+const OB_RING: u32 = 0x5e6ad2
+const OB_CARD_SURFACE: u32 = 0xfafafa
+const OB_CARD_BORDER_LIT: u32 = 0xebebeb
+const OB_NEUTRAL_BORDER: u32 = 0xdcdde2
+
+fn ob_status_dot(mut v: ui.View<Msg>, key: str, color: u32) {
+    v.rect(key, ui.Box { w: .Fixed(6.0), h: .Fixed(6.0), style: surface(mut v, color, 3.0) })
+    v.decorative()
+}
+
+fn ob_status_pill(mut v: ui.View<Msg>, key: str, label: str, fg: u32, bg: u32) {
+    let ink = medium_style(mut v, 11.5, fg)
+    v.row(key, ui.Box { w: .Hug, align: .Center, gap: 5.0, style: surface(mut v, bg, 6.0), pad: ui.Insets.xy(7.0, 3.0) }) { mut v =>
+        ob_status_dot(mut v, "dot", fg)
+        v.text("label", label, ink)
+    }
+}
+
+fn ob_card_style(mut v: ui.View<Msg>, bg: u32 = OB_CARD_SURFACE, radius: f32 = 10.0) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(rgb(bg)), border_w: 1.0, border: .Some(rgb(LINE)), radius })
+}

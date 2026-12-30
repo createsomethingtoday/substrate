@@ -1,0 +1,30 @@
+namespace substrate
+
+test "bundled dependency requires a complete digest record for that binary" {
+    let path="/Applications/Team Copy.app/Contents/MacOS/codex"
+    assert sub_pin_record("${SUB_BUNDLED_SHA} *${path}\n",path)
+    assert !sub_pin_record("${SUB_BUNDLED_SHA} *${path}.other\n",path)
+    assert !sub_pin_record("invalid *${path}\n",path)
+    assert !sub_pin_record("${SUB_BUNDLED_SHA} *${path}\nextra\n",path)
+}
+
+test "portable runtime rejects a loose executable and an untrusted sibling" {
+    provide {std.sys.Host} {
+        assert bundled_cli_path("/usr/bin/true").is_none()
+        let root=sub_scratch()?
+        defer {let _=try std.sys.Fs.remove_tree(root)}
+        let bin="${root}/Team Copy.app/Contents/MacOS"
+        std.sys.Fs.create_dir_mode("${root}/Team Copy.app",448u32)?
+        std.sys.Fs.create_dir_mode("${root}/Team Copy.app/Contents",448u32)?
+        std.sys.Fs.create_dir_mode(bin,448u32)?
+        let exe="${bin}/SubstrateBlood"
+        let helper="${bin}/codex"
+        std.sys.write_text(exe,"fixture")?
+        assert bundled_cli_path(exe).is_none()
+        std.sys.write_text(helper,"fixture")?
+        assert bundled_cli_path(exe).is_none()
+        let policy=sub_rules(helper,root,"",.SignedOut)
+        assert policy.contains("(allow process-exec (literal ${std.json.encode(helper)}))")
+        assert policy.contains("(deny network*)") && !policy.contains("auth.json")
+    }
+}

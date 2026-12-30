@@ -1,0 +1,37 @@
+namespace substrate
+
+// Synthetic 1x1 PNG; no provider, account, or external image is consulted.
+
+test "creative PNG rejects malformed base64 and non PNG output" {
+    assert creative_png(CREATIVE_TEST_PNG).is_some()
+    for bad in ["","https://example.test/image.png","data:image/png;base64,${CREATIVE_TEST_PNG}",
+        "${CREATIVE_TEST_PNG}\n",CREATIVE_TEST_PNG.replace("=","!"),"AAAA",std.text.repeat("A",CREATIVE_RESULT_BYTES+4)] {
+        assert creative_png(bad).is_none()
+    }
+    let bytes = std.enc.base64_decode_vec_with(std.bytes.of_str(CREATIVE_TEST_PNG),.Standard,.Strict)?
+    bytes[16]=127u8
+    assert !creative_png_header(bytes.view_of())
+    assert creative_png(std.enc.base64_str(bytes.view_of(),.Standard)).is_none()
+}
+
+test "creative storage returns actual digest PNG path and never overwrites" {
+    provide {std.sys.Host} {
+        let (pid,seed) = std.sys.Fs.temp_seed("creative-store")
+        let relative = ".blood/creative-store-${pid}-${seed}"
+        std.sys.Fs.create_dir_mode(relative,448u32)?
+        defer {let _ = try std.sys.Fs.remove_tree(relative)}
+        let root = std.sys.Fs.resolve(relative)?
+        assert creative_store(relative,CREATIVE_TEST_PNG).is_none()
+        let .Some(path) = creative_store(root,CREATIVE_TEST_PNG) else {assert false;return}
+        let .Some(bytes) = creative_png(CREATIVE_TEST_PNG) else {assert false;return}
+        let digest = std.enc.hex_str_in(std.crypto.sha256(bytes.view_of()),.Lower)
+        assert path=="${root}/images/${digest}.png"
+        let saved = std.sys.Fs.read_regular_bounded_nofollow(path,CREATIVE_PNG_BYTES)?
+        assert std.enc.base64_str(saved.view_of(),.Standard)==CREATIVE_TEST_PNG
+        assert archive_directory("${root}/images")
+        assert creative_store(root,CREATIVE_TEST_PNG).is_none()
+        std.sys.Fs.remove_tree("${root}/images")?
+        std.sys.Fs.symlink(root,"${root}/images")?
+        assert creative_store(root,CREATIVE_TEST_PNG).is_none()
+    }
+}

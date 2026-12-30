@@ -1,0 +1,55 @@
+namespace substrate
+
+test "chat usage motion preview" {
+    provide {ui.WindowHost,std.sys.Host} {
+        if std.sys.Env.var("SUBSTRATE_CONTEXT_PREVIEW") != .Some("1") {return}
+        let base = ".blood/plan/context"
+        std.sys.Fs.make_dir_all(base)?
+        assert std.sys.Fs.lstat(base)?.kind is .Dir
+        let win = ui.Window.open(910.0,600.0,"Conversation",.Light,.Headless {scale:.Scale1x})
+        defer win.close()
+        assert win.is_open()
+        assert win.font(ui.FACE_USER,std.sys.Fs.resolve("fonts/OpenMono-Regular.ttf")?,0u8)
+        assert win.font(ui.FACE_USER+1u8,std.sys.Fs.resolve("fonts/OpenMono-Bold.ttf")?,0u8)
+        let scene = ui.Scene.open<Msg>(4096,910.0,600.0)
+        scene.prefer(.Full)
+        let s = conversation_sample()
+        s.portraits = cook_workspace_faces(s,mut win)
+
+        let cmds = ui.Cmds.new<Msg>()
+        let pixels = Vec.filled<u8>(910u64*600*4,0u8)
+        for i in 0..180u64 {
+            scene.input_with(mut s,.Tick {now_ns:(i+1)*1000000000/30},review_draw,dispatch)
+            if i == 8 {motion_hover(mut scene,mut s,usage_button())}
+            if i == 18 || i == 148 {on(mut s,.Bot(current(s.desk),s.service_token,.Usage),mut cmds)}
+            if i == 50 {s.bot.usage.used = 174080;s.bot.usage.input = .Some(172780)}
+            if i == 92 {s.bot.usage.used = 232960;s.bot.usage.input = .Some(231660)}
+            scene.invalidate()
+            let kind = scene.step_host_with(s,mut win,review_draw)
+            let _ = win.flush_offscreen(scene.slab.v.decl.bytes.view_of(),kind,false)
+            let wrote = {
+                let dst:[u8] = std.buf.slice_u8_mut(mut pixels.items,0u64,910u64*600*4)
+                win.read_pixels(mut dst)
+            }
+            assert wrote == pixels.len()
+            std.sys.Fs.write_atomic("${base}/f${i}.bgra",pixels.view_of())?
+        }
+    }
+}
+
+test "chat usage expansion leaves the latest short reply controls accessible" {
+    for compact in [true,false] {
+        let s = if compact {usage_fixture()} else {conversation_sample()}
+        let scene = ui.Scene.open<Msg>(4096,if compact {550.0} else {910.0},if compact {460.0} else {600.0})
+        scene.prefer(.Instant)
+        frame(mut scene,s)
+        let log = bot_page().child("bot-lines-${s.bot.session}-2")
+        let quote = log.child("actions-${s.bot.lines[1].id}").child("quote").child("action")
+        let before = scene.rect_of(quote)
+        s.bot.usage_open = true
+        scene.invalidate()
+        frame(mut scene,s)
+        assert inside_output(scene,log,quote)
+        assert scene.rect_of(quote) == before
+    }
+}

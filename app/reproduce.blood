@@ -1,0 +1,173 @@
+namespace substrate
+
+// Native quality gates are explicit commands. They are never called from the
+// desktop or ordinary unit suite. Every child receives a new environment.
+fn acceptable_libraries(raw: str) -> bool {
+    let text = std.text.ascii_lower_str(raw)
+    if !text.contains("libsystem.b.dylib") { return false }
+    for disallowed in ["electron","orca","libnode","node.dylib","python","libswift",
+        "libjvm","webkit.framework","javascriptcore"] {
+        if text.contains(disallowed) { return false }
+    }
+    true
+}
+
+fn inspect_native() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    try {
+        let path = std.sys.Fs.resolve("substrate")?
+        if std.sys.Fs.resolve(std.sys.Process.self_path()?)? != path { return 2u8 }
+        let binary = std.sys.Fs.read_regular_bounded_nofollow(path,268435456)?
+        let expected = [207u8,250u8,237u8,254u8,12u8,0u8,0u8,1u8]
+        if binary.len() < 32 { return 1u8 }
+        for i in 0..expected.len() { if binary.byte(i) != expected[i] { return 1u8 } }
+        let cmd = std.sys.command("/usr/bin/otool")
+        cmd.args = ["-L","./substrate"]
+        cmd.env = .Some([SUB_PATH])
+        cmd.stdout = .Capture
+        cmd.stderr = .Null
+        cmd.timeout_ns = 10_000_000_000
+        let status = std.sys.Process.run_status(cmd)?
+        if status.timed_out || status.status != .Code(0u8) { return 2u8 }
+        up_print(status.stdout)?
+        if !acceptable_libraries(status.stdout) { return 1u8 }
+        let sha = std.enc.hex_str_in(std.crypto.sha256(binary.view_of()),.Lower)
+        up_print("Native arm64 Mach-O passed direct library inspection. SHA256 ${sha}")?
+        0u8
+    } catch { _ => 2u8 }
+}
+
+fn inv_identical(a: str, b: str) -> bool needs { std.sys.Fs } {
+    try {
+        let left = std.sys.Fs.read_regular_bounded_nofollow(a,67108864)?
+        let right = std.sys.Fs.read_regular_bounded_nofollow(b,67108864)?
+        left.len() == right.len() && std.crypto.sha256(left.view_of()) == std.crypto.sha256(right.view_of())
+    } catch { _ => false }
+}
+
+// Comparisons use the raw Metal pixels. The prior handoff's PNG encoder
+// used different compression and metadata. Its sealed manifest stays intact.
+fn compare_media() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let prior = "../substrate-blood-media"
+    try {
+        let receipts = "${prior}/evidence/media"
+        if !sub_prior(receipts) || !sub_prior() { return 2u8 }
+        for row in [("sources.sha256","ca69a101b9eafcb49f7147b94052d53e8e3b9dbfd00096e2ec14539c0838d8a2"),
+                    ("images.sha256","3af3f8f4d2a9e82d95bae17b799a12a8ef3b35a5c242916de830b9973adad3c6")] {
+            let (manifest,pin) = row
+            let raw = sub_artifact("${receipts}/${manifest}",1048576)?
+            if output_digest(raw) != pin || sub_artifact("evidence/prior/${manifest}",1048576)? != raw { return 2u8 }
+            let count = 0u64
+            for line in raw.split("\n") {
+                if line.is_empty() { continue }
+                let cols = line.split("  ")
+                if cols.len() != 2 || !sub_digest(cols[0]) { return 2u8 }
+                for part in cols[1].split("/") { if !inv_leaf(part) { return 2u8 } }
+                let data = std.sys.Fs.read_regular_bounded_nofollow("${prior}/${cols[1]}",67108864)?
+                if std.enc.hex_str_in(std.crypto.sha256(data.view_of()),.Lower) != cols[0] { return 1u8 }
+                count += 1
+            }
+            if count != (if manifest == "sources.sha256" { 174u64 } else { 45u64 }) { return 2u8 }
+            up_print("Verified ${count} prior entries in ${manifest}.")?
+        }
+        let matched = 0u64
+        let mismatches = 0u64
+        for path in inv_files(true)? {
+            if !path.ends_with(".bgra") { continue }
+            let original = path.replace(".blood/review/","${prior}/.blood/")
+            if inv_identical(original,path) { matched += 1 }
+            else { up_print("Different or unavailable prior pixels ${path}")?; mismatches += 1 }
+        }
+        up_print("${matched} matching prior Metal frames, ${mismatches} differences.")?
+        if matched == 236 && mismatches == 0 { 0u8 } else { 1u8 }
+    } catch { _ => 2u8 }
+}
+
+fn clean_step(root: str, home: str, exe: str, argv: Vec<str>, expected: u8 = 0u8) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.command(exe)
+    cmd.args = argv.clone()
+    cmd.cwd = root.clone()
+    cmd.env = .Some(["PATH=/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin","HOME=${home}",
+        "BLOOD_NO_VERDICT_CACHE=1","GIT_ALLOW_PROTOCOL=file","GIT_TERMINAL_PROMPT=0",
+        "GIT_NO_LAZY_FETCH=1","GIT_NO_REPLACE_OBJECTS=1","GIT_OPTIONAL_LOCKS=0"])
+    cmd.timeout_ns = 180_000_000_000
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    try {
+        up_print("Fresh package ${std.json.encode(argv)}")?
+        let status = std.sys.Process.run_status(cmd)?
+        up_print(status.stdout.trim())?
+        up_print(status.stderr.trim())?
+        !status.timed_out && status.status == .Code(expected)
+    } catch { _ => false }
+}
+
+fn clean_verify(root: str, home: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    try {
+        std.sys.Fs.make_dir_all("${root}/evidence/native")?
+        let files = inv_files(false)?
+        for rel in files {
+            let target = "${root}/${rel}"
+            if rel.contains("/") { std.sys.Fs.make_dir_all(std.path.parent(target)?)? }
+            let _ = std.sys.Fs.copy_file(rel,target)?
+        }
+        for receipt in ["sources.sha256","frames.sha256"] {
+            let _ = std.sys.Fs.copy_file("evidence/native/${receipt}","${root}/evidence/native/${receipt}")?
+        }
+        let blood = std.sys.Fs.resolve("${home}/.blood/default/blood")?
+        if !clean_step(root,home,blood,["check"]) ||
+            !clean_step(root,home,blood,["check","--frozen"]) ||
+            !clean_step(root,home,blood,["build","--frozen","-o","substrate"]) { return false }
+        let exe = "${root}/substrate"
+        if !clean_step(root,home,exe,["--check-native"]) ||
+            !clean_step(root,home,exe,["--inventory","verify"]) ||
+            !clean_step(root,home,exe,["--diagnostics"]) ||
+            !clean_step(root,home,exe,["--bot-result"],1u8) ||
+            !clean_step(root,home,exe,["--account-result"],2u8) ||
+            !clean_step(root,home,exe,["--previous-account"],1u8) ||
+            !clean_step(root,home,exe,["--live-result"],2u8) ||
+            !clean_step(root,home,exe,["--live-sample","ok"]) ||
+            !clean_step(root,home,exe,["--live-sample","after-tool"],1u8) ||
+            !clean_step(root,home,exe,["--account-sample","ok"]) ||
+            !clean_step(root,home,exe,["--account-sample","split-late"],1u8) ||
+            !clean_step(root,home,blood,["test","--engine","native","--frozen"]) ||
+            !clean_step(root,home,exe,["--inventory","verify-frames"]) ||
+            !clean_step(root,home,exe,["--prior-receipt"],1u8) ||
+            !clean_step(root,home,exe,["--receipt"],1u8) ||
+            !clean_step(root,home,exe,["--inventory","archive"]) ||
+            !clean_step(root,home,exe,["--inventory","verify-archive"]) ||
+            !clean_step(root,home,exe,["--inventory","samples"]) ||
+            !clean_step(root,home,exe,["--inventory","verify-samples"]) ||
+            !clean_step(root,home,exe,["--inventory","live"]) ||
+            !clean_step(root,home,exe,["--inventory","verify-live"]) ||
+            !inv_identical("evidence/native/live-samples.sha256","${root}/evidence/native/live-samples.sha256") ||
+            !inv_identical("evidence/native/account-samples.sha256","${root}/evidence/native/account-samples.sha256") ||
+            !inv_identical("evidence/native/views.sha256","${root}/evidence/native/views.sha256") ||
+            !clean_step(root,home,exe,["--inventory","verify"]) { return false }
+        if !clean_step(root,home,exe,["--preview-bot","@example"]) ||
+            std.sys.Fs.exists("${root}/${IMPORT_HOME}")? { return false }
+        for view in ["preview","staged","refused"] {
+            for size in ["550x460","880x540","1120x740"] {
+                let shot = ".blood/plan/import-${view}-${size}.png"
+                if !inv_identical(shot,"${root}/${shot}") { return false }
+            }
+        }
+        if std.sys.Fs.exists("${root}/${LIVE_RECORD}")? || std.sys.Fs.exists("${root}/${EVIDENCE_ROOT}/${LIVE_REHEARSAL}")? ||
+            std.sys.Fs.exists("${root}/${ACCOUNT_RECORD}")? || std.sys.Fs.exists("${root}/${EVIDENCE_ROOT}/${ACCOUNT_REHEARSAL}")? ||
+            std.sys.Fs.exists("${root}/.substrate-blood")? ||
+            std.sys.Fs.exists("${root}/${RECEIPT_DIR}")? || std.sys.Fs.exists("${root}/${BOT_RECORD}")? || !inv_identical("package.lock","${root}/package.lock") { return false }
+        up_print("Fresh package reproduced nine import views, the source set, 236 raw frames, 45 fixture PNGs, six saved result views, three missing evidence states, 57 bot views, twelve account samples and fifteen chat verification samples without a desk or new account receipt.")?
+        true
+    } catch { _ => false }
+}
+
+fn reproduce() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env } {
+    if inventory("verify") != 0 || inventory("verify-frames") != 0 ||
+        inventory("verify-archive") != 0 || inventory("verify-samples") != 0 || inventory("verify-live") != 0 { return 2u8 }
+    let .Some(home) = sub_user_home() else { return 2u8 }
+    try {
+        let root = sub_scratch()?
+        let verified = clean_verify(root,home)
+        std.sys.Fs.remove_tree(root)?
+        if verified && !std.sys.Fs.exists(root)? { 0u8 } else { 1u8 }
+    } catch { _ => 2u8 }
+}

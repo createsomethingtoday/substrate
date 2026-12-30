@@ -1,0 +1,89 @@
+namespace substrate
+
+test "business space selects exact names and preserves reviewed member capabilities" {
+    let s = fleet_picker_fixture()
+    let .Some(space) = business_space(s.fleet,"design-team","Design team",["Kata","Bobbin"]) else {assert false;return}
+    assert space.id=="design-team" && space.name=="Design team" && space.members.len()==2
+    assert space.members[0].id=="kata" && space.members[0].name=="Kata"
+    assert space.members[1].id=="bobbin" && space.members[1].name=="Bobbin"
+    assert space.members[0].skills.len()==2 && space.members[0].skills[0]=="skills/brief/SKILL.md"
+    assert space.members[0].connectors.len()==2 && space.members[0].connectors[0]=="Example calendar"
+    let .Some(resolved) = space_resolve(space,s.fleet) else {assert false;return}
+    assert resolved.len()==2 && resolved[0].id=="kata" && resolved[1].id=="bobbin"
+}
+
+test "business space rejects unsafe ids unknown paused and duplicate selections" {
+    let s = fleet_picker_fixture()
+    for id in ["","../design","design/team","Design","design team"] {
+        assert business_space(s.fleet,id,"Design team",["Kata"]).is_none()
+    }
+    assert business_space(s.fleet,"design-team","Design team",["Unknown"]).is_none()
+    assert business_space(s.fleet,"design-team","Design team",["kata"]).is_none()
+    assert business_space(s.fleet,"design-team","Design team",["Folio"]).is_none()
+    assert business_space(s.fleet,"design-team","Design team",["Kata","Kata"]).is_none()
+    assert business_space(s.fleet,"design-team","Design team",[]).is_none()
+    s.fleet[1].name="Kata"
+    assert business_space(s.fleet,"design-team","Design team",["Kata"]).is_none()
+}
+
+test "business space resolution rejects soul skill connector and availability drift" {
+    let s = fleet_picker_fixture()
+    let .Some(space) = business_space(s.fleet,"design-team","Design team",["Kata","Bobbin"]) else {assert false;return}
+    let soul = s.fleet.clone()
+    soul[0].soul="A changed role requiring fresh review."
+    assert space_resolve(space.clone(),soul).is_none()
+    let skill = s.fleet.clone()
+    skill[0].skills[0].body="Changed instructions at the same path."
+    assert space_resolve(space.clone(),skill).is_none()
+    let path = s.fleet.clone()
+    path[0].skills[0].path="skills/other/SKILL.md"
+    assert space_resolve(space.clone(),path).is_none()
+    let connectors = s.fleet.clone()
+    connectors[0].connectors=["Different connector"]
+    assert space_resolve(space.clone(),connectors).is_none()
+    let paused = s.fleet.clone()
+    paused[1].paused=true
+    assert space_resolve(space.clone(),paused).is_none()
+    let missing:Vec<FleetBot> = [s.fleet[0].clone()]
+    assert space_resolve(space.clone(),missing).is_none()
+    let .Some(resolved) = space_resolve(space,s.fleet) else {assert false;return}
+    assert resolved.len()==2
+}
+
+test "business space handoff considers only resolved members" {
+    let s = fleet_picker_fixture()
+    let .Some(space) = business_space(s.fleet,"design-team","Design team",["Kata","Bobbin"]) else {assert false;return}
+    let .Some(resolved) = space_resolve(space,s.fleet) else {assert false;return}
+    let .Some(pick) = teammate_pick(resolved.clone(),"fleet/kata","Ask Bobbin for help") else {assert false;return}
+    assert pick.index==1 && pick.skill.is_none()
+    assert teammate_pick(resolved.clone(),"fleet/kata","Ask Scout for help").is_none()
+    assert teammate_pick(resolved,"fleet/kata","Ask Kata for help").is_none()
+}
+
+test "business space persists locally without overwriting an existing manifest" {
+    provide {std.sys.Host} {
+        let root = sub_scratch()?
+        defer {let _ = try std.sys.Fs.remove_tree(root)}
+        let s = fleet_picker_fixture()
+        let .Some(space) = business_space(s.fleet,"design-team","Design team",["Kata","Bobbin"]) else {assert false;return}
+        assert space_read(root,"design-team").is_none()
+        assert space_create(root,space.clone())
+        let .Some(saved) = space_read(root,"design-team") else {assert false;return}
+        assert std.json.encode(saved)==std.json.encode(space)
+        let .Some(replacement) = business_space(s.fleet,"design-team","Replacement",["Scout"]) else {assert false;return}
+        assert !space_create(root,replacement)
+        let .Some(unchanged) = space_read(root,"design-team") else {assert false;return}
+        assert std.json.encode(unchanged)==std.json.encode(space)
+        assert space_resolve(unchanged,s.fleet).is_some()
+        assert space_read(root,"../design-team").is_none()
+    }
+}
+
+test "business space routing rejects outside owners and named nonmembers" {
+    let s=fleet_picker_fixture()
+    let .Some(space)=business_space(s.fleet,"studio","Studio",["Kata","Bobbin"]) else {assert false;return}
+    assert space_route(space,s.fleet,"Scout","Ask Bobbin").is_none()
+    assert space_route(space,s.fleet,"Kata","Ask Scout and Bobbin").is_none()
+    let .Some(peer)=space_route(space,s.fleet,"Kata","Ask Bobbin") else {assert false;return}
+    assert peer.id=="bobbin"
+}

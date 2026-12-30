@@ -1,0 +1,147 @@
+namespace substrate
+
+const FLEET_ARCHIVE_CHATS:u64 = 32
+const FLEET_ARCHIVE_LINES:u64 = 64
+const FLEET_ARCHIVE_BODY:u64 = 131072
+const FLEET_ARCHIVE_BYTES:u64 = 4194304
+
+@derive(std.Json)
+struct FleetRecordChatV1 { id:str, lines:Vec<Line> }
+@derive(std.Json)
+struct FleetArchiveV1 {
+    chats:Vec<FleetRecordChatV1>
+    schema:u64
+    key:str
+    revision:u64
+}
+
+// One cumulative observation per provider thread, indexed by saved turn
+// numbers only. Gaps are turns for which usage was unavailable.
+@derive(Copy,Eq,std.Json)
+struct UsageStamp { turn:u64, first:u64, total:u64 }
+@derive(std.Json)
+struct FleetRecordChat { id:str, lines:Vec<Line>, meters:Vec<UsageStamp> = [] }
+@derive(std.Json)
+struct FleetArchive {
+    chats:Vec<FleetRecordChat> = []
+    schema:u64 = 1
+    key:str = ""
+    revision:u64 = 0
+}
+
+fn archive_key(key:str) -> bool { key.starts_with("fleet/") && inv_leaf(key[6..]) }
+fn archive_leaf(key:str) -> str { "fleet-chats-${key[6..]}.json" }
+fn archive_valid(a:FleetArchive) -> bool {
+    if (a.schema != 1 && a.schema != 2) || !archive_key(a.key) || a.chats.len() > FLEET_ARCHIVE_CHATS {return false}
+    let seen:Vec<str> = []
+    for c in a.chats {
+        if !sub_digest(c.id) || seen.contains(c.id) || c.lines.is_empty() ||
+            c.lines.len() > FLEET_ARCHIVE_LINES || c.lines.len() % 2 != 0 {return false}
+        let turns = c.lines.len()/2
+        if c.meters.len() > turns {return false}
+        let last = 0u64
+        for m in c.meters {
+            if m.first <= last || m.turn < m.first || m.turn > turns ||
+                m.total == 0 || m.total > 1000000000000u64 {return false}
+            last = m.turn
+        }
+        seen.push(c.id.clone())
+        for i in 0..c.lines.len() {
+            let l = c.lines[i]
+            if l.id != i+1 || l.root_sequence != 0 || l.body.trim().is_empty() || l.body.len() > FLEET_ARCHIVE_BODY {return false}
+            if i % 2 == 0 {
+                if l.body.len() > MAX_INPUT || l.parent != 0 || !l.author.is_empty() {return false}
+            } else if l.parent != i || l.author.trim().is_empty() || l.author.len() > 128 {return false}
+        }
+    }
+    true
+}
+
+// In memory, edits can add the first observation or remove the last.
+// Only the persisted shape must match its schema exactly.
+fn archive_schema(a:FleetArchive) -> u64 {
+    for c in a.chats {if !c.meters.is_empty() {return 2}}
+    1
+}
+
+fn archive_encode(a:FleetArchive) -> str {
+    if a.schema == 2 {return "${std.json.encode(a)}\n"}
+    let old = FleetArchiveV1 {schema:1,key:a.key.clone(),revision:a.revision,chats:[]}
+    for c in a.chats {old.chats.push(FleetRecordChatV1 {id:c.id.clone(),lines:c.lines.clone()})}
+    "${std.json.encode(old)}\n"
+}
+
+fn archive_decode_v1(raw:str) -> Option<FleetArchive> {
+    try {
+        let old = std.json.decode<FleetArchiveV1>(raw)?
+        if old.schema != 1 || raw != "${std.json.encode(old)}\n" {return .None}
+        let a = FleetArchive {key:old.key.clone(),revision:old.revision}
+        for c in old.chats {a.chats.push(FleetRecordChat {id:c.id.clone(),lines:c.lines.clone()})}
+        .Some(move a)
+    } catch {_ => .None}
+}
+
+fn archive_decode(raw:str) -> Option<FleetArchive> {
+    let old = archive_decode_v1(raw)
+    if !old.is_none() {return move old}
+    let a = try {std.json.decode<FleetArchive>(raw)?} catch {_ => return .None}
+    if a.schema != 2 || archive_schema(a) != 2 || raw != "${std.json.encode(a)}\n" {return .None}
+    .Some(move a)
+}
+
+fn archive_directory(root:str) -> bool needs {std.sys.Fs} {
+    try {
+        let d = std.sys.Fs.lstat(root)?
+        d.kind is .Dir && (d.mode & 63u16) == 0
+    } catch {_ => false}
+}
+
+// Absence is distinct from a corrupt, redirected or unreadable existing file.
+fn archive_load(root:str,key:str) -> Option<FleetArchive> needs {std.sys.Fs} {
+    if !archive_key(key) {return .None}
+    try {
+        // lstat distinguishes dangling symlinks from missing roots.
+        if !std.sys.Fs.exists(root)? {
+            let linked = try {let _ = std.sys.Fs.lstat(root)?; true} catch {_ => false}
+            if linked {return .None}
+            return .Some(FleetArchive {key:key.clone()})
+        }
+        if !archive_directory(root) {return .None}
+        let leaf = archive_leaf(key)
+        let present = false
+        for e in std.sys.Fs.list(root)? {if e.name == leaf {present = true}}
+        if !present {return .Some(FleetArchive {key:key.clone()})}
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow("${root}/${leaf}",FLEET_ARCHIVE_BYTES)?
+        let raw = bytes.to_str()?
+        let .Some(a) = archive_decode(raw) else {return .None}
+        if !archive_valid(a) || a.key != key || a.revision == 0 {return .None}
+        .Some(move a)
+    } catch {_ => .None}
+}
+
+// Exclusive directory creation serializes cooperating writers. A crash leaves
+// the lock in place and fails closed; it never guesses that a writer is stale.
+fn archive_save(root:str,key:str,mut archive:FleetArchive) -> bool needs {std.sys.Fs} {
+    if !archive_key(key) || (!archive.key.is_empty() && archive.key != key) || archive.revision == 18446744073709551615u64 {return false}
+    let next = archive.clone()
+    next.key = key.clone()
+    next.revision += 1
+    if !archive_valid(next) {return false}
+    next.schema = archive_schema(next)
+    let raw = archive_encode(next)
+    if raw.len() > FLEET_ARCHIVE_BYTES {return false}
+    try {
+        if !std.sys.Fs.exists(root)? {std.sys.Fs.create_dir_mode(root,448u32)?}
+        if !archive_directory(root) {return false}
+        let lock = "${root}/${archive_leaf(key)}.lock"
+        std.sys.Fs.create_dir_mode(lock,448u32)?
+        defer {let _ = try std.sys.Fs.remove_tree(lock)}
+        let .Some(current) = archive_load(root,key) else {return false}
+        if current.revision != archive.revision {return false}
+        std.sys.Fs.write_atomic("${root}/${archive_leaf(key)}",std.bytes.of_str(raw))?
+        archive.key = key.clone()
+        archive.schema = next.schema
+        archive.revision = next.revision
+        true
+    } catch {_ => false}
+}

@@ -1,0 +1,180 @@
+namespace substrate
+
+// The local mode creates this private directory in the experiment. The default
+// binary operates entirely in memory and never opens a profile.
+const STORE_DIR: str = ".substrate-blood"
+const STORE_FILE: str = ".substrate-blood/desk.json"
+const STORE_LOCK: str = ".substrate-blood/writer.lock"
+const MAX_FILE: u64 = 4194304
+
+fn prepare_store(root: str = STORE_DIR) -> bool needs { std.sys.Fs } {
+    try {
+        if !std.sys.Fs.exists(root)? { std.sys.Fs.create_dir_mode(root,448u32)? }
+        safe_store(root)
+    } catch { _ => false }
+}
+
+fn safe_store(root: str = STORE_DIR) -> bool needs { std.sys.Fs } {
+    try {
+        let dir = std.sys.Fs.lstat(root)?
+        if !(dir.kind is .Dir) { return false }
+        let lock = "${root}/writer.lock"
+        if std.sys.Fs.exists(lock)? && !(std.sys.Fs.lstat(lock)?.kind is .File) { return false }
+        if !std.sys.Fs.exists("${root}/desk.json")? { return true }
+        let file = std.sys.Fs.lstat("${root}/desk.json")?
+        file.kind is .File && file.len <= MAX_FILE
+    } catch { _ => false }
+}
+
+// Typed JSON decoding supplies defaults for older desks. Check the raw archive
+// too, so unknown or duplicate fields cannot disappear during that conversion.
+fn stored_archives(raw: std.json.Value, old: bool) -> bool {
+    if !unique_object_tree(raw) { return false }
+    let .List { items: spaces } = rpc_field(raw,"spaces") else { return false }
+    for i in 0..spaces.len() {
+        let .List { items: chats } = rpc_field(spaces[i],"chats") else { return false }
+        for j in 0..chats.len() {
+            let archive = rpc_field(chats[j],"archive")
+            if archive is .Null { continue }
+            if !history_object_size(archive,if old { 2u64 } else { 3u64 }) ||
+               !rpc_has(archive,"thread") || rpc_has(archive,"text_only") == old { return false }
+            let .List { items: rows } = rpc_field(archive,"entries") else { return false }
+            for k in 0..rows.len() {
+                let e = rows[k]
+                if !history_object_size(e,if old { 4u64 } else { 5u64 }) || rpc_has(e,"middle") == old { return false }
+                if old { continue }
+                let .List { items: parts } = rpc_field(e,"middle") else { return false }
+                for p in 0..parts.len() {
+                    if !history_object_size(parts[p],7) { return false }
+                    for key in ["id","kind","text","tool","scope","duration_ms","input_json"] {
+                        if !rpc_has(parts[p],key) { return false }
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+fn load_desk(root: str = STORE_DIR) -> Option<Desk> needs { std.sys.Fs } {
+    if !safe_store(root) { return .None }
+    try {
+        if !std.sys.Fs.exists("${root}/desk.json")? { return .Some(new_desk()) }
+        let data = std.sys.Fs.read_text("${root}/desk.json")?
+        let desk = std.json.decode<Desk>(data)?
+        if desk.format == 1 || desk.format == 2 || desk.format == 3 {
+            for space in desk.spaces {
+                for chat in space.chats {
+                    if desk.format == 1 && !chat.turns.is_empty() { return .None }
+                    if chat.epoch != 0 || chat.opening.is_some() || chat.trial != .Normal || chat.unsent != .None { return .None }
+                    for t in chat.turns {
+                        if t.link.is_some() || t.end == .Uncertain || (desk.format < 3 && t.provider != .Script) { return .None }
+                    }
+                }
+            }
+            desk.format = 4
+        }
+        if desk.format == 4 {
+            for space in desk.spaces {
+                for chat in space.chats { if chat.archive.is_some() { return .None } }
+            }
+            desk.format = 5
+        }
+        let prior = desk.format == 5
+        let checked = false
+        for i in 0..desk.spaces.len() {
+            for j in 0..desk.spaces[i].chats.len() {
+                let .Some(archive) = desk.spaces[i].chats[j].archive else { continue }
+                if !checked {
+                    if !stored_archives(std.json.decode<std.json.Value>(data)?,prior) { return .None }
+                    checked = true
+                }
+                if prior && archive.entries.len() == ARCHIVE_COUNT {
+                    let plain = archive.clone()
+                    plain.text_only = true
+                    desk.spaces[i].chats[j].archive = .Some(move plain)
+                }
+            }
+        }
+        if prior { desk.format = 6 }
+        if !valid_desk(desk) { return .None }
+        // No interrupted work is authorized to run just because the app reopened.
+        for i in 0..desk.spaces.len() {
+            for n in 0..desk.spaces[i].chats.len() {
+                if desk.spaces[i].chats[n].opening.is_some() {
+                    leave_unsent(mut desk.spaces[i].chats[n], .Restart)
+                }
+                if running(desk.spaces[i].chats[n]) {
+                    let chat = desk.spaces[i].chats[n]
+                    let token = chat.turns[chat.turns.len() - 1].events[0].run.clone()
+                    let latest = chat.turns[chat.turns.len() - 1]
+                    let unconfirmed = if latest.link is .Some(link) { link.turn.is_empty() } else { false }
+                    let reason = if unconfirmed { TurnEnd.Uncertain } else { TurnEnd.Interrupted }
+                    if !end_run(mut desk, Visit { space: i, chat: n }, token, reason) { return .None }
+                }
+                if desk.spaces[i].chats[n].pending > 0 {
+                    reply(mut desk, i, n, "Interrupted on exit. Submit the command again to run it.")
+                }
+            }
+        }
+        if !valid_desk(desk) { return .None }
+        .Some(move desk)
+    } catch { _ => .None }
+}
+
+fn save_desk(d: Desk, root: str = STORE_DIR) -> bool needs { std.sys.Fs } {
+    if !safe_store(root) || !valid_desk(d) { return false }
+    let json = std.json.encode(d)
+    if json.len() > MAX_FILE { return false }
+    try {
+        std.sys.Fs.write_atomic("${root}/desk.json", std.bytes.of_str(json))?
+        true
+    } catch { _ => false }
+}
+
+// Only canonical host keys may own a workspace. Disk input can never supply an
+// unchecked index, hide a pinned Home, or alias one bot's chats to another.
+fn valid_desk(d: Desk) -> bool {
+    if d.format != 6 || d.spaces.len() < DIRECTORY.len() || d.spaces.len() > MAX_SPACES || d.active >= d.spaces.len() { return false }
+    let groups: Vec<str> = []
+    for group in d.expanded {
+        if !is_group(d, group) || groups.contains(group) { return false }
+        groups.push(group.clone())
+    }
+    let seen: Vec<str> = []
+    for slot in 0..d.spaces.len() {
+        let space = d.spaces[slot]
+        if seen.contains(space.entry.key) || !valid_name(space.entry.name) { return false }
+        if slot < DIRECTORY.len() {
+            if space.entry.key != DIRECTORY[slot].key || space.entry.kind != DIRECTORY[slot].kind { return false }
+        } else if space.entry.key != "local/new-${slot}" { return false }
+        if !valid_members(d, space.entry.kind, space.members) || space.entry.summary.len() > 256 || space.entry.color > 0xffffff { return false }
+        seen.push(space.entry.key.clone())
+        if space.current >= space.chats.len() || space.chats.len() > MAX_CHATS { return false }
+        if !space.chats[0].open || space.chats[0].title != "Home" || !space.chats[space.current].open { return false }
+        let archive = false
+        for c in space.chats {
+            if c.archive.is_some() {
+                if archive { return false }
+                archive = true
+            }
+            if c.title.trim().is_empty() || c.title.len() > 128 || c.draft.len() > MAX_INPUT || c.lines.len() > MAX_LINES { return false }
+            if c.pending > 0 {
+                if c.pending != c.lines.len() || c.pending >= MAX_LINES { return false }
+                let command = c.lines[c.pending - 1]
+                if command.parent != 0 || !command.author.is_empty() || !command.body.starts_with("/") { return false }
+            }
+            for i in 0..c.lines.len() {
+                let line = c.lines[i]
+                if line.id != i + 1 || line.parent >= line.id || line.body.len() > MAX_INPUT || line.author.len() > 128 { return false }
+                if line.parent > 0 && c.lines[line.parent - 1].parent != 0 { return false }
+            }
+        }
+    }
+    if d.items.len() > MAX_ITEMS || !valid_history(d) { return false }
+    for item in d.items {
+        let .Some(index) = space_index(d, item.owner) else { return false }
+        if item.chat >= d.spaces[index].chats.len() || !valid_item(item) { return false }
+    }
+    true
+}

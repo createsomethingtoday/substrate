@@ -1,0 +1,59 @@
+namespace substrate
+
+// Layout derived from the pinned Home surface in the Orca desktop reference.
+// The underlying control retains the unabridged title for accessibility.
+fn chat_badge(mut v:ui.View<Msg>,size:f32) {
+    let base = surface(mut v,0xeeeeed,size * 0.30)
+    let face = surface(mut v,0x27b6d3,size * 0.18)
+    let eye = surface(mut v,0x13546d,1.0)
+    v.col("badge",ui.Box {w:.Fixed(size),h:.Fixed(size),align:.Center,justify:.Center,style:base}) { mut v =>
+        v.decorative()
+        v.row("head",ui.Box {w:.Fixed(size*0.48),h:.Fixed(size*0.42),gap:size*0.14,align:.Center,justify:.Center,style:face}) { mut v =>
+            for side in ["left","right"] {
+                v.rect(side,ui.Box {w:.Fixed(size*0.06),h:.Fixed(size*0.07),style:eye})
+            }
+        }
+    }
+}
+
+fn desktop_tab(mut v:ui.View<Msg>,key:str,n:u64,title:str,selected:bool,width:f32) {
+    let hide = v.style(ui.Style {bg:.Some(rgb(if selected {ACTIVE} else {CHROME})),
+        hover_bg:.Some(rgb(if selected {ACTIVE} else {WASH})),pressed_bg:.Some(rgb(LINE)),
+        color:.Some(ui.Color.clear()),font:font(1.0,false),radius:10.0,pad:ui.Insets.zero()})
+    let ink = label_style(mut v,16.0,if selected {INK} else {MUTED},selected)
+    let shown = fit(mut v,title,width - 49.0,16.0,selected)
+    v.stack(key,ui.Box {w:.Fixed(width),h:.Fixed(34.0)}) { mut v =>
+        v.button_box("select",title,.Fill,.Fill,hide,.Select(n))
+        v.describe(if selected {ui.SELECTED} else {ui.SELECTABLE},if n == 0 {"Pinned home"} else {title.clone()})
+        v.row("caption",ui.Box {h:.Fill,pad:ui.Insets {left:12.0},gap:6.0,align:.Center}) { mut v =>
+            v.decorative()
+            chat_badge(mut v,16.0)
+            v.text("title",shown,ink)
+        }
+    }
+}
+
+fn desktop_tabs(s:State,mut v:ui.View<Msg>,width:f32) {
+    let space = s.desk.spaces[s.desk.active]
+    let available = width - 286.0 - (if s.sidebar {0.0} else {40.0}) - (if space.current == 0 {0.0} else {32.0})
+    let capacity = std.num.max(1u64,(available / 210.0).to_u64())
+    let slots = tab_slots(space,capacity)
+    let interval = std.num.min(251.0,available / std.num.max(1u64,slots.len()).to_f32())
+    let line = surface(mut v,LINE,0.0)
+    v.row("tabs",ui.Box {h:.Fixed(47.0),align:.Center,gap:5.0,pad:ui.Insets {left:9.0,right:15.0}}) { mut v =>
+        if !s.sidebar { icon_button(mut v,"restore","Show sidebar","sidebar.left",34.0,false,.Sidebar) }
+        desktop_tab(mut v,"home",0,"Home",space.current == 0,153.0)
+        for n in slots {
+            let selected = n == space.current
+            if n != slots[0] {
+                v.rect("rule-${n}",ui.Box {w:.Fixed(1.0),h:.Fixed(18.0),style:line})
+                v.decorative()
+            }
+            desktop_tab(mut v,"tab-${n}",n,space.chats[n].title,selected,interval - 11.0)
+            if selected { icon_button(mut v,"close","Close chat","xmark",26.0,false,.Close) }
+        }
+        icon_button(mut v,"new","New chat","plus",34.0,false,.New)
+        v.space()
+        icon_button(mut v,"history","All chats","sidebar.right",34.0,s.panel == .Chats && s.sidebar,.Show(.Chats))
+    }
+}

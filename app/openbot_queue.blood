@@ -1,0 +1,217 @@
+namespace substrate
+
+// Mid-turn follow-up message queue ("Write to a Bot while it works"),
+// inspired by CopilotKit/OpenBot app/src/components/channels/composer/queue.ts
+// and docs/using-openbot.md.
+//
+// Messages parked while a turn is running coalesce into one follow-up turn
+// when the active turn settles cleanly. "Send now" stops the active turn and
+// marks the queued message as up next. On failure, uncertain delivery, or
+// turn-limit exhaustion, queued text is never auto-sent — it is restored
+// safely to the draft box for operator review.
+
+const OB_QUEUE_MAX_ITEMS: u64 = 8
+
+enum QueueOp { Park(u64), SendNow, Edit, Remove }
+
+@derive(Eq)
+struct FollowupQueue {
+    messages: Vec<str> = []
+    send_now: bool = false
+    note: str = ""
+}
+
+fn ob_queue_eligible(b: BotChat) -> bool {
+    bot_busy(b) && b.opened && !b.leaving && !b.verification_done && !quick_chat(b) &&
+        !b.picker.open && !b.missing_thread && b.requests < turn_limit(b) && b.lines.len() < FLEET_ARCHIVE_LINES
+}
+
+fn ob_queue_can_park(b: BotChat) -> bool {
+    ob_queue_eligible(b) && !b.draft.trim().is_empty() && !b.oversized &&
+        b.draft.len() <= MAX_INPUT && b.pending_images.is_empty() &&
+        b.followup_queue.messages.len() < OB_QUEUE_MAX_ITEMS
+}
+
+fn ob_queue_combined(q: FollowupQueue) -> str {
+    let out = ""
+    for i in 0..q.messages.len() {
+        if i > 0 { out.push("\n\n") }
+        out.push(q.messages[i])
+    }
+    move out
+}
+
+fn ob_queue_park(mut s: State, revision: u64, mut cmds: ui.Cmds<Msg>) -> bool {
+    if revision != s.bot.revision || !ob_queue_can_park(s.bot) || !bot_target(s) { return false }
+    let piece = s.bot.draft.trim().clone()
+    let existing = ob_queue_combined(s.bot.followup_queue)
+    let next_len = if existing.is_empty() { piece.len() } else { existing.len() + 2 + piece.len() }
+    if next_len > MAX_INPUT {
+        s.bot.followup_queue.note = "Queued message would exceed 4,096 bytes. Edit or remove the queued text first."
+        s.refresh = true
+        return false
+    }
+    s.bot.followup_queue.messages.push(move piece)
+    s.bot.followup_queue.note = ""
+    s.bot.draft = ""
+    s.bot.oversized = false
+    s.bot.revision += 1
+    let f = ui.TextField {}
+    s.composer = ComposerInput { field: move f, session: s.bot.session, revision: s.bot.revision, stamp: s.service_token }
+    s.refresh = true
+    cmds.focus(bot_field())
+    true
+}
+
+fn ob_queue_send_now(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if s.bot.followup_queue.messages.is_empty() || !bot_busy(s.bot) || s.bot.leaving { return }
+    s.bot.followup_queue.send_now = true
+    s.bot.followup_queue.note = ""
+    if s.bot.stage == .Sending {
+        s.bot.stage = .Stopping
+    }
+    s.refresh = true
+    cmds.focus(bot_field())
+}
+
+fn ob_queue_edit(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if s.bot.followup_queue.messages.is_empty() || s.bot.leaving { return }
+    let queued = ob_queue_combined(s.bot.followup_queue)
+    let merged = if s.bot.draft.trim().is_empty() { queued.clone() } else { "${queued}\n\n${s.bot.draft}" }
+    if merged.len() > MAX_INPUT {
+        s.bot.followup_queue.note = "Clear or shorten the current draft before editing the queued message."
+        s.refresh = true
+        return
+    }
+    s.bot.followup_queue = FollowupQueue {}
+    s.bot.draft = merged.clone()
+    s.bot.oversized = false
+    s.bot.revision += 1
+    let f = ui.TextField {}
+    f.set(merged)
+    s.composer = ComposerInput { field: move f, session: s.bot.session, revision: s.bot.revision, stamp: s.service_token }
+    s.refresh = true
+    cmds.focus(bot_field())
+}
+
+fn ob_queue_remove(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if s.bot.followup_queue.messages.is_empty() && s.bot.followup_queue.note.is_empty() { return }
+    s.bot.followup_queue = FollowupQueue {}
+    s.refresh = true
+    cmds.focus(bot_field())
+}
+
+fn ob_queue_action(mut s: State, op: QueueOp, mut cmds: ui.Cmds<Msg>) {
+    match op {
+        .Park(rev) => { let _ = ob_queue_park(mut s, rev, mut cmds) }
+        .SendNow => { ob_queue_send_now(mut s, mut cmds) }
+        .Edit => { ob_queue_edit(mut s, mut cmds) }
+        .Remove => { ob_queue_remove(mut s, mut cmds) }
+    }
+}
+
+// Restore queued text into draft without sending when a turn ends in a non-auto-drain state.
+fn ob_queue_restore_to_draft(mut s: State, reason: str) {
+    if s.bot.followup_queue.messages.is_empty() { return }
+    let queued = ob_queue_combined(s.bot.followup_queue)
+    if s.bot.draft.trim().is_empty() && queued.len() <= MAX_INPUT {
+        s.bot.draft = queued.clone()
+        s.bot.revision += 1
+        s.bot.followup_queue = FollowupQueue { note: reason.clone() }
+        let f = ui.TextField {}
+        f.set(queued)
+        s.composer = ComposerInput { field: move f, session: s.bot.session, revision: s.bot.revision, stamp: s.service_token }
+    } else {
+        s.bot.followup_queue.send_now = false
+        s.bot.followup_queue.note = reason.clone()
+    }
+    s.refresh = true
+}
+
+// Drain queued follow-ups ONLY when a turn settles cleanly (or was stopped
+// via explicit "Send now"). Never auto-send after failure, uncertainty,
+// leaving, or capacity exhaustion.
+fn ob_queue_on_settled(mut s: State, prior: BotStage) {
+    if s.bot.followup_queue.messages.is_empty() || s.bot.stage == prior { return }
+    if s.bot.stage == .Failed || s.bot.uncertain || s.bot.leaving || s.bot.verification_done {
+        ob_queue_restore_to_draft(mut s, "Previous turn ended — review your queued message before sending.")
+        return
+    }
+    if s.bot.stage == .Cancelled && !s.bot.followup_queue.send_now {
+        ob_queue_restore_to_draft(mut s, "Turn stopped — your queued message was moved back to the draft.")
+        return
+    }
+    if s.bot.stage != .Completed && !(s.bot.stage == .Cancelled && s.bot.followup_queue.send_now) { return }
+    if !bot_target(s) || !s.bot.opened || s.bot.requests >= turn_limit(s.bot) || s.bot.lines.len() >= FLEET_ARCHIVE_LINES ||
+        s.bot.missing_thread || s.bot.picker.open || !s.bot.draft.trim().is_empty() || !s.bot.pending_images.is_empty() {
+        ob_queue_restore_to_draft(mut s, "Review your queued message before sending.")
+        return
+    }
+    let text = ob_queue_combined(s.bot.followup_queue)
+    if text.trim().is_empty() || text.len() > MAX_INPUT {
+        s.bot.followup_queue = FollowupQueue {}
+        return
+    }
+    s.bot.followup_queue = FollowupQueue {}
+    s.bot.draft = move text
+    s.bot.oversized = false
+    s.bot.revision += 1
+    if s.bot.stage == .Cancelled { s.bot.stage = .Ready }
+    let .Some(at) = s.bot.at else { return }
+    let cmds = ui.Cmds.new<Msg>()
+    bot_action(mut s, at, s.service_token, .Submit(s.bot.revision), mut cmds)
+}
+
+fn ob_queue_composer_strip(s: State, mut v: ui.View<Msg>, at: Visit, stamp: u64, width: f32) {
+    let q = s.bot.followup_queue
+    if q.messages.is_empty() && q.note.is_empty() { return }
+    let card = v.style(ui.Style {
+        bg: .Some(rgb(if q.messages.is_empty() { OB_WARNING_BG } else { OB_PROGRESS_BG })),
+        border_w: 1.0,
+        border: .Some(rgb(if q.messages.is_empty() { OB_WARNING_BORDER } else { OB_PROGRESS_BORDER })),
+        radius: 10.0
+    })
+    let send_now_btn = v.style(ui.Style {
+        bg: .Some(rgb(PAPER)), hover_bg: .Some(rgb(WASH)), pressed_bg: .Some(rgb(ACTIVE)),
+        border_w: 1.0, border: .Some(rgb(0xd0d7e2)),
+        color: .Some(rgb(INK)), font: ui.Font.sized(11.5, CHROME_SEMIBOLD),
+        radius: 6.0, pad: ui.Insets.xy(9.0, 3.5)
+    })
+    let subtle_btn = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()), hover_bg: .Some(rgb(0xdce8ff)), pressed_bg: .Some(rgb(0xc7dafc)),
+        color: .Some(rgb(0x4b5563)), pressed_color: .Some(rgb(INK)),
+        font: ui.Font.sized(11.5, CHROME_MEDIUM), radius: 6.0, pad: ui.Insets.xy(7.0, 3.5)
+    })
+    let room = std.num.max(80.0, width - 220.0)
+    v.col("followup-queue", ui.Box { w: .Fill, style: card, pad: ui.Insets.xy(11.0, 8.0), gap: 5.0 }) { mut v =>
+        if !q.messages.is_empty() {
+            let count = q.messages.len()
+            let narrow = width < 580.0
+            let title = if q.send_now { if narrow { "Up next · Stopping…" } else { "Up next · Stopping current reply…" } }
+                else if count == 1 { if narrow { "Queued · Next" } else { "Queued · Sends when this reply finishes" } }
+                else if narrow { "Queued (${count})" }
+                else { "Queued (${count} messages) · Sends together next" }
+            let preview = ob_queue_combined(q).replace("\n", " ")
+            v.row("head", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                ob_status_dot(mut v, "dot", OB_PROGRESS_FG)
+                v.text("label", title, label_style(mut v, 12.0, OB_PROGRESS_FG, true))
+                v.space()
+                if s.bot.stage == .Sending && !q.send_now {
+                    v.button_styled("send-now", "Send now", send_now_btn, .Bot(at, stamp, .Queue(.SendNow)))
+                    v.describe(0u8, "Stop the current reply and send this queued message next")
+                }
+                v.button_styled("edit", "Edit", subtle_btn, .Bot(at, stamp, .Queue(.Edit)))
+                v.button_styled("remove", "Remove", subtle_btn, .Bot(at, stamp, .Queue(.Remove)))
+            }
+            v.text("preview", fit(mut v, preview, std.num.max(80.0, room + 160.0), 12.5, false), label_style(mut v, 12.5, BODY, false))
+        }
+        if !q.note.is_empty() {
+            v.row("note-row", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                v.text_box("note", q.note, .Fill, .Hug, label_style(mut v, 12.0, OB_WARNING_FG, false))
+                if q.messages.is_empty() {
+                    v.button_styled("dismiss", "Dismiss", composer_ghost_style(mut v), .Bot(at, stamp, .Queue(.Remove)))
+                }
+            }
+        }
+    }
+}

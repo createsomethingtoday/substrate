@@ -1,0 +1,90 @@
+namespace substrate
+
+fn google_token_fixture() -> str {
+    r#"{"access_token":"ya29.synthetic_fixture-123456.abc","refresh_token":"1//synthetic_refresh_fixture_123456","expires_in":3600,"token_type":"Bearer","scope":"https://www.googleapis.com/auth/drive.metadata.readonly"}"#
+}
+
+fn google_client_fixture() -> GoogleClient {GoogleClient {id:"123456-fixture.apps.googleusercontent.com",secret:"GOCSPX-synthetic_fixture"}}
+
+fn google_code_fixture() -> GoogleCode {
+    GoogleCode {code:"4/synthetic_code+fixture=",redirect:"http://127.0.0.1:34567/oauth2callback",
+        verifier:"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}
+}
+
+test "google desktop token credentials and PKCE form are bounded stdin only offline" {
+    let client = google_client_fixture()
+    let code = google_code_fixture()
+    assert google_client_valid(client)
+    assert google_client_valid(GoogleClient {id:client.id.clone(),secret:""})
+    for bad in ["",".apps.googleusercontent.com","fixture.apps.googleusercontent.com.evil","../fixture.apps.googleusercontent.com","fixture\n.apps.googleusercontent.com"] {
+        assert !google_client_valid(GoogleClient {id:bad.clone(),secret:client.secret.clone()})
+    }
+    for bad in ["secret\nurl=evil","secret\"","secret\\","secret&client_id=evil","secreté"] {
+        assert !google_client_valid(GoogleClient {id:client.id.clone(),secret:bad.clone()})
+    }
+    let input = google_exchange_input(client,code)
+    assert input.starts_with("data = \"grant_type=authorization_code&client_id=")
+    assert input.contains("&code=4%2Fsynthetic_code%2Bfixture%3D&redirect_uri=http%3A%2F%2F127.0.0.1%3A34567%2Foauth2callback&code_verifier=")
+    assert input.ends_with("\"\n") && !input.contains("scope=")
+    code.redirect = "https://attacker.invalid/oauth2callback"
+    assert google_exchange_input(client,code).is_empty()
+    code = google_code_fixture()
+    code.verifier = "short"
+    assert google_exchange_input(client,code).is_empty()
+    code = google_code_fixture()
+    code.code = "bad\nurl=evil"
+    assert google_exchange_input(client,code).is_empty()
+    let refresh = "1//synthetic_refresh_fixture_123456"
+    assert google_refresh_valid(refresh)
+    assert google_renew_input(client,refresh).contains("&refresh_token=1%2F%2Fsynthetic_refresh_fixture_123456")
+    for bad in ["","short","refresh\nurl=evil","refresh\"injection_123456","refresh&scope=broad_123456"] {
+        assert !google_refresh_valid(bad) && google_renew_input(client,bad).is_empty()
+    }
+    assert !google_refresh_valid(std.text.repeat("a",2049))
+    let cmd = google_token_command()
+    assert cmd.program == "/usr/bin/curl" && cmd.cwd == "/" && cmd.timeout_ns == FLEET_SLACK_LIMIT
+    assert cmd.env == .Some(["HOME=/var/empty","PATH=/usr/bin:/bin","LC_ALL=C"])
+    assert cmd.args[0] == "-q" && cmd.args[1] == "--config" && cmd.args[2] == "-"
+    assert cmd.args[cmd.args.len()-1] == "https://oauth2.googleapis.com/token"
+    assert cmd.args.contains("POST") && cmd.args.contains("=https") && cmd.args.contains("16384") && cmd.args.contains("--max-redirs")
+    assert !cmd.args.contains("--location") && !cmd.args.contains("--retry")
+    for arg in cmd.args {assert !arg.contains(client.id) && !arg.contains(client.secret) && !arg.contains(refresh)}
+}
+
+test "google desktop exact metadata scope grant exchange and refresh fixtures offline" {
+    let body = google_token_fixture()
+    let .Some(grant) = google_token_response("${body}\n200","",1000000000) else {assert false; return}
+    assert grant.access == "ya29.synthetic_fixture-123456.abc" && grant.refresh == "1//synthetic_refresh_fixture_123456"
+    assert grant.expires == 3601000000000
+    let encoded = std.json.encode(grant)
+    assert !encoded.contains(" ") && !encoded.contains("\n")
+    assert encoded.contains(r#""expires":3601000000000"#)
+    let refreshed = body.replace(r#""refresh_token":"1//synthetic_refresh_fixture_123456","# ,"")
+    assert google_token_response("${refreshed}\n200","",1000000000).is_none()
+    let .Some(renewed) = google_token_response("${refreshed}\n200",grant.refresh,1000000000) else {assert false; return}
+    assert renewed.refresh == grant.refresh && renewed.expires == grant.expires
+    let .Some(rotated) = google_token_response("${body}\n200","1//prior_refresh_fixture_123456",1000000000) else {assert false; return}
+    assert rotated.refresh == grant.refresh
+    for bad in [body.replace(GOOGLE_METADATA_SCOPE,"https://www.googleapis.com/auth/drive"),
+        body.replace(GOOGLE_METADATA_SCOPE,"${GOOGLE_METADATA_SCOPE} https://www.googleapis.com/auth/drive.file"),
+        body.replace(GOOGLE_METADATA_SCOPE,""),body.replace("Bearer","bearer"),
+        body.replace("3600","0"),body.replace("3600","-1"),body.replace("3600","86401"),
+        body.replace("3600","3.5"),body.replace("3600",r#""3600""#),
+        body.replace("{",r#"{"error":"invalid_grant","#),
+        body.replace("{",r#"{"token_type":"Bearer","#),
+        body.replace("ya29.synthetic_fixture-123456.abc","bad"),
+        body.replace("1//synthetic_refresh_fixture_123456","short")] {
+        assert google_token_response("${bad}\n200","",1000000000).is_none()
+        assert google_token_response("${bad}\n200",grant.refresh,1000000000).is_none()
+    }
+    for raw in [body.clone(),"${body}\n201","${body}\n302","${body}\n400","[]\n200","{}\n200","not-json\n200",std.text.repeat("x",16385)] {
+        assert google_token_response(raw,"",1000000000).is_none()
+    }
+    assert google_token_response("${body}\n200","",0).is_none()
+    assert google_token_response("${body}\n200","",9223372036854775807).is_none()
+    assert google_token_response("${body}\n200","injected\nrefresh",1000000000).is_none()
+    let missing = body.replace(r#","scope":"https://www.googleapis.com/auth/drive.metadata.readonly""#,"")
+    assert google_token_response("${missing}\n200","",1000000000).is_none()
+    assert google_token_response("${missing}\n200",grant.refresh,1000000000).is_none()
+    assert google_token_response("${body.replace(GOOGLE_METADATA_SCOPE,"https://www.googleapis.com/auth/calendar.readonly")}\n200",grant.refresh,1000000000).is_none()
+}

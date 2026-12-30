@@ -1,0 +1,74 @@
+namespace substrate
+
+// Check the vendor sign-in's file type without opening the file. Refuse a
+// redirected parent or leaf before constructing an allowlist for the child.
+fn sub_regular_signin(home: str) -> bool needs { std.sys.Fs } {
+    try {
+        let folder = "${home}/.codex"
+        std.sys.Fs.resolve(folder)? == folder && std.sys.Fs.lstat("${folder}/auth.json")?.kind is .File
+    } catch { _ => false }
+}
+
+const BOT_RECORD: str = "evidence/native/bot-turn"
+
+@derive(std.Json)
+struct BotProof {
+    scheme: u64 = 1
+    source_sha256: str
+    executable_sha256: str
+    message_sha256: str
+    role_sha256: str
+    issuer: str = "local-blood"
+    max_turns: u64 = 1
+    retry: bool = false
+    text_only: bool = true
+    ephemeral: bool = true
+    sign_in: str = "chatgpt"
+    provider: str = "openai"
+    transport: str = "codex-app-server"
+}
+
+@derive(std.Json)
+struct BotClaim {
+    proof_sha256: str
+    reserved: str
+    attempts: u64 = 1
+    automatic_retry: bool = false
+}
+
+fn bot_stamp() -> str needs { std.sys.Clock } { std.time.format_rfc3339(std.sys.Clock.wall()) }
+
+// Interactive chats need desktop access. The fixed check uses its separate
+// one-use guard and cannot gain desktop access from a saved record or a peer.
+fn bot_account_allowed(access: BotAccess, b: BotChat) -> bool {
+    b.route == .Codex && b.at.is_some() && access.desktop && access.scenario == "sample" &&
+        access.budget.is_none() && activation_route(b)
+}
+
+fn bot_claim_matches(claim: BotClaim, expected: str, raw: str) -> bool {
+    sub_digest(expected) && claim.proof_sha256 == expected && claim.attempts == 1 && !claim.automatic_retry &&
+        raw == "${std.json.encode(claim)}\n"
+}
+
+fn bot_expected_wire(thread: str) -> str {
+    "{\"id\":4,\"method\":\"turn/start\",\"params\":{\"threadId\":${std.json.encode(thread)},\"input\":[{\"type\":\"text\",\"text\":${std.json.encode(BOT_CHECK_TEXT)},\"text_elements\":[]}]}}"
+}
+
+fn bot_may_write(access: BotAccess, b: BotChat, thread: str) -> bool {
+    b.account_checked && b.opened && b.stage == .Queued && !thread.is_empty() && bot_account_allowed(access,b)
+}
+
+fn sub_write_once(folder: str, name: str, data: str) -> bool needs { std.sys.Fs } {
+    let cap = if name == "sources.sha256" { SUB_MANIFEST_MAX } else { 4096u64 }
+    if !inv_leaf(name) || data.len() > cap { return false }
+    try {
+        if !(std.sys.Fs.lstat(folder)?.kind is .Dir) { return false }
+        let path = "${folder}/${name}"
+        let fd = std.sys.Fs.open(path,.CreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd,std.bytes.of_str(data))?
+        std.sys.Fs.sync(fd,.Stable)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder))?
+        sub_artifact(path,cap)? == data
+    } catch { _ => false }
+}

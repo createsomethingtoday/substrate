@@ -1,0 +1,503 @@
+namespace substrate
+
+// Show the current chat even when its neighbors no longer fit. Home keeps the
+// first slot. The history panel provides access to every open and closed chat.
+fn tab_slots(space: Space, capacity: u64) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for n in 1..space.chats.len() {
+        if space.chats[n].open {
+            if ids.len() < capacity { ids.push(n) }
+            else if n == space.current && capacity > 0 { ids[capacity - 1] = n }
+        }
+    }
+    move ids
+}
+
+fn tabs(s: State, mut v: ui.View<Msg>, width: f32) {
+    if width >= 1050.0 && v.width() >= 1500.0 { desktop_tabs(s,mut v,width); return }
+    let space = s.desk.spaces[s.desk.active]
+    let margin = if s.sidebar { 4.0 } else { 78.0 }
+    let capacity = if width - margin > 650.0 { 3u64 } else if width - margin > 476.0 { 2u64 } else { 1u64 }
+    let slots = tab_slots(space, capacity)
+    let tab_width = std.num.min(156.0, (width - margin - 183.0) / capacity.to_f32())
+    let active = v.style(ui.Style {bg:.Some(rgb(ACTIVE)),color:.Some(rgb(INK)),font:font(13.5,true),radius:8.0,pad:ui.Insets.xy(10.0,6.0)})
+    let plain = v.style(ui.Style {bg:.Some(rgb(CHROME)),hover_bg:.Some(rgb(WASH)),color:.Some(rgb(MUTED)),font:font(13.5,false),radius:8.0,pad:ui.Insets.xy(10.0,6.0)})
+    v.row("tabs", ui.Box { h: .Fixed(33.0), gap: 4.0, align: .Center, pad: ui.Insets { left: margin } }) { mut v =>
+        if !s.sidebar { icon_button(mut v, "restore", "Show sidebar", "sidebar.left", 28.0, false, .Sidebar) }
+        v.button_box("home", "Home", .Fixed(72.0), .Fixed(30.0), if space.current == 0 { active } else { plain }, .Select(0))
+        v.describe(if space.current == 0 { ui.SELECTED } else { ui.SELECTABLE }, "Pinned home")
+        for n in slots {
+            let chosen = n == space.current
+            let c = space.chats[n]
+            let title = fit(mut v, c.title, tab_width - 20.0, 13.5, chosen)
+            v.button_box("tab-${n}", title, .Fixed(tab_width), .Fixed(30.0), if chosen { active } else { plain }, .Select(n))
+            v.describe(if chosen { ui.SELECTED } else { ui.SELECTABLE }, c.title)
+            if chosen { icon_button(mut v, "close", "Close chat", "xmark", 24.0, false, .Close) }
+        }
+        icon_button(mut v, "new", "New chat", "plus", 28.0, false, .New)
+        v.space()
+        icon_button(mut v, "history", "All chats", "clock.arrow.circlepath", 28.0, s.panel == .Chats && s.sidebar, .Show(.Chats))
+    }
+}
+
+const BUBBLE_X:f32 = 14.0
+const BUBBLE_Y:f32 = 10.0
+fn bubble_limit(room:f32) -> f32 {room * 0.80}
+
+fn message(s:State,mut v: ui.View<Msg>, line: Line, width: f32) {
+    let chat = bot_visible(s)
+    let large = !chat && width >= 980.0
+    let point = if chat {CHAT_TEXT} else if large {19.0} else {15.5}
+    let face = md_font(.Plain,point,false)
+    let body = v.style(ui.Style {font:face,color:.Some(rgb(if line.author.is_empty() {INK} else {BODY}))})
+    let find_term = if chat && s.bot.find.open { s.bot.find.query.trim().clone() } else { "" }
+    let find_idx:Option<u64> = .None
+    let find_total = 0u64
+    let find_active = false
+    if !find_term.is_empty() {
+        let f_hits = chat_find_matches(s.bot.lines, find_term)
+        find_total = f_hits.len()
+        let cur_slot = if find_total == 0 { 0u64 } else { std.num.min(s.bot.find.cursor, find_total - 1) }
+        for fi in 0..find_total {
+            if f_hits[fi] == line.id {
+                find_idx = .Some(fi)
+                find_active = fi == cur_slot
+                break
+            }
+        }
+    }
+    if line.author.is_empty() {
+        let bubble = if find_active {
+            v.style(ui.Style {
+                bg: .Some(rgb(0xfffbeb)), border_w: 1.5, border: .Some(rgb(0xd97706)), radius: 15.0,
+                pad: ui.Insets.xy(BUBBLE_X,BUBBLE_Y)
+            })
+        } else if find_idx.is_some() {
+            v.style(ui.Style {
+                bg: .Some(rgb(0xfaf8f2)), border_w: 1.0, border: .Some(rgb(0xfde68a)), radius: 15.0,
+                pad: ui.Insets.xy(BUBBLE_X,BUBBLE_Y)
+            })
+        } else {
+            v.style(ui.Style {
+                bg: .Some(rgb(0xf3f4f6)), border_w: 1.0, border: .Some(rgb(0xe6e8ec)), radius: 15.0,
+                pad: ui.Insets.xy(BUBBLE_X,BUBBLE_Y)
+            })
+        }
+        let extra = if find_idx.is_some() { 18.0f32 } else { 2.0f32 }
+        let size = std.num.min(bubble_limit(width), v.measure_text(line.body,face) + 2.0*BUBBLE_X + extra)
+        v.row("post-${line.id}", ui.Box { justify: .End,align:.Center,gap:8.0 }) { mut v =>
+            if find_idx is .Some(fi) {
+                let m_bg = if find_active { 0xfde047u32 } else { OB_WARNING_BG }
+                let m_fg = if find_active { INK } else { OB_WARNING_FG }
+                let m_bd = if find_active { 0xd97706u32 } else { OB_WARNING_BORDER }
+                let m_st = v.style(ui.Style { bg:.Some(rgb(m_bg)), border_w:1.0, border:.Some(rgb(m_bd)), radius:5.0 })
+                v.row("find-hit", ui.Box { w:.Hug, align:.Center, gap:4.0, style:m_st, pad:ui.Insets.xy(6.0, 2.0) }) { mut v =>
+                    ob_status_dot(mut v, "mdot", if find_active { 0xd97706u32 } else { m_fg })
+                    v.text("mlbl", if find_active { "Active · ${fi + 1} of ${find_total}" } else { "Match ${fi + 1}" }, medium_style(mut v, 10.5, m_fg))
+                }
+            }
+            if chat && !s.bot.leaving {
+                if s.fleet_session && !quick_chat(s.bot) {icon_button(mut v,"save-prompt","Save as reusable prompt","bookmark",26.0,false,.Reply(reply_target(s,line),.SavePrompt))}
+                icon_button(mut v,"copy-prompt","Copy prompt","doc.on.doc",26.0,false,.Reply(reply_target(s,line),.Prompt))
+            }
+            v.col("bubble", ui.Box { w: .Fixed(size), style: bubble, gap: 6.0 }) { mut v =>
+                upload_bubble_images(s, mut v, line, size)
+                if find_idx.is_some() {
+                    md_prose(mut v, line.body, size - 2.0*BUBBLE_X + 8.0, point, false, StreamInk {}, false, find_term, find_active, false)
+                } else {
+                    mention_message(s,mut v,line.body,size-2.0*BUBBLE_X,point,body)
+                }
+            }
+        }
+    } else {
+        let author = if chat {v.style(ui.Style {font:font(CHAT_TEXT,false),color:.Some(rgb(MUTED))})} else {label_style(mut v, if large {18.0} else {13.0}, MUTED, !large)}
+        v.col("reply-${line.id}", ui.Box { gap: if chat && width<620.0 {7.0} else {10.0} }) { mut v =>
+            v.row("identity", ui.Box { align: .Center, gap: 7.0 }) { mut v =>
+                let symbol = if line.author == "Local tools" || line.author == TURN_AUTHOR || line.author == CODEX_AUTHOR { "terminal" } else { "message.fill" }
+                if s.fleet_session && bot_visible(s) && line.author == s.bot.name && s.desk.spaces[s.desk.active].entry.key == s.bot.key {
+                    fleet_face(s,mut v,s.desk.active,if large {28.0} else {22.0})
+                } else if large || width >= 520.0 { chat_badge(mut v,if large {32.0} else {24.0}) }
+                else {
+                    v.system_symbol("symbol", symbol, 18.0, 14.0, 1, .Color(rgb(0x477696)))
+                    v.decorative()
+                }
+                let elapsed = if bot_visible(s) {reply_elapsed(s.bot,line.id)} else {""}
+                v.text("name",line.author.clone(),if chat {label_style(mut v,14.0,INK,true)} else {author})
+                if !elapsed.is_empty() {
+                    v.text("elapsed",elapsed,v.style(ui.Style {font:md_font(.Code,11.5,false),color:.Some(rgb(MUTED))}))
+                }
+                if find_idx is .Some(fi) {
+                    let m_bg = if find_active { 0xfde047u32 } else { OB_WARNING_BG }
+                    let m_fg = if find_active { INK } else { OB_WARNING_FG }
+                    let m_bd = if find_active { 0xd97706u32 } else { OB_WARNING_BORDER }
+                    let m_st = v.style(ui.Style { bg:.Some(rgb(m_bg)), border_w:1.0, border:.Some(rgb(m_bd)), radius:5.0 })
+                    v.row("find-hit", ui.Box { w:.Hug, align:.Center, gap:4.0, style:m_st, pad:ui.Insets.xy(6.0, 1.5) }) { mut v =>
+                        ob_status_dot(mut v, "mdot", if find_active { 0xd97706u32 } else { m_fg })
+                        v.text("mlbl", if find_active { "Active · ${fi + 1} of ${find_total}" } else { "Match ${fi + 1}" }, medium_style(mut v, 10.5, m_fg))
+                    }
+                }
+            }
+            if s.bot.stage == .Sending && bot_visible(s) && !s.bot.lines.is_empty() && s.bot.lines[s.bot.lines.len()-1].id==line.id {
+                // A pause between chunks or reduced motion must not collapse a partial grid.
+                let ink = if s.ink.line==line.id {s.ink.clone()} else {StreamInk {}}
+                markdown_answer(mut v,line.body,width,point,body,ink,true,s.code_copied_key,find_term,find_active,false)
+            } else if !find_term.is_empty() {
+                markdown_answer(mut v,line.body,width,point,body,StreamInk {},false,s.code_copied_key,find_term,find_active,false)
+            } else {reply_block(s,mut v,line.body,width,point,body)}
+            if chat && s.bot.image_line==line.id {if can_set_portrait(s) {art_use_view(s,mut v)} else {creative_preview(mut v,s.artwork,s.bot,width)}}
+        }
+    }
+}
+
+// Estimate conservatively using the same point size as message(). A page is
+// built from the newest complete exchange backwards. Very long individual
+// exchanges are still scrollable. Page identity never depends on an async
+// font measurement or a cache hit.
+fn line_height(line: Line, room: f32, gap: f32) -> f32 {
+    let own = line.author.is_empty()
+    let width = std.num.max(60.0, (if own { bubble_limit(room) - 2.0*BUBBLE_X } else { room }) * 0.92)
+    let rows = 1.0f32
+    let used = 0.0f32
+    for ch in line.body.chars() {
+        if ch == 10 { rows += 1.0; used = 0.0; continue }
+        let step = if ch >= 0x2e80 { 17.0 } else if ch == 32 { 5.0 } else { 9.0 }
+        if used + step > width { rows += 1.0; used = 0.0 }
+        used += step
+    }
+    rows * CHAT_LEADING + gap + (if own { 2.0*BUBBLE_Y } else { 30.0 }) + (if !line.images.is_empty() { 172.0 } else { 0.0 })
+}
+
+struct Slice { start: u64, end: u64, page: u64 }
+
+fn history_slice(lines: [Line], requested: u64, room: f32, height: f32, gap: f32) -> Slice {
+    let end = lines.len()
+    let page = 0u64
+    loop {
+        let start = end
+        let budget = std.num.max(80.0, height - 238.0)
+        while start > 0 {
+            let first = start - 1
+            let parent = lines[first].parent
+            if parent != 0 {
+                while first > 0 && lines[first - 1].parent == parent { first -= 1 }
+                if first > 0 && lines[first - 1].id == parent { first -= 1 }
+            }
+            let needed = 0.0f32
+            for i in first..start { needed += line_height(lines[i], room, gap) }
+            if start < end && needed > budget { break }
+            start = first
+            budget -= needed
+        }
+        if page >= requested || start == 0 { return Slice { start, end, page } }
+        page += 1
+        end = start
+    }
+}
+
+fn transcript(s: State, mut v: ui.View<Msg>, width: f32, compact: bool) {
+    let at = current(s.desk)
+    let c = s.desk.spaces[at.space].chats[at.chat]
+    let ordered = conversation_lines(c)
+    let count = ordered.len()
+    let pad = if width >= 1000.0 {33.0} else if compact { 6.0 } else { 16.0 }
+    let gap = if compact { 14.0 } else if width < 1000.0 && v.height() <= 800.0 {8.0} else { 21.0 }
+    let height = v.height() - (if c.pending > 0 || s.save_failed || !s.notice.is_empty() { 38.0 } else { 0.0 })
+    let slice = history_slice(ordered, s.page, width - 2.0 * pad, height, gap)
+    let page = slice.page
+    let start = slice.start
+    let last = slice.end
+    let link = action_style(mut v, WASH, MUTED, 12.0, false)
+    let key = "transcript-${at.space}-${at.chat}-${last}"
+    v.scroll(key, ui.Box { h: .Fill, gap, pad: ui.Insets.xy(pad, 8.0) }) { mut v =>
+        if start != 0 || page > 0 {
+            v.row("paging", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                if start != 0 { v.button_styled("older", "Earlier", link, .Older) }
+                if page > 1 { v.button_styled("next", "Newer", link, .Newer(page - 1)) }
+                if page > 0 { v.button_styled("tail", "Latest", link, .Latest) }
+                v.text("position", "${start + 1}–${last} of ${count}", label_style(mut v, 12.0, MUTED, false))
+            }
+        }
+        if c.archive is .Some(a) {
+            if page == 0 && c.lines.is_empty() {
+                let detail = if a.entries.len() == 3 { "Offline sample · 3 of 9 exchanges. Open History to find the rest." }
+                    else if a.text_only { "Offline sample · Open History to review missing messages and tool results." }
+                    else { "Offline sample · All 9 exchanges restored." }
+                v.text_box("archive",detail,.Fill,.Hug,label_style(mut v,13.0,LINK,true))
+            }
+        }
+        if count == 0 {
+            let entry = s.desk.spaces[at.space].entry
+            if s.bot.enabled && !s.local && activation_eligible(s,entry) && can_show_services(s,c) {
+                let name = if s.bot.at.is_some() { "Temporary chat open" } else { "Chat with ${entry.name}" }
+                let hint = if s.bot.at.is_some() { "Return to ${s.bot.name} or end that connection before starting another chat." }
+                    else if s.activation.is_some() { "Codex uses your ChatGPT subscription. Chats are temporary. Tools, memory and schedules are off." }
+                    else { "Use your ChatGPT subscription with Codex or try an offline sample. Notes stay on this Mac." }
+                if s.activation.is_some() && !compact && s.bot.at.is_none() {
+                    let config = daily_for(s.preferences,entry.key)
+                    v.row("identity",ui.Box {gap:13.0,align:.Center}) {mut v =>
+                        if !original_portrait(s,mut v,entry,48.0,false) {rail_bot_avatar(mut v,entry,48.0)}
+                        v.col("label",ui.Box {gap:3.0}) {mut v =>
+                            v.text("title",name,label_style(mut v,19.0,INK,true))
+                            let choice = fit(mut v,daily_selection(config),width-185.0,14.0,false)
+                            v.text("saved","Disconnected · ${choice}",label_style(mut v,14.0,MUTED,false))
+                        }
+                    }
+                } else {v.text_box("title",name,.Fill,.Hug,label_style(mut v,19.0,INK,true))}
+                v.text_box("hint",hint,.Fill,.Hug,label_style(mut v,14.0,MUTED,false))
+                let call = bot_primary(mut v)
+                if s.bot.at.is_some() {
+                    v.button_styled("back-to-chat","Back to ${s.bot.name}",call,.Bot(at,s.service_token,.Return))
+                } else {
+                    v.button_styled("choose-account","Choose a provider",call,.Service(at,s.service_token,.Open))
+                    v.describe(0u8,"Review provider options. Nothing is connected or sent.")
+                }
+            } else {
+                v.text("title", "New chat", label_style(mut v, 18.0, INK, true))
+                v.text_box("hint","Write a note or try /codex for an offline example. Everything stays on this Mac.",.Fill,.Hug,label_style(mut v,14.0,MUTED,false))
+            }
+        }
+        for i in start..last {
+            if historical_result(c,ordered[i].id) is .Some(p) {
+                recorded_tool(mut v,p,"result-${ordered[i].id}",compact)
+            } else {
+                message(s,mut v, ordered[i], width - 2.0 * pad)
+                if i + 1 == last && !ordered[i].author.is_empty() && c.archive.is_none() {reply_tools(s,mut v,ordered[i],start > 0)}
+            }
+        }
+        if c.pending > 0 && page == 0 {
+            v.text("pending", "Running locally…", label_style(mut v, 13.0, MUTED, false))
+        }
+    }
+}
+
+fn composer(s: State, mut v: ui.View<Msg>, compact: bool) {
+    let at = current(s.desk)
+    let c = s.desk.spaces[at.space].chats[at.chat]
+    let wide = v.width() >= 1500.0 && v.height() >= 640.0
+    let roomy = !compact && v.width() >= 1000.0 && v.height() >= 640.0
+    let panel = v.style(ui.Style {
+        bg: .Some(rgb(PAPER)), radius: if wide {20.0} else {15.0}, border_w: 1.0, border: .Some(rgb(0xe4e4e4)), shadow_dy: 1.0, shadow_blur: 3.0, shadow_alpha: 0.07
+    })
+    let input = field_style(mut v, PAPER, if wide {18.0} else {15.0})
+    let muted = label_style(mut v, if wide {16.0} else {12.5}, MUTED, false)
+    let shortcut = if roomy {action_style(mut v,PAPER,MUTED,if wide {16.0} else {13.0},false)} else {action_style(mut v, WASH, BODY, 12.5, false)}
+    let send = v.style(ui.Style {
+        bg: .Some(rgb(INK)), hover_bg: .Some(rgb(0x374858)), pressed_bg: .Some(rgb(0x4b6078)),
+        color: .Some(rgb(PAPER)), radius: 14.0, font: font(13.0, true), pad: ui.Insets.xy(13.0, 6.0)
+    })
+    v.col("composer", ui.Box { style: panel, pad: if roomy {ui.Insets.xy(10.0,12.0)} else {ui.Insets.xy(9.0, 7.0)}, gap: if wide {16.0} else if roomy {12.0} else {5.0} }) { mut v =>
+        if c.unsent != .None {
+            v.text_box("unsent", unsent_message(c.unsent), .Fill, .Hug, muted)
+        } else if c.trial != .Normal {
+            v.text_box("scenario", scenario_message(c.trial), .Fill, .Hug, muted)
+        }
+        if s.context_shown && roomy {
+            let detail = if s.local {"Local notes and drafts are saved on this Mac. Commands run against the offline sample."}
+                else {"This draft stays in this window. No account, bot memory, files or tools are connected to local notes."}
+            v.text_box("scope-info",detail,.Fill,.Hug,muted)
+        }
+        v.field("draft-${at.space}-${at.chat}", if s.activation.is_some() {"Write a local note"} else {"Write a note or type /help"}, c.draft, ui.FieldSpec { style: input, h:if wide {.Fixed(44.0)} else {.Fixed(34.0)} }, { move value => Msg.Draft(move value) })
+        v.on_key(.Enter, ui.Mods {}, .Send)
+        v.on_key(.Enter, ui.Mods { cmd: true }, .Send)
+        let busy = running(c)
+        let prompt = c.draft.trim()
+        let choosing = !busy && c.pending == 0 && (prompt == "/run" || prompt == "/codex")
+        if choosing && prompt == "/codex" {
+            let linked = has_thread(c) && recovery_target(c).is_none()
+            let hint = if linked { "Continue this chat with an offline example." } else { "Choose an example or type a prompt. No model is connected." }
+            v.text_box("fixture-info", hint, .Fill, .Hug, muted)
+            v.row("codex-examples", ui.Box { align: .Center, gap: 5.0 }) { mut v =>
+                v.button_styled("text", "Readback", shortcut, .Example("/codex Check the launch brief."))
+                v.describe(0u8, "Stream a sample reply")
+                v.button_styled("request", "Item", shortcut, .Example("/codex task Review the launch checklist"))
+                v.describe(0u8, "Ask for approval to add one local item")
+                v.button_styled("retry", "Retry", shortcut, .Example("/codex retry"))
+                v.describe(0u8, "Simulate a provider retry")
+                v.button_styled("limit", "Limit", shortcut, .Example("/codex limit"))
+                v.describe(0u8, "Simulate an exhausted context window")
+                v.button_styled("slow", "Slow", shortcut, .Example("/codex slow Stop this reply to verify cancellation."))
+                v.describe(0u8, "Pause the reply until you stop it or it times out")
+            }
+            if linked { session_examples(mut v, at, shortcut) }
+        } else if choosing {
+            v.row("examples", ui.Box { align: .Center, gap: 5.0 }) { mut v =>
+                v.button_styled("plan", "Plan", shortcut, .Example("/run plan Draft the brief, Review the layout, Share notes"))
+                v.button_styled("request", "Request item", shortcut, .Example("/run task Review the launch checklist"))
+                v.button_styled("slow", "Slow reply", shortcut, .Example("/run slow Watch this message appear one piece at a time."))
+            }
+        }
+        v.row("controls", ui.Box { align: .Center, gap: 6.0, min_h: if wide {42.0} else {0.0} }) { mut v =>
+            if roomy && (wide || s.activation.is_some() || !c.draft.is_empty()) && !busy && c.pending == 0 && !choosing {
+                icon_button(mut v,"new-note","New chat","plus",36.0,false,.New)
+                icon_button(mut v,"desk-items","Items","square.3.layers.3d",30.0,false,.Show(.Items))
+                v.button_styled("scope","Context",shortcut,.Context)
+                v.describe(if s.context_shown {ui.EXPANDED} else {0u8},"What this draft can access")
+                icon_button(mut v,"boundaries","Review local permissions","checkmark.shield",30.0,s.context_shown,.Context)
+            }
+            if !wide && !busy && c.pending == 0 && c.draft.is_empty() && s.activation.is_none() {
+                v.button_styled("codex", "/codex", shortcut, .Prompt("/codex "))
+                v.describe(0u8, "Try the Codex protocol offline")
+                v.button_styled("script", "/run", shortcut, .Prompt("/run "))
+                if !compact {
+                    v.button_styled("task", "/task", shortcut, .Prompt("/task "))
+                    v.button_styled("ask", "/ask", shortcut, .Prompt("/ask "))
+                    v.button_styled("help", "/help", shortcut, .Prompt("/help"))
+                }
+            }
+            if choosing && prompt == "/codex" && c.archive.is_none() {
+                v.button_styled("sample","History sample",shortcut,.History(at,s.history.token,.Sample))
+                v.describe(0u8,"Open Launch notes in its own chat with six missing exchanges")
+            }
+            if busy {
+                let latest = c.turns[c.turns.len() - 1]
+                v.text("run-state", turn_status(latest), label_style(mut v, 12.5, LINK, true))
+            }
+            v.space()
+            let model = if busy { provider_name(c.turns[c.turns.len() - 1].provider) }
+                else if prompt == "/codex" || prompt.starts_with("/codex ") { CODEX_AUTHOR }
+                else if prompt == "/run" || prompt.starts_with("/run ") { TURN_AUTHOR }
+                else { "Local only" }
+            if can_show_services(s,c) {
+                v.button_styled("providers","Providers",shortcut,.Service(at,s.service_token,.Open))
+                v.describe(0u8,"Browse chat providers and ChatGPT subscription details")
+            } else if roomy && !busy && !choosing {
+                v.system_symbol("offline","desktopcomputer",20.0,14.0,1,.Color(rgb(MUTED)))
+                v.decorative()
+                v.text("model",model,muted)
+                icon_button(mut v,"all-chats","Show all chats","chevron.down",24.0,s.panel == .Chats,.Show(.Chats))
+            } else { v.text("model", model, muted) }
+            if c.pending > 0 || busy {
+                let token = stop_token(at, c)
+                if !token.is_empty() {
+                    v.button_styled("stop-${token}", "Stop", send, .Stop(at, token.clone()))
+                    v.describe(0u8, "Stop this run (Escape)")
+                }
+            }
+            else {
+                let title = if c.draft.trim().starts_with("/") { "Run" } else { "Add note" }
+                let idle = v.style(ui.Style { bg: .Some(rgb(ACTIVE)), color: .Some(rgb(MUTED)), radius: 14.0,
+                    font: font(13.0, true), pad: ui.Insets.xy(13.0, 6.0) })
+                let disabled = choosing || c.draft.trim().is_empty()
+                if wide || (roomy && !c.draft.is_empty() && !c.draft.trim().starts_with("/")) {
+                    let disk = v.style(ui.Style {bg:.Some(rgb(0xe4e6e6)),hover_bg:.Some(rgb(LINE)),pressed_bg:.Some(rgb(ACTIVE)),
+                        color:.Some(ui.Color.clear()),font:font(1.0,false),radius:21.0,pad:ui.Insets.zero()})
+                    v.stack("send",ui.Box {w:.Fixed(42.0),h:.Fixed(42.0)}) {mut v =>
+                        v.button_box("action",title,.Fill,.Fill,disk,.Send)
+                        if disabled { v.describe(ui.DISABLED,"Enter a note or a prompt first") }
+                        v.system_symbol("arrow","arrow.up",42.0,18.0,1,.Color(rgb(MUTED)))
+                        v.decorative()
+                    }
+                } else {
+                    v.button_styled("send", title, if disabled { idle } else { send }, .Send)
+                    if disabled { v.describe(ui.DISABLED, "Enter a note or a prompt first") }
+                }
+            }
+        }
+    }
+}
+
+fn workspace_view(s: State, mut v: ui.View<Msg>, width: f32) {
+    let active = s.desk.spaces[s.desk.active]
+    let entry = active.entry
+    let c = active.chats[active.current]
+    let request = approval(c)
+    let compact = width < 520.0
+    let wide = v.width() >= 1500.0 && width >= 1050.0
+    let outer = if wide { 21.0 } else if compact { 9.0 } else { 16.0 }
+    let lane = CHAT_COLUMN + 2.0 * (composer_card_pad(compact || v.height()<600.0) + COMPOSER_FIELD_PAD)
+    let inset = if bot_visible(s) {std.num.max(outer,(width - (if wide {10.0} else {6.0}) - lane)*0.5)} else {outer}
+    let inner = width - 2.0 * inset - (if wide { 10.0 } else { 6.0 })
+    let pane = v.style(ui.Style { bg: .Some(rgb(PAPER)), border: .Some(rgb(LINE)), border_w: 1.0, radius: 10.0 })
+    let quiet = label_style(mut v, if wide {15.0} else {12.0}, MUTED, false)
+    let warn = label_style(mut v, 12.5, ALERT, true)
+    v.col("workspace", ui.Box { w: .Fill, h: .Fill, gap: if wide {0.0} else {5.0}, pad: if wide {ui.Insets {right:9.0}} else {ui.Insets { right: 6.0, bottom: 5.0, top: 5.0 }} }) { mut v =>
+        tabs(s, mut v, width)
+        v.col("page", ui.Box { h: .Fill, gap: if wide {6.0} else {10.0}, style: pane, pad: if wide {ui.Insets {left:inset,right:inset,top:12.0,bottom:27.0}} else {ui.Insets.xy(inset,14.0)} }) { mut v =>
+            if bot_visible(s) { bot_view(s,mut v,inner,compact) }
+            else if s.service is .Some(service) { provider_view(s,service,mut v,compact) }
+            else if s.history.stage != .Closed { history_view(s,c,mut v,compact) }
+            else if s.review is .Some(index) { review_question(s, mut v, index) }
+            else if s.log is .Some(cursor) { log_view(c, mut v, cursor, compact) }
+            else if request is .Some(tool) { tool_view(s, mut v, tool, compact) }
+            else { transcript(s, mut v, inner, compact) }
+            if s.save_failed { v.text_box("failure", "Save failed. Your latest changes are only in memory.", .Fill, .Hug, warn) }
+            else if !s.notice.is_empty() {
+                // A verification footer describes where the check ran. Any
+                // failed connection already has its own alert and status.
+                let style = if s.bot.verification_done && bot_visible(s) { quiet } else { warn }
+                v.text_box("notice", s.notice, .Fill, .Hug, style)
+            }
+            if !bot_visible(s) && s.service.is_none() && s.history.stage == .Closed && s.review.is_none() && s.log.is_none() && request.is_none() {
+                if c.opening.is_some() {
+                    waiting_view(current(s.desk), c, mut v, inner)
+                } else {
+                    if recovery_target(c) is .Some(k) {
+                        if !running(c) && c.pending == 0 { recovery_view(current(s.desk), c.turns[k], k, mut v) }
+                    } else if !c.turns.is_empty() && s.page == 0 && c.draft.trim() != "/codex" && c.unsent == .None {
+                        let recent = c.turns[c.turns.len() - 1]
+                        if recent.provider == .Codex && recent.root + 1 == c.lines.len() {
+                            if replay(recent) is .Some(p) { turn_metrics(recent, p, mut v) }
+                        }
+                    }
+                    composer(s, mut v, compact)
+                }
+            }
+            if !bot_visible(s) {
+            v.row("context", ui.Box { align: .Center, gap: 8.0,pad:ui.Insets {left:if wide {16.0} else {0.0}} }) { mut v =>
+                v.system_symbol("computer", "desktopcomputer", 15.0, 13.0, 0, .Color(rgb(MUTED)))
+                v.text("host", host_name(active.entry.key), quiet)
+                v.system_symbol("workspace", "folder", 15.0, 13.0, 0, .Color(rgb(MUTED)))
+                let idle = s.service.is_none() && s.history.stage == .Closed && !active_chat(c) && s.review.is_none() && s.log.is_none()
+                let show_log = !c.turns.is_empty() && idle
+                let show_history = idle && c.pending == 0 && has_thread(c)
+                let room = width - (if show_log { 246.0 } else { 192.0 }) - (if show_history { 66.0 } else { 0.0 })
+                let shown = fit(mut v, entry.name, room, 12.0, false)
+                v.text("name", shown, quiet)
+                v.space()
+                if show_history {
+                    v.button_styled("history","History",action_style(mut v,WASH,LINK,12.0,true),.History(current(s.desk),s.history.token,.Read))
+                    v.describe(0u8,"Read completed exchanges in this chat without running any tools")
+                }
+                if show_log {
+                    v.button_styled("log", "Replay", action_style(mut v, WASH, MUTED, 12.0, true), .Log(c.turns.len() - 1))
+                }
+                if entry.key.starts_with("local/") && s.history.stage == .Closed && s.service.is_none() {
+                    icon_button(mut v, "edit", "Edit ${entry.name}", "slider.horizontal.3", 24.0, false, .Edit)
+                }
+            }
+            }
+        }
+        v.row("status", ui.Box { h: if wide {.Fixed(32.0)} else {.Hug}, align: .Center, gap: 12.0, pad: ui.Insets.xy(6.0, 1.0) }) { mut v =>
+            if s.bot.at.is_some() && !bot_visible(s) {
+                let destination = fit(mut v,"Back to ${s.bot.name}",108.0,12.0,true)
+                v.button_styled("return-bot",destination,action_style(mut v,WASH,LINK,12.0,true),.Bot(current(s.desk),s.service_token,.Return))
+                v.describe(0u8,"Return to the active temporary conversation")
+            } else {
+                let mode = if bot_visible(s) { "Temporary chat" } else if s.local { "Local demo" } else if s.bot.enabled { "Temporary desk" } else { "Temporary demo" }
+                v.text("mode",mode,quiet)
+            }
+            v.space()
+            let runs = live_count(s.desk)
+            if runs > 0 {
+                let approvals = approval_count(s.desk)
+                let word = if approvals == 1 { "approval" } else { "approvals" }
+                let label = if approvals > 0 { "${approvals} ${word}" } else { "${runs} running" }
+                v.button_styled("runs", label, action_style(mut v, WASH, LINK, 12.0, true), .GoRun)
+            } else if pending_count(s.desk) > 0 {
+                v.text("local", "${pending_count(s.desk)} running", quiet)
+            }
+            let waiting = waiting_count(s.desk)
+            if waiting > 0 && !compact { v.text("waiting", "Needs you · ${waiting}", quiet) }
+            if wide {
+                v.system_symbol("check","checkmark",16.0,12.0,1,.Color(rgb(MUTED)))
+                v.decorative()
+                v.button_styled("items","${task_count(s.desk)} open",action_style(mut v,CHROME,MUTED,14.0,false),.Show(.Items))
+                v.system_symbol("chat","bubble.left.and.bubble.right",19.0,14.0,1,.Color(rgb(MUTED)))
+                v.decorative()
+                v.button_styled("history","${active.chats.len()} chats",action_style(mut v,CHROME,MUTED,14.0,false),.Show(.Chats))
+                icon_button(mut v,"sidebar","Toggle sidebar","sidebar.left",26.0,false,.Sidebar)
+                icon_button(mut v,"search","Find","magnifyingglass",26.0,false,.Find(true))
+            } else {v.text("items", "${task_count(s.desk)} open", quiet)}
+        }
+    }
+}

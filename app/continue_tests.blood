@@ -1,0 +1,110 @@
+namespace substrate
+
+fn disconnect_fixture() -> State {
+    let s=failed_question()
+    s.bot.issue=.Transport
+    s.bot.draft="FOLLOW_UP"
+    move s
+}
+
+
+test "disconnect review carries only completed pairs and keeps unsent draft" {
+    let s=disconnect_fixture()
+    compact_event(mut s,.Reconnect)
+    assert s.compact.open && s.compact.pairs==1
+    assert s.compact.lines.len()==2 && s.compact.draft=="FOLLOW_UP"
+    compact_event(mut s,.Check)
+    assert s.compact.chat.stage==.Connecting && s.compact.chat.requests==0
+    compact_event(mut s,.Cancel)
+    assert !s.compact.open && s.bot.lines.len()==4 && s.bot.draft=="FOLLOW_UP"
+}
+
+test "disconnect excludes stale sessions, invalid pairs and unsafe states" {
+    for i in 0..7 {
+        let s=disconnect_fixture()
+        if i==0 {s.bot.issue=.WrongThread}
+        if i==1 {s.bot.lines[1].parent=0}
+        if i==2 {s.memory.saving=true}
+        if i==3 {s.aside.exists=true}
+        if i==4 {s.bot.requests=1}
+        if i==5 {s.bot.lines[3].author=""}
+        if i==6 {s.bot.issue=.Deadline}
+        compact_event(mut s,.Reconnect)
+        assert !s.compact.open
+    }
+    for i in 0..5 {
+        let s=disconnect_fixture()
+        compact_event(mut s,.Reconnect)
+        if i==0 {s.bot.session+=1}
+        if i==1 {s.bot.profile="different"}
+        if i==2 {s.bot.lines[1].body="changed"}
+        if i==3 {s.bot.draft="changed"}
+        if i==4 {s.service_token+=1}
+        compact_event(mut s,.Check)
+        assert s.compact.chat.stage==.Closed
+    }
+}
+
+test "disconnect review at narrow and desktop widths" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let s=disconnect_fixture()
+        assert capture(s,"plan/guide-canon-lost",550,460)
+        let scene=ui.Scene.open<Msg>(4096,550.0,460.0)
+        frame(mut scene,s)
+        let trigger=bot_page().child("outcome").child("options").child("continue")
+        assert click(mut scene,mut s,trigger) && s.compact.open
+        assert scene.focused()==ui.key("compact").child("top").child("cancel")
+        assert capture(s,"plan/guide-canon-continue",550,460)
+        assert capture(s,"plan/guide-canon-continue",910,600)
+        event(mut scene,mut s,.Key {key:.Escape})
+        assert !s.compact.open && scene.focused()==trigger
+        s.bot.lines=[Line {id:1,body:"Unconfirmed"}]
+        s.bot.requests=1
+        s.bot.completions=0
+        s.bot.draft=""
+        compact_event(mut s,.Reconnect)
+        assert s.compact.open && s.compact.pairs==0 && s.compact.draft.is_empty()
+        assert capture(s,"plan/guide-canon-first",550,460)
+    }
+}
+
+test "disconnect replacement peer delivers only chosen history after explicit send" {
+    provide {std.sys.Host} {
+        if std.sys.Env.var("SUBSTRATE_COMPACT_PEER") != .Some("1") {return}
+        let exe=std.sys.Fs.resolve("substrate-recent")?
+        for fail_open in [true,false] {
+            let primary=Vec.new<BotWorker>()
+            defer bot_shutdown(move primary)
+            let candidate=Vec.new<BotWorker>()
+            defer bot_shutdown(move candidate)
+            let s=disconnect_fixture()
+            let session=s.bot.session
+            compact_event(mut s,.Reconnect)
+            compact_event(mut s,.Check)
+            let peer=bot_fixture_command(exe,if fail_open {"chat-error"} else {"sample"})
+            assert peer.program==SUB_SANDBOX && peer.args[1].contains("(deny network*)")
+            assert bot_child(mut candidate,s.compact.chat,peer,"")
+            assert compact_peer_wait(mut primary,mut candidate,mut s,.Checked)
+            assert candidate[0].wire.requests==0
+            compact_event(mut s,.Start)
+            if fail_open {
+                assert compact_peer_wait(mut primary,mut candidate,mut s,.Failed)
+                compact_event(mut s,.Cancel)
+                assert primary.is_empty() && candidate.is_empty() && s.bot.session==session
+                assert s.bot.lines.len()==4 && s.bot.draft=="FOLLOW_UP"
+            } else {
+                assert compact_peer_wait(mut primary,mut candidate,mut s,.Ready)
+                assert bot_target(s) && s.bot.session!=session && !s.memory.host
+                assert primary[0].wire.requests==0 && s.bot.requests==0 && s.bot.lines.len()==2
+                assert s.bot.draft=="FOLLOW_UP"
+                bot_test_event(mut s,.Submit(s.bot.revision))
+                assert daily_wait(mut primary[0],mut s,.Completed)
+                let echo=s.bot.lines[3].body
+                assert echo.contains("FOLLOW_UP") && echo.contains("Earlier answer")
+                assert !echo.contains("Webflow validator") && !echo.contains("Partial response")
+                assert bot_reap(mut primary)
+            }
+        }
+    }
+}

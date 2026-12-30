@@ -1,0 +1,140 @@
+namespace substrate
+
+test "team archive round trip upsert prune keeps primary chat archive unchanged" {
+    provide {std.sys.Host} {
+        let root=sub_scratch()?
+        defer {let _=try std.sys.Fs.remove_tree(root)}
+        let data="${root}/chats"
+        let key="fleet/canon"
+        let a=archive_example()
+        assert archive_save(data,key,mut a)
+        let chat_path="${data}/${archive_leaf(key)}"
+        let before=sub_artifact(chat_path)?
+        let chat_id=a.chats[0].id.clone()
+        let first:Vec<TeamNote> = [TeamNote {name:"Flick",body:"Visual beat"},TeamNote {name:"Loupe"}]
+        assert team_archive_upsert(data,key,chat_id,1,first)
+        let .Some(loaded)=team_archive_load(data,key) else {assert false;return}
+        assert loaded.schema==1 && loaded.revision==1 && loaded.records.len()==1
+        assert team_archive_notes_for(loaded,chat_id,1).len()==2
+        assert team_archive_notes_for(loaded,chat_id,2).is_empty()
+        // Upsert replaces matching (chat_id, turn).
+        let updated:Vec<TeamNote> = [TeamNote {name:"Flick",body:"Updated visual"},TeamNote {name:"Nib",body:"Tight hook"}]
+        assert team_archive_upsert(data,key,chat_id,1,updated)
+        let .Some(reloaded)=team_archive_load(data,key) else {assert false;return}
+        assert reloaded.revision==2 && reloaded.records.len()==1
+        assert reloaded.records[0].notes[0].body=="Updated visual"
+        // Primary fleet-chats file is byte-for-byte untouched.
+        assert sub_artifact(chat_path)?==before
+        // Prune removes records for deleted chat.
+        let other_id=output_digest("other-chat")
+        assert team_archive_upsert(data,key,other_id,1,[TeamNote {name:"Scout",body:"Keep me"}])
+        assert team_archive_prune_chat(data,key,chat_id)
+        let .Some(pruned)=team_archive_load(data,key) else {assert false;return}
+        assert pruned.records.len()==1 && pruned.records[0].chat_id==other_id
+        // Prune missing chat is a no-op that preserves revision.
+        assert team_archive_prune_chat(data,key,chat_id)
+        let .Some(same)=team_archive_load(data,key) else {assert false;return}
+        assert same.revision==pruned.revision
+    }
+}
+
+test "team archive rejects symlinks corrupt bytes locks and invalid records" {
+    provide {std.sys.Host} {
+        let root=sub_scratch()?
+        defer {let _=try std.sys.Fs.remove_tree(root)}
+        let data="${root}/chats"
+        let key="fleet/canon"
+        let chat_id=output_digest("chat")
+        let bad=TeamArchive {schema:1,key:key.clone(),records:[SavedTeamRecord {chat_id:chat_id.clone(),turn:1,notes:[TeamNote {name:"Flick",body:"ok"}]}]}
+        assert team_archive_valid(bad)
+        bad.schema=2
+        assert !team_archive_valid(bad)
+        bad.schema=1
+        bad.records[0].turn=0
+        assert !team_archive_valid(bad)
+        bad.records[0].turn=1
+        bad.records[0].notes=[TeamNote {name:"Flick",body:"api_key=secret"}]
+        assert !team_archive_valid(bad)
+        bad.records[0].notes=[]
+        assert !team_archive_valid(bad)
+        assert team_archive_upsert(data,key,chat_id,1,[TeamNote {name:"Flick",body:"Clean"}])
+        let path="${data}/${team_archive_leaf(key)}"
+        let outside="${root}/untouched"
+        std.sys.write_text(outside,"untouched")?
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.symlink(outside,path)?
+        assert team_archive_load(data,key).is_none()
+        assert !team_archive_upsert(data,key,chat_id,2,[TeamNote {name:"Nib",body:"Nope"}])
+        assert sub_artifact(outside)?=="untouched"
+        std.sys.Fs.remove(path)?
+        std.sys.write_text(path,"{}")?
+        assert team_archive_load(data,key).is_none()
+        let lock="${data}/${team_archive_leaf("fleet/loupe")}.lock"
+        std.sys.Fs.create_dir_mode(lock,448u32)?
+        assert !team_archive_upsert(data,"fleet/loupe",chat_id,1,[TeamNote {name:"Nib",body:"Locked"}])
+    }
+}
+
+test "saved team contributions render in history and restore collapsed without re-triggering consultation" {
+    provide {ui.WindowHost,std.sys.Host} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let root=sub_scratch()?
+        defer {let _=try std.sys.Fs.remove_tree(root)}
+        let s=fleet_picker_fixture()
+        fleet_enable(mut s,root)
+        s.autonomous=true
+        s.ctx_default=true
+        let cmds=ui.Cmds.new<Msg>()
+        fleet_action(mut s,.Pick(3),mut cmds)
+        fleet_action(mut s,.Tab(4),mut cmds)
+        memory_action(mut s,"fleet/canon",.Save)
+        memory_disk(mut s,root)
+        fleet_action(mut s,.OpenChat(s.service_token,s.desk.active),mut cmds)
+        s.bot.opened=true
+        s.bot.stage=.Completed
+        s.bot.requests=1
+        s.bot.completions=1
+        s.bot.lines=[Line {id:1,body:"Work with the team on a launch post."},Line {id:2,parent:1,author:"Canon",body:"Here is the combined launch post."}]
+        s.bot.consultation=Consultation {started:true,notes:[
+            TeamNote {name:"Flick",body:"An orca breaks through a crisp **red waterline**."},
+            TeamNote {name:"Loupe"}]}
+        memory_commit(mut s,root)
+        assert !s.memory.failed && !s.memory.team_failed && s.memory.team_committed==1
+        let saved_id=s.memory.active.clone()
+        // Exit chat, reload from disk, open saved detail, expand team card, capture PNG.
+        fleet_exit(mut s,mut cmds)
+        fleet_action(mut s,.Pick(3),mut cmds)
+        fleet_action(mut s,.Tab(4),mut cmds)
+        memory_action(mut s,"fleet/canon",.Browse)
+        memory_disk(mut s,root)
+        assert !s.memory.failed && !s.memory.team_failed
+        memory_action(mut s,"fleet/canon",.Read(saved_id.clone()))
+        let scene=ui.Scene.open<Msg>(4096,910.0,600.0)
+        scene.prefer(.Instant)
+        let detail=ui.key("fleet").child("reader").child("page-${s.desk.active}-${s.fleet_tab}-${s.fleet_doc}")
+        let card=detail.child("saved-team-1")
+        frame(mut scene,s)
+        assert scene.rect_of(card.child("header").child("contributions")).is_some()
+        assert native_label(scene,card.child("header").child("meta").child("summary"))=="Flick · 1 unavailable"
+        assert click(mut scene,mut s,card.child("header").child("contributions"))
+        assert s.memory.saved_team_turn==1
+        assert native_label(scene,card.child("note-0").child("head").child("name"))=="Flick"
+        assert native_label(scene,card.child("note-1").child("unavailable"))=="No verified reply."
+        assert capture(s,"plan/team-saved-history",910,600)
+        // Resume restores collapsed notes with started=false, waiting=false.
+        memory_action(mut s,"fleet/canon",.Resume)
+        assert s.memory.prior_notes.len()==2
+        fleet_action(mut s,.OpenChat(s.service_token,s.desk.active),mut cmds)
+        s.bot.opened=true
+        s.bot.stage=.Ready
+        s.bot.lines=s.memory.prior.clone()
+        if !s.memory.prior_notes.is_empty() {s.bot.consultation=Consultation {notes:s.memory.prior_notes.clone()}}
+        assert !s.bot.consultation.started && !s.bot.consultation.waiting && !s.bot.consultation.expanded
+        assert s.bot.consultation.notes.len()==2 && s.bot.consultation.notes[0].name=="Flick"
+        // Follow-up turn must NOT invoke consultation_send.
+        let wire=ChatWire {thread:"t-follow",phase:.Ready}
+        let task=TaskBrief {original:"Follow-up note",source_pin:"pin"}
+        assert consultation_send(mut wire,s.bot,task).is_none()
+        assert !s.bot.consultation.started
+    }
+}

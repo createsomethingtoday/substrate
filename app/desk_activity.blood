@@ -1,0 +1,52 @@
+namespace substrate
+
+// Session activity is deliberately separate from serialized Desk records.
+// Never infer a last-used time from the age of a profile file.
+struct DeskUpdate {key:str,at:u64}
+
+fn note_activity(mut s:State,key:str) {
+    if s.observed_at == 0 {return}
+    for i in 0..s.updates.len() {
+        if s.updates[i].key == key {s.updates[i].at = s.observed_at;return}
+    }
+    s.updates.push(DeskUpdate {key:key.clone(),at:s.observed_at})
+}
+
+fn relative_age(now:u64,at:u64) -> str {
+    if at == 0 || now < at {return ""}
+    let minutes = (now-at)/60000000000
+    if minutes == 0 {return "now"}
+    if minutes < 60 {return "${minutes}m"}
+    if minutes < 1440 {return "${minutes/60}h"}
+    "${minutes/1440}d"
+}
+
+fn last_activity(s:State,key:str) -> str {
+    for update in s.updates {
+        if update.key == key {return relative_age(s.observed_at,update.at)}
+    }
+    ""
+}
+
+fn open_items_for(d:Desk,key:str) -> u64 {
+    let n = 0u64
+    for item in d.items {if item.owner == key && !item.done {n += 1}}
+    n
+}
+
+fn threads_visible(s:State,key:str,parent:str) -> bool {
+    !parent.is_empty() && s.chat_tree == key && s.chat_parent == parent
+}
+
+fn chat_disclosure(mut s:State,key:str,parent:str) {
+    if !s.desk.expanded.contains(parent) || !belongs(s.desk,parent,key) {return}
+    let .Some(ix) = space_index(s.desk,key) else {return}
+    if s.desk.spaces[ix].entry.kind != .Bot {return}
+    if threads_visible(s,key,parent) {
+        s.chat_tree = ""
+        s.chat_parent = ""
+    } else {
+        s.chat_tree = key.clone()
+        s.chat_parent = parent.clone()
+    }
+}

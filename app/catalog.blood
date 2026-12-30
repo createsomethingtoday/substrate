@@ -1,0 +1,111 @@
+namespace substrate
+
+// Every key is host/id. A remote member's host is runtime:<environment>.
+// The sidebar can project the same workspace more than once.
+@derive(Copy, Eq, std.Json) enum Kind { Bot, Group, Project }
+@derive(std.Json)
+struct Entry {
+    key: str
+    name: str
+    summary: str
+    kind: Kind = .Bot
+    color: u32
+}
+const DIRECTORY: [Entry; 15] = [
+    Entry { key: "local/kata", name: "Kata", summary: "Weekly design review", color: 0x33735c },
+    Entry { key: "local/systems", name: "Systems & Reliability", summary: "Loupe: Checks are green", color: 0x466987, kind: .Group },
+    Entry { key: "local/client", name: "Client Success", summary: "Bobbin: Handoff is ready", color: 0x875232, kind: .Group },
+    Entry { key: "local/ops", name: "Business Operations", summary: "Canon: Review the launch", color: 0x4c566e, kind: .Group },
+    Entry { key: "local/studio", name: "Create Something", summary: "Mira: Layout is ready", color: 0x394451, kind: .Group },
+    Entry { key: "local/bobbin", name: "Bobbin", summary: "Client handoff", color: 0x944d2f },
+    Entry { key: "local/folio", name: "Folio", summary: "Notes for the next brief", color: 0x716141 },
+    Entry { key: "local/canon", name: "Canon", summary: "Review the launch", color: 0x365c85 },
+    Entry { key: "local/loupe", name: "Loupe", summary: "Checks are green", color: 0x62486a },
+    Entry { key: "local/scout", name: "Scout", summary: "Release notes", color: 0x456c6e },
+    Entry { key: "local/mira", name: "Mira", summary: "The layout is ready", color: 0x346d72 },
+    Entry { key: "local/ash", name: "Ash", summary: "Review the copy", color: 0x925036 },
+    Entry { key: "runtime:lab/bobbin", name: "Bobbin", summary: "Lab · sample workspace", color: 0x685479 },
+    Entry { key: "local/project-site", name: "Agency site", summary: "main", color: 0x315f80, kind: .Project },
+    Entry { key: "local/project-blood", name: "Substrate Blood", summary: "local prototype", color: 0x305f56, kind: .Project },
+]
+struct Membership { group: str, member: str }
+const MEMBERS: [Membership; 10] = [
+    Membership { group: "local/systems", member: "local/loupe" },
+    Membership { group: "local/systems", member: "local/scout" },
+    Membership { group: "local/client", member: "local/bobbin" },
+    Membership { group: "local/client", member: "local/folio" },
+    Membership { group: "local/ops", member: "local/bobbin" },
+    Membership { group: "local/ops", member: "local/canon" },
+    Membership { group: "local/studio", member: "local/loupe" },
+    Membership { group: "local/studio", member: "local/bobbin" },
+    Membership { group: "local/studio", member: "local/mira" },
+    Membership { group: "local/studio", member: "local/ash" },
+]
+
+fn belongs(d: Desk, group: str, key: str) -> bool {
+    for space in d.spaces {
+        if (group.is_empty() || space.entry.key == group) && space.members.contains(key) { return true }
+    }
+    false
+}
+
+fn is_group(d: Desk, key: str) -> bool {
+    let .Some(i) = space_index(d, key) else { return false }
+    d.spaces[i].entry.kind == .Group
+}
+
+fn toggle_group(mut d: Desk, key: str) {
+    if !is_group(d, key) { return }
+    for i in 0..d.expanded.len() {
+        if d.expanded[i] == key {
+            let _ = d.expanded.remove(i) ?? ""
+            return
+        }
+    }
+    d.expanded.push(key.clone())
+}
+
+struct Row {
+    index: u64
+    parent: str = ""
+    chat: Option<u64> = .None
+    item: Option<u64> = .None
+}
+
+fn rows(d: Desk, query: str) -> Vec<Row> {
+    let result: Vec<Row> = []
+    let term = std.text.ascii_lower_str(query.trim())
+    for i in 0..d.spaces.len() {
+        let entry = d.spaces[i].entry
+        if entry.kind == .Project { continue }
+        if !term.is_empty() {
+            let purpose = entry.kind == .Bot && std.text.ascii_lower_str(entry.summary).contains(term)
+            if std.text.ascii_lower_str(entry.name).contains(term) || entry.key.contains(term) || purpose {
+                result.push(Row { index: i })
+            }
+            continue
+        }
+        if belongs(d, "", entry.key) { continue }
+        result.push(Row { index: i })
+        if entry.kind == .Group && d.expanded.contains(entry.key) {
+            for j in 0..d.spaces.len() {
+                if d.spaces[i].members.contains(d.spaces[j].entry.key) {
+                    result.push(Row { index: j, parent: entry.key.clone() })
+                }
+            }
+        }
+    }
+    move result
+}
+
+// Substrate's reveal policy opens the first parent only if no parent is open.
+fn reveal(mut d: Desk, key: str) {
+    for group in d.expanded { if belongs(d, group, key) { return } }
+    for i in 0..d.spaces.len() {
+        if d.spaces[i].members.contains(key) {
+            let group = d.spaces[i].entry.key.clone()
+            toggle_group(mut d, group)
+            return
+        }
+    }
+}

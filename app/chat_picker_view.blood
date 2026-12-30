@@ -1,0 +1,79 @@
+namespace substrate
+
+fn pick_msg(s:State,op:PickOp) -> Msg {
+    .Bot(current(s.desk),s.service_token,.PickContext(s.bot.picker_epoch,op.clone()))
+}
+
+fn picker_view(s:State,mut v:ui.View<Msg>,width:f32,reveal:f32 = 1.0) {
+    let p=s.bot.picker
+    let small=width<580.0 || v.height()<550.0
+    let muted=label_style(mut v,12.5,MUTED,false)
+    let bold=label_style(mut v,14.0,INK,true)
+    let normal=label_style(mut v,13.5,BODY,false)
+    let low=action_style(mut v,WASH,INK,12.5,true)
+    let blue=v.style(ui.Style {bg:.Some(rgb(OB_PROGRESS_BG)),hover_bg:.Some(rgb(0xdce8ff)),pressed_bg:.Some(rgb(OB_PROGRESS_BORDER)),border_w:1.0,border:.Some(rgb(OB_PROGRESS_BORDER)),color:.Some(rgb(OB_PROGRESS_FG)),font:font(12.5,true),radius:7.0,pad:ui.Insets.xy(9.0,5.0)})
+    let epoch=s.bot.picker_epoch
+    let at=current(s.desk)
+    let stamp=s.service_token
+    let panel=v.style(ui.Style {bg:.Some(motion_mix(PAPER,CHROME,reveal)),border_w:1.0,border:.Some(motion_mix(LINK,LINE,reveal)),radius:14.0})
+    v.col("picker",ui.Box {w:.Fill,h:.Fill,style:panel,pad:ui.Insets.xy(14.0,10.0),gap:if small {5.0} else {10.0}}) {mut v =>
+        v.key(.Escape,ui.Mods {},pick_msg(s,.Cancel))
+        v.row("head",ui.Box {gap:6.0,align:.Center}) {mut v =>
+            if p.source.is_some() && !s.bot.inspecting {icon_button(mut v,"back","Back to chats","chevron.left",26.0,false,pick_msg(s,.Back))}
+            let title=if p.source is .Some(src) {"${src.name} → ${session_label(s,s.bot)}"} else {"Add context to ${session_label(s,s.bot)}"}
+            v.text("title",fit(mut v,title,width-125.0,14.0,true),bold)
+            v.space()
+            icon_button(mut v,"close","Close context picker","xmark",26.0,false,pick_msg(s,.Cancel))
+        }
+        if p.source is .Some(src) {
+            let count=0u64
+            for yes in p.chosen {if yes {count+=1}}
+            v.row("scope",ui.Box {gap:6.0,align:.Center}) {mut v =>
+                v.button_styled("all","All",if count==p.chosen.len() {blue} else {low},pick_msg(s,.All))
+                v.button_styled("latest","Latest",if count==1 && p.chosen[p.chosen.len()-1] {blue} else {low},pick_msg(s,.Latest))
+                v.space()
+                v.text("count","${count} of ${p.chosen.len()} exchanges",muted)
+            }
+            v.scroll("exchanges",ui.Box {h:.Fill,gap:7.0}) {mut v =>
+                for i in 0..p.chosen.len() {
+                    let yes=p.chosen[i]
+                    let sel=if s.instant_ink {if yes {1.0f32} else {0.0f32}} else {std.num.clamp(v.spring("pair-sel-${i}",if yes {1.0} else {0.0},motion.SWIFT),0.0,1.0)}
+                    let card=v.style(ui.Style {bg:.Some(rgb(PAPER)),border_w:1.0,border:.Some(motion_mix(LINE,LINK,0.65*sel)),radius:9.0})
+                    v.col("pair-${i}",ui.Box {w:.Fill,style:card,gap:6.0,pad:ui.Insets.xy(10.0,9.0)}) {mut v =>
+                        v.row("top",ui.Box {align:.Center,gap:6.0}) {mut v =>
+                            v.button_styled("toggle",if yes {"✓ Included"} else {"Include"},if yes {blue} else {low},pick_msg(s,.Toggle(i)))
+                            v.text("index","Exchange ${i+1}",muted)
+                        }
+                        v.text_box("prompt",if yes {src.lines[i*2].body.clone()} else {fit(mut v,src.lines[i*2].body,width-62.0,14.0,true)},.Fill,.Hug,bold)
+                        if yes {v.text_box("answer",src.lines[i*2+1].body,.Fill,.Hug,normal)}
+                    }
+                }
+            }
+            v.row("footer",ui.Box {align:.Center,gap:8.0}) {mut v =>
+                v.text_box("note",if p.note.is_empty() {"Snapshot · Text only"} else {p.note.clone()},.Fill,.Hug,if p.note.is_empty() {muted} else {label_style(mut v,12.5,ALERT,true)})
+                v.button_styled("attach",if s.bot.inspecting {"Update"} else {"Attach"},bot_primary(mut v),pick_msg(s,.Attach))
+            }
+        } else {
+            v.row("find",ui.Box {align:.Center,gap:8.0}) {mut v =>
+                v.field("query","Search bots or messages",p.saved.query,ui.FieldSpec {w:.Fill,h:.Fixed(32.0),style:v.style(ui.Style {bg:.Some(rgb(PAPER)),border_w:1.0,border:.Some(rgb(LINE)),radius:8.0,pad:ui.Insets.xy(9.0,4.0),font:ui.Font.sized(13.5,ui.FACE_REGULAR)})},{move q => Msg.Bot(at,stamp,.PickContext(epoch,.Query(move q)))})
+                v.on_key(.Enter,ui.Mods {},pick_msg(s,.Search))
+                v.button_styled("search",if p.saved.busy {"Searching…"} else {"Search saved"},blue,pick_msg(s,.Search))
+            }
+            v.scroll("results",ui.Box {h:.Fill,gap:7.0}) {mut v =>
+                for saved in [false,true] {
+                    let list=if saved {p.saved.results.clone()} else {p.live.clone()}
+                    if !saved && list.is_empty() {v.text_box("empty","No matching idle chats. Search saved chats by name or message.",.Fill,.Hug,muted)}
+                    if saved && !p.saved.note.is_empty() {v.text_box("note",p.saved.note,.Fill,.Hug,muted)}
+                    for i in 0..list.len() {
+                        let src=list[i]
+                        let excerpt=shorten(src.lines[0].body,120).replace("\n"," ")
+                        v.col("source-${saved}-${i}",ui.Box {w:.Fill,style:ob_card_style(mut v,PAPER,9.0),pad:ui.Insets.xy(9.0,7.0),gap:3.0}) {mut v =>
+                            v.button_box("choose",fit(mut v,src.title,width-80.0,13.0,true),.Fill,.Fixed(27.0),action_style(mut v,PAPER,LINK,13.0,true),pick_msg(s,.Choose(saved,i)))
+                            v.text("excerpt",fit(mut v,excerpt,width-70.0,13.5,false),normal)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

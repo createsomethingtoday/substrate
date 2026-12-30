@@ -1,0 +1,73 @@
+namespace substrate
+
+fn extension_fixture() -> State {
+    let s = fleet_picker_fixture()
+    s.ctx_default = true
+    s.autonomous = true
+    s.fleet_tab = 4
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s,.Fleet(.Continue),mut cmds)
+    bot_test_event(mut s,.Connect)
+    s.bot.stage = .Ready
+    s.bot.opened = true
+    s.bot.account_checked = true
+    move s
+}
+
+test "extension navigation parks the current bot without sending or clicking the desktop" {
+    provide {std.sys.Host,ui.WindowHost} {
+        let s = extension_fixture()
+        bot_test_send(mut s,"Open my skills")
+        assert !s.fleet_session && s.fleet_tab==1 && s.parked.len()==1
+        assert s.parked[0].bot.draft.is_empty() && s.parked[0].bot.requests==0
+        assert studio_click(s,1)==1.0
+        s.observed_at += 210000000
+        assert studio_click(s,1)==0.5
+        assert capture(s,"plan/extension-click",550,460)
+        s.instant_ink = true
+        assert studio_click(s,1)==0.0
+        s.instant_ink = false
+        s.observed_at += 300000000
+        assert studio_click(s,1)==0.0
+        assert capture(s,"plan/extension-skills",550,460)
+        assert capture(s,"plan/extension-skills",1120,740)
+    }
+}
+
+test "extension shortcut persists restores and removes without a provider turn" {
+    provide {std.sys.Host,ui.WindowHost} {
+        let dir = sub_scratch()?
+        defer {let _ = try std.sys.Fs.remove_tree(dir)}
+        let s = extension_fixture()
+        bot_test_send(mut s,"Add a shortcut to Connectors")
+        studio_step(mut s,dir)
+        assert studio_load(dir)==2 && s.bot.requests==0
+        assert capture(s,"plan/extension-shortcut",550,460)
+        bot_test_event(mut s,.Shortcut)
+        assert !s.fleet_session && s.fleet_tab==2
+        let other = extension_fixture()
+        other.studio.shortcut = studio_load(dir)
+        bot_test_send(mut other,"Remove shortcut")
+        studio_step(mut other,dir)
+        assert studio_load(dir)==3 && other.bot.requests==0
+    }
+}
+
+test "extension draft requires one fenced block and never runs code or navigates" {
+    provide {std.sys.Host,ui.WindowHost} {
+        let dir = sub_scratch()?
+        defer {let _ = try std.sys.Fs.remove_tree(dir)}
+        let s = extension_fixture()
+        let reply = "Draft\n```blood\nnamespace demo\nfn label() -> str { \"Open my skills\" }\n```"
+        assert studio_code("${reply}\n${reply}").is_empty() && studio_code("```sh\nopen\n```").is_empty()
+        s.bot.stage = .Completed
+        s.bot.requests = 1
+        s.bot.completions = 1
+        s.bot.lines = [Line {id:1,body:"Extend Substrate: add a label"},Line {id:2,author:s.bot.name.clone(),body:reply.clone()}]
+        studio_step(mut s,dir)
+        assert s.fleet_session && s.bot.studio_note.contains("Draft only") && s.studio.shortcut==3
+        assert capture(s,"plan/extension-draft",550,460)
+        let path = studio_save(dir,studio_code(reply))
+        assert path.ends_with(".blood") && std.sys.Fs.read_regular_bounded_nofollow(path,1024)?.to_str()?==studio_code(reply)
+    }
+}

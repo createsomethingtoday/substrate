@@ -1,0 +1,102 @@
+namespace substrate
+
+// Exercise both pipes on each pass. The slow peer withholds turn/completed
+// until interrupted, so a serialized implementation cannot pass by chance.
+fn parallel_peer_wait(mut primary:BotWorker,mut side:Vec<BotWorker>,mut s:State,wanted:BotStage) -> bool
+    needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock} {
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    while std.sys.Clock.now() < deadline {
+        aside_step(mut side,mut s,"",false)
+        bot_pump(mut primary,mut s,BotAccess {desktop:true})
+        if s.bot.stage != .Sending || s.aside.chat.stage == .Failed {return false}
+        if s.aside.chat.stage == wanted && (wanted!=.Checked || daily_can_start(s.aside.chat)) && s.bot.deltas == 2 {return true}
+        std.sys.Clock.sleep(std.time.millis(8))
+    }
+    false
+}
+
+test "parallel quick isolated peers answer while the primary waits for interrupt" {
+    provide {std.sys.Host} {
+        if std.sys.Env.var("SUBSTRATE_PARALLEL_PEER") != .Some("1") {return}
+        let exe = std.sys.Fs.resolve(".blood/worker-candidate")?
+        for pair in [(false,false),(true,false),(false,true),(true,true)] {
+        let (cancel_side,worker) = pair
+        let primary = Vec.new<BotWorker>()
+        defer bot_shutdown(move primary)
+        let side = Vec.new<BotWorker>()
+        defer bot_shutdown(move side)
+        let s = fleet_picker_fixture()
+        let cmds = ui.Cmds.new<Msg>()
+        if worker {on(mut s,.Fleet(.UseSkill(0)),mut cmds)} else {on(mut s,.Fleet(.Tab(4)),mut cmds)}
+        on(mut s,.Fleet(.Continue),mut cmds)
+        bot_test_event(mut s,.Connect)
+        let busy = bot_fixture_command(exe,"slow")
+        assert busy.program == SUB_SANDBOX && busy.args[1].contains("(deny network*)")
+        assert bot_child(mut primary,s.bot,busy,"")
+        assert daily_wait(mut primary[0],mut s,.Checked)
+        bot_test_event(mut s,.StartChat)
+        assert daily_wait(mut primary[0],mut s,.Ready)
+        bot_test_send(mut s,"busy")
+        assert daily_wait(mut primary[0],mut s,.Sending)
+        bot_test_event(mut s,.Draft("Main draft only"))
+        let session = s.bot.session
+        on(mut s,.Aside(session,s.aside.epoch,.Show),mut cmds)
+        assert s.aside.shown
+        if worker {parallel_act(mut s,.Delegate);assert s.aside.worker}
+        on(mut s,.Aside(session,s.aside.epoch,.Check),mut cmds)
+        assert s.aside.chat.stage == .Connecting
+        let quick = bot_fixture_command(exe,if worker {if cancel_side {"worker-slow"} else {"worker"}} else if cancel_side {"quick-slow"} else {"quick"})
+        assert quick.program == SUB_SANDBOX && quick.args[1].contains("(deny network*)")
+        assert bot_child(mut side,s.aside.chat,quick,"")
+        assert primary[0].child.pid() != side[0].child.pid()
+        assert parallel_peer_wait(mut primary[0],mut side,mut s,.Checked)
+        assert s.bot.lines.len() == 2 && s.bot.lines[0].body == "busy"
+        let partial = s.bot.lines[1].body.clone()
+        assert partial.contains("busy")
+        on(mut s,.Aside(session,s.aside.epoch,.Start),mut cmds)
+        assert parallel_peer_wait(mut primary[0],mut side,mut s,.Ready)
+        on(mut s,.Aside(session,s.aside.epoch,.Draft("1")),mut cmds)
+        let expected = if worker {"Main draft only"} else {"1"}
+        assert s.aside.chat.draft == expected
+        let revision = s.aside.chat.revision
+        on(mut s,.Aside(session,s.aside.epoch,.Send(revision)),mut cmds)
+        if cancel_side {
+            let deadline = std.sys.Clock.now()+5_000_000_000
+            while s.aside.chat.deltas < 2 && std.sys.Clock.now() < deadline {
+                aside_step(mut side,mut s,"",false)
+                bot_pump(mut primary[0],mut s,BotAccess {desktop:true})
+                std.sys.Clock.sleep(std.time.millis(8))
+            }
+            assert s.aside.chat.first_text_ms.is_some() && s.bot.first_text_ms.is_some()
+            parallel_act(mut s,.Stop)
+            assert parallel_peer_wait(mut primary[0],mut side,mut s,.Cancelled)
+            assert side.is_empty() && s.bot.stage == .Sending && s.bot.draft == "Main draft only"
+            assert s.aside.chat.completions == 0 && !s.aside.chat.uncertain
+            parallel_act(mut s,.Copy)
+            assert !s.aside.copy
+            continue
+        }
+        parallel_act(mut s,.Back)
+        assert parallel_peer_wait(mut primary[0],mut side,mut s,.Completed)
+        assert side.is_empty() && !s.aside.shown && s.aside.chat.first_text_ms.is_some()
+        parallel_act(mut s,.Show)
+        parallel_act(mut s,.Copy)
+        assert s.aside.copy && s.copy_target.is_none()
+        assert s.aside.chat.requests == 1 && s.aside.chat.completions == 1
+        assert s.aside.chat.lines.len() == 2 && s.aside.chat.lines[0].body == expected
+        let answer = s.aside.chat.lines[1].body.clone()
+        assert answer == "Sample reply — you wrote: \"${expected}\""
+        assert s.bot.session == session && s.bot.stage == .Sending && s.bot.draft == "Main draft only"
+        assert s.bot.lines.len() == 2 && s.bot.lines[1].body == partial
+        on(mut s,.Aside(session,s.aside.epoch,.Back),mut cmds)
+        assert !s.aside.shown
+        bot_test_event(mut s,.Stop)
+        assert s.bot.stage == .Stopping
+        assert daily_wait(mut primary[0],mut s,.Cancelled)
+        aside_step(mut side,mut s,"",false)
+        assert s.bot.requests == 1 && s.bot.completions == 0 && !s.bot.uncertain
+        assert s.bot.lines[1].body == partial && s.bot.draft == "Main draft only"
+        assert s.aside.chat.stage == .Completed && s.aside.chat.lines[1].body == answer
+        }
+    }
+}

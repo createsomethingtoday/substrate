@@ -1,0 +1,304 @@
+namespace substrate
+
+fn memory_pipe_worker(s:State,tool_input:str,item_id:str,req_id:str) -> Option<BotWorker> needs {std.sys.Process,std.sys.Clock} {
+    let cmd=std.sys.command("/bin/cat")
+    let child=try {std.sys.spawn_io(cmd,std.sys.SpawnOptions {stdin:.Pipe,stdout:.Capture,stderr:.Null,own_group:true,reset_sigpipe:true})?} catch {
+        _ => return .None
+    }
+    let .Some(owner)=s.bot.at else {child.abort();return .None}
+    let .Some(ctx)=s.bot.fleet_context else {child.abort();return .None}
+    let tool=FleetTool {
+        team:true,provider:"host",channels:HOST_MARK,
+        kind:"save_memory",input:tool_input.clone(),item:item_id.clone(),
+        turn:"turn-1",called:true,done:false,request_ids:[req_id.clone()],item_ids:[item_id.clone()]
+    }
+    let wire=ChatWire {
+        thread:"thr-mem",turn:"turn-1",phase:.Streaming,accepted:true,started:true,
+        requests:s.bot.requests,task_pin:task_pin(ctx),tool
+    }
+    .Some(BotWorker {
+        session:s.bot.session,owner,route:s.bot.route,root:"",child:move child,
+        wire:move wire,read_id:req_id.clone(),since:std.sys.Clock.now(),wall:std.sys.Clock.wall().ns,
+        turn_written:true
+    })
+}
+
+fn memory_read_pipe(move w:BotWorker) -> str needs {std.sys.Fs,std.sys.Process,std.sys.Clock} {
+    w.child.close_stdin()
+    let out:Vec<u8> = []
+    let deadline=std.sys.Clock.now()+2_000_000_000u64
+    while std.sys.Clock.now()<deadline {
+        let buf=std.bytes.Bytes.new()
+        let n=try {w.child.read_stdout_within(mut buf,50)?} catch {
+            std.sys.IoError {kind:.TimedOut,..} => continue
+            _ => break
+        }
+        if n==0 {break}
+        for b in buf.view_of() {out.push(b)}
+    }
+    let _=bot_cleanup(move w)
+    try {std.text.from_utf8(out)?} catch {_ => ""}
+}
+
+test "workspace memory resumed chat evaluates active user turn including streaming and malformed cases" {
+    let s=failed_question()
+    let b=s.bot.clone()
+    b.stage=.Sending
+    b.requests=1
+    b.completions=0
+    b.lines=[
+        Line {id:1,body:"no shell, no commands, explain only"},
+        Line {id:2,parent:1,author:b.name.clone(),body:"Understood."},
+        Line {id:3,body:"Earlier question two"},
+        Line {id:4,parent:3,author:b.name.clone(),body:"Earlier answer two."},
+        Line {id:5,body:"Earlier question three"},
+        Line {id:6,parent:5,author:b.name.clone(),body:"Earlier answer three."},
+        Line {id:7,body:"Take a screenshot"}
+    ]
+    b.host_kind="mac_command"
+    b.host_input="pwd"
+    assert harness_shell_turn(b)
+    assert harness_permits(b,true)
+    b.host_kind="mac_screen"
+    b.host_input="main"
+    assert harness_permits(b,true)
+    b.lines.push(Line {id:8,parent:7,author:b.name.clone(),body:"Checking..."})
+    let .Some(active_u)=active_user_line(b) else {assert false;return}
+    assert active_u.id==7 && active_u.body=="Take a screenshot"
+    assert harness_permits(b,true)
+    b.lines[6].body="no shell, no commands, explain only"
+    b.host_kind="mac_command"
+    b.host_input="pwd"
+    assert !harness_shell_turn(b)
+    assert !harness_permits(b,true)
+    b.lines[6]=Line {id:7,parent:6,author:b.name.clone(),body:"Orphan assistant"}
+    assert active_user_line(b).is_none()
+    assert !harness_shell_turn(b)
+}
+
+test "workspace memory relative root persistence stale writer merge utf8 corruption and symlinks" {
+    provide {std.sys.Host} {
+        let rel_root=".blood/rel-mem-test-build69"
+        let _=try std.sys.Fs.remove_tree(rel_root)
+        defer {let _=try std.sys.Fs.remove_tree(rel_root)}
+        let mem_a=workspace_memory_load(rel_root)
+        let mem_b=workspace_memory_load(rel_root)
+        assert mem_a.notes.is_empty() && mem_a.revision==0
+        let rule_a="Use Blood’s native runtime — never Three.js."
+        assert workspace_memory_save(mut mem_a,rel_root,rule_a,"Canon")==.Some(1)
+        let rule_b="Keep /Users/Micah/Private local only."
+        assert workspace_memory_save(mut mem_b,rel_root,rule_b,"Canon")==.Some(2)
+        let .Some(reloaded)=workspace_memory_load_exact(rel_root) else {assert false;return}
+        assert reloaded.revision==2 && reloaded.notes.len()==2
+        assert reloaded.notes[0].text==rule_a && reloaded.notes[1].text==rule_b
+        // Case-insensitive dedup updates in place without duplicating.
+        assert workspace_memory_save(mut mem_a,rel_root,"use blood’s native runtime — never three.js.","Canon")==.Some(2)
+        let .Some(deduped)=workspace_memory_load_exact(rel_root) else {assert false;return}
+        assert deduped.revision==3 && deduped.notes.len()==2
+        for bad in ["","  ","line1\nline2","line1\rline2","password=fixture","api_key=abc123",std.text.repeat("x",513)] {
+            assert !workspace_memory_valid_note(bad)
+            assert workspace_memory_save(mut mem_a,rel_root,bad,"Canon").is_none()
+        }
+        let prompt=workspace_memory_prompt(deduped)
+        assert prompt.contains("Workspace memory (operator-approved rules)") && prompt.contains("native runtime")
+        for i in 2..32u64 {
+            assert workspace_memory_save(mut mem_a,rel_root,"Rule number ${i} verified.","Canon")==.Some(i+1)
+        }
+        assert workspace_memory_save(mut mem_a,rel_root,"Rule number 33 should fail.","Canon").is_none()
+        assert workspace_memory_load(rel_root).notes.len()==32
+        // Corrupt file fails closed and is never clobbered.
+        let bad_root=".blood/rel-mem-corrupt-build69"
+        let _=try std.sys.Fs.remove_tree(bad_root)
+        defer {let _=try std.sys.Fs.remove_tree(bad_root)}
+        std.sys.Fs.create_dir_mode(bad_root,448u32)?
+        let bad_dir=std.sys.Fs.resolve(bad_root)?
+        std.sys.Fs.write_atomic("${bad_dir}/${WORKSPACE_MEMORY_FILE}",std.bytes.of_str("{corrupt"))?
+        assert workspace_memory_load_exact(bad_root).is_none()
+        assert workspace_memory_save(mut mem_a,bad_root,"Should not overwrite corrupt file","Canon").is_none()
+        assert std.sys.Fs.read_regular_bounded_nofollow("${bad_dir}/${WORKSPACE_MEMORY_FILE}",128)?.to_str()?=="{corrupt"
+        // Symlinked workspace-memory-v1.json inside relative root rejected.
+        let sym_root=".blood/rel-mem-sym-build69"
+        let _=try std.sys.Fs.remove_tree(sym_root)
+        defer {let _=try std.sys.Fs.remove_tree(sym_root)}
+        std.sys.Fs.create_dir_mode(sym_root,448u32)?
+        let rel_dir=std.sys.Fs.resolve(rel_root)?
+        let sym_dir=std.sys.Fs.resolve(sym_root)?
+        let cmd=std.sys.command("/bin/ln")
+        cmd.args=["-s","${rel_dir}/${WORKSPACE_MEMORY_FILE}","${sym_dir}/${WORKSPACE_MEMORY_FILE}"]
+        cmd.timeout_ns=5_000_000_000
+        let res=std.sys.Process.run_status(cmd)?
+        assert res.status==.Code(0u8)
+        assert workspace_memory_load_exact(sym_root).is_none()
+        let sym_mem=workspace_memory_load(sym_root)
+        assert sym_mem.notes.is_empty()
+        assert workspace_memory_save(mut sym_mem,sym_root,"Injected","Canon").is_none()
+    }
+}
+
+test "workspace memory requires explicit confirmation UI and blocks auto-approval" {
+    provide {std.sys.Host,ui.WindowHost} {
+        // host_spec counts: 1 ctx_only, 6 non-team (+turbopuffer_search), 8 team (+ask_teammate, save_memory, turbopuffer_search).
+        let .List {items:ctx_items}=std.json.decode<std.json.Value>(host_spec(true,true))? else {assert false;return}
+        assert ctx_items.len()==1 && rpc_text(ctx_items[0],"name")=="ctx_search"
+        let .List {items:base_items}=std.json.decode<std.json.Value>(host_spec(false,false))? else {assert false;return}
+        assert base_items.len()==6 && rpc_text(base_items[5],"name")=="turbopuffer_search"
+        let .List {items:team_items}=std.json.decode<std.json.Value>(host_spec(false,true))? else {assert false;return}
+        assert team_items.len()==8 && rpc_text(team_items[5],"name")=="ask_teammate" && rpc_text(team_items[6],"name")=="save_memory" && rpc_text(team_items[7],"name")=="turbopuffer_search"
+        // host_matches rejects save_memory unless team && HOST_MARK.
+        let call_item=std.json.decode<std.json.Value>(r#"{"tool":"save_memory","namespace":null,"arguments":{"input":"Use native Blood runtime."}}"#)?
+        assert !host_matches(FleetTool {provider:"host",channels:CTX_MARK,team:true},call_item,true)
+        assert !host_matches(FleetTool {provider:"host",channels:HOST_MARK,team:false},call_item,true)
+        assert host_matches(FleetTool {provider:"host",channels:HOST_MARK,team:true},call_item,true)
+        // Allow save_memory after ctx_search in HOST_MARK.
+        let w=fleet_tool_fixture()
+        w.tool=FleetTool {provider:"host",channels:HOST_MARK,team:true}
+        let writes:Vec<str> = []
+        assert fleet_tool_event(mut w,ctx_start("c1","Blood runtime"),mut writes)
+        assert ctx_settle(mut w,910,"c1","Blood runtime","Found Blood runtime")
+        assert fleet_tool_event(mut w,ctx_start("c2","Use Blood runtime.","save_memory"),mut writes)
+        // harness_permits NEVER auto-approves save_memory (foreground or background).
+        let s=team_picker_ready_fixture()
+        s.bot.stage=.Sending
+        s.bot.requests=1
+        s.bot.completions=0
+        s.bot.lines=[Line {id:1,body:"Update our memory: we use Blood runtime."}]
+        s.bot.host_kind="save_memory"
+        s.bot.host_input="We use Blood runtime; save only after I approve."
+        s.bot.read_request="valid-key"
+        assert !harness_permits(s.bot,true) && !harness_permits(s.bot,false)
+        assert thinking_label(s,s.bot)=="Waiting for approval…"
+        // Confirmation UI renders Decline and Save rule with exact proposed rule text at 550x460 and 1120x740.
+        for size in [(550u64,460u64),(1120u64,740u64)] {
+            let (rw,rh)=size
+            let scene=ui.Scene.open<Msg>(4096,rw.to_f32(),rh.to_f32())
+            scene.prefer(.Instant)
+            frame(mut scene,s)
+            let page=bot_page()
+            let actions=page.child("read-actions")
+            assert native_label(scene,page.child("read-heading"))=="Save this rule to workspace memory?"
+            assert native_label(scene,actions.child("deny"))=="Decline"
+            assert native_label(scene,actions.child("allow"))=="Save rule"
+            assert inside_output(scene,page,actions.child("deny")) && inside_output(scene,page,actions.child("allow"))
+            assert native_label(scene,page.child("read-preview").child("excerpt"))==s.bot.host_input
+        }
+        // Stale key rejected; valid key records explicit choice and rotates token.
+        let before_token=s.service_token
+        bot_test_event(mut s,.ReadDecision("wrong-key",true))
+        assert s.bot.read_choice.is_none() && s.service_token==before_token
+        bot_test_event(mut s,.ReadDecision("valid-key",true))
+        assert s.bot.read_choice==.Some(true) && s.service_token==before_token+1
+        // Binding invariants stay intact when s.workspace_memory updates mid-chat.
+        let fs=fleet_picker_fixture()
+        fs.autonomous=true
+        fs.ctx_default=true
+        let cmds=ui.Cmds.new<Msg>()
+        fs.workspace_memory=WorkspaceMemory {schema:1,revision:1,notes:[WorkspaceMemoryNote {text:"Use native Blood runtime.",saved_by:"Canon"}]}
+        fleet_action(mut fs,.Pick(3),mut cmds)
+        fleet_action(mut fs,.Tab(4),mut cmds)
+        fleet_action(mut fs,.OpenChat(fs.service_token,fs.desk.active),mut cmds)
+        let .Some(fc)=fs.bot.fleet_context else {assert false;return}
+        assert fc.instructions.contains("Workspace memory (operator-approved rules)") && fc.instructions.contains("Use native Blood runtime.")
+        assert fc.instructions.ends_with(HOST_BASE)
+        assert creative_chat(fs.bot)
+        assert fleet_bound(fs,current(fs.desk))
+        fs.workspace_memory.notes.push(WorkspaceMemoryNote {text:"Second rule.",saved_by:"Canon"})
+        assert fleet_bound(fs,current(fs.desk))
+        let .Some(job)=team_prepare_for(fs,0,"Bobbin: check runtime","req-1") else {assert false;return}
+        let .Some(jc)=job.child.fleet_context else {assert false;return}
+        assert jc.instructions.contains("Second rule.") && jc.instructions.contains("stop calling tools after any decline")
+        fs.bot.read_request="req-1"
+        assert team_bound(job,fs)
+    }
+}
+
+fn memory_absent(path:str) -> bool needs {std.sys.Fs} {
+    try {!std.sys.Fs.exists(path)?} catch {_ => false}
+}
+
+test "workspace memory request persists only after explicit Save rule click and declines otherwise" {
+    provide {std.sys.Host} {
+        let rel_root=".blood/rel-mem-e2e-build69"
+        let _=try std.sys.Fs.remove_tree(rel_root)
+        defer {let _=try std.sys.Fs.remove_tree(rel_root)}
+        let utf8_rule="Use Blood’s native runtime — keep /Users/Micah/Private local."
+        let mem_path="${rel_root}/${WORKSPACE_MEMORY_FILE}"
+        // 1. Pending choice (even with affirmative/conditional/revoked text) writes nothing.
+        let s1=team_picker_ready_fixture()
+        s1.bot.stage=.Sending
+        s1.bot.requests=1
+        s1.bot.completions=0
+        s1.bot.lines=[Line {id:1,body:"Update our memory: we use Blood runtime; save only after I approve."}]
+        s1.bot.host_kind="save_memory"
+        s1.bot.host_input=utf8_rule.clone()
+        let .Some(w1)=memory_pipe_worker(s1,utf8_rule,"mem-1","501") else {assert false;return}
+        s1.bot.read_request=fleet_read_key(w1)
+        assert !workspace_memory_request(mut w1,mut s1,rel_root,true)
+        assert s1.workspace_memory.notes.is_empty()
+        assert memory_absent(mem_path)
+        // Non-foreground clears an explicit choice without persisting.
+        s1.bot.read_choice=.Some(true)
+        assert !workspace_memory_request(mut w1,mut s1,rel_root,false)
+        assert s1.bot.read_choice.is_none()
+        assert memory_absent(mem_path)
+        // 2. Background harness_step auto-declines save_memory without writing to disk.
+        let .Some(w1_bg)=memory_pipe_worker(s1,utf8_rule,"mem-1","501") else {assert false;return}
+        let s1_bg=s1.clone()
+        s1_bg.bot.read_request=fleet_read_key(w1_bg)
+        harness_step(mut w1_bg,mut s1_bg.bot,false)
+        let bg_reply=memory_read_pipe(move w1_bg)
+        assert bg_reply.contains("\"success\":false") && bg_reply.contains("Read declined.")
+        assert memory_absent(mem_path)
+        // 3. Explicit Decline writes Read declined. and leaves disk untouched.
+        s1.bot.read_choice=.Some(false)
+        assert workspace_memory_request(mut w1,mut s1,rel_root,true)
+        assert s1.bot.beat.name=="Memory" && !s1.bot.beat.shared
+        let dec_reply=memory_read_pipe(move w1)
+        assert dec_reply.contains("\"success\":false") && dec_reply.contains("Read declined.")
+        assert memory_absent(mem_path)
+        // 4. Explicit Save rule persists exact UTF-8 and case-sensitive path to relative root.
+        let s2=team_picker_ready_fixture()
+        s2.bot.stage=.Sending
+        s2.bot.requests=1
+        s2.bot.completions=0
+        s2.bot.lines=[Line {id:1,body:"Update our memory: keep native Blood runtime."}]
+        s2.bot.host_kind="save_memory"
+        s2.bot.host_input=utf8_rule.clone()
+        let .Some(w2)=memory_pipe_worker(s2,utf8_rule,"mem-2","502") else {assert false;return}
+        s2.bot.read_request=fleet_read_key(w2)
+        s2.bot.read_choice=.Some(true)
+        assert workspace_memory_request(mut w2,mut s2,rel_root,true)
+        assert s2.bot.beat.name=="Memory" && s2.bot.beat.shared
+        let ok_reply=memory_read_pipe(move w2)
+        assert ok_reply.contains("\"success\":true") && ok_reply.contains("Saved operator-approved rule")
+        let .Some(after)=workspace_memory_load_exact(rel_root) else {assert false;return}
+        assert after.revision==1 && after.notes.len()==1 && after.notes[0].text==utf8_rule
+        // 5. Explicit Save rule on a secret-containing note fails closed at host_decision_matches and preserves disk.
+        let s3=team_picker_ready_fixture()
+        s3.bot.stage=.Sending
+        s3.bot.requests=1
+        s3.bot.completions=0
+        s3.bot.lines=[Line {id:1,body:"Save memory"}]
+        s3.bot.host_kind="save_memory"
+        s3.bot.host_input="Use password=fixture"
+        let .Some(w3)=memory_pipe_worker(s3,s3.bot.host_input,"mem-3","503") else {assert false;return}
+        s3.bot.read_request=fleet_read_key(w3)
+        s3.bot.read_choice=.Some(true)
+        assert workspace_memory_request(mut w3,mut s3,rel_root,true)
+        assert s3.bot.stage==.Failed && s3.bot.issue==.Unsupported
+        assert memory_read_pipe(move w3).is_empty()
+        let .Some(after3)=workspace_memory_load_exact(rel_root) else {assert false;return}
+        assert after3.revision==1 && after3.notes.len()==1
+    }
+}
+
+test "workspace memory host runner normalizes CR and gives ctx_search 20s timeout" {
+    provide {std.sys.Host} {
+        let jobs=Vec.new<HostJob>()
+        defer host_shutdown(move jobs)
+        assert host_spawn(mut jobs,"ctx-t","ctx_search","Blood runtime")
+        assert jobs[0].timeout_ns==20000000000u64
+        host_stop(mut jobs)
+        let res=host_run("mac_command","printf 'line1\\r\\nline2\\rline3'")
+        assert res=="Exit 0\nline1\nline2\nline3"
+    }
+}

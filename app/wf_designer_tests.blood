@@ -1,0 +1,38 @@
+namespace substrate
+
+test "Designer does not count the Minuete loading shell as panel evidence" {
+    let script = wf_ego_inspect_script("reckjVma6Iid5A3jl", "https://preview.webflow.com/preview/minuete-128", "", "/tmp/a", "sp")
+    assert !script.contains("dinfo.hasCanvas ||")
+    assert !script.contains("!!document.querySelector('iframe') ||")
+    assert !script.contains("style|selector|clean up")
+    assert script.contains("document.elementFromPoint")
+    assert script.contains("frame.contentDocument")
+    assert script.contains("await waitForDesigner('canvas'")
+    assert script.contains("await waitForDesigner('pages'")
+    assert script.contains("await waitForDesigner('styles'")
+}
+
+test "Designer needs separate panel summaries and all three captures from the right directory" {
+    let shell="[p1 Webflow - Minuete] iframe about:blank Design CMS Insights"
+    let report=WfDesignerReport {status:"ok",designer_loaded:true,read_only_confirmed:true,pages_summary:shell.clone(),style_manager_summary:shell.clone(),artifacts:["/a/designer-canvas.png","/a/designer-pages.png","/a/designer-styles.png"]}
+    assert !wf_designer_evidence(report,"/a/")
+    report.pages_summary="Pages: Utility pages"
+    assert !wf_designer_evidence(report,"/a/")
+    report.style_manager_summary="Selectors: Style selectors, Clean up"
+    assert wf_designer_evidence(report,"/a/")
+    assert !wf_designer_evidence(report,"/b/")
+    report.read_only_confirmed=false
+    assert !wf_designer_evidence(report,"/a/")
+    report.read_only_confirmed=true
+    report.artifacts=["/a/designer-canvas.png","/a/designer-pages.png","/a/designer-pages.png"]
+    assert !wf_designer_evidence(report,"/a/")
+    assert !wf_designer_artifact_path("/a/../b/designer-pages.png","/a/")
+}
+
+test "Designer keeps the signed preview and checks visible read-only status before keyboard shortcuts" {
+    let script=wf_ego_inspect_script("reckjVma6Iid5A3jl","https://preview.webflow.com/preview/sample?preview=abc&workflow=preview","","/tmp/a","sp")
+    assert script.contains("part !== 'workflow=preview'")
+    assert script.contains("Read-only mode") && script.contains("Changes will not be saved")
+    assert script.contains("state.url !== routed.href") && script.contains("!state.readOnly")
+    assert !script.contains("cfg.designerUrl =") && !script.contains("searchParams.delete")
+}

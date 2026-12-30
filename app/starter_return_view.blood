@@ -1,0 +1,23 @@
+namespace substrate
+
+// Visibility and revision ownership belong to the parent profile view.
+fn starter_return_view(s:State,mut v:ui.View<Msg>) {
+    let compact = v.width()<800.0
+    let excerpt = shorten(s.onboarding.held,if compact {48} else {96}).replace("\n"," ").replace("\r"," ").replace("\t"," ")
+    let title = label_style(mut v,13.0,INK,true)
+    let quiet = label_style(mut v,12.0,MUTED,false)
+    let restore = action_style(mut v,0xeaf1ff,LINK,13.0,true)
+    let discard = action_style(mut v,CHROME,MUTED,13.0,false)
+    v.row("starter-return",ui.Box {w:.Fill,align:.Center,gap:8.0,pad:ui.Insets.xy(10.0,9.0),style:surface(mut v,CHROME,9.0)}) {mut v =>
+        v.col("copy",ui.Box {w:.Fill,gap:3.0}) {mut v =>
+            v.text("title","Unsent draft",title)
+            v.text("excerpt",fit(mut v,excerpt,if compact {127.0} else {360.0},12.0,false),quiet)
+        }
+        v.row("actions",ui.Box {w:.Hug,align:.Center,gap:4.0}) {mut v =>
+            v.button_box("restore","Restore",.Fixed(78.0),.Fixed(34.0),restore,.Fleet(.RestoreStarter(s.onboarding.held_revision)))
+            v.describe(0u8,"Restore this unsent draft to Canon’s chat setup")
+            v.button_box("discard","Discard",.Fixed(78.0),.Fixed(34.0),discard,.Fleet(.DiscardStarter(s.onboarding.held_revision)))
+            v.describe(0u8,"Discard this unsent draft")
+        }
+    }
+}

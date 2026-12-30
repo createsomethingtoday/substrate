@@ -1,0 +1,128 @@
+namespace substrate
+
+// Reuse the same inert Markdown grammar as chat. A long SOUL may exceed the
+// reply parser's byte or block budget. Split at complete lines outside fences
+// and keep any oversized or unfinished remainder verbatim.
+fn profile_blocks(raw:str) -> Vec<MdBlock> {
+    let blocks = md_blocks(raw)
+    if !blocks.is_empty() || raw.len()>262144 {return move blocks}
+    let lines = raw.split("\n")
+    let start = 0u64
+    let end = 0u64
+    let fence = ""
+    let count = 0u64
+    for i in 0..lines.len() {
+        let line = lines[i]
+        end += line.len()
+        if i+1 < lines.len() {end += 1}
+        count += 1
+        if !fence.is_empty() {
+            if line.trim()==fence {fence = ""}
+        } else {fence = md_fence_token(line)}
+        if !fence.is_empty() {continue}
+        if i+1 < lines.len() && count<64 && end-start+lines[i+1].len()<16384 {continue}
+        let chunk = raw[start..end].clone()
+        if !chunk.trim().is_empty() {
+            let part = md_blocks(chunk)
+            if blocks.len()>=192 || blocks.len()+part.len()>192 {break}
+            if part.is_empty() {
+                blocks.push(MdBlock {kind:.Paragraph,text:chunk.clone(),gap:true})
+            } else {
+                for b in part {blocks.push(b.clone())}
+            }
+        }
+        count = 0
+        start = end
+    }
+    if start<raw.len() {blocks.push(MdBlock {kind:.Paragraph,text:raw[start..raw.len()].clone(),gap:true})}
+    move blocks
+}
+
+fn profile_title_repeated(blocks:Vec<MdBlock>,name:str) -> bool {
+    blocks.len()>1 && !name.is_empty() && blocks[0].kind==.Heading && blocks[0].level==1 && blocks[0].text==name
+}
+
+fn profile_document(mut v:ui.View<Msg>,raw:str,width:f32 = 0.0,name:str = "") {
+    let room = if width>0.0 {width} else {v.width()-304.0}
+    let pt = if v.width()<680.0 {15.0f32} else {16.0f32}
+    let body = md_style(mut v,.Plain,pt,false)
+    let blocks = profile_blocks(raw)
+    if blocks.is_empty() {v.text_box("body",raw,.Fill,.Hug,body);return}
+    let first = if profile_title_repeated(blocks,name) {1u64} else {0u64}
+    v.col("body",ui.Box {w:.Fill,pad:ui.Insets {bottom:18.0}}) {mut v =>
+        for i in first..blocks.len() {
+            let b = blocks[i]
+            let list = b.kind==.Number || b.kind==.Bullet
+            let heading = b.kind==.Heading
+            let gap = if i==first {0.0f32} else if heading {19.0} else if blocks[i-1].kind==.Heading {6.0}
+                else if list && !b.gap {4.0} else {11.0}
+            v.col("block-${i}",ui.Box {w:.Fill,pad:ui.Insets {top:gap}}) {mut v =>
+                if b.kind==.Table {md_table_view(mut v,"table",b.cells,room,pt)} else if b.kind==.Rule {separator(mut v,"rule",false)}
+                else if b.kind==.Fence {
+                    v.col("code",ui.Box {w:.Fill,style:surface(mut v,CHROME,7.0),pad:ui.Insets.xy(12.0,9.0),gap:5.0}) {mut v =>
+                        if !b.marker.is_empty() {v.text_box("lang",b.marker,.Fill,.Hug,label_style(mut v,11.5,MUTED,true))}
+                        let mono = v.style(ui.Style {font:md_font(.Code,pt,false),color:.Some(rgb(INK))})
+                        v.text_box("literal",b.text,.Fill,.Hug,mono)
+                    }
+                } else if list || b.kind==.Quote {
+                    let indent = if list {v.measure_text(b.marker,md_font(.Plain,pt,false))+14.0} else {16.0}
+                    v.row("line",ui.Box {w:.Fill,gap:9.0,pad:ui.Insets {left:5.0}}) {mut v =>
+                        if list {v.text("marker",b.marker,body)}
+                        else {
+                            v.rect("bar",ui.Box {w:.Fixed(2.0),h:.Fill,style:surface(mut v,LINE,1.0)})
+                            v.decorative()
+                        }
+                        md_prose(mut v,b.text,room-indent,pt,false,StreamInk {},true)
+                    }
+                } else {
+                    let size = if !heading {pt} else if b.level==1 {pt+4.0} else if b.level==2 {pt+2.0} else {pt+0.5}
+                    md_prose(mut v,b.text,room,size,heading,StreamInk {},true)
+                }
+            }
+        }
+    }
+}
+
+// A source document keeps its literal Markdown and one exact accessibility
+// readback. Paint measured rows separately so native text leading cannot pack
+// compact profiles into the default tight multiline label.
+fn profile_source(mut v:ui.View<Msg>,raw:str,room:f32) {
+    let pt=16.0f32
+    let body=v.style(ui.Style {font:md_font(.Plain,pt,false),color:.Some(rgb(BODY))})
+    // Bound display nodes for large files and preserve native scrolling.
+    if raw.len()>4096 || raw.split("\n").len()>96 {
+        v.stack("body",ui.Box {w:.Fill}) {mut v => v.text_box("source",raw,.Fill,.Hug,body)}
+        return
+    }
+    v.stack("body",ui.Box {w:.Fill}) {mut v =>
+        // Keep a single label covering the whole reading area beneath decorative rows.
+        let label=v.style(ui.Style {font:md_font(.Plain,pt,false),color:.Some(ui.Color.from_rgb(BODY,0.0))})
+        v.text_box("source",raw,.Fill,.Fill,label)
+        v.col("lines",ui.Box {w:.Fill,pad:ui.Insets {top:3.0,bottom:12.0}}) {mut v =>
+        let lines=raw.split("\n")
+        for i in 0..lines.len() {
+            let line=lines[i]
+            if line.is_empty() {
+                v.rect("blank-${i}",ui.Box {h:.Fixed(15.0)})
+                v.decorative()
+                continue
+            }
+            let rows=mention_rows(mut v,[MentionRun {text:line.clone()}],room,pt)
+            if rows.is_empty() || line.contains("\t") || line.contains("\r") {
+                v.text_box("line-${i}",line,.Fill,.Hug,body)
+                v.decorative()
+                continue
+            }
+            for j in 0..rows.len() {
+                let text=""
+                for run in rows[j].runs {text.push(run.text)}
+                if j>0 && text.starts_with(" ") {text=text[1..text.len()].clone()}
+                v.row("line-${i}-${j}",ui.Box {h:.Fixed(24.0),align:.Center}) {mut v =>
+                    v.text("text",text,body)
+                    v.decorative()
+                }
+            }
+        }
+    }
+    }
+}

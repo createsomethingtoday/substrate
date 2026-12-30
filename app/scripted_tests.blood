@@ -1,0 +1,13 @@
+namespace substrate
+test "scripted start validation rejects unsafe tokens and empty input" {
+    assert valid_start(Packet { kind: .Start, run: "run_1-A", seq: 0, text: "hello" })
+    assert !valid_start(Packet { kind: .Start, run: "bad token", seq: 0, text: "hello" })
+    assert !valid_start(Packet { kind: .Start, run: "ok", seq: 1, text: "hello" })
+    assert !valid_start(Packet { kind: .Start, run: "ok", seq: 0, text: "  " })
+}
+test "scripted decision binds all fields" {
+    let a = Packet { kind: .Tool, run: "r", seq: 2, tool: "items.add", text: "task" }
+    assert bound_decision(a, Packet { kind: .Allow, run: "r", seq: 2, tool: "items.add", text: "task" })
+    assert bound_decision(a, Packet { kind: .Deny, run: "r", seq: 2, tool: "items.add", text: "task" })
+    assert !bound_decision(a, Packet { kind: .Allow, run: "r", seq: 3, tool: "items.add", text: "task" })
+}

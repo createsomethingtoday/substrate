@@ -1,0 +1,80 @@
+namespace substrate
+
+struct ReplyDemo {
+    open:bool=false
+    playing:bool=false
+    mode:ReplyExpression=.Wave
+    start:Option<u64>=.None
+    elapsed:u64=0
+}
+
+fn demo_label(mode:ReplyExpression) -> str {
+    match mode {.Wave=>"Wave",.Glide=>"Glide",.Pulse=>"Pulse",.Still=>"Still"}
+}
+
+fn reply_demo_step(mut s:State,ms:u64) {
+    if !s.custom.demo.playing {return}
+    let start=s.custom.demo.start ?? ms
+    s.custom.demo.start=.Some(start)
+    s.custom.demo.elapsed=if ms>=start {ms-start} else {1000u64}
+    if s.instant_ink || s.custom.demo.elapsed>=600+INK_MS {s.custom.demo.playing=false}
+    s.refresh=true
+}
+
+fn demo_sample(d:ReplyDemo) -> (str,StreamInk) {
+    let line=""
+    let ink=StreamInk {expression:d.mode,line:1,now:d.elapsed}
+    for (at,chunk) in [(0u64,"I found "),(180u64,"three "),(360u64,"things "),(600u64,"to review.")] {
+        if d.playing && at>d.elapsed {break}
+        let start=line.len()
+        line.push(chunk)
+        if d.playing && d.elapsed-at<INK_MS {ink.batches.push(InkBatch {start,end:line.len(),at})}
+    }
+    ink.size=line.len()
+    (move line,move ink)
+}
+
+fn reply_demo_view(s:State,mut v:ui.View<Msg>) {
+    let d=s.custom.demo
+    let stamp=s.service_token
+    let back=Msg.Fleet(.Custom(stamp,.BackToEditor))
+    let inset=std.num.max(26.0f32,(v.width()-640.0)*0.5)
+    let margin=std.num.max(0.0f32,(v.height()-400.0)*0.5)
+    let room=v.width()-2.0*inset
+    let hint=label_style(mut v,13.0,MUTED,false)
+    let name=if s.custom.name.is_empty() {"Your bot"} else {s.custom.name.clone()}
+    v.key(.Escape,ui.Mods {},back.clone())
+    v.key(.Char(113u32),ui.Mods {cmd:true},.Quit)
+    v.col("reply-demo",ui.Box {h:.Fill,gap:16.0,pad:ui.Insets {left:inset,right:inset,top:40.0+margin},style:surface(mut v,PAPER,0.0)}) {mut v =>
+        v.row("head",ui.Box {align:.Center}) {mut v =>
+            v.text("title","Reply preview",label_style(mut v,20.0,INK,true))
+            v.space()
+            v.button_styled("back","Back to editor",action_style(mut v,CHROME,INK,13.0,true),move back)
+        }
+        v.text_box("info","The bot chooses the motion in chat. Try each style here.",.Fill,.Hug,hint)
+        v.row("modes",ui.Box {gap:6.0}) {mut v =>
+            for mode in [ReplyExpression.Wave,ReplyExpression.Glide,ReplyExpression.Pulse,ReplyExpression.Still] {
+                let selected=d.mode==mode
+                let label=demo_label(mode)
+                v.button_styled(label,label,action_style(mut v,if selected {0xdfe9f6} else {CHROME},if selected {LINK} else {INK},13.0,true),.Fleet(.Custom(stamp,.Demo(mode))))
+                v.describe(if selected {ui.SELECTED} else {ui.SELECTABLE},"Preview ${label}")
+            }
+        }
+        let detail=match d.mode {.Wave=>"Letters rise in sequence.",.Glide=>"Words slide gently into place.",.Pulse=>"Each new phrase lifts and settles.",.Still=>"The reply appears immediately."}
+        v.text_box("description",detail,.Fill,.Hug,label_style(mut v,13.0,BODY,true))
+        v.col("sample",ui.Box {w:.Fill,gap:18.0,pad:ui.Insets.xy(20.0,20.0),style:surface(mut v,CHROME,14.0)}) {mut v =>
+            v.row("identity",ui.Box {align:.Center,gap:10.0}) {mut v =>
+                avatar(mut v,Entry {key:"custom-preview",name:name.clone(),summary:"",color:0x477075})
+                v.text_box("name",fit(mut v,name,room-94.0,15.0,true),.Fill,.Hug,label_style(mut v,15.0,INK,true))
+            }
+            let (line,ink)=demo_sample(d)
+            md_prose(mut v,line,room-40.0,16.0,false,ink)
+        }
+        v.row("foot",ui.Box {align:.Center,gap:10.0}) {mut v =>
+            v.text_box("local",if s.instant_ink {"Reduced motion · Static sample"} else {"Local sample · Nothing sent or saved"},.Fill,.Hug,hint)
+            if !s.instant_ink && d.mode!=.Still {
+                v.button_styled("play","Replay",bot_primary(mut v),.Fleet(.Custom(stamp,.ReplayDemo)))
+            }
+        }
+    }
+}

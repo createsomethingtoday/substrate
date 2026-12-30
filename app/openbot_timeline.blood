@@ -1,0 +1,101 @@
+namespace substrate
+
+// Folded multi-step work timeline ("Worked through N steps"),
+// inspired by CopilotKit/OpenBot app/src/components/channels/tool-line.tsx
+// and docs/using-openbot.md.
+// When folded (default), draws no nested step rows.
+
+const OB_WORK_STEPS_MAX: u64 = 64
+
+@derive(Eq)
+struct WorkStep {
+    turn: u64 = 0
+    label: str = ""
+    outcome: str = ""
+    ok: bool = true
+}
+
+fn ob_record_work_step(mut b: BotChat, label: str, outcome: str, ok: bool) {
+    if label.trim().is_empty() { return }
+    while b.work_steps.len() >= OB_WORK_STEPS_MAX {
+        let _ = try b.work_steps.remove(0)
+    }
+    b.work_steps.push(WorkStep {
+        turn: b.requests,
+        label: label.trim().clone(),
+        outcome: outcome.trim().clone(),
+        ok
+    })
+}
+
+fn ob_work_steps_summary(count: u64) -> str {
+    if count == 1 { "Worked through 1 step" } else { "Worked through ${count} steps" }
+}
+
+fn ob_work_step_icon(label: str) -> str {
+    let lo = std.text.ascii_lower_str(label)
+    if lo.contains("search") || lo.contains("ctx") || lo.contains("turbopuffer") { return "magnifyingglass" }
+    if lo.contains("command") || lo.contains("terminal") || lo.contains("shell") || lo.contains("run mac") { return "terminal" }
+    if lo.contains("memory") || lo.contains("rule") { return "bookmark" }
+    if lo.contains("screen") || lo.contains("preview") || lo.contains("pointer") { return "macwindow" }
+    if lo.contains("read") || lo.contains("snapshot") || lo.contains("file") { return "doc.text" }
+    "checkmark.circle"
+}
+
+fn ob_work_steps_view(s: State, b: BotChat, mut v: ui.View<Msg>, width: f32) {
+    if b.work_steps.is_empty() { return }
+    let at = current(s.desk)
+    let stamp = s.service_token
+    let open = b.work_steps_open
+    let count = b.work_steps.len()
+    let chevron = if open { "▾" } else { "▸" }
+    let summary = "${chevron} ${ob_work_steps_summary(count)}"
+    let toggle_style = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()), hover_bg: .Some(rgb(WASH)), pressed_bg: .Some(rgb(ACTIVE)),
+        color: .Some(rgb(MUTED)), pressed_color: .Some(rgb(INK)),
+        font: ui.Font.sized(12.5, CHROME_MEDIUM), radius: 7.0, pad: ui.Insets.xy(8.0, 3.0)
+    })
+    v.col("work-steps", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+        v.row("toggle-row", ui.Box { w: .Fill, align: .Center }) { mut v =>
+            v.button_styled("toggle", summary, toggle_style, .Bot(at, stamp, .ToggleWorkSteps))
+            v.describe(if open { ui.SELECTED } else { ui.SELECTABLE }, "${ob_work_steps_summary(count)}, ${if open {"expanded"} else {"collapsed"}}")
+        }
+        // Only draw step rows when opened (OpenBot useDrawnOnceOpened & coding-tool-cards.tsx discipline).
+        if open {
+            let card = ob_card_style(mut v, OB_CARD_SURFACE, 9.0)
+            let room = std.num.max(80.0, width - 210.0)
+            let target_style = v.style(ui.Style { color: .Some(rgb(MUTED)), font: md_font(.Code, 11.5, false) })
+            v.col("steps-list", ui.Box { w: .Fill, style: card, pad: ui.Insets.xy(11.0, 5.0), gap: 3.5 }) { mut v =>
+                for i in 0..count {
+                    if i > 0 {
+                        v.rect("sep-${i}", ui.Box { h: .Fixed(1.0), style: surface(mut v, OB_CARD_BORDER_LIT, 0.0) })
+                        v.decorative()
+                    }
+                    let st = b.work_steps[i]
+                    let fg = if st.ok { OB_SUCCESS_FG } else { OB_DESTRUCTIVE_FG }
+                    let pill_bg = if st.ok { PAPER } else { OB_DESTRUCTIVE_BG }
+                    let pill_border = if st.ok { OB_CARD_BORDER_LIT } else { 0xf0c9c6 }
+                    let icon = ob_work_step_icon(st.label)
+                    let parts = st.label.split(" · ")
+                    let head = if parts.is_empty() { st.label.clone() } else { parts[0].clone() }
+                    let detail = if parts.len() > 1 { parts[1].clone() } else { "" }
+                    v.row("step-${i}", ui.Box { w: .Fill, align: .Center, gap: 7.0, pad: ui.Insets.xy(0.0, 1.0) }) { mut v =>
+                        v.system_symbol("icon", icon, 15.0, 12.0, 1, .Color(rgb(if st.ok { MUTED } else { OB_DESTRUCTIVE_FG })))
+                        v.text("label", fit(mut v, head, if detail.is_empty() { room } else { std.num.min(180.0, room * 0.45) }, 12.5, true), medium_style(mut v, 12.5, INK))
+                        if !detail.is_empty() {
+                            v.text("detail", fit(mut v, detail, std.num.max(60.0, room - 150.0), 11.5, false), target_style)
+                        }
+                        if !st.outcome.is_empty() {
+                            v.space()
+                            let tag_style = v.style(ui.Style { bg: .Some(rgb(pill_bg)), border_w: 1.0, border: .Some(rgb(pill_border)), radius: 5.0 })
+                            v.row("outcome-pill", ui.Box { w: .Hug, align: .Center, gap: 4.5, pad: ui.Insets.xy(6.5, 2.0), style: tag_style }) { mut v =>
+                                ob_status_dot(mut v, "dot", fg)
+                                v.text("outcome", fit(mut v, st.outcome, 120.0, 11.0, false), medium_style(mut v, 11.0, if st.ok { BODY } else { OB_DESTRUCTIVE_FG }))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

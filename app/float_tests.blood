@@ -1,0 +1,108 @@
+namespace substrate
+
+test "floating activity window button in the inbox" {
+    provide {ui.WindowHost} {
+        let s = fleet_picker_fixture()
+        let scene = ui.Scene.open<Msg>(2048,550.0,460.0)
+        frame(mut scene,s)
+        assert click(mut scene,mut s,ui.key("fleet").child("roster").child("row-inbox").child("inbox"))
+        assert click(mut scene,mut s,ui.key("inbox").child("heading").child("float"))
+    }
+}
+
+fn float_press(mut r:ui.app.Runner<DesktopWindow,Msg>,id:ui.Id,close:bool = false) -> bool needs {ui.WindowHost} {
+    let lease = r.take_slot(1)
+    if move lease is .Some(slot) {
+        defer r.restore_slot(1,move slot)
+        if close {return slot.sh.post_event(ui.engine.EV_QUIT,0,0,0)}
+        return slot.sh.post_event(ui.engine.EV_A11Y_ACTION,ui.engine.A11Y_ACT_PRESS,
+            (id.bits & 0xffffffffu64).to_u32().to_i32(),(id.bits >> 32).to_u32().to_i32())
+    }
+    false
+}
+
+fn float_frame(mut r:ui.app.Runner<DesktopWindow,Msg>,name:str) -> bool needs {ui.WindowHost,std.sys.Fs} {
+    let lease = r.take_slot(1)
+    if move lease is .Some(slot) {
+        defer r.restore_slot(1,move slot)
+        let size = slot.sh.pixel_size()
+        if size.w != 344 || size.h != 296 {return false}
+        let pixels = Vec.filled<u8>(size.byte_len(),0u8)
+        let wrote = {
+            let dst:[u8] = std.buf.slice_u8_mut(mut pixels.items,0u64,size.byte_len())
+            slot.sh.read_pixels(mut dst)
+        }
+        return wrote == size.byte_len() && save_frame_png(".blood/plan/cook-float-${name}-344x296.png",344,296,pixels.view_of())
+    }
+    false
+}
+
+test "floating activity native windows route focus and close independently" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for review in [false,true] {
+            let s = if review {fleet_live_fixture()} else {inbox_fixture()}
+            let cmds = ui.Cmds.new<Msg>()
+            if review {
+                fleet_begin(mut s,mut cmds)
+                bot_test_event(mut s,.Connect)
+                s.bot.stage = .Sending
+                s.bot.opened = true
+                s.bot.read_request = "review-a"
+            }
+            let id = if review {s.bot.session} else {s.parked[0].bot.session}
+            let r = ui.app.Runner.open_headless<DesktopWindow,Msg>(.Scale1x)
+            defer r.close()
+            r.set_idle_wait_ms(0)
+            r.set_quit_policy(.LastWindowClosed)
+            r.font(ui.FACE_USER,std.sys.Fs.resolve("fonts/OpenMono-Regular.ttf")?)
+            r.font(ui.FACE_USER+1u8,std.sys.Fs.resolve("fonts/OpenMono-Bold.ttf")?)
+            assert desktop_next(mut r,mut s)
+            assert r.open_count() == 1
+            let token = s.service_token
+            assert r.send(mut s,.Main,.Float(.Show),on)
+            assert desktop_next(mut r,mut s)
+            assert r.open_count() == 2 && s.service_token == token
+            if !review {assert float_frame(mut r,"list")}
+            let root = ui.key("floating")
+            assert float_press(mut r,root.child("list").child("row-${id}").child("open"))
+            assert desktop_next(mut r,mut s)
+            assert desktop_next(mut r,mut s)
+            assert s.fleet_session && s.bot.session == id
+            if review {
+                assert float_review(s) && s.bot.read_choice.is_none()
+                assert float_frame(mut r,"review")
+                let lease = r.take_slot(0)
+                if move lease is .Some(slot) {
+                    defer r.restore_slot(0,move slot)
+                    assert slot.session.scene.focused() == bot_page().child("read-actions").child("deny")
+                } else {assert false}
+                assert float_press(mut r,root.child("actions").child("deny"))
+                assert desktop_next(mut r,mut s)
+                assert s.bot.read_choice == .Some(false)
+            }
+            assert float_press(mut r,root,true)
+            assert desktop_next(mut r,mut s)
+            assert desktop_next(mut r,mut s)
+            assert !s.floating.open && r.open_count() == 1 && s.bot.session == id
+        }
+    }
+}
+
+test "floating activity main close quits even with a provider timer" {
+    provide {ui.WindowHost} {
+        let s = inbox_fixture()
+        s.floating.open = true
+        let r = ui.app.Runner.open_headless<DesktopWindow,Msg>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        r.set_quit_policy(.LastWindowClosed)
+        assert desktop_next(mut r,mut s) && r.open_count() == 2
+        let lease = r.take_slot(0)
+        if move lease is .Some(slot) {
+            defer r.restore_slot(0,move slot)
+            assert slot.sh.post_event(ui.engine.EV_QUIT,0,0,0)
+        } else {assert false}
+        assert !desktop_next(mut r,mut s)
+    }
+}

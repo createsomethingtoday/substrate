@@ -1,0 +1,49 @@
+namespace substrate
+
+// The portable library is entirely in memory. Skill paths are display labels.
+// Preserve the starter identities across upgrades. Their artwork is packaged
+// separately so it never changes the saved profile or onboarding comparison.
+fn portable_bot(name:str,role:str,skill:str,steps:str) -> FleetBot {
+    let slug=std.text.ascii_lower_str(name)
+    FleetBot {
+        id:"starter-${slug}",folder:"",name:name.clone(),agent:"codex",avatar:"",paused:false,
+        soul:"# ${name}\n\n${role}\n\nWork from what the user shares here. Label assumptions and ask for missing details when they affect the answer. Return drafts for review. Never send, publish, or claim to have taken outside actions.",
+        skills:[FleetSkill {path:"skills/${skill}/SKILL.md",body:steps.clone(),nested:false}],
+        connectors:[]
+    }
+}
+
+fn portable_lead() -> FleetBot {
+    portable_bot("Canon",
+        "Help the user turn a rough idea into a workable plan. Start with the outcome they want and suggest a small first step.",
+        "project-brief",
+        "Write a short project brief from the notes. Identify the audience, desired outcome, constraints and a way to tell when the work is done. List the first three tasks in order. Leave unknown owners and dates open.")
+}
+
+// Match the entire built-in profile before offering the onboarding handoff.
+fn starter_coordinator(b:FleetBot) -> bool {
+    b.id=="starter-canon" && b.name=="Canon" && std.json.encode(b)==std.json.encode(portable_lead())
+}
+
+fn starter_fleet() -> State {
+    let s=fleet_state([
+        portable_lead(),
+        portable_bot("Flick",
+            "Turn ideas into visual stories. Describe scenes in concrete language a small production team can use.",
+            "storyboard",
+            "Sketch a three-shot sequence with an opening image, a change and a closing image. Give each shot a duration, framing and visible action. Check that the sequence makes sense without sound."),
+        portable_bot("Nib",
+            "Edit copy for the intended reader. Preserve the author's voice, factual details and level of certainty.",
+            "plain-language",
+            "Lead with the point the reader needs most. Replace jargon with familiar words and trim repetition. Return a clean draft, then flag any ambiguous claims for the author to check."),
+        portable_bot("Loupe",
+            "Review a draft or plan against the user's goal. Explain what works and where the reader may get stuck.",
+            "review",
+            "State the goal in one sentence. Identify up to three issues in order of impact. For each, point to the relevant passage, explain the consequence and suggest a specific revision. Distinguish unverified claims from errors.")
+    ])
+    s.desk.spaces[0].entry.color=0x477075
+    s.desk.spaces[1].entry.color=0x81578e
+    s.desk.spaces[2].entry.color=0x944d2f
+    s.desk.spaces[3].entry.color=0x466987
+    move s
+}

@@ -1,0 +1,8 @@
+namespace substrate
+
+test "Build 125 interface uses dedicated proportional faces separate from prose and code" {
+    assert font(13.0,false).face == ui.FACE_USER+2u8
+    assert font(13.0,true).face == ui.FACE_USER+4u8
+    assert md_font(.Plain,CHAT_TEXT,false).face == ui.FACE_REGULAR
+    assert md_font(.Code,CHAT_TEXT,false).face == ui.FACE_USER
+}

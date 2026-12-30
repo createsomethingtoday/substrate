@@ -1,0 +1,72 @@
+namespace substrate
+
+fn motion_totals() -> UsageHistory {
+    let t = UsageHistory {open:true}
+    for tokens in [106500u64,48000,26000,10000] {
+        t.rows.push(UsageRow {index:t.rows.len(),counts:UsageRollup {tokens,covered:1,turns:1,chats:1}})
+    }
+    t.all = UsageRollup {tokens:190500,covered:4,turns:4,chats:4}
+    move t
+}
+
+fn motion_hover(mut scene:ui.Scene<Msg>,mut s:State,id:ui.Id) {
+    let .Some(r) = scene.rect_of(id) else {assert false;return}
+    scene.input_with(mut s,.Move {x:r.x+r.w*0.5,y:r.y+r.h*0.5},review_draw,dispatch)
+}
+
+test "micro motion recording" {
+    provide {ui.WindowHost,std.sys.Host} {
+        if std.sys.Env.var("SUBSTRATE_MOTION_MOVIE") == .Some("1") {
+            let base = ".blood/plan/motion"
+            for path in [".blood",".blood/plan",base.clone()] {
+                std.sys.Fs.make_dir_all(path)?
+                assert std.sys.Fs.lstat(path)?.kind is .Dir
+            }
+            let win = ui.Window.open(910.0,600.0,"Interaction review",.Light,.Headless {scale:.Scale1x})
+            defer win.close()
+            assert win.is_open()
+            let regular = std.sys.Fs.resolve("fonts/OpenMono-Regular.ttf")?
+            let bold = std.sys.Fs.resolve("fonts/OpenMono-Bold.ttf")?
+            assert win.font(ui.FACE_USER,regular,0u8)
+            assert win.font(ui.FACE_USER + 1u8,bold,0u8)
+            let scene = ui.Scene.open<Msg>(4096,910.0,600.0)
+            scene.prefer(.Full)
+            let s = fleet_picker_fixture()
+            let pixels = Vec.filled<u8>(910u64 * 600 * 4,0u8)
+            for i in 0..240u64 {
+                scene.input_with(mut s,.Tick {now_ns:(i+1)*1000000000/30},review_draw,dispatch)
+                let fleet = ui.key("fleet")
+                let tabs = fleet.child("reader").child("tabs")
+                if i == 9 {motion_hover(mut scene,mut s,fleet.child("roster").child("list").child("bot-3").child("open"))}
+                if i == 18 {s.desk.active = 3}
+                if i == 34 {motion_hover(mut scene,mut s,tabs.child("tab-1"))}
+                if i == 41 {s.fleet_tab = 1}
+                if i == 61 {motion_hover(mut scene,mut s,tabs.child("tab-4"));s.fleet_tab = 4}
+                if i == 65 {motion_hover(mut scene,mut s,tabs.child("tab-2"));s.fleet_tab = 2}
+                if i == 87 {motion_hover(mut scene,mut s,tabs.child("tab-0"));s.fleet_tab = 0}
+                if i == 108 {s.totals = UsageHistory {open:true,loading:true}}
+                if i == 115 {s.totals = motion_totals()}
+                if i == 145 {s = usage_fixture()}
+                if i == 154 {s.bot.usage.used = 188000;s.bot.usage.input = .Some(186700)}
+                let controls = bot_page().child("bot-input").child("buttons")
+                if i == 166 {motion_hover(mut scene,mut s,controls.child("usage").child("toggle"))}
+                if i == 174 {s.bot.usage_open = true}
+                if i == 199 {s.bot.usage_open = false;motion_hover(mut scene,mut s,bot_field())}
+                if i == 208 {s.bot.draft = "Show me the team brief."}
+                if i == 222 {motion_hover(mut scene,mut s,controls.child("send"))}
+                scene.invalidate()
+                let kind = scene.step_host_with(s,mut win,review_draw)
+                let _ = win.flush_offscreen(scene.slab.v.decl.bytes.view_of(),kind,false)
+                let size = win.pixel_size()
+                assert size.w.to_u64() == 910 && size.h.to_u64() == 600
+                let wrote = {
+                    let dst: [u8] = std.buf.slice_u8_mut(mut pixels.items,0u64,size.byte_len())
+                    win.read_pixels(mut dst)
+                }
+                assert wrote == pixels.len()
+                std.sys.Fs.write_atomic("${base}/frame-${i}.bgra",pixels.view_of())?
+            }
+        }
+    }
+}
+

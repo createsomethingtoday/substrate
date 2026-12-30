@@ -1,0 +1,164 @@
+namespace substrate
+
+// Authentic bot thinking / working animation driven strictly by real turn and wire states.
+// Keeps its own think_ms clock so tool_ms semantics stay untouched, rides the existing
+// provider-pipes poll with no extra timers, and stays calm under Reduced/Instant motion.
+
+fn bot_thinking_pre_reply(b:BotChat) -> bool {
+    !b.leaving && !b.consultation.waiting && (b.stage == .Queued || b.stage == .Sending) &&
+        (b.lines.is_empty() || b.lines[b.lines.len()-1].author.is_empty() || b.lines[b.lines.len()-1].body.trim().is_empty())
+}
+
+fn bot_thinking_streaming(b:BotChat) -> bool {
+    !b.leaving && !b.consultation.waiting && b.stage == .Sending &&
+        !b.lines.is_empty() && !b.lines[b.lines.len()-1].author.is_empty() && !b.lines[b.lines.len()-1].body.trim().is_empty()
+}
+
+fn bot_thinking_visible(s:State,b:BotChat,side:bool) -> bool {
+    if b.leaving || b.consultation.waiting {return false}
+    if !side && s.autonomous && terminal_visible(b) {return false}
+    bot_thinking_pre_reply(b) || bot_thinking_streaming(b)
+}
+
+fn thinking_motion_active(s:State) -> bool {
+    if s.aside.shown && !s.aside.confirm {return bot_thinking_visible(s,s.aside.chat,true)}
+    if s.fleet_session || bot_visible(s) {return bot_thinking_visible(s,s.bot,false)}
+    false
+}
+
+fn thinking_motion_step(mut s:State,ms:u64) {
+    let active = thinking_motion_active(s)
+    let next = if active {if ms == 0 {1u64} else {ms}} else {0u64}
+    let reduced = s.instant_ink || s.fleet.is_empty()
+    if next / 50 != s.think_ms / 50 || (next == 0) != (s.think_ms == 0) {
+        if !reduced || s.think_ms == 0 || next == 0 {s.refresh = true}
+        s.think_ms = next
+    }
+}
+
+fn thinking_label(s:State,b:BotChat) -> str {
+    if b.stage == .Queued && !b.consultation.notes.is_empty() {return "Synthesizing…"}
+    if b.stage == .Queued {return "Preparing…"}
+    if b.recovering_stream {return "Reconnecting…"}
+    if b.generating {return "Creating image…"}
+    if !b.read_request.is_empty() && (!s.autonomous || b.host_kind == "save_memory") && b.read_choice.is_none() {return "Waiting for approval…"}
+    if !b.read_request.is_empty() {
+        if !b.host_output.is_empty() {return "Checking result…"}
+        return match b.host_kind {
+            "ctx_search" => "Searching CTX…"
+            "turbopuffer_search" => "Searching Turbopuffer…"
+            "browser_open" => "Opening page…"
+            "mac_command" => "Running command…"
+            "mac_screen" => "Capturing screen…"
+            "mac_pointer" => "Using pointer…"
+            "ask_teammate" => "Consulting teammate…"
+            "save_memory" => "Saving memory…"
+            _ => "Working…"
+        }
+    }
+    if b.reasoning {return "Thinking…"}
+    if bot_thinking_streaming(b) {return "Writing…"}
+    if b.started || b.acknowledged {return "Thinking…"}
+    "Sending…"
+}
+
+fn thinking_elapsed(b:BotChat,now_ns:u64) -> str {
+    if b.stage != .Sending || b.dispatch_ns == 0 || now_ns < b.dispatch_ns {return ""}
+    let secs = (now_ns - b.dispatch_ns) / 1000000000
+    if secs < 2 {return ""}
+    if secs < 60 {return "${secs}s"}
+    "${secs / 60}m ${secs % 60}s"
+}
+
+fn thinking_pulse(ms:u64,i:u64) -> f32 {
+    let phase = ((ms % 1200 + 1200 - i * 140) % 1200).to_f32() / 360.0
+    let t = std.num.clamp(if phase < 1.0 {phase} else {2.0 - phase},0.0,1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn thinking_breath(ms:u64) -> f32 {
+    let u = (ms % 1600).to_f32() / 800.0
+    let t = std.num.clamp(if u < 1.0 {u} else {2.0 - u},0.0,1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+fn thinking_portrait_halo(s:State,b:BotChat,mut v:ui.View<Msg>,ms:u64,still:bool,side:bool,accent:u32) {
+    v.stack("halo",ui.Box {w:.Fixed(40.0),h:.Fixed(40.0)}) {mut v =>
+        v.row("face",ui.Box {w:.Fixed(40.0),h:.Fixed(40.0),align:.Center,justify:.Center}) {mut v =>
+            v.decorative()
+            if !side && !quick_chat(b) && s.fleet_session && b.at is .Some(at) && saved_owner(s,at.space,b.key) {
+                fleet_face(s,mut v,at.space,22.0)
+            } else {
+                chat_badge(mut v,22.0)
+            }
+        }
+        v.canvas("ring",ui.Size {w:40.0,h:40.0},|mut c,_| {
+            let center = ui.canvas.Pt.new(20.0,20.0)
+            c.arc(center,18.0,0.0,6.2831853,ui.canvas.StrokeStyle {width:1.75,ink:rgb(LINE)})
+            let start = -1.5707964f32
+            let sweep = 2.0943951f32
+            let ink = rgb(accent)
+            if !still {
+                let phase = (ms % 1400).to_f32() / 1400.0
+                let breath = thinking_breath(ms)
+                start = -1.5707964 + phase * 6.2831853
+                sweep = 1.15 + 1.15 * breath
+                ink = motion_mix(LINE,accent,0.45 + 0.55 * breath)
+            }
+            c.arc(center,18.0,start,start + sweep,ui.canvas.StrokeStyle {width:2.0,ink,caps:ui.CAP_ROUND})
+        })
+        v.decorative()
+    }
+}
+
+fn thinking_wave(mut v:ui.View<Msg>,ms:u64,still:bool,accent:u32) {
+    v.row("wave",ui.Box {w:.Fixed(34.0),h:.Fixed(18.0),gap:3.0,align:.Center}) {mut v =>
+        v.decorative()
+        for i in 0..4u64 {
+            let level = if still {0.0f32} else {thinking_pulse(ms,i)}
+            let h = if still {5.0f32} else {4.0 + 10.0 * level}
+            let ink = if still {motion_mix(LINE,accent,0.55)} else {motion_mix(LINE,accent,0.42 + 0.58 * level)}
+            v.rect("bar-${i}",ui.Box {w:.Fixed(4.0),h:.Fixed(h),style:v.style(ui.Style {bg:.Some(ink),radius:2.0})})
+        }
+    }
+}
+
+fn bot_thinking_view(s:State,b:BotChat,mut v:ui.View<Msg>,side:bool) {
+    if !bot_thinking_visible(s,b,side) {return}
+    let still = s.instant_ink || v.springs.pref != .Full
+    let ms = s.think_ms
+    let label = thinking_label(s,b)
+    let elapsed = thinking_elapsed(b,s.observed_at)
+    let waiting_approval = label == "Waiting for approval…"
+    let accent = if waiting_approval {ALERT} else {MUTED}
+    let name = if quick_chat(b) {"Quick ask"} else if b.name.is_empty() {"Codex"} else {b.name.clone()}
+    if bot_thinking_pre_reply(b) {
+        v.row("bot-thinking",ui.Box {w:.Fill,align:.Center,gap:10.0,pad:ui.Insets.xy(12.0,10.0)}) {mut v =>
+            thinking_portrait_halo(s,b,mut v,ms,still,side,accent)
+            v.col("status",ui.Box {w:.Fill,gap:2.0}) {mut v =>
+                v.row("head",ui.Box {align:.Center,gap:6.0}) {mut v =>
+                    v.text("name",name,label_style(mut v,13.5,INK,true))
+                    v.text("phase",label,label_style(mut v,13.5,accent,waiting_approval))
+                    if !elapsed.is_empty() {
+                        v.text("elapsed","· ${elapsed}",label_style(mut v,12.5,MUTED,false))
+                    }
+                }
+                let hint = if waiting_approval {"Review the request below before continuing."}
+                    else if b.recovering_stream {"Holding this turn while the stream reconnects."}
+                    else if b.route == .Preview {"Generating an offline sample reply."}
+                    else if side {"Choose Stop to cancel or Escape to return to chat."}
+                    else {"Press Stop or Escape to cancel."}
+                v.text_box("hint",hint,.Fill,.Hug,label_style(mut v,12.0,MUTED,false))
+            }
+            thinking_wave(mut v,ms,still,accent)
+        }
+    } else {
+        v.row("bot-working",ui.Box {w:.Fill,h:.Fixed(22.0),align:.Center,gap:7.0}) {mut v =>
+            thinking_wave(mut v,ms,still,accent)
+            v.text("phase",label,label_style(mut v,12.5,accent,waiting_approval))
+            if !elapsed.is_empty() {
+                v.text("elapsed","· ${elapsed}",label_style(mut v,12.5,MUTED,false))
+            }
+        }
+    }
+}

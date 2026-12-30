@@ -1,0 +1,57 @@
+namespace substrate
+
+test "account owner a fixture cannot enter the interactive chat or account-only launcher" {
+    let s = account_desk()
+    assert !account_current(s)
+    let at = current(s.desk)
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s,.Service(at,0,.Open),mut cmds)
+    bot_test_event(mut s,.Connect)
+    assert account_current(s)
+    assert !bot_account_allowed(BotAccess {},s.bot)
+    assert !bot_may_write(BotAccess {},s.bot,"t")
+    assert !account_peer_scenario("existing") && !account_peer_scenario("--account-once")
+    bot_test_event(mut s,.StartChat)
+    bot_test_send(mut s,"not a prompt")
+    assert account_current(s)
+    on(mut s,.Select(0),mut cmds)
+    assert !account_current(s)
+    bot_test_event(mut s,.Return)
+    assert !account_current(s)
+    assert !s.bot.open_requested && s.bot.requests == 0
+}
+
+test "account owner restricted app server keeps the original file and temporary link read only" {
+    let cli = "/Users/example/test-codex"
+    let home = "/Users/example"
+    let root = "/private/tmp/substrate-blood-example"
+    let cmd = live_command(cli,root,home)
+    assert cmd.program == SUB_SANDBOX && cmd.args[0] == "-p" && cmd.args[2] == cli
+    assert cmd.timeout_ns == LIVE_LIMIT_NS && cmd.cwd == "${root}/empty"
+    assert cmd.stderr == .Null && cmd.stdout == .Capture
+    let .Some(env) = cmd.env else { assert false; return }
+    assert env.len() == 5 && env[0] == SUB_PATH && env[4] == "CODEX_CA_CERTIFICATE=/private/etc/ssl/cert.pem"
+    assert env[1] == "HOME=${root}/home" && env[2] == "TMPDIR=${root}/tmp" && env[3] == "CODEX_HOME=${root}/profile"
+    let policy = cmd.args[1]
+    let base = sub_rules(cli,root,home,.Submit)
+    assert policy == "${base}(allow file-read-metadata (literal \"/var\"))\n"
+    assert policy.contains("(deny file-write* (literal \"/Users/example/.codex/auth.json\")")
+    assert policy.contains("(literal \"/private/tmp/substrate-blood-example/profile/auth.json\")")
+    assert policy.contains("(deny network-bind)") && policy.contains("(deny network-inbound)")
+    assert policy.contains("(deny process-exec)") && policy.contains("(deny file-read*)")
+    assert cmd.args.contains("app-server") && cmd.args.contains("stdio://") && cmd.args.contains("features.shell_tool=false")
+    assert cmd.args.contains("mcp_servers={}") && cmd.args.contains("features.hooks=false")
+    for arg in cmd.args {
+        assert !arg.contains("thread/start") && !arg.contains("turn/start") && !arg.contains("developerInstructions")
+        assert arg != "login" && arg != "logout" && !arg.contains("SUBSTRATE_BLOOD_OK")
+    }
+}
+
+test "account owner invalid approval inputs never enter the live branch" {
+    provide { std.sys.Host } {
+        for invalid in ["", "ok", "yes", "prior", "123", "000000000000000000000000000000000000000000000000000000000000000G"] {
+            assert !sub_digest(invalid)
+            assert live_authority(invalid).is_none()
+        }
+    }
+}

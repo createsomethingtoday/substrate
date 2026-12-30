@@ -1,0 +1,230 @@
+namespace substrate
+
+// No command string, PATH lookup, prompt in argv, inherited environment,
+// configurable executable or inherited stdin. Only this build may serve a run.
+const STREAM_IDLE_NS: u64 = 15_000_000_000
+const APPROVAL_IDLE_NS: u64 = 300_000_000_000
+const STOP_IDLE_NS: u64 = 1_500_000_000
+
+struct Worker {
+    at: Visit
+    run: str
+    child: std.sys.IoChild
+    provider: Provider
+    rpc: CodexClient
+    buffer: Vec<u8> = []
+    activity: u64
+    wall_activity: i64
+    began: u64
+    wall_began: i64
+    epoch: u64 = 0
+    save_refused: bool = false
+    eof: bool = false
+    history_token: u64 = 0
+}
+
+fn close_worker(move w: Worker) needs { std.sys.Process } {
+    let Worker { child, .. } = move w
+    child.abort()
+}
+
+fn shutdown(move workers: Vec<Worker>) needs { std.sys.Process } {
+    for worker in move workers { close_worker(move worker) }
+}
+
+fn send_line(mut child: std.sys.IoChild, line: str) -> bool {
+    if line.is_empty() || line.contains("\n") { return false }
+    let wire = "${line}\n"
+    if wire.len() > WIRE_LIMIT { return false }
+    try {
+        child.write_all(std.bytes.of_str(wire))?
+        true
+    } catch { _ => false }
+}
+
+fn launch_worker(mut pool: Vec<Worker>, exe: str, at: Visit, start: Packet, now: u64, wall: i64, provider: Provider, chat: Chat) -> bool needs { std.sys.Process } {
+    let writers = 0u64
+    for w in pool { if w.history_token == 0 { writers += 1 } }
+    if !valid_start(start) || exe.is_empty() || writers >= TURN_LIMIT { return false }
+    let cmd = std.sys.command(exe)
+    cmd.args.push(if provider == .Codex { "--codex-session" } else { "--scripted-provider" })
+    cmd.cwd = "/"
+    cmd.env = .Some([])
+    cmd.timeout_ns = APPROVAL_IDLE_NS + WRITER_BUDGET_NS + 60_000_000_000
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+    try {
+        let child = std.sys.spawn_io(cmd, options)?
+        let session: Option<SessionSeed> = .None
+        let epoch = 0u64
+        if provider == .Codex {
+            let seed = make_seed(chat, start.run)
+            if !send_line(mut child, std.json.encode(seed)) { child.abort(); return false }
+            if seed.resume { epoch = chat.epoch }
+            session = .Some(move seed)
+        }
+        let initial = if provider == .Codex { CODEX_INIT.clone() } else { std.json.encode(start) }
+        if !send_line(mut child, initial) { child.abort(); return false }
+        let rpc = CodexClient { session: move session, prompt: if provider == .Codex { start.text.clone() } else { "" } }
+        pool.push(Worker { at, run: start.run.clone(), provider, rpc: move rpc, child: move child, activity: now, wall_activity: wall, began: now, wall_began: wall, epoch })
+        true
+    } catch { _ => false }
+}
+
+@derive(Copy, Eq) enum ReadResult { Idle, Updated, Invalid }
+
+// Process only complete lines. UTF-8 scalars can straddle arbitrary pipe reads.
+fn accept_bytes(mut d: Desk, at: Visit, run: str, mut buffer: Vec<u8>, bytes: [u8]) -> ReadResult {
+    let result = ReadResult.Idle
+    for byte in bytes {
+        if byte != 10 {
+            if buffer.len() >= WIRE_LIMIT - 1 { return .Invalid }
+            buffer.push(byte)
+            continue
+        }
+        let frame = try {
+            std.json.decode<Packet>(std.text.from_utf8(buffer)?)?
+        } catch { _ => return .Invalid }
+        buffer.clear()
+        if frame.run != run || !apply_event(mut d, at, frame) { return .Invalid }
+        result = .Updated
+    }
+    result
+}
+
+fn read_step(mut w: Worker, mut d: Desk) -> ReadResult needs { std.sys.Process } {
+    if w.eof { return .Idle }
+    let bytes = std.bytes.Bytes.new()
+    let count = try {
+        w.child.read_stdout_within(mut bytes, 0)?
+    } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => return .Idle
+        _ => return .Invalid
+    }
+    if count == 0 {
+        w.eof = true
+        if !w.buffer.is_empty() { return .Invalid }
+        return .Idle
+    }
+    if w.provider == .Codex { return accept_codex_bytes(mut w, mut d, bytes.view_of()) }
+    accept_bytes(mut d, w.at, w.run, mut w.buffer, bytes.view_of())
+}
+
+// Poll at most one pipe read per child per UI turn. Approval may wait longer
+// than normal output. The parent never blocks waiting for user interaction.
+fn poll_worker(mut w: Worker, mut s: State, now: u64, wall: i64, root: str) -> TurnEnd needs { std.sys.Fs, std.sys.Process } {
+    if w.provider == .Codex && (w.rpc.phase == .Initialize || w.rpc.phase == .Thread || w.rpc.phase == .Backoff || w.rpc.phase == .Ready) {
+        return poll_acquisition(mut w, mut s, now, wall, root)
+    }
+    let .Some(k) = live_turn(s.desk, w.at, w.run) else { return .Cancelled }
+    let events = s.desk.spaces[w.at.space].chats[w.at.chat].turns[k].events
+    let last = events[events.len() - 1]
+    if last.kind == .StopRequest || last.kind == .StopAccepted || last.kind == .Stopped {
+        return poll_interrupt(mut w, mut s, now, wall)
+    }
+    let idle = if last.kind == .Tool { APPROVAL_IDLE_NS } else { STREAM_IDLE_NS }
+    // A monotonic source can pause in system sleep. Check both deadlines so a
+    // clock adjustment or suspended Mac cannot keep an old request alive.
+    if now >= w.activity && now - w.activity >= idle { return .TimedOut }
+    if w.wall_activity > 0 && wall >= w.wall_activity && wall - w.wall_activity >= idle.to_i64() { return .TimedOut }
+    if last.kind == .Tool && s.vote is .Some(ticket) {
+        if ticket.run == w.run {
+            let vote = ticket.clone()
+            let gone = try { w.child.try_wait()? } catch { _ => return .Failed }
+            if gone.is_some() { return .Failed }
+            // Reject a provider that tried to advance past its own request.
+            if read_step(mut w, mut s.desk) != .Idle || w.eof || !w.buffer.is_empty() { return .Invalid }
+            if w.provider == .Codex && !codex_can_answer(w.rpc, vote) { return .Invalid }
+            if !commit_vote(mut s, w.at, vote, root) { return .Active }
+            let reply = if w.provider == .Codex {
+                let .Some(line) = codex_result(mut w.rpc, vote) else { return .Invalid }
+                move line
+            } else { std.json.encode(vote) }
+            if !send_line(mut w.child, reply) { return .Failed }
+            w.activity = now
+            w.wall_activity = wall
+        }
+    }
+    match read_step(mut w, mut s.desk) {
+        .Invalid => return .Invalid
+        .Updated => { s.dirty = true; w.activity = now; w.wall_activity = wall }
+        .Idle => {}
+    }
+    if !w.eof { return .Active }
+    let code = try { w.child.try_wait()? } catch { _ => return .Failed }
+    let .Some(exit) = code else { return .Active }
+    let turn = s.desk.spaces[w.at.space].chats[w.at.chat].turns[k]
+    let tail = turn.events[turn.events.len() - 1]
+    if exit != .Code(0u8) || tail.kind == .Fail || tail.kind == .ContextLimit { return .Failed }
+    if tail.kind != .Done { return .Invalid }
+    .Complete
+}
+
+fn has_worker(workers: [Worker], run: str) -> bool {
+    for w in workers { if w.run == run { return true } }
+    false
+}
+
+fn pump_workers(mut workers: Vec<Worker>, mut s: State, exe: str, now: u64, root: str = STORE_DIR) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let wall = std.sys.Clock.wall().ns
+    let index = workers.len()
+    while index > 0 {
+        index -= 1
+        if workers[index].history_token > 0 {
+            if poll_history(mut workers[index],mut s,now,wall) { continue }
+        } else {
+            let result = poll_worker(mut workers[index], mut s, now, wall, root)
+            if result == .Active { continue }
+            finish_worker(workers[index], mut s, result)
+        }
+        try {
+            let ended = workers.swap_remove(index)?
+            close_worker(move ended)
+        } catch { std.NotFound {} => {} }
+    }
+    s.vote = .None
+    for i in 0..s.desk.spaces.len() {
+        for n in 0..s.desk.spaces[i].chats.len() {
+            let c = s.desk.spaces[i].chats[n]
+            let at = Visit { space: i, chat: n }
+            if c.opening.is_some() {
+                let run = run_id(at, c.lines.len() + 1)
+                if has_worker(workers, run) { continue }
+                let pending = Packet { kind: .Start, run: move run, seq: 0, text: queued_prompt(c) }
+                if !launch_worker(mut workers, exe, at, pending, now, wall, .Codex, c) {
+                    leave_unsent(mut s.desk.spaces[i].chats[n], .Refused)
+                    s.dirty = true
+                }
+                continue
+            }
+            if !running(c) { continue }
+            let events = c.turns[c.turns.len() - 1].events
+            let first = events[0].clone()
+            if has_worker(workers, first.run) { continue }
+            let turn = c.turns[c.turns.len() - 1]
+            // A persisted reservation is already beyond the dispatch boundary.
+            // Losing a worker cannot authorize another turn/start.
+            if turn.link is .Some(link) {
+                let end = if link.turn.is_empty() { TurnEnd.Uncertain } else { TurnEnd.Interrupted }
+                let _ = end_run(mut s.desk, at, first.run, end)
+                s.dirty = true
+                continue
+            }
+            let provider = turn.provider
+            if events.len() != 1 || !launch_worker(mut workers, exe, at, first, now, wall, provider, c) {
+                let reason = if events[events.len()-1].kind == .StopRequest { TurnEnd.Unconfirmed } else { TurnEnd.Failed }
+                let _ = end_run(mut s.desk, at, first.run, reason)
+                s.dirty = true
+            }
+        }
+    }
+    if s.history.stage == .Queued { launch_history(mut workers,mut s,exe,now,wall) }
+    if s.history.stage == .Saving { apply_history(mut s,root) }
+}
+
+fn reaped(pid: u32) -> bool needs { std.sys.Process } {
+    if pid == 0 { return false }
+    // Signal zero is a presence check. ESRCH is the only success case here.
+    try { std.sys.Process.kill(pid.to_u64(), 0)?; false } catch {
+        std.os.Errno { code } => code == 3
+    }
+}

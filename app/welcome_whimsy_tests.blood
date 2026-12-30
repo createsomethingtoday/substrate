@@ -1,0 +1,65 @@
+namespace substrate
+
+test "welcome companion reacts without starting work and guide remains compact" {
+    for (w,h) in [(550.0f32,460.0f32),(1120.0f32,740.0f32)] {
+        let s=fleet_picker_fixture()
+        s.autonomous=true
+        s.onboarding=Onboarding {enabled:true,open:true}
+        let scene=ui.Scene.open<Msg>(4096,w,h)
+        scene.prefer(.Instant)
+        frame(mut scene,s)
+        let guide=ui.key("guide")
+        let companion=guide.child("greeting").child("companion")
+        let eye=companion.child("face").child("eyes").child("left")
+        let .Some(rest)=scene.rect_of(eye) else {assert false;return}
+        let .Some(hit)=scene.rect_of(guide.child("actions").child("next")) else {assert false;return}
+        event(mut scene,mut s,.Move {x:hit.x+8.0,y:hit.y+8.0})
+        let .Some(alert)=scene.rect_of(eye) else {assert false;return}
+        assert alert.h>rest.h
+        assert !s.fleet_session && s.bot.requests==0 && !s.onboarding.pending
+        let actions=guide.child("actions")
+        for step in 0..3u64 {
+            assert s.onboarding.step==step
+            assert inside_output(scene,guide,actions.child("next"))
+            assert inside_output(scene,guide,companion)
+            if step==1 {
+                let lesson=guide.child("lesson-1")
+                assert native_label(scene,lesson.child("body")).contains("change files")
+                assert native_label(scene,lesson.child("detail")).contains("OpenAI") || native_label(scene,lesson.child("label")).contains("OpenAI")
+                assert inside_output(scene,lesson,lesson.child("local"))
+            }
+            assert click(mut scene,mut s,actions.child("next"))
+        }
+        assert !s.onboarding.open && s.onboarding.pending
+        assert scene.focused()==guide_button(s)
+    }
+}
+
+test "guide Canon opens real profile setup only for eligible imported identity" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for (w,h) in [(550u64,460u64),(1120u64,740u64)] {
+            let s=fleet_picker_fixture()
+            s.autonomous=true
+            s.ctx_default=true
+            s.custom.ready=true
+            s.onboarding=Onboarding {enabled:true,open:true}
+            assert guide_canon(s).is_none()
+            s.fleet[3].avatar="5c472db2023283b2"
+            let scene=ui.Scene.open<Msg>(4096,w.to_f32(),h.to_f32())
+            scene.prefer(.Instant)
+            frame(mut scene,s)
+            let controls=ui.key("guide").child("actions")
+            assert capture(s,"plan/guide-canon-start",w,h)
+            assert click(mut scene,mut s,controls.child("next"))
+            assert click(mut scene,mut s,controls.child("next"))
+            assert capture(s,"plan/guide-canon-ready",w,h)
+            s.memory.draft="Stay here"
+            assert !guide_can_chat(s)
+            s.memory.draft=""
+            assert click(mut scene,mut s,controls.child("canon"))
+            assert !s.onboarding.open && s.desk.active==3 && s.fleet_tab==4
+            assert !s.fleet_session && s.bot.requests==0 && s.service.is_none()
+        }
+    }
+}

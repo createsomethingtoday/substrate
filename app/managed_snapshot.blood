@@ -1,0 +1,56 @@
+namespace substrate
+
+fn hosted_binding(a:ConnectorAccess) -> str {
+    let r = a.hosted
+    output_digest("${a.provider}:${a.owner}:${a.pending_slot}:${r.workspace}:${r.bot}:${r.revision}")
+}
+
+fn hosted_data_valid(r:BrokerResult,provider:str,action:str) -> bool {
+    let data = r.data
+    if data.ids.len() != data.labels.len() || data.ids.len() > 10 {return false}
+    if data.ids.is_empty() && data.text.is_empty() {return true}
+    if r.status != "connected" {return false}
+    if action == "detail" {return data.ids.is_empty() && detail_text_valid(data.text)}
+    if action != "list" || !data.text.is_empty() {return false}
+    let total = 0u64
+    for i in 0..data.ids.len() {
+        if !detail_id_valid(provider,data.ids[i]) {return false}
+        for j in 0..i {if data.ids[j] == data.ids[i] {return false}}
+        let label = data.labels[i]
+        if label.trim().is_empty() || label.contains("\n") || label.contains("\t") || !detail_text_valid(label) {return false}
+        total += label.len()
+    }
+    total <= 5000
+}
+
+fn hosted_snapshot(mut s:State,r:BrokerResult,op:HostedAction) {
+    let a = s.memory.access
+    if r.revision != a.hosted.revision || r.bot != a.hosted.bot || r.workspace != a.hosted.workspace ||
+        !hosted_data_valid(r,a.provider,hosted_name(op)) || (op == .Detail && !preview_member(a,a.selected)) {
+        grant_reset_snapshot(mut s.memory)
+        s.memory.access.hosted = BrokerResult {status:"action_blocked"}
+        return
+    }
+    let binding = hosted_binding(a)
+    let text = r.data.text.clone()
+    if op == .List {
+        s.memory.access.choices.clear()
+        for i in 0..r.data.ids.len() {
+            let label = r.data.labels[i]
+            if i > 0 {text.push("\n")}
+            text.push(label)
+            s.memory.access.choices.push(PreviewChoice {id:r.data.ids[i].clone(),label:label.clone()})
+        }
+    }
+    if text.trim().is_empty() {
+        s.memory.access.note = "No readable content on this page."
+        s.memory.access.choices.clear()
+        return
+    }
+    s.memory.access.token_binding = binding
+    s.memory.verified = r.bot.clone()
+    s.memory.channels = text.clone()
+    s.memory.status = move text
+    s.memory.detail = op == .Detail
+    s.memory.share = false
+}

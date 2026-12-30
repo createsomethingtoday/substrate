@@ -1,0 +1,187 @@
+namespace substrate
+
+fn comparing(s: State, i: u64, fields: bool = false) -> bool {
+    let .Some(review) = s.history.comparison else { return false }
+    review.index == i && review.fields == fields && review.rows.len() == 3
+}
+
+test "sparse inspection survives a new read after reopening with no new disk content or worker" {
+    provide { std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let pool = Vec.new<Worker>()
+        defer shutdown(move pool)
+        let (pid,seed) = std.sys.Fs.temp_seed("sparse")
+        let root = ".blood/sparse-${pid}-${seed}"
+        std.sys.Fs.create_dir_mode(root,448u32)?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let s = State { desk:new_desk(), local:true }
+        assert open_history_sample(mut s.desk)
+        let at = current(s.desk)
+        draft(mut s.desk,"A note beside the archive")
+        assert submit(mut s.desk) == .Note
+        draft(mut s.desk,"Unsent draft")
+        assert save_desk(s.desk,root)
+        let file = "${root}/desk.json"
+        let sparse = std.sys.Fs.read_text(file)?
+        assert read_history(mut pool,mut s,exe)
+        history_action(mut s,at,s.history.token,.Compare)
+        assert s.history.comparison.is_none() && s.history.missing == 6 && std.sys.Fs.read_text(file)? == sparse
+        history_action(mut s,at,s.history.token,.Restore)
+        pump_once(mut pool,mut s,exe,root)
+        assert s.history.stage == .Restored
+        let saved = std.sys.Fs.read_text(file)?
+        assert !saved.contains("The start time is 10 AM.") && saved == std.json.encode(s.desk)
+        for i in 0..3u64 {
+            if i > 0 {
+                let .Some(reopened) = load_desk(root) else { assert false; return }
+                s = State { desk:move reopened, local:true }
+                pump_once(mut pool,mut s,exe,root)
+                assert s.history.comparison.is_none() && s.history.stage == .Closed && pool.is_empty()
+                assert read_history(mut pool,mut s,exe) && s.history.missing == 0
+            }
+            let before = s.history.token
+            history_action(mut s,at,before,.Compare)
+            assert comparing(s,2) && s.history.token != before
+            let review = s.history.token
+            history_action(mut s,at,review,.PickResult(2,1))
+            assert comparing(s,1)
+            history_input(mut s,.Fields(1,true))
+            assert comparing(s,1,true)
+            let commands = ui.Cmds.new<Msg>()
+            on(mut s,.Draft("/task Historical label"),mut commands)
+            on(mut s,.Send,mut commands)
+            on(mut s,.History(at,s.history.token,.Restore),mut commands)
+            pump_once(mut pool,mut s,exe,root)
+            let c = s.desk.spaces[at.space].chats[at.chat]
+            assert c.draft == "Unsent draft" && c.lines.len() == 1 && c.turns.is_empty()
+            assert c.lines[0].body == "A note beside the archive" && c.pending == 0
+            assert !matches_chat(c,"the start time is 10 am.") && matches_chat(c,"the time is blank")
+            assert !s.dirty && s.vote.is_none() && s.desk.items.is_empty() && pool.is_empty()
+            assert !history_active(s) && std.json.encode(s.desk) == saved && std.sys.Fs.read_text(file)? == saved
+            // Simulate quitting with the comparison still open on the first pass.
+            if i > 0 {
+                history_input(mut s,.Back)
+                assert comparing(s,1)
+                history_input(mut s,.Back)
+                assert s.history.comparison.is_none() && s.history.stage == .Ready
+                history_action(mut s,at,review,.Compare)
+                assert s.history.comparison.is_none() && std.sys.Fs.read_text(file)? == saved
+            }
+        }
+    }
+}
+
+test "sparse inspection guards ownership stale actions invalid snapshots and incomplete desks" {
+    let s = restored_sample()
+    let at = current(s.desk)
+    let token = s.history.token
+    let home = Visit { space:at.space,chat:0 }
+    let original = std.json.encode(s.desk)
+    history_action(mut s,home,token,.Compare)
+    history_action(mut s,at,token-1,.Compare)
+    assert s.history.comparison.is_none()
+    let changed = s.clone()
+    changed.history.reader.entries[4].middle[1].text[0] = "Changed underneath"
+    history_action(mut changed,at,token,.Compare)
+    assert changed.history.comparison.is_none() && std.json.encode(changed.desk) == original
+    let older = s.clone()
+    let .Some(old) = older.desk.spaces[at.space].chats[at.chat].archive.clone() else { assert false; return }
+    old.text_only = true
+    for i in 0..old.entries.len() { old.entries[i].middle.clear() }
+    older.desk.spaces[at.space].chats[at.chat].archive = .Some(move old)
+    history_action(mut older,at,token,.Compare)
+    assert older.history.comparison.is_none()
+    history_action(mut s,at,token,.Compare)
+    assert comparing(s,2)
+    let t = s.history.token
+    for act in [HistoryAction.Compare,.Read,.Change,.Restore,.Retry,.Later(2),.Earlier(3),
+                .Inspect(1,2),.DetailPage(1,0),.PickResult(1,0),.PickResult(2,3),.Fields(1,true)] {
+        history_action(mut s,at,t,act)
+        assert comparing(s,2) && s.history.stage == .Restored
+    }
+    history_action(mut s,at,token,.Back)
+    history_action(mut s,home,t,.Fields(2,true))
+    assert comparing(s,2) && std.json.encode(s.desk) == original
+    let commands = ui.Cmds.new<Msg>()
+    on(mut s,.Select(0),mut commands)
+    assert s.history.comparison.is_none() && s.history.stage == .Closed
+    let other = std.json.encode(s.desk)
+    on(mut s,.History(at,t,.Compare),mut commands)
+    on(mut s,.History(at,t,.PickResult(2,1)),mut commands)
+    assert current(s.desk) == home && std.json.encode(s.desk) == other
+}
+
+test "sparse comparison never borrows from another host or an ordinary linked chat" {
+    provide { std.sys.Host } {
+        let s = restored_sample()
+        close_history(mut s)
+        let pool = Vec.new<Worker>()
+        defer shutdown(move pool)
+        let exe = std.sys.Fs.resolve("substrate")?
+        let thread = archive_thread(current(s.desk))
+        open_space(mut s.desk,"runtime:lab/bobbin")
+        new_chat(mut s.desk)
+        assert run_dialogue(mut pool,mut s,exe,.Codex,"Check only this conversation")
+        assert read_history(mut pool,mut s,exe)
+        let original = std.json.encode(s.desk)
+        history_action(mut s,current(s.desk),s.history.token,.Compare)
+        assert s.history.comparison.is_none() && s.history.stage == .Ready && std.json.encode(s.desk) == original
+        close_history(mut s)
+        assert open_history_sample(mut s.desk)
+        let at = current(s.desk)
+        assert archive_thread(at) != thread
+        assert read_history(mut pool,mut s,exe)
+        history_action(mut s,at,s.history.token,.Restore)
+        pump_once(mut pool,mut s,exe)
+        let .Some(a) = s.desk.spaces[at.space].chats[at.chat].archive else { assert false; return }
+        assert compare_archive(a,at,sparse_sample(thread)).is_none()
+        assert compare_archive(a,at,sparse_sample(a.thread)).is_some()
+        assert pool.is_empty() && s.desk.items.is_empty()
+    }
+}
+
+test "sparse inspection is unavailable on a text-only desk until details have been confirmed and saved" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir(STORE_DIR)?
+        let d = new_desk()
+        assert open_history_sample(mut d)
+        draft(mut d,"Keep this older draft")
+        let old = old_archive_snapshot(d,true)
+        std.sys.write_text(STORE_FILE,old)?
+        let .Some(legacy) = load_desk() else { assert false; return }
+        let at = current(legacy)
+        let thread = archive_thread(at)
+        let reader = HistoryReader { thread:thread.clone(),phase:.Done,entries:launch_read(thread) }
+        let s = State { desk:move legacy,local:true,history:HistoryPanel {at,stage:.Reading,reader:move reader} }
+        preview_history(mut s)
+        assert s.history.upgrading && s.history.missing == 3
+        history_action(mut s,at,0,.Compare)
+        assert s.history.comparison.is_none() && std.sys.Fs.read_text(STORE_FILE)? == old
+        history_action(mut s,at,0,.Restore)
+        let failed = s.clone()
+        apply_history(mut failed,"missing")
+        history_action(mut failed,at,0,.Compare)
+        assert failed.history.stage == .Failed && failed.history.comparison.is_none()
+        assert std.sys.Fs.read_text(STORE_FILE)? == old
+        apply_history(mut s,STORE_DIR)
+        let saved = std.sys.Fs.read_text(STORE_FILE)?
+        assert s.history.stage == .Restored && saved != old && saved == std.json.encode(s.desk)
+        history_action(mut s,at,0,.Compare)
+        assert comparing(s,2)
+        let token = s.history.token
+        history_action(mut s,at,token,.SourcePage(2,true))
+        let .Some(before) = s.history.comparison else { assert false; return }
+        assert !before.new_record && !before.fields
+        history_action(mut s,at,token,.Fields(2,true))
+        history_input(mut s,.SourcePage(1,true))
+        let .Some(first) = s.history.comparison else { assert false; return }
+        assert first.fields && !first.new_record
+        history_input(mut s,.SourcePage(2,true))
+        let .Some(second) = s.history.comparison else { assert false; return }
+        assert second.fields && second.new_record
+        close_history(mut s)
+        let .Some(again) = load_desk() else { assert false; return }
+        assert again.spaces[at.space].chats[at.chat].draft == "Keep this older draft"
+        assert std.json.encode(again) == saved && std.sys.Fs.read_text(STORE_FILE)? == saved
+    }
+}

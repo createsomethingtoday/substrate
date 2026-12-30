@@ -1,0 +1,147 @@
+namespace substrate
+
+// Session state is deliberately outside workspace persistence. The desktop
+// never inherits a CLI monitoring destination from its launch environment.
+@derive(std.Eq)
+struct DevourPanel {
+    startup_attempt:u64=0
+    startup_port:u64=0
+    wanted:bool=false
+    active:bool=false
+    problem:str=""
+    outbox:str=""
+    pending:u64=0
+    delivered:u64=0
+    completed:u64=0
+    failed:u64=0
+    stalls:u64=0
+    last:str=""
+    desktop:bool=false
+}
+
+struct DevourSession {
+    root:str=""
+    sampled:u64=0
+    jobs:Vec<DevourProcess>=[]
+}
+
+fn devour_private_root() -> str needs {std.sys.Fs} {
+    let (pid,serial)=std.sys.Fs.temp_seed("devour-session")
+    let root="/private/tmp/substrate-devour-${pid}-${serial}"
+    try {
+        std.sys.Fs.create_dir_mode(root,448u32)?
+        errdefer {let _=try std.sys.Fs.remove_tree(root)}
+        std.sys.Fs.create_dir_mode("${root}/devour-outbox",448u32)?
+        std.sys.Fs.create_dir_mode("${root}/data",448u32)?
+        root.clone()
+    } catch {_ => ""}
+}
+
+fn devour_close_root(root:str) needs {std.sys.Fs} {
+    if root.starts_with("/private/tmp/substrate-devour-") && archive_directory(root) {
+        try {if std.sys.Fs.resolve(root)?==root {std.sys.Fs.remove_tree(root)?}} catch {_ => {}}
+    }
+}
+
+fn devour_session_end(move session:DevourSession) needs {std.sys.Process,std.sys.Fs} {
+    devour_service_stop(move session.jobs)
+    devour_close_root(session.root)
+}
+
+// Relay renames the empty record only after HTTP acknowledgement. Consume
+// each acknowledgement once, independently of producer counters.
+fn devour_sample(mut p:DevourPanel) needs {std.sys.Fs} {
+    if !p.active || p.outbox.is_empty() {return}
+    try {
+        let pending=0u64
+        let names=Vec.new<str>()
+        for item in std.sys.Fs.list(p.outbox)? {
+            if !(item.kind is .File) {continue}
+            if item.name.starts_with("ack.dv.") {names.push(item.name.clone())}
+            else if devour_parse(item.name).is_some() {pending+=1}
+        }
+        names.sort()
+        for name in names {
+            let .Some(r)=devour_parse(name[4..]) else {continue}
+            let path="${p.outbox}/${name}"
+            if std.sys.Fs.lstat(path)?.len!=0 {continue}
+            std.sys.Fs.remove(path)?
+            p.delivered+=1
+            p.last=devour_kind(r.event)
+            if r.event==.Completed {p.completed+=1}
+            if r.event==.Failed || r.event==.LaunchFailed {p.failed+=1}
+            if r.event==.Stalled {p.stalls+=1}
+        }
+        p.pending=pending
+    } catch {_ => {p.problem="Couldn’t read local events. Stop and restart monitoring."}}
+}
+
+fn devour_desktop_step(mut session:DevourSession,mut p:DevourPanel,exe:str)
+    needs {std.sys.Process,std.sys.Fs,std.sys.Clock,std.sys.Env} {
+    if p.wanted && session.root.is_empty() {
+        p=DevourPanel {desktop:true,wanted:true}
+        session.root=devour_private_root()
+        if session.root.is_empty() {
+            p.wanted=false
+            p.problem="Couldn’t create private storage. Check free disk space and retry."
+            return
+        }
+    }
+    if session.root.is_empty() {return}
+    devour_service_step(mut session.jobs,mut p,exe,session.root)
+    if !p.wanted {
+        devour_service_stop(std.mem.take(mut session.jobs))
+        devour_close_root(session.root)
+        session.root=""
+        session.sampled=0
+        p.active=false
+        p.outbox=""
+        p.pending=0
+        return
+    }
+    let now=std.sys.Clock.now()
+    if p.active && now>=session.sampled+250_000_000 {
+        devour_sample(mut p)
+        session.sampled=now
+    }
+}
+
+// An explicitly invoked, offline diagnostic for the exact staged executable.
+// No workspace, account, bot prompt or user archive is opened.
+fn devour_self_check(exe:str) -> u8 needs {std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Process,std.sys.Stdio} {
+    let s=DevourSession {}
+    defer devour_session_end(move s)
+    let p=DevourPanel {desktop:true}
+    devour_desktop_step(mut s,mut p,exe)
+    if !s.root.is_empty() || !s.jobs.is_empty() {return 2u8}
+    p.wanted=true
+    let start=std.sys.Clock.now()
+    let emitted=false
+    while std.sys.Clock.now()-start<15_000_000_000 {
+        devour_desktop_step(mut s,mut p,exe)
+        if !p.problem.is_empty() {std.sys.Stdio.eprintln(p.problem);return 3u8}
+        if p.active && !emitted {
+            emitted=true
+            let d=DevourTeam {}
+            devour_team_start(mut d,0,p)
+            devour_team_launch(mut d,true)
+            devour_team_poll(mut d,BotChat {stage:.Completed})
+            let other=DevourTeam {}
+            devour_team_start(mut other,d.id,p)
+            devour_team_launch(mut other,false)
+        }
+        if p.delivered==5 && p.completed==1 && p.failed==1 && p.pending==0 {
+            let root=s.root.clone()
+            std.sys.Stdio.eprintln("Synthetic local check: delivered=${p.delivered} completed=${p.completed} failed=${p.failed} pending=${p.pending}")
+            p.wanted=false
+            devour_desktop_step(mut s,mut p,exe)
+            if p.active || !s.jobs.is_empty() || !s.root.is_empty() {return 4u8}
+            if try {std.sys.Fs.exists(root)?} catch {_=>true} {return 5u8}
+            std.sys.Stdio.eprintln("Monitor stopped. Private session folder removed.")
+            return 0u8
+        }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+    std.sys.Stdio.eprintln("Timed out waiting for local acknowledgements.")
+    6u8
+}

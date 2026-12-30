@@ -1,0 +1,57 @@
+namespace substrate
+
+fn motion_mix(a:u32,b:u32,t:f32) -> ui.Color {
+    if t <= 0.0 {return rgb(a)}
+    if t >= 1.0 {return rgb(b)}
+    let r = ink_channel(a >> 16,b >> 16,t)
+    let g = ink_channel(a >> 8,b >> 8,t)
+    let blue = ink_channel(a,b,t)
+    rgb((r << 16) | (g << 8) | blue)
+}
+
+fn fleet_tabs(s:State,mut v:ui.View<Msg>) {
+    let resume = profile_session(s)
+    let tab = if s.fleet_tab == 3 {1u64} else {std.num.min(s.fleet_tab,4u64)}
+    // Labels start on their left edge so "Soul" lines up with the avatar and
+    // the file card. The underline follows the label, not the hit target.
+    let widths = [40.0f32,56.0,92.0,42.0]
+    let inks = [28.0f32,34.0,74.0,30.0]
+    let index = if tab == 4 {3u64} else {tab}
+    let center = inks[index]*0.5+0.5
+    for i in 0..index {center += widths[i]+10.0}
+    let dock = widths[0]+widths[1]+widths[2]+30.0+inks[3]*0.5+0.5
+    v.row("tabs",ui.Box {gap:10.0}) {mut v =>
+        for pair in [(0u64,"Soul"),(1u64,"Skills"),(2u64,"Connectors"),(4u64,"Chat")] {
+            let (t,label) = pair
+            if t == 4 && !s.fleet_chat_enabled {continue}
+            let active = tab == t
+            let over = v.is_hovered(v.scope_id().child("tab-${t}"))
+            let landed = active && s.studio.target==t && s.observed_at>=s.studio.arrival && s.observed_at-s.studio.arrival<500000000
+            let wash = v.spring("wash-${t}",if over || landed {1.0} else {0.0},motion.SWIFT)
+            let style = v.style(ui.Style {bg:.Some(motion_mix(PAPER,if landed {ACTIVE} else {WASH},wash)),radius:7.0,
+                pressed_bg:.Some(rgb(ACTIVE)),color:.Some(if active {rgb(INK)} else {motion_mix(MUTED,INK,wash)}),
+                font:ui.Font.aligned(13.0,ui.FACE_BOLD,.Left),pad:ui.Insets.xy(0.0,6.0)})
+            let action = if t==4 && resume is .Some(session) {Msg.Tabs(s.service_token,.Switch(session))} else {Msg.Fleet(.Tab(t))}
+            v.button_box("tab-${t}",label,.Fixed(widths[if t == 4 {3u64} else {t}]),.Fixed(29.0),style,action)
+            v.describe(if active {ui.SELECTED} else {ui.SELECTABLE},if t==4 && resume.is_some() {"Return to current chat"} else {""})
+        }
+    }
+    // Two responses follow the same destination. Either end can lead on a reversal.
+    let lead = v.spring("lead",center,motion.LEAD)
+    let trail = v.spring("trail",center,motion.TRAIL)
+    let half = v.spring("half",inks[index]*0.5,motion.SWIFT)
+    // A click begins at the Chat tab and settles under the actual destination.
+    let click = studio_click(s,tab)
+    let cursor = center+(dock-center)*click
+    let radius = half+(2.0-half)*click
+    let left = std.num.max(0.0,if click>0.0 {cursor-radius} else {std.num.min(lead,trail)-half})
+    let right = if click>0.0 {cursor+radius} else {std.num.max(lead,trail)+half}
+    v.stack("rule",ui.Box {w:.Fill,max_w:680.0,h:.Fixed(2.0)}) {mut v =>
+        v.rect("base",ui.Box {w:.Fill,h:.Fixed(1.0),style:surface(mut v,LINE,0.0)})
+        v.row("track",ui.Box {w:.Fill,h:.Fill}) {mut v =>
+            v.decorative()
+            v.spacer("start",.Fixed(left),.Fixed(1.0))
+            v.rect("ink",ui.Box {w:.Fixed(right-left),h:.Fixed(2.0),style:surface(mut v,INK,1.0)})
+        }
+    }
+}

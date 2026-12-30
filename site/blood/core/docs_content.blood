@@ -1,0 +1,1020 @@
+namespace substrate_landing_core
+
+pub struct DocPage {
+    pub slug: str,
+    pub title: str,
+    pub nav_label: str,
+    pub section: str,
+    pub summary: str,
+    pub updated: str,
+    pub keywords: str,
+    pub markdown: str,
+    pub html_body: str,
+}
+
+pub fn all_docs() -> Vec<DocPage> {
+    let docs = Vec.new<DocPage>()
+
+    // 1. Overview / Index
+    docs.push(DocPage {
+        slug: "index",
+        title: "Substrate Documentation",
+        nav_label: "Overview",
+        section: "Getting started",
+        summary: "AI-first and operator documentation for Substrate Blood 138 (0.1.138, Blood v0.0.26) on macOS Apple Silicon: installation, Orca.dev and OpenBot migration, live Business Spaces, Unified Workspace Search, @ mentions, visual automations, Settings (⌘,), Metal terminal, Connectors, CLI reference, and MCP access.",
+        updated: "2026-12-29",
+        keywords: "overview llms.txt mcp markdown docs substrate blood 138 macos metal settings mentions spaces",
+        markdown: r#"# Substrate Documentation (Build 138)
+
+Substrate is a native macOS Apple Silicon agent workspace compiled on **Blood `v0.0.26`** and rendered directly on Metal. The current Developer ID signed, Apple-notarized release is **Build 138 (`0.1.138`)**, verified by **1,572 native Blood tests**. This documentation site is written in Blood 0.0.26 (`caps: []` -> `wasm32-unknown-unknown`) and engineered AI-first so both operators and coding agents can read, search, and cite every guide without HTML noise.
+
+## Machine-Readable & Agent-Native Entrypoints
+
+Every guide is served in both HTML and clean Markdown, plus a read-only JSON-RPC 2.0 MCP endpoint executed directly in Blood WebAssembly:
+
+- **LLM Index (`llmstxt.org`):** `GET https://substrate.createsomething.agency/llms.txt`
+- **Full Markdown Corpus:** `GET https://substrate.createsomething.agency/llms-full.txt`
+- **Per-Page Markdown:** `GET https://substrate.createsomething.agency/docs/<slug>.md` (or send `Accept: text/markdown` to any `/docs/<slug>` URL)
+- **JSON Catalog & Search:** `GET /api/docs` and `GET /api/docs/search?q=migration`
+- **Read-Only MCP Server:** `POST https://substrate.createsomething.agency/mcp` (tools: `search_docs`, `read_doc`, `get_release_manifest`; resources: `substrate://docs/<slug>.md`)
+
+## Documentation Map
+
+1. **Quickstart & Verification (`/docs/quickstart`)**: Install Build 138 (`0.1.138`, Blood `v0.0.26`) on macOS 14+ Apple Silicon, verify the SHA-256 digest and Apple Gatekeeper staple, run offline preflight checks, and configure multi-account Codex profiles.
+2. **Migrating from Orca.dev & OpenBot (`/docs/migration`)**: Complete local-first, read-only, reversible migration guide covering Desktop Migration Studio (with multi-profile `orca-*` discovery and group pills), native CLI (`--migrate-scan`, `--migrate-preview`, `--migrate-apply`, `--migrate-rollback`), isolated Business Spaces, and OpenBot JSON exports.
+3. **Local Business Spaces (`/docs/spaces`)**: Live Space switching (`[HD] Half Dozen ▾`), per-Space storage isolation (`Substrate Blood Spaces/<space-id>/`), Clean Switch Boundary invariants with 1-click `Return to active chat`, Space planning CLI, custom artwork, and generalized Claude-backed Spaces.
+4. **Workspace, Search & Terminal (`/docs/workspace`)**: Unified Workspace Search (`⇧⌘F`), In-Chat Find (`⌥⌘F`), inline composer `model ▾` & effort picker, live `@` bot mention autocomplete, `/` slash skills, skill-derived starter cards, direct Workspace Memory authoring, Unified Settings & Shortcuts (`⌘,` / `⌘/`), Activity Inbox keyboard triage (`⌘1–4`), searchable Skills browser, anti-flash docked agent shell, and 24-bit Metal `zsh` PTY.
+5. **Automations, Custom Bots & Media (`/docs/automations`)**: Blood-native cron scheduler (`⇧⌘A`) with in-app `+ New automation` authoring and visual schedule presets, `codex`/`claude`/`script_only` modes, Standing Instructions, custom local bots, 60-look Dressing Room, composer image uploads, inline Codex image generation, and `$SUBSTRATE_PREVIEW`.
+6. **Connectors, Keychain, CTX & Turbopuffer (`/docs/connectors`)**: All 15 read-only connector assignments, compact connector status cards, macOS Keychain storage, Linear and Google Drive browser OAuth, Live Linear, `broker12` managed Slack/Notion, native Blood stdio MCP workers (`2025-06-18`), local CTX parity, Turbopuffer hybrid search, and Webflow Specialists.
+7. **CLI & Keyboard Reference (`/docs/cli`)**: Complete verified reference of operator CLI subcommands, local storage layout, and every global, composer, search, Inbox, Settings (`⌘,` / `⌘/`), and terminal keyboard shortcut in Build 138.
+8. **AI-First Blood Architecture & MCP (`/docs/architecture`)**: Pure Blood `0.0.26` Wasm pipeline, Webflow Cloud + Cloudflare KV/R2 edge host, first-party tracking schema, and MCP client config.
+
+## Fast Path for Agents
+
+```bash
+curl -s https://substrate.createsomething.agency/llms.txt
+curl -s https://substrate.createsomething.agency/docs/migration.md
+curl -s -X POST https://substrate.createsomething.agency/mcp \
+  -H "content-type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_docs","arguments":{"query":"migrate-rollback"}}}'
+```
+"#,
+        html_body: r#"<p class="doc-lead">Substrate is a native macOS Apple Silicon agent workspace compiled on <strong>Blood <code class="inline-code">v0.0.26</code></strong> and rendered directly on Metal. The current signed, Apple-notarized release is <strong>Build 138 (<code class="inline-code">0.1.138</code>)</strong>, backed by 1,572 native Blood tests. This site is written in Blood 0.0.26 (<code class="inline-code">caps: []</code> to <code class="inline-code">wasm32-unknown-unknown</code>) and designed AI-first for both operators and coding agents.</p>
+
+<h2 id="ai-entrypoints">Agent-native entrypoints</h2>
+<div class="doc-grid">
+  <a class="doc-card" href="/llms.txt"><h3>/llms.txt</h3><p>Concise machine index listing every guide, canonical Markdown URL, and endpoint.</p></a>
+  <a class="doc-card" href="/llms-full.txt"><h3>/llms-full.txt</h3><p>Complete plain-Markdown documentation corpus in a single context-friendly fetch.</p></a>
+  <a class="doc-card" href="/docs/migration.md"><h3>/docs/*.md</h3><p>Raw Markdown per guide, also served on <code class="inline-code">Accept: text/markdown</code>.</p></a>
+  <a class="doc-card" href="/mcp"><h3>POST /mcp</h3><p>Read-only JSON-RPC 2.0 MCP server exposing <code class="inline-code">search_docs</code>, <code class="inline-code">read_doc</code>, and Build 138 receipts.</p></a>
+</div>
+
+<h2 id="guides">Documentation map</h2>
+<div class="doc-grid">
+  <a class="doc-card" href="/docs/migration"><h3>Migrating from Orca.dev &amp; OpenBot</h3><p>Multi-profile discovery, Desktop Migration Studio GUI parity, native CLI flags, Clean Switch Boundary, and SHA-256 rollback receipts.</p></a>
+  <a class="doc-card" href="/docs/spaces"><h3>Local Business Spaces</h3><p>Live Space switching ([HD] Half Dozen ▾), per-Space storage isolation, Clean Switch Boundary, artwork, and generalized Claude Spaces.</p></a>
+  <a class="doc-card" href="/docs/workspace"><h3>Workspace, Search &amp; Terminal</h3><p>Unified Search (⇧⌘F), @ mentions, inline model picker, starter cards, Settings (⌘,), Inbox triage, Skills browser, and 24-bit Metal terminal.</p></a>
+  <a class="doc-card" href="/docs/automations"><h3>Automations, Custom Bots &amp; Media</h3><p>In-app Automation authoring &amp; visual schedule picker (⇧⌘A), Standing Instructions, local custom bots, Dressing Room, and image uploads.</p></a>
+  <a class="doc-card" href="/docs/connectors"><h3>Connectors, Keychain, CTX &amp; Turbopuffer</h3><p>All 15 read-only connectors, Keychain slots, OAuth, stdio Blood MCP workers, CTX parity, Turbopuffer hybrid search, and Webflow Specialists.</p></a>
+  <a class="doc-card" href="/docs/cli"><h3>CLI &amp; Keyboard Reference</h3><p>Complete Build 138 CLI flag matrix, Settings/Inbox/Search shortcuts, `.substrate-blood` file layout, Devour diagnostics, and Tunnel client.</p></a>
+  <a class="doc-card" href="/docs/quickstart"><h3>Quickstart &amp; Verification</h3><p>Build 138 Apple Silicon install, SHA-256 checksum, Gatekeeper staple check, offline preflight, and Codex profiles.</p></a>
+  <a class="doc-card" href="/docs/architecture"><h3>AI-First Blood Architecture &amp; MCP</h3><p>Blood 0.0.26 Wasm rendering, Webflow Cloud + Cloudflare KV/R2 edge host, and ready-to-paste MCP client config.</p></a>
+</div>
+
+<h2 id="agent-fast-path">Fast path for coding agents</h2>
+<div class="doc-code-wrap"><div class="doc-code-head"><span>shell</span><button type="button" class="doc-copy-code">Copy</button></div><pre class="doc-code"><code>curl -s https://substrate.createsomething.agency/llms.txt
+curl -s https://substrate.createsomething.agency/docs/migration.md
+curl -s -X POST https://substrate.createsomething.agency/mcp \
+  -H "content-type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_docs","arguments":{"query":"migrate-rollback"}}}'</code></pre></div>
+"#,
+    })
+
+    // 2. Quickstart & Verification (Build 138)
+    docs.push(DocPage {
+        slug: "quickstart",
+        title: "Quickstart & Verification",
+        nav_label: "Quickstart",
+        section: "Getting started",
+        summary: "Download Substrate Blood 138 (0.1.138, Blood v0.0.26) for macOS 14+ Apple Silicon, verify the SHA-256 digest and Apple Developer ID notarization staple, run offline preflight checks, and configure multi-account Codex profiles.",
+        updated: "2026-12-29",
+        keywords: "install download macos apple silicon sha256 spctl gatekeeper notarization preflight build 138 codex profiles starter fleet",
+        markdown: r#"# Quickstart & Verification
+
+Substrate Blood ships as a Developer ID signed, Apple-notarized native macOS application for Apple Silicon (`macOS 14+`) compiled on **Blood `v0.0.26`** with zero Electron or Chromium runtime overhead. Every bundle includes a built-in 4-bot starter fleet (`Canon`, `Flick`, `Nib`, `Loupe`), bundled `Geist` and `OpenMono` fonts, and local rollback slots.
+
+## 1. Download Build 138 (`0.1.138`)
+
+```bash
+curl -fL -o Substrate-Blood-138.zip https://substrate.createsomething.agency/api/download
+```
+
+## 2. Verify SHA-256 & Apple Notarization
+
+Confirm the archive digest and Apple Gatekeeper staple before moving `Substrate Blood.app` into `~/Applications`:
+
+```bash
+shasum -a 256 Substrate-Blood-138.zip
+# Expected:
+# abab0c1bdb16c537f00ba3cdb58d018219bc57486fadfb7bdb8a87b5de406e40  Substrate-Blood-138.zip
+
+unzip -q Substrate-Blood-138.zip
+spctl --assess --type execute --verbose "Substrate Blood.app"
+# Expected: accepted · source=Notarized Developer ID
+```
+
+Release receipt metadata (machine-readable JSON at `https://substrate.createsomething.agency/api/release`):
+
+| Field | Value |
+|---|---|
+| Version | `0.1.138` (Build 138 · Blood `v0.0.26`) |
+| Signing Team ID | `PRP5VQQPPB` |
+| Apple Notarization ID | `19aed933-023d-49c8-9f58-fb916069d852` |
+| Archive Size | `136 MB` (`143,102,217 bytes`) |
+| Native Blood Tests | `1,572 / 1,572 passed` |
+| Portable Data Root | `~/Library/Application Support/Substrate Blood/.substrate-blood` |
+
+## 3. Offline Preflight & In-App Updates
+
+Validate startup, bundled fonts, Codex offline readiness, and native Blood MCP workers before opening a visible window:
+
+```bash
+EXE="$HOME/Applications/Substrate Blood.app/Contents/MacOS/SubstrateBlood"
+SUBSTRATE_BUNDLE_PREFLIGHT=1 "$EXE"
+"$EXE" --check-bundle
+"$EXE" --check-codex-offline
+"$EXE" --check-mcp-offline
+```
+
+Substrate tracks update channels (`stable` and `beta`) in `.substrate-blood/updates-v1.json` via the `--updates` view and preserves previous installs in numbered local rollback slots.
+
+## 4. Multi-Account Codex Profiles & Default Model
+
+- **Default Auto Model:** New Auto main chats default to `gpt-6.3-astra` with `medium` reasoning effort when available in the signed-in catalog. Click the effort pill in the composer or press `Shift+Up` / `Shift+Down` to step across model-advertised efforts (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`).
+- **Multi-Account Profiles (`codex-profiles-v1.json`):** Add multiple ChatGPT/Codex accounts under `~/Library/Application Support/Substrate Blood/Accounts` and enable **Auto lowest-usage routing** so Substrate picks the account with the most remaining 5-hour / weekly headroom before starting a turn.
+- **Task Context Integrity:** Inspect exact SHA-256 instruction digests before starting or sending any bot conversation.
+"#,
+        html_body: r#"<p class="doc-lead">Substrate Blood ships as a Developer ID signed, Apple-notarized native macOS application for Apple Silicon (<code class="inline-code">macOS 14+</code>) with zero Electron overhead, a built-in 4-bot starter fleet (<code class="inline-code">Canon</code>, <code class="inline-code">Flick</code>, <code class="inline-code">Nib</code>, <code class="inline-code">Loupe</code>), and bundled <code class="inline-code">Geist</code> and <code class="inline-code">OpenMono</code> typography.</p>
+
+<h2 id="download">1. Download Build 138 (0.1.138)</h2>
+<div class="doc-code-wrap"><div class="doc-code-head"><span>shell</span><button type="button" class="doc-copy-code">Copy</button></div><pre class="doc-code"><code>curl -fL -o Substrate-Blood-138.zip https://substrate.createsomething.agency/api/download</code></pre></div>
+
+<h2 id="verify-checksum">2. Verify SHA-256 and Apple notarization</h2>
+<div class="doc-code-wrap"><div class="doc-code-head"><span>shell</span><button type="button" class="doc-copy-code">Copy</button></div><pre class="doc-code"><code>shasum -a 256 Substrate-Blood-138.zip
+# Expected: abab0c1bdb16c537f00ba3cdb58d018219bc57486fadfb7bdb8a87b5de406e40
+
+unzip -q Substrate-Blood-138.zip
+spctl --assess --type execute --verbose "Substrate Blood.app"
+# Expected: accepted · source=Notarized Developer ID</code></pre></div>
+
+<table class="doc-table">
+  <thead><tr><th>Field</th><th>Value</th></tr></thead>
+  <tbody>
+    <tr><td>Version</td><td><code class="inline-code">0.1.138</code> (Build 138 · Blood <code class="inline-code">v0.0.26</code>)</td></tr>
+    <tr><td>Signing Team ID</td><td><code class="inline-code">PRP5VQQPPB</code></td></tr>
+    <tr><td>Apple Notarization ID</td><td><code class="inline-code">19aed933-023d-49c8-9f58-fb916069d852</code></td></tr>
+    <tr><td>Archive Size</td><td>136 MB (143,102,217 bytes)</td></tr>
+    <tr><td>Native Blood Tests</td><td>1,572 / 1,572 passed</td></tr>
+    <tr><td>Release Manifest JSON</td><td><a href="/api/release">/api/release</a></td></tr>
+  </tbody>
+</table>
+
+<h2 id="preflight">3. Offline preflight and in-app updates</h2>
+<div class="doc-code-wrap"><div class="doc-code-head"><span>shell</span><button type="button" class="doc-copy-code">Copy</button></div><pre class="doc-code"><code>EXE="$HOME/Applications/Substrate Blood.app/Contents/MacOS/SubstrateBlood"
+SUBSTRATE_BUNDLE_PREFLIGHT=1 "$EXE"
+"$EXE" --check-bundle
+"$EXE" --check-codex-offline
+"$EXE" --check-mcp-offline</code></pre></div>
+<p>In-app updates (<code class="inline-code">--updates</code>) track <code class="inline-code">stable</code> and <code class="inline-code">beta</code> channels in <code class="inline-code">.substrate-blood/updates-v1.json</code> and keep prior signed builds in numbered rollback slots.</p>
+
+<h2 id="codex-profiles">4. Multi-account Codex profiles and default model</h2>
+<ul class="doc-list">
+  <li><strong>Default Auto model:</strong> New Auto chats default to <code class="inline-code">gpt-6.3-astra</code> at <code class="inline-code">medium</code> reasoning effort when offered. Click the composer effort pill or press <code class="inline-code">Shift+Up</code> / <code class="inline-code">Shift+Down</code> to step across advertised efforts.</li>
+  <li><strong>Multi-account routing:</strong> Store multiple ChatGPT sign-ins under <code class="inline-code">~/Library/Application Support/Substrate Blood/Accounts</code> (<code class="inline-code">codex-profiles-v1.json</code>) with Auto lowest-usage routing.</li>
+  <li><strong>Task context integrity:</strong> Inspect exact SHA-256 instruction digests before starting or sending any bot turn.</li>
+</ul>
+"#,
+    })
+
+    // 3. Migrating from Orca.dev & OpenBot (Full Operator Guide from MIGRATION.md)
+    docs.push(DocPage {
+        slug: "migration",
+        title: "Migrating from Orca.dev & OpenBot",
+        nav_label: "Migration Guide",
+        section: "Operator guides",
+        summary: "Local-first, read-only, reversible migration pipeline (Desktop Migration Studio with multi-profile GUI parity + native CLI) shipped through Build 137 to import bots, SOUL.md personas, SKILL.md packs, memory rules, paused automations, and sanitized connectors from Orca.dev and CopilotKit/OpenBot.",
+        updated: "2026-12-29",
+        keywords: "migration orca orca.dev openbot migrate-scan migrate-preview migrate-apply migrate-rollback half dozen space clean switch boundary openbot.db json export sha256 receipt",
+        markdown: r#"# Migrating from Orca.dev & OpenBot to Substrate Blood
+
+Substrate Blood provides a **local-first, read-only, reversible migration pipeline** (native Desktop **Migration Studio** with full GUI parity + native **CLI**) to import bots, `SOUL.md` personas, `SKILL.md` packs, workspace rules, scheduled automations/routines, and sanitized connector/MCP inventories from **Orca.dev** and **CopilotKit/OpenBot**.
+
+## Security & Zero-Trust Guarantees
+
+Every migration (desktop UI or CLI) enforces five hard invariants:
+
+1. **Read-only source scanning (`0` source writes):** Source Orca.dev and OpenBot folders and SQLite databases are opened strictly read-only (`file:<path>?mode=ro&immutable=1` + bounded `nofollow` reads). Substrate never modifies your source apps.
+2. **Zero credential copying:** OAuth tokens, API keys, `credential` fields, `env_json` secret values, and `headers_json` secret values are **never copied**. Exact excluded key names (such as `LINEAR_API_KEY`, `Authorization`, and `STRIPE_API_KEY`) are surfaced in Review and Receipt so you can reconnect cleanly inside Substrate.
+3. **Automations & routines import paused:** Every migrated Orca automation and OpenBot routine is normalized to Substrate's schedule evaluator and saved with `enabled: false` so you can verify prompts and bot assignments before enabling.
+4. **Atomic SHA-256 receipts:** Every apply writes a verified receipt to `.substrate-blood/migrations/receipts-v1.json` (and `space.sha256` for migrated Spaces).
+5. **Scoped one-click rollback:** Rolling back a receipt removes **only** the exact bots, Space directory, automations, and memory rules added by that migration. Pre-existing Substrate bots, chats, rules, and source apps stay untouched.
+
+## Option 1: Desktop Migration Studio (No CLI Required)
+
+1. Open **Substrate Blood** (`~/Applications/Substrate Blood.app`).
+2. Open **Migrate** from the left Home sidebar, or press **`⇧⌘P`** (Command Palette) and choose **Migrate from Orca & OpenBot**.
+3. **Discover:** Substrate automatically scans local installations:
+   - **Orca.dev** (`~/Library/Application Support/orca` + `~/.orca/bots`, plus additional local Orca profiles under `~/Library/Application Support/orca-*` such as `orca-dev-business-suggestions`)
+   - **OpenBot** (`~/Library/Application Support/OpenBot/openbot.db` + `~/OpenBot`, honoring `OPENBOT_ROOT_DIRECTORY` and `WORKSPACE_ROOT`)
+   - Or switch to **Custom path** to inspect a custom folder, a `.orca` bot-sharing archive, or an OpenBot JSON export bundle.
+4. **Review plan:**
+   - Filter by category (`All`, `Bots`, `Automations`, `Memory`, `Connectors`) or by **Orca group** pills with `+N more` overflow cycling (for example `Half Dozen`) when a profile defines groups.
+   - Choose a **Destination**:
+     - **My workspace**: merges selected bots into your active workspace (`local-bots-v1.json`) with configurable **Name conflicts** policy (`Skip existing` or `Import as copy`, e.g. `Canon -> Canon-orca`). Exact-match Workspace Memory rules are always deduplicated.
+     - **New Space**: creates an isolated **Substrate Business Space** under `~/Library/Application Support/Substrate Blood Spaces/<space-id>/` with real bot portraits, full `SOUL.md` roles, persisted `SKILL.md` bodies, and isolated per-Space storage (`workspace-v1.json`, `workspace-memory-v1.json`, drafts, and preferences).
+   - Inspect any row (click any row at `550x460` compact width for the inline detail sheet) to verify normalized schedules, standing instructions, and excluded secret keys before writing anything.
+5. **Apply & Receipt:**
+   - Click **Migrate N items** (or **Create `<Space>` Space**).
+   - Review the verified **Receipt** (timestamp, `Copy SHA-256`, itemized audit trail, `Open imported bots` / `Open <Space> workspace`, `Review automations`, `Reconnect connectors`, and `Roll back migration...`).
+
+## Option 2: Native CLI Reference
+
+The compiled `SubstrateBlood` binary (`~/Applications/Substrate Blood.app/Contents/MacOS/SubstrateBlood`) exposes four deterministic subcommands:
+
+```bash
+EXE="$HOME/Applications/Substrate Blood.app/Contents/MacOS/SubstrateBlood"
+STORE="$HOME/Library/Application Support/Substrate Blood/.substrate-blood"
+```
+
+### 1. Scan local Orca.dev & OpenBot sources (read-only)
+
+```bash
+"$EXE" --migrate-scan
+"$EXE" --migrate-scan --json
+```
+
+### 2. Preview a migration (dry-run, zero writes)
+
+```bash
+# Default Orca.dev profile -> My workspace
+"$EXE" --migrate-preview --source orca
+
+# Local OpenBot SQLite + ~/OpenBot workspace
+"$EXE" --migrate-preview --source openbot
+
+# Standalone .orca archive or OpenBot JSON export
+"$EXE" --migrate-preview --source ~/Downloads/finch-bot.orca
+"$EXE" --migrate-preview --source ~/Downloads/openbot-export.json
+
+# Orca group -> dedicated isolated Substrate Space (e.g. Half Dozen)
+"$EXE" --migrate-preview \
+  --source "$HOME/Library/Application Support/orca-dev-business-suggestions" \
+  --group "Half Dozen" \
+  --space half-dozen \
+  --space-name "Half Dozen" \
+  --store "$STORE"
+```
+
+### 3. Apply a migration
+
+```bash
+# Apply Orca group into its own isolated Substrate Space
+"$EXE" --migrate-apply \
+  --source "$HOME/Library/Application Support/orca-dev-business-suggestions" \
+  --group "Half Dozen" \
+  --space half-dozen \
+  --space-name "Half Dozen" \
+  --store "$STORE"
+
+# Apply into My workspace (pass --rename to import name collisions as copies)
+"$EXE" --migrate-apply --source openbot --rename --store "$STORE"
+```
+
+### 4. Roll back any migration by receipt ID
+
+```bash
+"$EXE" --migrate-rollback <receipt-id> --store "$STORE"
+```
+
+This removes the migrated Space folder (if created), the receipt's bots, paused automations, and workspace memory rules while preserving all pre-existing data.
+
+## Switching Between Spaces (Clean Switch Boundary)
+
+Migrated Spaces appear automatically under **Spaces** in the Home sidebar alongside **My workspace** and **Webflow Marketplace**.
+
+- Click **Open workspace** (or the **`[HD] Half Dozen ▾`** active Space switcher pill, or **Open chat** on any bot inside a migrated Space) to switch your active Codex workspace into that Space.
+- **In-flight turn protection:** If a turn, background parked tab, side chat, approval request, or terminal command is currently active, Substrate blocks the switch cleanly with an inline notice and 1-click **Return to active chat** so no turn is interrupted and no approval leaks across Spaces.
+- **Lossless per-Space checkpointing:** When idle, switching flushes the outgoing Space's open tabs and drafts to its own `workspace-v1.json`, shuts down idle Codex workers, increments session/service tokens, and mounts the target Space's isolated `state/` directory (`~/Library/Application Support/Substrate Blood Spaces/<space-id>/state/`), including its own `workspace-memory-v1.json`, drafts, saved chats, `SKILL.md` bodies, and portraits.
+- **Claude-backed Spaces:** Migrated Spaces whose bots use Claude models run isolated per-Space Claude chat inside **Spaces -> Open profile** without requiring Webflow-specific hooks.
+- **Automations (`⇧⌘A`):** Migrated schedules remain globally visible (paused by default) so you can review and enable them from any Space.
+
+## OpenBot JSON Export Format (Docker / PostgreSQL Deployments)
+
+If you run OpenBot via Docker or PostgreSQL rather than local macOS `openbot.db`, export a UTF-8 JSON file (`<= 256 KiB`) and pass it to **Custom path** or `--source <file.json>`:
+
+```json
+{
+  "agents": [
+    {
+      "id": "release-steward",
+      "name": "Release Steward",
+      "description": "Audit release checklists and tag readiness.",
+      "systemPrompt": "Verify tests and changelog entries before tagging.",
+      "provider": "codex"
+    }
+  ],
+  "routines": [
+    {
+      "id": "weekly-digest",
+      "agentId": "release-steward",
+      "name": "Weekly Inbox Digest",
+      "schedule": "0 9 * * 1",
+      "timezone": "America/Chicago",
+      "prompt": "Summarize open release items for Monday standup."
+    }
+  ],
+  "mcpServers": [
+    {
+      "name": "linear-mcp",
+      "transport": "stdio",
+      "command": "npx -y @linear/mcp-server",
+      "env": { "LINEAR_API_KEY": "redacted-at-import" }
+    }
+  ],
+  "rules": [
+    "Always run dry-run previews before mutating production state."
+  ]
+}
+```
+
+All values inside `env`, `headers`, `credential`, `token`, `secret`, or `apiKey` fields are automatically excluded on scan; only key names are preserved for audit transparency.
+"#,
+        html_body: r#"<p class="doc-lead">Substrate Blood provides a local-first, read-only, reversible migration pipeline (native Desktop <strong>Migration Studio</strong> plus native <strong>CLI</strong>) to import bots, <code class="inline-code">SOUL.md</code> personas, <code class="inline-code">SKILL.md</code> packs, workspace rules, paused automations and routines, and sanitized connector inventories from <strong>Orca.dev</strong> and <strong>CopilotKit/OpenBot</strong>.</p>
+
+<h2 id="security-guarantees">Security and zero-trust guarantees</h2>
+<p>Every migration (desktop UI or CLI) enforces five hard invariants:</p>
+<ol class="doc-list">
+  <li><strong>Read-only source scanning (0 source writes):</strong> Source Orca.dev and OpenBot folders and SQLite databases open strictly read-only (<code class="inline-code">file:&lt;path&gt;?mode=ro&amp;immutable=1</code> with bounded <code class="inline-code">nofollow</code> reads). Source apps are never modified.</li>
+  <li><strong>Zero credential copying:</strong> OAuth tokens, API keys, <code class="inline-code">credential</code> fields, <code class="inline-code">env_json</code> secret values, and <code class="inline-code">headers_json</code> secret values are never copied. Exact excluded key names (such as <code class="inline-code">LINEAR_API_KEY</code>, <code class="inline-code">Authorization</code>, and <code class="inline-code">STRIPE_API_KEY</code>) appear in Review and Receipt so you can reconnect cleanly in Substrate.</li>
+  <li><strong>Automations and routines import paused:</strong> Every migrated Orca automation and OpenBot routine normalizes to Substrate's schedule evaluator with <code class="inline-code">enabled: false</code> so you can inspect prompts and bot assignments before enabling.</li>
+  <li><strong>Atomic SHA-256 receipts:</strong> Every apply writes a verified receipt to <code class="inline-code">.substrate-blood/migrations/receipts-v1.json</code> (and <code class="inline-code">space.sha256</code> for migrated Spaces).</li>
+  <li><strong>Scoped one-click rollback:</strong> Rolling back a receipt removes only the exact bots, Space directory, automations, and memory rules added by that migration. Pre-existing Substrate data and source apps remain untouched.</li>
+</ol>
+
+<h2 id="desktop-studio">Option 1: Desktop Migration Studio (no CLI required)</h2>
+<ol class="doc-list">
+  <li>Open <strong>Substrate Blood</strong> (<code class="inline-code">~/Applications/Substrate Blood.app</code>).</li>
+  <li>Open <strong>Migrate</strong> from the left Home sidebar, or press <code class="inline-code">⇧⌘P</code> (Command Palette) and choose <strong>Migrate from Orca &amp; OpenBot</strong>.</li>
+  <li><strong>Discover:</strong> Substrate automatically scans local installations:
+    <ul>
+      <li><strong>Orca.dev:</strong> <code class="inline-code">~/Library/Application Support/orca</code> + <code class="inline-code">~/.orca/bots</code>, plus additional local profiles under <code class="inline-code">~/Library/Application Support/orca-*</code> (such as <code class="inline-code">orca-dev-business-suggestions</code>).</li>
+      <li><strong>OpenBot:</strong> <code class="inline-code">~/Library/Application Support/OpenBot/openbot.db</code> + <code class="inline-code">~/OpenBot</code>, honoring <code class="inline-code">OPENBOT_ROOT_DIRECTORY</code> and <code class="inline-code">WORKSPACE_ROOT</code>.</li>
+      <li><strong>Custom path:</strong> Inspect any custom folder, standalone <code class="inline-code">.orca</code> bot archive, or OpenBot JSON export bundle.</li>
+    </ul>
+  </li>
+  <li><strong>Review plan:</strong> Filter by category (<code class="inline-code">All</code>, <code class="inline-code">Bots</code>, <code class="inline-code">Automations</code>, <code class="inline-code">Memory</code>, <code class="inline-code">Connectors</code>) or by <strong>Orca group</strong> (for example <code class="inline-code">Half Dozen</code>). Pick either <strong>My workspace</strong> (<code class="inline-code">local-bots-v1.json</code> with <code class="inline-code">Skip existing</code> or <code class="inline-code">Import as copy</code>) or <strong>New Space</strong> (an isolated Business Space under <code class="inline-code">~/Library/Application Support/Substrate Blood Spaces/&lt;space-id&gt;/</code>). Click any row at <code class="inline-code">550x460</code> compact width for the inline detail sheet.</li>
+  <li><strong>Apply and receipt:</strong> Click <strong>Migrate N items</strong> (or <strong>Create &lt;Space&gt; Space</strong>), then inspect the verified SHA-256 receipt with one-click shortcuts to open imported bots, review paused automations, reconnect connectors, or roll back.</li>
+</ol>
+
+<h2 id="cli-reference">Option 2: Native CLI reference</h2>
+<div class="doc-code-wrap"><div class="doc-code-head"><span>shell</span><button type="button" class="doc-copy-code">Copy</button></div><pre class="doc-code"><code>EXE="$HOME/Applications/Substrate Blood.app/Contents/MacOS/SubstrateBlood"
+STORE="$HOME/Library/Application Support/Substrate Blood/.substrate-blood"
+
+# 1. Read-only discovery scan
+"$EXE" --migrate-scan
+"$EXE" --migrate-scan --json
+
+# 2. Dry-run preview (zero writes)
+"$EXE" --migrate-preview --source orca
+"$EXE" --migrate-preview --source openbot
+"$EXE" --migrate-preview --source ~/Downloads/finch-bot.orca
+"$EXE" --migrate-preview --source ~/Downloads/openbot-export.json
+
+# Preview an Orca group into a dedicated isolated Business Space
+"$EXE" --migrate-preview \
+  --source "$HOME/Library/Application Support/orca-dev-business-suggestions" \
+  --group "Half Dozen" \
+  --space half-dozen \
+  --space-name "Half Dozen" \
+  --store "$STORE"
+
+# 3. Apply migration (add --rename for workspace copy collision policy)
+"$EXE" --migrate-apply \
+  --source "$HOME/Library/Application Support/orca-dev-business-suggestions" \
+  --group "Half Dozen" \
+  --space half-dozen \
+  --space-name "Half Dozen" \
+  --store "$STORE"
+
+"$EXE" --migrate-apply --source openbot --rename --store "$STORE"
+
+# 4. Scoped rollback by receipt ID
+"$EXE" --migrate-rollback &lt;receipt-id&gt; --store "$STORE"</code></pre></div>
+
+<h2 id="clean-switch-boundary">Switching between Spaces (Clean Switch Boundary)</h2>
+<p>Migrated Spaces appear automatically under <strong>Spaces</strong> in the Home sidebar alongside <strong>My workspace</strong> and <strong>Webflow Marketplace</strong>:</p>
+<ul class="doc-list">
+  <li><strong>In-flight turn protection:</strong> If a turn, background parked tab, side chat, approval request, or terminal command is active, Substrate blocks switching with an inline notice so no turn is interrupted and no approval leaks across Spaces.</li>
+  <li><strong>Lossless per-Space checkpointing:</strong> When idle, switching flushes outgoing tabs and drafts to its own <code class="inline-code">workspace-v1.json</code>, stops idle Codex workers, increments session tokens, and mounts <code class="inline-code">~/Library/Application Support/Substrate Blood Spaces/&lt;space-id&gt;/state/</code> with its own <code class="inline-code">workspace-memory-v1.json</code>, drafts, saved chats, <code class="inline-code">SKILL.md</code> bodies, and portraits.</li>
+  <li><strong>Claude-backed Spaces:</strong> Spaces whose bots use Claude models run isolated per-Space Claude chat inside <strong>Spaces -&gt; Open profile</strong> without requiring Webflow-specific hooks.</li>
+  <li><strong>Automations (<code class="inline-code">⇧⌘A</code>):</strong> Migrated schedules stay globally visible (paused by default) so you can inspect and enable them from any Space.</li>
+</ul>
+
+<h2 id="openbot-json">OpenBot JSON export format (Docker / PostgreSQL)</h2>
+<p>For Docker or PostgreSQL OpenBot deployments without a local <code class="inline-code">openbot.db</code>, export a UTF-8 JSON bundle (<code class="inline-code">&lt;= 256 KiB</code>) and pass it to <strong>Custom path</strong> or <code class="inline-code">--source &lt;file.json&gt;</code>:</p>
+<div class="doc-code-wrap"><div class="doc-code-head"><span>json</span><button type="button" class="doc-copy-code">Copy</button></div><pre class="doc-code"><code>{
+  "agents": [
+    {
+      "id": "release-steward",
+      "name": "Release Steward",
+      "description": "Audit release checklists and tag readiness.",
+      "systemPrompt": "Verify tests and changelog entries before tagging.",
+      "provider": "codex"
+    }
+  ],
+  "routines": [
+    {
+      "id": "weekly-digest",
+      "agentId": "release-steward",
+      "name": "Weekly Inbox Digest",
+      "schedule": "0 9 * * 1",
+      "timezone": "America/Chicago",
+      "prompt": "Summarize open release items for Monday standup."
+    }
+  ],
+  "mcpServers": [
+    {
+      "name": "linear-mcp",
+      "transport": "stdio",
+      "command": "npx -y @linear/mcp-server",
+      "env": { "LINEAR_API_KEY": "redacted-at-import" }
+    }
+  ],
+  "rules": [
+    "Always run dry-run previews before mutating production state."
+  ]
+}</code></pre></div>
+<p>All values inside <code class="inline-code">env</code>, <code class="inline-code">headers</code>, <code class="inline-code">credential</code>, <code class="inline-code">token</code>, <code class="inline-code">secret</code>, or <code class="inline-code">apiKey</code> fields are automatically stripped on scan; only key names are kept for audit transparency.</p>
+"#,
+    })
+
+    // 4. Local Business Spaces
+    docs.push(DocPage {
+        slug: "spaces",
+        title: "Local Business Spaces",
+        nav_label: "Business Spaces",
+        section: "Operator guides",
+        summary: "Isolate multi-client bot rosters, workspace memory, drafts, portraits, and Claude or Codex sessions using Substrate Business Spaces (migrate_space.blood) and the Clean Switch Boundary.",
+        updated: "2026-12-29",
+        keywords: "spaces business spaces isolation create-space check-space space-route space-image claude send to claude clean switch boundary migrate_space",
+        markdown: r#"# Local Business Spaces
+
+Substrate **Business Spaces** separate bot rosters, `SOUL.md` personas, `SKILL.md` packs, drafts, saved transcripts, and `workspace-memory-v1.json` across independent teams or client engagements without mixing credentials or chat state.
+
+## Live Migrated Spaces & Isolation Root (`migrate_space.blood`)
+
+Built-in Space IDs `create-something` and `webflow` are reserved. Migrating an Orca group (such as `Half Dozen`) or OpenBot workspace into a **New Space** creates an isolated, SHA-256-verified container under:
+
+```text
+~/Library/Application Support/Substrate Blood Spaces/<space-id>/
+  space.json
+  space.sha256
+  state/
+    workspace-v1.json
+    workspace-memory-v1.json
+    drafts/
+    saved-chats/
+```
+
+## Clean Switch Boundary Invariants (`space_switch.blood`)
+
+1. Switch active workspaces from the **`[HD] Half Dozen ▾`** active Space switcher pill or **Spaces -> Open workspace**.
+2. Active turns, parked background tabs, open side chats, pending approval prompts, and running terminal commands block switching with an inline notice and 1-click **Return to active chat** so no turn or approval leaks across Spaces.
+3. When idle, outgoing tabs and drafts flush cleanly to the outgoing Space's `workspace-v1.json`.
+4. Idle provider workers shut down and session/service generation tokens increment so stale provider events from a previous Space are rejected cleanly.
+5. The target Space's isolated `state/` directory (`workspace-v1.json`, `workspace-memory-v1.json`, local bots, preferences, tab pins, persisted `SKILL.md` hydration, and migrated portraits) mounts before any new conversation opens.
+
+## Planning CLI & Workspace Artwork
+
+```bash
+spaces=$(mktemp -d)
+"$EXE" --create-space "$spaces" create-something "CREATE SOMETHING" Flick Splice Canon Folio Nib Bobbin Scout Pennant Loupe Spline
+"$EXE" --create-space "$spaces" webflow Webflow Canon Loupe
+"$EXE" --check-space "$spaces" webflow
+"$EXE" --space-route "$spaces" webflow Canon "Ask Loupe to review Preflight"
+
+# Set custom PNG artwork for create-something or webflow (up to 4096x4096, 16 MiB; empty string resets)
+"$EXE" --space-image create-something /path/to/mark.png
+"$EXE" --space-image create-something ""
+```
+
+## Claude-Backed Spaces & Reply Recovery
+
+- **Webflow Marketplace & Migrated Claude Spaces:** Bots configured on Claude models run via the local Claude Code CLI (`~/.local/share/claude/versions`) with restricted tools, strict MCP configuration, and no session persistence.
+- **Fresh subscription check:** Every deliberate **Send to Claude** verifies a first-party Claude.ai subscription (`pro`, `max`, `team`, or `enterprise`) without inheriting API keys.
+- **Bounded journal & recovery:** Up to `24` turns or `1 MiB` of stored local JSON per bot (`32 KiB` display limit). Unconfirmed turns surface **Review message** -> **Recover as draft** or **Dismiss local entry** with zero automatic replay.
+"#,
+        html_body: r#"<p class="doc-lead">Substrate <strong>Business Spaces</strong> isolate bot rosters, <code class="inline-code">SOUL.md</code> roles, <code class="inline-code">SKILL.md</code> packs, drafts, saved transcripts, and <code class="inline-code">workspace-memory-v1.json</code> across independent teams or client engagements without mixing credentials or chat state.</p>
+
+<h2 id="isolation-layout">Per-Space storage layout</h2>
+<p>Built-in IDs <code class="inline-code">create-something</code> and <code class="inline-code">webflow</code> are reserved. Migrating an Orca group or OpenBot workspace into a <strong>New Space</strong> (see <a href="/docs/migration">Migration Guide</a>) creates a SHA-256-verified root:</p>
+<div class="doc-code-wrap"><div class="doc-code-head"><span>text</span><button type="button" class="doc-copy-code">Copy</button></div><pre class="doc-code"><code>~/Library/Application Support/Substrate Blood Spaces/&lt;space-id&gt;/
+  space.json
+  space.sha256
+  state/
+    workspace-v1.json
+    workspace-memory-v1.json
+    drafts/
+    saved-chats/</code></pre></div>
+
+<h2 id="switch-invariants">Clean Switch Boundary invariants</h2>
+<ol class="doc-list">
+  <li>Switch Spaces via the <strong><code class="inline-code">[HD] Half Dozen ▾</code></strong> active Space switcher pill or <strong>Spaces -&gt; Open workspace</strong>.</li>
+  <li>Active turns, parked background tabs, open side chats, pending approvals, and running terminal commands block switching cleanly with 1-click <strong>Return to active chat</strong> so no turn or approval leaks across Spaces.</li>
+  <li>When idle, outgoing tabs and drafts flush to the outgoing Space's <code class="inline-code">workspace-v1.json</code>.</li>
+  <li>Idle provider workers shut down and session/service tokens increment, rejecting stale provider notices from a prior Space.</li>
+  <li>The target Space's isolated <code class="inline-code">state/</code> directory (<code class="inline-code">workspace-v1.json</code>, <code class="inline-code">workspace-memory-v1.json</code>, local bots, preferences, tab pins, hydrated <code class="inline-code">SKILL.md</code> bodies, and migrated portraits) mounts before any new session opens.</li>
+</ol>
+
+<h2 id="space-planning-cli">Space planning and artwork CLI</h2>
+<div class="doc-code-wrap"><div class="doc-code-head"><span>shell</span><button type="button" class="doc-copy-code">Copy</button></div><pre class="doc-code"><code>spaces=$(mktemp -d)
+"$EXE" --create-space "$spaces" create-something "CREATE SOMETHING" Flick Splice Canon Folio Nib Bobbin Scout Pennant Loupe Spline
+"$EXE" --create-space "$spaces" webflow Webflow Canon Loupe
+"$EXE" --check-space "$spaces" webflow
+"$EXE" --space-route "$spaces" webflow Canon "Ask Loupe to review Preflight"
+
+# Custom Space PNG artwork for create-something or webflow (4096x4096, 16 MiB; empty string resets)
+"$EXE" --space-image create-something /path/to/mark.png</code></pre></div>
+
+<h2 id="claude-spaces">Claude-backed Spaces and reply recovery</h2>
+<p>Spaces using Claude models run isolated per-Space Claude chat via the local Claude Code CLI (<code class="inline-code">~/.local/share/claude/versions</code>) with fresh subscription verification (<code class="inline-code">pro</code>, <code class="inline-code">max</code>, <code class="inline-code">team</code>, <code class="inline-code">enterprise</code>), bounded local history (24 turns / 1 MiB JSON), and deliberate <strong>Recover as draft</strong> or <strong>Dismiss local entry</strong> controls with zero automatic replay.</p>
+"#,
+    })
+
+    // 5. Workspace, Search & Terminal (Full Build 131-137 Feature Coverage!)
+    docs.push(DocPage {
+        slug: "workspace",
+        title: "Workspace, Search & Terminal",
+        nav_label: "Workspace & Search",
+        section: "Core surfaces",
+        summary: "Unified Workspace Search (⇧⌘F), In-Chat Find (⌥⌘F), inline composer model/effort picker, @ bot mentions, / slash skills, starter cards, direct Workspace Memory authoring, Settings (⌘,), Inbox triage, searchable Skills browser, and 24-bit Metal terminal.",
+        updated: "2026-12-29",
+        keywords: "search workspace in-chat find terminal ansi 24-bit metal anti-flash 900ms quick commands mid-turn queue slash skill picker mention autocomplete starter cards settings guardrails shortcuts model picker workspace memory team graph task dispatch inbox tabs side chat compaction skills browser",
+        markdown: r#"# Workspace, Search & Terminal
+
+Every Substrate Build 138 surface renders directly on macOS Metal with `Geist` UI/reading typography (13pt / 20pt leading) paired with `OpenMono` for code, terminal output, and shortcut keycaps.
+
+## Unified Workspace Search (`⇧⌘F`) & In-Chat Find (`⌥⌘F`)
+
+- **Search workspace (`⇧⌘F`):** Searches live and saved chats, bot profiles, skills, Workspace Memory rules, and automations locally with cobalt multi-term match highlighting (`saved_search_view.blood`), zero background indexing daemons, and 10 hits per page.
+- **In-Chat Find (`⌥⌘F`, or `⌘F` when the sidebar is hidden):** Searches inside the active conversation transcript with live hit counts, `Enter` (next match), `Shift+Enter` (previous match), and `Esc` to dismiss.
+- **Unified Sidebar Search (`⌘F`):** Filters both bots and open conversations matching message bodies or unsent drafts (`>= 2` characters, up to 5 conversation hits in `openbot_search.blood`).
+
+## Anti-Flash Agent Shell & Personal 24-Bit Metal Terminal
+
+- **900ms anti-flash grace window:** Short agent commands under `900ms` stay collapsed inside a calm inline ribbon so quick checks never flash a dark terminal drawer.
+- **Docked agent shell:** Sustained commands dock beneath the active thread with live streaming output, interactive `stdin` (512-byte lines), `^C` interrupt, `^D` EOF, `Expand`, and a **Stop command** boundary that halts execution and withholds partial output from the model. Up to 6 shell calls per turn (`4,096`-byte model disclosure cap).
+- **Personal `zsh` PTY (`terminal_session.blood` & `terminal_style.blood`):** Full 16-color, 256-color (`38;5;N` / `48;5;N`), and 24-bit truecolor (`38;2;R;G;B` / `48;2;R;G;B`) foreground, background, and inverse spans on Metal. Includes high-contrast quick-command chips (`git status -sb`, `git diff --stat`, `blood check`, `blood test`, strictly blocked during agent turns), arrow history, `⌘K` / `⌃L` clear, `⌃C` interrupt, and `Terminal ↗` handoff to macOS Terminal.app.
+
+## Composer Ergonomics: Model Picker, `@` Mentions, `/` Skills & Starter Cards
+
+- **Inline Composer Model & Effort Picker (`bot_composer.blood`):** Click `model ▾` above the composer to switch models and select explicit `Low / Medium / High / Extra high` reasoning effort pills (or step anytime with `Shift+Up` / `Shift+Down`).
+- **Interactive `@` Bot Mention Autocomplete (`openbot_mentions.blood`):** Typing `@` opens a live teammate popover with `fleet_face` portraits, bot-accent handle colors, and active-bot exclusion. Shares one unified `↑` / `↓` / `Tab` / `Enter` / `Esc` keyboard cursor with `/` slash skills.
+- **Slash skill picker (`/` in composer, `openbot_skills.blood`):** Typing `/` at index 0 or after whitespace opens up to `4` matching bot skills (ignoring URLs and file paths like `packages/foo`), inserting an explicit skill directive into the draft without auto-sending or escalating permissions.
+- **Contextual Skill-Derived Starter Prompt Cards (`openbot_starters.blood`):** Fresh empty bot chats display up to `3` clickable starter cards derived from that bot's skills (populating `draft` only, never auto-sending) alongside a shortcut keycap bar while preserving VoiceOver scope metadata.
+- **Mid-turn follow-up queue (`openbot_queue.blood`):** Write to a bot while it is actively working. Up to `8` queued follow-up messages coalesce into one follow-up turn when the active turn settles cleanly; **Send now** stops the active turn and promotes the queued text next. On error or turn-limit exhaustion, queued text is never auto-sent and restores safely to your draft box.
+- **Fenced code 1-click Copy & structured tool steps:** Every fenced code block exposes its language pill, line count, 1-click `Copy`, and syntax tinting (`markdown_view.blood`); coding tool calls render typed SF Symbol icons, OpenMono targets, and a separate `Worked for Xs` badge (`openbot_timeline.blood`).
+- **Context attachment (`⌘K`), Reusable Prompts & Thread Branching:** Attach open or saved chat exchanges (`⌘K`), save up to `16` reusable prompts (`.substrate-blood/saved-prompts-v1.json`), accept `Tab` contextual follow-up suggestions grounded in CTX/Memory/Turbopuffer, or use `Extend Substrate:` to save Blood source drafts under `.substrate-blood/extension-drafts`.
+
+## Workspace Memory, Skills Browser, Settings (`⌘,`) & Task Dispatch
+
+- **Direct Workspace Memory Authoring & Filtering (`workspace_memory.blood`):** Operator-approved standing rules stored in `.substrate-blood/workspace-memory-v1.json` (max `32` notes, `512` bytes/note, `32 KiB` file, `6,144`-byte prompt budget). Includes a quick-add rule composer with `N / 512` byte counter, `All / Direct / Via bot` filter pills, live rule search, inline `Edit`, destructive red `Remove`, and mandatory foreground confirmation on every `save_memory` tool call.
+- **Searchable Skills Browser & Markdown Skill Reader (`profile_chrome.blood`):** Filter any bot's skills by `All / Direct / Bundled` pills or `Filter skills...` search, click `Use` to insert a directive, or read full `SKILL.md` docs inside the rendered Markdown skill reader.
+- **Unified Settings & Keyboard Shortcuts Sheet (`⌘,` / `⌘/`, `openbot_settings.blood`):** Open **Preferences & Guardrails** (`⌘,`) for native pill toggle switches, the **Immutable safety floor** policy card, and quick links to Workspace Memory and Automations, or **Shortcuts** (`⌘/`) for the symmetrical 2x2 keycap reference grid.
+- **Multi-bot team consultations & thread graph (`team_*.blood`, `thread_graph.blood`):** Consult up to `6` teammates in parallel waves of `3` using built-in reusable Agent Groups (`editorial-campaign`, `engineering-review`, `client-delivery`) with Loupe rubric critique. Durable graphs persist in `.substrate-blood/graphs/graph-<sha24>.json` (max `24` nodes).
+- **Task Dispatch (`task_dispatch.blood`):** From Command Palette (`⇧⌘P` -> `Send task to bot`), parse and stage GitHub issues/PRs, GitLab issues/MRs, Linear issues, or Jira tickets directly to a chosen teammate before sending.
+
+## Tabs, Activity Inbox Keyboard Triage, Side Chat & Manual Compaction
+
+- **Conversation tabs (`⌘0` to `⌘4`, `⇧⌘T` Reopen closed chat):** Up to `4` live background conversations + `4` pinned saved chats (`conversation-tabs.json`), color-coded 6pt status dots (`Working` blue, `Approval` amber, `Replied` green, `Failed` red), and `⇧⌘T` reopening up to `12` recently closed chats.
+- **Activity Inbox (`⇧⌘I`) Keyboard Triage & Floating Panel:** Switch filter tabs with `⌘1`–`⌘4` (`All`, `Needs you`, `Unread`, `Working`), navigate rows with `↑` / `↓` / `↵`, scan 1-line reply previews, use consistent per-row `Mark read` or `Mark all read` (preserves failures, persists automation read state), or float the `344 x 296` nonactivating panel with screen-sharing privacy.
+- **Side Chat (`⌘J`) & Manual Compaction:** Run an isolated quick question or delegate a reviewed draft while the primary bot works (`⌘J`), inspect local turn state (`⌘I`), or manually select exact completed exchanges (up to `8,192` JSON bytes) when compacting a thread at 80%+ usage.
+"#,
+        html_body: r#"<p class="doc-lead">Every Substrate Build 138 surface renders directly on macOS Metal with <code class="inline-code">Geist</code> (13pt / 20pt leading) paired with <code class="inline-code">OpenMono</code> for code, terminal output, and shortcut keycaps.</p>
+
+<h2 id="unified-search">Unified Workspace Search (⇧⌘F) and In-Chat Find (⌥⌘F)</h2>
+<ul class="doc-list">
+  <li><strong>Search workspace (<code class="inline-code">⇧⌘F</code>):</strong> Local read-only search across live and saved chats, bots, skills, Workspace Memory rules, and automations with cobalt multi-term match highlighting (10 hits/page, zero background indexing daemons).</li>
+  <li><strong>In-Chat Find (<code class="inline-code">⌥⌘F</code>):</strong> Find within the active transcript (<code class="inline-code">Enter</code> next match, <code class="inline-code">Shift+Enter</code> previous match, <code class="inline-code">Esc</code> close; also bound to <code class="inline-code">⌘F</code> when the sidebar is collapsed).</li>
+  <li><strong>Unified sidebar search (<code class="inline-code">⌘F</code>):</strong> Matches both bot names and open conversation bodies or unsent drafts (<code class="inline-code">&gt;= 2</code> characters, up to 5 hits).</li>
+</ul>
+
+<h2 id="terminal">Anti-flash agent shell and 24-bit Metal terminal</h2>
+<ul class="doc-list">
+  <li><strong>900ms anti-flash grace window:</strong> Fast agent commands under <code class="inline-code">900ms</code> stay collapsed inside a quiet inline ribbon. Longer runs dock beneath your conversation with interactive <code class="inline-code">stdin</code>, <code class="inline-code">^C</code>, <code class="inline-code">^D</code>, and a <strong>Stop command</strong> boundary that withholds output from the model.</li>
+  <li><strong>Personal zsh PTY:</strong> Full 16-color, 256-color, and 24-bit truecolor ANSI foreground, background, and inverse spans on Metal, plus quick-command chips (<code class="inline-code">git status -sb</code>, <code class="inline-code">git diff --stat</code>, <code class="inline-code">blood check</code>, <code class="inline-code">blood test</code>) strictly on personal interactive <code class="inline-code">zsh</code>.</li>
+  <li><strong>Terminal shortcuts:</strong> <code class="inline-code">↑</code>/<code class="inline-code">↓</code> history, <code class="inline-code">⌘K</code> or <code class="inline-code">⌃L</code> clear, <code class="inline-code">⌃C</code> interrupt, <code class="inline-code">⌃D</code> EOF, and <code class="inline-code">Terminal ↗</code> handoff.</li>
+</ul>
+
+<h2 id="composer-ergonomics">Model picker, @ mentions, / skills, starter cards, and mid-turn queue</h2>
+<ul class="doc-list">
+  <li><strong>Inline composer model and effort picker (<code class="inline-code">model ▾</code>):</strong> Select models and explicit <code class="inline-code">Low / Medium / High / Extra high</code> effort pills directly above the composer (or step with <code class="inline-code">Shift+Up</code>/<code class="inline-code">Down</code>).</li>
+  <li><strong>Live <code class="inline-code">@</code> bot mentions and <code class="inline-code">/</code> slash skills:</strong> Typing <code class="inline-code">@</code> opens teammate portraits with bot-accent handles; typing <code class="inline-code">/</code> lists up to 4 matching skills. Both share one <code class="inline-code">↑</code>/<code class="inline-code">↓</code>/<code class="inline-code">Tab</code>/<code class="inline-code">Enter</code>/<code class="inline-code">Esc</code> cursor and never auto-send.</li>
+  <li><strong>Skill-derived starter cards:</strong> Empty bot chats show up to 3 clickable starter prompt cards (populating draft only) plus a shortcut keycap bar.</li>
+  <li><strong>Mid-turn follow-up queue:</strong> Queue up to 8 follow-up messages while a bot works; messages coalesce on clean turn completion or promote immediately via <strong>Send now</strong>, and always restore safely to the draft on failure or turn-limit exhaustion.</li>
+  <li><strong>Code blocks and tool steps:</strong> Fenced blocks include language badges, line counts, 1-click Copy, and syntax tinting; coding tool calls render typed SF Symbol icons and a separate <code class="inline-code">Worked for Xs</code> pill.</li>
+</ul>
+
+<h2 id="memory-teams">Workspace Memory, Skills browser, Settings (⌘,), and Task Dispatch</h2>
+<ul class="doc-list">
+  <li><strong>Direct Workspace Memory authoring:</strong> Quick-add rules with a live <code class="inline-code">N / 512</code> byte counter, <code class="inline-code">All / Direct / Via bot</code> filter pills, live search, inline <strong>Edit</strong>, and destructive <strong>Remove</strong> (<code class="inline-code">.substrate-blood/workspace-memory-v1.json</code>, max 32 notes / 6,144-byte prompt budget).</li>
+  <li><strong>Searchable Skills browser and Markdown reader:</strong> Filter bot skills by <code class="inline-code">All / Direct / Bundled</code> or <code class="inline-code">Filter skills...</code>, click <strong>Use</strong>, or read full rendered Markdown skill bodies in-app.</li>
+  <li><strong>Unified Settings and Shortcuts (<code class="inline-code">⌘,</code> / <code class="inline-code">⌘/</code>):</strong> Manage preferences with native pill toggles, inspect the <strong>Immutable safety floor</strong> policy card, or open the symmetrical 2x2 keyboard shortcut grid.</li>
+  <li><strong>Multi-bot consultations and Task Dispatch:</strong> Consult up to 6 teammates in parallel waves of 3 using built-in Agent Groups, or route GitHub, GitLab, Linear, and Jira issues/PRs from Command Palette (<code class="inline-code">⇧⌘P</code>).</li>
+</ul>
+
+<h2 id="inbox-tabs">Tabs, Activity Inbox keyboard triage, Side Chat, and compaction</h2>
+<ul class="doc-list">
+  <li><strong>Tabs and reopen (<code class="inline-code">⌘0</code> to <code class="inline-code">⌘4</code>, <code class="inline-code">⇧⌘T</code>):</strong> Up to 4 live background chats, 4 pinned saved chats, live color-coded status dots, and <code class="inline-code">⇧⌘T</code> reopening up to 12 recently closed chats.</li>
+  <li><strong>Activity Inbox (<code class="inline-code">⇧⌘I</code>):</strong> Switch filter tabs via <code class="inline-code">⌘1</code>-<code class="inline-code">⌘4</code>, navigate with <code class="inline-code">↑</code>/<code class="inline-code">↓</code>/<code class="inline-code">↵</code>, scan 1-line reply previews, use per-row <strong>Mark read</strong> or <strong>Mark all read</strong>, or float the <code class="inline-code">344 x 296</code> panel with screen-sharing privacy.</li>
+  <li><strong>Side Chat (<code class="inline-code">⌘J</code>) and compaction:</strong> Delegate or ask a parallel question without interrupting the main turn, inspect local turn state (<code class="inline-code">⌘I</code>), and manually select up to <code class="inline-code">8,192</code> serialized bytes of turns when compacting at 80%+ context.</li>
+</ul>
+"#,
+    })
+
+    // 6. Automations, Custom Bots & Media (NEW dedicated guide!)
+    docs.push(DocPage {
+        slug: "automations",
+        title: "Automations, Custom Bots & Media",
+        nav_label: "Automations & Bots",
+        section: "Core surfaces",
+        summary: "Native Blood cron scheduler (⇧⌘A), codex/claude/script_only execution modes, Standing Instructions, custom local bots, 60-look Dressing Room, composer image uploads, inline Codex image generation, and visual shell previews.",
+        updated: "2026-12-29",
+        keywords: "automations cron scheduler standing instructions custom bots dressing room image upload creative substrate_preview embedded browser device control",
+        markdown: r#"# Automations, Custom Bots & Media
+
+## Native Blood Automations (`⇧⌘A` & CLI)
+
+Substrate ships a local cron scheduler (`automations.blood`, `automations_cron.blood`, `openbot_routines.blood`) supporting three execution modes: `codex`, `claude`, and `script_only`.
+
+- **Storage & limits:** Up to `64` scheduled jobs, `200` recorded runs, and `64` attention items persisted under `.substrate-blood/automations/{automations-v1,runs-v1,attention-v1}.json`.
+- **In-app authoring & visual schedule picker (`⇧⌘A`):** Click **`+ New automation`**, inline **`Edit`**, or confirmed **`Delete`** directly in the desktop UI. Pick one-click schedule presets (`Hourly`, `Weekdays 9:00`, `Daily 8:00`, `Weekly Mon`, `Custom`) with live plain-English schedule sentences, monospace cron previews, and `Next run in ...` countdowns.
+- **UI triage (`⇧⌘A`):** Filter by `All`, `Active`, `Attention`, `Paused`, or `Blocked`; inspect **Standing instruction** previews, stacked schedule details, `Unread` pills, manual **Run now**, and OpenMono per-run durations (`14s · exit 0`, `6s · exit 1`).
+- **Safety:** Migrated Orca automations and OpenBot routines always import paused (`enabled: false`). Precheck commands and missed-run grace policies prevent overlapping or unintended runs.
+- **CLI management:**
+  ```bash
+  "$EXE" --automations-list
+  "$EXE" --automations-import /path/to/jobs.json
+  "$EXE" --automations-enable <id>
+  "$EXE" --automations-disable <id>
+  "$EXE" --automations-tick
+  "$EXE" --automations-run <id> [--skip-precheck]
+  ```
+- **Orca schedule audit before cutover:** Pipe `orca automations list --json` into `"$EXE" --audit-schedules-stdin` to verify index integrity before enabling migrated replacements (never run the same schedule in both apps).
+
+## Custom Local Bots & 60-Look Dressing Room
+
+- **Custom Bots (`local-bots-v1.json`):** Create, duplicate, and edit local teammates with custom `SOUL.md` instructions, model defaults, and direct skills (`custom_bot.blood`).
+- **Dressing Room (`dressing.blood`, `bot_render.blood`):** Procedural 60-look needle-felted bot portrait generator (`3` shapes x `5` colors x `4` accessories) producing crisp 1080p to 4K masters alongside 256px Retina display mipmaps.
+
+## Image Uploads, Inline Generation & Visual Shell Previews
+
+- **Composer image uploads (`image_upload.blood`):** Attach up to `4` images (`PNG`, `JPEG`, `WebP`, or `HEIC`; up to `10 MB` for Codex or `3.5 MiB` for Claude), automatically normalized to PNG under `.substrate-blood/uploads/<sha256>.png`.
+- **Inline Codex image generation (`creative.blood`):** Validates and saves generated inline PNGs (up to `16 MiB`) under `.substrate-blood/images` and renders the latest preview inline.
+- **Visual shell review (`$SUBSTRATE_PREVIEW`):** In up to `2` of an Auto turn's `6` shell calls, a command can write a task-generated PNG to `"$SUBSTRATE_PREVIEW"` (up to `8 MiB`, `4096px` per edge; flattened onto white and scaled up to `960 x 640` JPEG for Codex visual inspection).
+
+## Embedded Browser & Explicit Device Actions
+
+- **Substrate Browser (`desk_web.blood`):** Non-persistent `WKWebView` window opened on explicit `open <url>` commands without inheriting personal browser cookies.
+- **Scoped Mac actions (`harness_rules.blood`):** In `CTX & Mac` mode, four direct diagnostics (`pwd`, `uname -s`, `sw_vers`, `date`) run directly; screen capture requires exact `screenshot`, `take a screenshot`, or `capture my screen`; pointer actions require exact `move x,y` or `click x,y` (and can never click Substrate itself).
+"#,
+        html_body: r#"<p class="doc-lead">Schedule recurring agent work locally with Blood-native cron evaluation, build custom teammates with procedural Dressing Room portraits, and work seamlessly with uploaded, generated, or shell-captured images.</p>
+
+<h2 id="automations">Native Blood Automations (⇧⌘A)</h2>
+<ul class="doc-list">
+  <li><strong>Execution modes and bounds:</strong> Supports <code class="inline-code">codex</code>, <code class="inline-code">claude</code>, and <code class="inline-code">script_only</code> jobs (max 64 jobs, 200 runs, 64 attention items) stored under <code class="inline-code">.substrate-blood/automations/</code>.</li>
+  <li><strong>In-app authoring and visual schedule picker:</strong> Create (<code class="inline-code">+ New automation</code>), inline <strong>Edit</strong>, or confirm <strong>Delete</strong> with one-click presets (<code class="inline-code">Hourly</code>, <code class="inline-code">Weekdays 9:00</code>, <code class="inline-code">Daily 8:00</code>, <code class="inline-code">Weekly Mon</code>, <code class="inline-code">Custom</code>), plain-English schedule previews, monospace cron, and <code class="inline-code">Next run in ...</code> countdowns.</li>
+  <li><strong>Inspection and control:</strong> Filter by <code class="inline-code">All</code>, <code class="inline-code">Active</code>, <code class="inline-code">Attention</code>, <code class="inline-code">Paused</code>, or <code class="inline-code">Blocked</code>; review <strong>Standing instruction</strong> prompts, precheck commands, missed-run grace policies, and OpenMono per-run durations (<code class="inline-code">14s · exit 0</code>).</li>
+  <li><strong>Safe migration handoff:</strong> Imported Orca automations and OpenBot routines start paused (<code class="inline-code">enabled: false</code>). Audit existing Orca schedules via <code class="inline-code">--audit-schedules-stdin</code> before enabling replacements.</li>
+</ul>
+<div class="doc-code-wrap"><div class="doc-code-head"><span>shell</span><button type="button" class="doc-copy-code">Copy</button></div><pre class="doc-code"><code>"$EXE" --automations-list
+"$EXE" --automations-enable &lt;id&gt;
+"$EXE" --automations-disable &lt;id&gt;
+"$EXE" --automations-tick
+"$EXE" --automations-run &lt;id&gt; [--skip-precheck]</code></pre></div>
+
+<h2 id="custom-bots">Custom local bots and 60-look Dressing Room</h2>
+<p>Create or duplicate local teammates in <code class="inline-code">local-bots-v1.json</code> with custom <code class="inline-code">SOUL.md</code> roles and skills. The built-in <strong>Dressing Room</strong> generates 60 procedural needle-felted looks (3 shapes x 5 colors x 4 extras) at 1080p to 4K master resolution with 256px Retina mipmaps.</p>
+
+<h2 id="media">Images, visual previews, browser, and device bounds</h2>
+<ul class="doc-list">
+  <li><strong>Composer image uploads:</strong> Up to 4 <code class="inline-code">PNG</code>, <code class="inline-code">JPEG</code>, <code class="inline-code">WebP</code>, or <code class="inline-code">HEIC</code> files (10 MB Codex / 3.5 MiB Claude) normalized into <code class="inline-code">.substrate-blood/uploads/&lt;sha256&gt;.png</code>.</li>
+  <li><strong>Inline Codex image generation:</strong> Saves validated PNG outputs (up to 16 MiB) under <code class="inline-code">.substrate-blood/images</code>.</li>
+  <li><strong>Visual shell preview (<code class="inline-code">$SUBSTRATE_PREVIEW</code>):</strong> Up to 2 shell calls per turn can write a PNG (up to 8 MiB / 4096px edge) scaled to 960x640 JPEG for visual verification.</li>
+  <li><strong>Embedded browser and device actions:</strong> <code class="inline-code">open &lt;url&gt;</code> launches a non-persistent <code class="inline-code">WKWebView</code>; explicit <code class="inline-code">screenshot</code> and <code class="inline-code">move x,y</code> / <code class="inline-code">click x,y</code> actions obey foreground rules and cannot click Substrate.</li>
+</ul>
+"#,
+    })
+
+    // 7. Connectors, Keychain, CTX & Turbopuffer (All 15 Connectors + Turbopuffer + Webflow!)
+    docs.push(DocPage {
+        slug: "connectors",
+        title: "Connectors, Keychain, CTX & Turbopuffer",
+        nav_label: "Connectors & CTX",
+        section: "Security & integrations",
+        summary: "All 15 read-only connector assignments, macOS Keychain storage, Linear and Google Drive browser OAuth, Live Linear, broker12 managed Slack/Notion, native Blood stdio MCP workers, CTX parity, Turbopuffer hybrid search, and Webflow Specialists.",
+        updated: "2026-12-29",
+        keywords: "connectors keychain slack linear notion google drive oauth live linear broker12 identity mcp stdio ctx turbopuffer hybrid search webflow specialists",
+        markdown: r#"# Connectors, Keychain, CTX & Turbopuffer
+
+Substrate never imports Orca credentials and never puts secrets into model tool arguments, `argv`, or child environments. Every connector previews locally first so you inspect exact output before staging one snapshot for chat, alongside a 2-column `Always asks` / `Allowed this chat` policy summary on approval gates.
+
+## All 15 Supported Read-Only Connector Assignments
+
+1. **Slack** (bot identity, public memberships, public channel excerpt; also supports `SUBSTRATE_SLACK_TOKEN_<bot-id>` and managed `broker12` via CREATE SOMETHING Identity)
+2. **Linear** (viewer identity, assigned issues, one description via browser OAuth or personal key; plus **Live Linear** mode in `linear_live.blood` allowing one automatic read/turn of up to 10 assigned issue IDs and titles)
+3. **Notion** (integration identity, shared page titles, one excerpt; also supports managed `broker12`)
+4. **Google Drive** (permission ID and up to 10 nontrashed file names via Desktop OAuth or manual token)
+5. **Role context** (local `ROLE-CONTEXT.md` preview up to `16 KiB` after bot verification)
+6. **Repository context** (substring search across verified local repository manifest, up to 5 paths)
+7. **Canon Todo** (first 5 open local cards with reference, status, and title)
+8. **Delivery evidence** (bound local request and result digests; no live PR or chat access)
+9. **Scoped input** (private preview by exact approved lowercase SHA-256 digest; never enumerates folders or attaches to chat)
+10. **Chrome DevTools** (first 10 page titles from an existing debug session at `127.0.0.1:9222`)
+11. **Stripe** (account ID and product names)
+12. **Runway** (organization read access and model catalog names)
+13. **Resend** (domain read access and domain names)
+14. **Cloudflare** (active user token ID and account names)
+15. **Composio** (project key access and connected toolkit names)
+
+## macOS Keychain Services & Browser OAuth
+
+- **Fleet connectors:** `com.createsomething.substrate.fleet.credentials.v1` (account `<bot-id>:<provider>` or `:slot-<n>`)
+- **CREATE SOMETHING Identity (`broker12`):** `com.createsomething.substrate.identity.v1` (`/Library/Application Support/Substrate Blood/broker12`, verify with `--verify-identity-stdin`)
+- **Webflow read-only specialists:** `com.createsomething.substrate.webflow.readonly.v1`
+- **Linear loopback OAuth:** Redirect `http://127.0.0.1:45873/oauth2callback`; store only the public client ID (mode `600`) at `~/Library/Application Support/Substrate Blood/linear-client-id` (strict `read` scope).
+- **Google Drive Desktop OAuth:** Place Desktop OAuth JSON (mode `600`, `<= 8 KiB`) at `~/Library/Application Support/Substrate Blood/google-desktop.json`.
+
+## Native Blood Stdio MCP Workers (`MCP 2025-06-18`)
+
+Each connector preview launches a dedicated child copy of `SubstrateBlood` over `stdio` (`MCP 2025-06-18`):
+- Local file workers deny networking and file writes (except `/dev/null`).
+- Network workers use macOS `/usr/bin/curl` with fixed URLs, no proxy, and no redirects, receiving a single private token frame on `stdin` before handshake.
+- Bounds: max `8` catalog pages, `128` tools, `1 MiB` frame, `16 KiB` text output, `5s` local / `8s` network timeout.
+
+## Local CTX & Turbopuffer Hybrid Codebase Search
+
+- **CTX (`~/.local/bin/ctx search QUERY --limit 3`):** Default chat search returning up to 3 excerpts with credential-marker filtering. Verify the bundled `ctx-blood` helper with `--check-context`, `--check-context-sample`, and `--check-context-parity`.
+- **Turbopuffer v2 (`turbopuffer.blood`):** First-class Blood-native hybrid (`hybrid`, `lexical`, `semantic`, `path`) codebase search exposed both as the `turbopuffer_search` host tool and via CLI. Store key (mode `600`) at `~/.config/createsomething/turbopuffer/pilot.key` and namespace in `~/.config/createsomething/turbopuffer/namespace` or `SUBSTRATE_TURBOPUFFER_NS`:
+  ```bash
+  "$EXE" --turbopuffer-status
+  "$EXE" --turbopuffer-search "Clean Switch Boundary" --mode hybrid --limit 5 --text
+  "$EXE" --turbopuffer-path "migrate_space.blood" --limit 5 --text
+  "$EXE" --suggest-next
+  ```
+
+## Webflow Specialists & Template Review Hub
+
+Webflow Marketplace profiles support explicit read-only `/read` commands (`templates`, `zendesk`, `cloudflare`, `composio`, `github`, `runlayer`), Inbox approval cards (`webflow-review-dismissed-v1.json`), and CLI workflows (`--webflow-hub-health`, `--webflow-review-run`, `--webflow-designer-check`, `--webflow-review-decide`, `--mcp-webflow-review`).
+"#,
+        html_body: r#"<p class="doc-lead">Substrate never imports Orca credentials and never places tokens in model tool arguments, <code class="inline-code">argv</code>, or child environments. Every connector previews locally first, and approval gates display an aligned 2-column <strong>Always asks</strong> / <strong>Allowed this chat</strong> policy summary.</p>
+
+<h2 id="connector-matrix">All 15 supported read-only connectors</h2>
+<p>Coverage spans <strong>Slack</strong>, <strong>Linear</strong> (including <strong>Live Linear</strong> mode for up to 10 assigned issues/turn), <strong>Notion</strong>, <strong>Google Drive</strong>, <strong>Role context</strong>, <strong>Repository context</strong>, <strong>Canon Todo</strong>, <strong>Delivery evidence</strong>, <strong>Scoped input</strong> (SHA-256 gated), <strong>Chrome DevTools</strong> (<code class="inline-code">127.0.0.1:9222</code>), <strong>Stripe</strong>, <strong>Runway</strong>, <strong>Resend</strong>, <strong>Cloudflare</strong>, and <strong>Composio</strong>.</p>
+
+<h2 id="keychain-oauth">macOS Keychain and browser OAuth</h2>
+<ul class="doc-list">
+  <li><strong>Keychain services:</strong> <code class="inline-code">com.createsomething.substrate.fleet.credentials.v1</code> (connectors), <code class="inline-code">com.createsomething.substrate.identity.v1</code> (managed Slack/Notion via <code class="inline-code">broker12</code>), and <code class="inline-code">com.createsomething.substrate.webflow.readonly.v1</code> (Webflow specialists).</li>
+  <li><strong>Linear loopback OAuth:</strong> Redirect <code class="inline-code">http://127.0.0.1:45873/oauth2callback</code>; public client ID (mode <code class="inline-code">600</code>) at <code class="inline-code">~/Library/Application Support/Substrate Blood/linear-client-id</code> (<code class="inline-code">read</code> scope only).</li>
+  <li><strong>Google Drive Desktop OAuth:</strong> Save Desktop OAuth JSON (mode <code class="inline-code">600</code>, <code class="inline-code">&lt;= 8 KiB</code>) at <code class="inline-code">~/Library/Application Support/Substrate Blood/google-desktop.json</code>.</li>
+</ul>
+
+<h2 id="native-mcp">Native Blood stdio MCP workers</h2>
+<p>Each connector preview spawns an isolated <code class="inline-code">SubstrateBlood</code> child negotiating <code class="inline-code">MCP 2025-06-18</code> over <code class="inline-code">stdio</code>. Local file workers deny networking and writes; HTTPS workers use <code class="inline-code">/usr/bin/curl</code> with fixed URLs, no redirects, and a single private token frame on <code class="inline-code">stdin</code> before handshake.</p>
+
+<h2 id="ctx-turbopuffer">CTX parity, Turbopuffer hybrid search, and Webflow Hub</h2>
+<p>Production chat searches via <code class="inline-code">~/.local/bin/ctx search QUERY --limit 3</code> plus first-class Blood-native <strong>Turbopuffer v2</strong> hybrid/lexical/semantic search (key at <code class="inline-code">~/.config/createsomething/turbopuffer/pilot.key</code>, mode <code class="inline-code">600</code>). Webflow Marketplace specialists also support read-only <code class="inline-code">/read</code> commands (<code class="inline-code">templates</code>, <code class="inline-code">zendesk</code>, <code class="inline-code">cloudflare</code>, <code class="inline-code">composio</code>, <code class="inline-code">github</code>, <code class="inline-code">runlayer</code>) and Inbox review cards.</p>
+<div class="doc-code-wrap"><div class="doc-code-head"><span>shell</span><button type="button" class="doc-copy-code">Copy</button></div><pre class="doc-code"><code>"$EXE" --check-context
+"$EXE" --check-context-parity
+"$EXE" --turbopuffer-status
+"$EXE" --turbopuffer-search "Clean Switch Boundary" --mode hybrid --limit 5 --text
+"$EXE" --suggest-next</code></pre></div>
+"#,
+    })
+
+    // 8. Complete CLI & Keyboard Reference (NEW dedicated guide!)
+    docs.push(DocPage {
+        slug: "cli",
+        title: "CLI & Keyboard Reference",
+        nav_label: "CLI & Shortcuts",
+        section: "Platform reference",
+        summary: "Complete Build 138 verified keyboard shortcut map (including Settings ⌘, / ⌘/ and Inbox ⌘1-4), operator CLI subcommands, and local .substrate-blood storage files.",
+        updated: "2026-12-29",
+        keywords: "cli flags keyboard shortcuts settings preferences devour tunnel test-ui storage workspace-v1.json local-bots-v1.json receipts-v1.json",
+        markdown: r#"# CLI & Keyboard Reference (Build 138)
+
+## Keyboard Shortcuts
+
+| Shortcut | Scope | Action |
+|---|---|---|
+| `⇧⌘P` | Global | Open / close Command Palette |
+| `⌘,` / `⌘/` | Global | Open Unified **Settings (Preferences & Guardrails)** / **Keyboard Shortcuts** sheet |
+| `⇧⌘F` | Global | Open Unified **Search workspace** (chats, skills, memory, automations) |
+| `⌥⌘F` | Active chat | Toggle **Find in chat** (`Enter` next, `Shift+Enter` previous, `Esc` close) |
+| `⌘F` | Global / Chat | Focus sidebar Bots + Conversations search (or Find in chat when sidebar is hidden) |
+| `⇧⌘I` / `⇧⌘A` | Global | Open / close Activity Inbox / Automations |
+| `⌘1`–`⌘4` | Activity Inbox | Switch Inbox filter tabs (`All`, `Needs you`, `Unread`, `Working`); `↑`/`↓`/`↵` navigates rows |
+| `⇧⌘T` | Global | Reopen closed chat (up to 12 recent closed sessions) |
+| `⌘B` | Global | Toggle unified roster sidebar |
+| `⌘0` / `⌘1`–`⌘4` | Global | Return to Bots roster / switch up to 4 open conversation tabs |
+| `⌘J` / `⌘I` | Active chat | Toggle Side Chat / local turn status & context meter |
+| `⌘K` | Composer / Terminal | Open **Attach chat context** in composer; clear output in personal `zsh` (also `⌃L`) |
+| `⌘↵` | Composer / Devour | Send or queue message in bot composer / toggle Devour diagnostics |
+| `@` / `/` | Composer | Open live `@` bot mention or `/` slash skill popover (`↑`/`↓`/`Tab`/`Enter`/`Esc`) |
+| `Shift+Up` / `Shift+Down` | Composer | Step reasoning effort across model-advertised levels |
+| `Tab` | Composer | Accept contextual follow-up suggestion into draft (never auto-sends) |
+| `⌃C` / `⌃D` | Terminal | Interrupt running command / send EOF |
+| `⌘W` / `Esc` | Panels & overlays | Close overlay, clear filter, or stop active generation |
+| `⌘Q` | Global | Quit Substrate Blood |
+
+## Operator CLI Commands (`SubstrateBlood`)
+
+```bash
+EXE="$HOME/Applications/Substrate Blood.app/Contents/MacOS/SubstrateBlood"
+```
+
+| Category | Flags |
+|---|---|
+| **Launch & Preflight** | `--workspace`, `--fleet-chat`, `--create-something`, `--check-bundle`, `--check-codex-offline`, `--check-mcp-offline`, `--updates` |
+| **Migration (Orca & OpenBot)** | `--migrate-scan [--json]`, `--migrate-preview --source <orca\|openbot\|path>`, `--migrate-apply [--group <name>] [--space <id> --space-name <label>] [--rename] [--store <dir>]`, `--migrate-rollback <receipt-id> --store <dir>` |
+| **Business Spaces** | `--create-space <dir> <id> <name> <bots...>`, `--check-space <dir> <id>`, `--space-route <dir> <id> <from> <prompt>`, `--space-image <create-something\|webflow> <png\|"">` |
+| **Automations** | `--automations-list`, `--automations-import <path>`, `--automations-enable <id>`, `--automations-disable <id>`, `--automations-tick`, `--automations-run <id> [--skip-precheck]`, `--audit-schedules-stdin` |
+| **CTX & Turbopuffer** | `--check-context`, `--check-context-sample`, `--check-context-parity`, `--turbopuffer-status`, `--turbopuffer-search <query> [--mode hybrid\|lexical\|semantic] [--limit N] [--text]`, `--turbopuffer-path <path>`, `--suggest-next` |
+| **Devour, Tunnel & Trials** | `--check-devour`, `--devour-relay <port> [--watch\|--once]`, `--tunnel-status <sock>`, `--tunnel-spaces <sock>`, `--tunnel-handoff <sock> <space-id>`, `--test-ui [--out <dir>] [--live-codex\|--live-swarm]` |
+| **Webflow Specialists** | `--snapshot-webflow`, `--check-webflow`, `--webflow-connectors`, `--webflow-hub-health`, `--webflow-review-run`, `--webflow-designer-check <version>`, `--webflow-review-decide <version> --action <changes-requested\|approve> [--dry-run]`, `--mcp-webflow-review` |
+
+## Local Storage Files (`.substrate-blood/`)
+
+| Path | Contents |
+|---|---|
+| `workspace-v1.json` | Active tabs, unsent drafts, sidebar & recovery state (excludes credentials & provider handles) |
+| `workspace-memory-v1.json` | Up to 32 operator-approved workspace memory rules (max 32 KiB) |
+| `local-bots-v1.json` | Custom and migrated workspace bots |
+| `migrations/receipts-v1.json` | Atomic SHA-256 migration receipts for scoped rollback |
+| `automations/{automations,runs,attention}-v1.json` | Scheduled cron jobs, run logs, and attention items |
+| `conversation-tabs.json` | Pinned saved conversation order (max 4 pins) |
+| `codex-profiles-v1.json` | Multi-account Codex profile metadata and routing preference |
+| `saved-prompts-v1.json` | Reusable prompt shortcuts (max 16) |
+| `graphs/graph-<sha24>.json` | Durable multi-bot consultation graphs (max 24 nodes) |
+| `uploads/<sha256>.png` & `images/` | Normalized composer image uploads & generated inline PNGs |
+| `fleet-chats-<bot-id>.json` | Saved local conversations & token history (max 32 chats / 4 MiB per bot) |
+| `activity-position-v1.json` & `updates-v1.json` | Floating inbox screen coordinates & update channel state |
+"#,
+        html_body: r#"<p class="doc-lead">Complete Build 138 keyboard shortcut map, operator CLI subcommands, and local <code class="inline-code">.substrate-blood/</code> file inventory verified directly against the compiled Blood v0.0.26 source.</p>
+
+<h2 id="shortcuts">Keyboard shortcuts</h2>
+<table class="doc-table">
+  <thead><tr><th>Shortcut</th><th>Scope</th><th>Action</th></tr></thead>
+  <tbody>
+    <tr><td><code class="inline-code">⇧⌘P</code></td><td>Global</td><td>Open / close Command Palette</td></tr>
+    <tr><td><code class="inline-code">⌘,</code> / <code class="inline-code">⌘/</code></td><td>Global</td><td>Open Unified <strong>Settings (Preferences &amp; Guardrails)</strong> / <strong>Shortcuts</strong> sheet</td></tr>
+    <tr><td><code class="inline-code">⇧⌘F</code></td><td>Global</td><td>Open Unified <strong>Search workspace</strong> (chats, skills, memory, automations)</td></tr>
+    <tr><td><code class="inline-code">⌥⌘F</code></td><td>Active chat</td><td>Toggle <strong>Find in chat</strong> (<code class="inline-code">Enter</code> next, <code class="inline-code">Shift+Enter</code> previous)</td></tr>
+    <tr><td><code class="inline-code">⌘F</code></td><td>Global / Chat</td><td>Focus sidebar Bots + Conversations search (or Find in chat when sidebar hidden)</td></tr>
+    <tr><td><code class="inline-code">⇧⌘I</code> / <code class="inline-code">⇧⌘A</code></td><td>Global</td><td>Activity Inbox (<code class="inline-code">⌘1-4</code> tabs, <code class="inline-code">↑/↓/↵</code> cursor) / Automations</td></tr>
+    <tr><td><code class="inline-code">⇧⌘T</code></td><td>Global</td><td>Reopen closed chat (up to 12 recent sessions)</td></tr>
+    <tr><td><code class="inline-code">⌘B</code></td><td>Global</td><td>Toggle unified roster sidebar</td></tr>
+    <tr><td><code class="inline-code">⌘0</code>, <code class="inline-code">⌘1</code> to <code class="inline-code">⌘4</code></td><td>Global</td><td>Bots roster / switch up to 4 open conversation tabs</td></tr>
+    <tr><td><code class="inline-code">⌘J</code> / <code class="inline-code">⌘I</code></td><td>Active chat</td><td>Toggle Side Chat / local turn status</td></tr>
+    <tr><td><code class="inline-code">⌘K</code></td><td>Composer / Terminal</td><td>Attach chat context in composer; clear output in personal <code class="inline-code">zsh</code> (also <code class="inline-code">⌃L</code>)</td></tr>
+    <tr><td><code class="inline-code">⌘↵</code></td><td>Composer / Devour</td><td>Send or queue message / toggle Devour diagnostics</td></tr>
+    <tr><td><code class="inline-code">@</code> / <code class="inline-code">/</code></td><td>Composer</td><td>Live <code class="inline-code">@</code> bot mention or <code class="inline-code">/</code> slash skill popover (<code class="inline-code">↑/↓/Tab/Enter/Esc</code>)</td></tr>
+    <tr><td><code class="inline-code">Shift+Up</code> / <code class="inline-code">Down</code></td><td>Composer</td><td>Step reasoning effort across advertised levels</td></tr>
+    <tr><td><code class="inline-code">Tab</code></td><td>Composer</td><td>Accept contextual follow-up suggestion into draft</td></tr>
+    <tr><td><code class="inline-code">⌃C</code> / <code class="inline-code">⌃D</code></td><td>Terminal</td><td>Interrupt running command / send EOF</td></tr>
+  </tbody>
+</table>
+
+<h2 id="cli-matrix">Operator CLI commands</h2>
+<table class="doc-table">
+  <thead><tr><th>Category</th><th>Flags</th></tr></thead>
+  <tbody>
+    <tr><td>Launch &amp; Preflight</td><td><code class="inline-code">--workspace</code>, <code class="inline-code">--fleet-chat</code>, <code class="inline-code">--check-bundle</code>, <code class="inline-code">--check-codex-offline</code>, <code class="inline-code">--check-mcp-offline</code>, <code class="inline-code">--updates</code></td></tr>
+    <tr><td>Migration</td><td><code class="inline-code">--migrate-scan [--json]</code>, <code class="inline-code">--migrate-preview</code>, <code class="inline-code">--migrate-apply</code>, <code class="inline-code">--migrate-rollback &lt;id&gt;</code></td></tr>
+    <tr><td>Business Spaces</td><td><code class="inline-code">--create-space</code>, <code class="inline-code">--check-space</code>, <code class="inline-code">--space-route</code>, <code class="inline-code">--space-image</code></td></tr>
+    <tr><td>Automations</td><td><code class="inline-code">--automations-{list,import,enable,disable,tick,run}</code>, <code class="inline-code">--audit-schedules-stdin</code></td></tr>
+    <tr><td>CTX &amp; Turbopuffer</td><td><code class="inline-code">--check-context{,-sample,-parity}</code>, <code class="inline-code">--turbopuffer-{status,search,path}</code>, <code class="inline-code">--suggest-next</code></td></tr>
+    <tr><td>Devour, Tunnel &amp; UI</td><td><code class="inline-code">--check-devour</code>, <code class="inline-code">--devour-relay</code>, <code class="inline-code">--tunnel-{status,spaces,handoff}</code>, <code class="inline-code">--test-ui</code></td></tr>
+    <tr><td>Webflow Specialists</td><td><code class="inline-code">--snapshot-webflow</code>, <code class="inline-code">--webflow-{hub-health,review-run,designer-check,review-decide}</code>, <code class="inline-code">--mcp-webflow-review</code></td></tr>
+  </tbody>
+</table>
+
+<h2 id="storage-files">Local storage layout (.substrate-blood/)</h2>
+<p>State stays strictly local under <code class="inline-code">~/Library/Application Support/Substrate Blood/.substrate-blood/</code> (or per-Space under <code class="inline-code">Substrate Blood Spaces/&lt;space-id&gt;/state/</code>): <code class="inline-code">workspace-v1.json</code>, <code class="inline-code">workspace-memory-v1.json</code>, <code class="inline-code">local-bots-v1.json</code>, <code class="inline-code">migrations/receipts-v1.json</code>, <code class="inline-code">automations/</code>, <code class="inline-code">conversation-tabs.json</code>, <code class="inline-code">codex-profiles-v1.json</code>, <code class="inline-code">saved-prompts-v1.json</code>, <code class="inline-code">graphs/</code>, <code class="inline-code">uploads/</code>, <code class="inline-code">images/</code>, and <code class="inline-code">fleet-chats-&lt;bot-id&gt;.json</code>.</p>
+"#,
+    })
+
+    // 9. AI-First Architecture & MCP Reference
+    docs.push(DocPage {
+        slug: "architecture",
+        title: "AI-First Architecture & MCP",
+        nav_label: "Blood Wasm & MCP",
+        section: "Platform reference",
+        summary: "How substrate.createsomething.agency compiles pure Blood 0.0.26 to wasm32-unknown-unknown on Webflow Cloud + Cloudflare Edge, serves llms.txt and Markdown negotiation, and exposes a live read-only MCP server.",
+        updated: "2026-12-29",
+        keywords: "architecture blood wasm webflow cloud cloudflare kv r2 mcp json-rpc search_docs read_doc get_release_manifest llms.txt",
+        markdown: r#"# AI-First Architecture & MCP Reference
+
+Both the Substrate macOS desktop app and `https://substrate.createsomething.agency` (landing page, docs, search, tracking validation, and MCP endpoint) are written in **Blood `0.0.26`** (`caps: []` -> `wasm32-unknown-unknown`).
+
+## Connect Any AI Agent via MCP (`POST /mcp`)
+
+Add Substrate's read-only Blood Wasm documentation MCP server to Claude Code, Codex, Cursor, or any Streamable HTTP MCP client:
+
+```json
+{
+  "mcpServers": {
+    "substrate-docs": {
+      "type": "http",
+      "url": "https://substrate.createsomething.agency/mcp"
+    }
+  }
+}
+```
+
+### Exposed MCP Tools & Resources
+
+| Primitive | Name | Purpose |
+|---|---|---|
+| Tool | `search_docs` | Ranked lexical search across all 9 Substrate docs (`query`, optional `limit`) |
+| Tool | `read_doc` | Read clean Markdown for any slug (`index`, `quickstart`, `migration`, `spaces`, `workspace`, `automations`, `connectors`, `cli`, `architecture`) |
+| Tool | `get_release_manifest` | Fetch Build 138 (`0.1.138`) SHA-256 checksum, Apple notarization ID, and repo URLs |
+| Resource | `substrate://docs/<slug>.md` | Direct read-only Markdown resource for every documentation page |
+
+## HTTP & Content Negotiation Matrix
+
+| Route | Response | Engine |
+|---|---|---|
+| `GET /` | Landing page HTML | Blood `0.0.26` Wasm |
+| `GET /docs` and `/docs/<slug>` | Docs HTML (or Markdown if `Accept: text/markdown`) | Blood `0.0.26` Wasm |
+| `GET /docs/<slug>.md` | Clean raw Markdown (`text/markdown`) | Blood `0.0.26` Wasm |
+| `GET /llms.txt` and `/llms-full.txt` | Machine index / full Markdown corpus | Blood `0.0.26` Wasm |
+| `GET /api/docs` and `/api/docs/search?q=...` | JSON catalog & ranked search | Blood `0.0.26` Wasm |
+| `POST /mcp` | JSON-RPC 2.0 MCP server (`2025-06-18`) | Blood `0.0.26` Wasm |
+| `POST /api/track` and `GET /api/stats` | First-party aggregate counters (0 cookies) | Blood Wasm + Cloudflare KV |
+| `GET /api/download` | Apple-notarized Build 138 ZIP (`143,102,217 bytes`) | Cloudflare R2 + Blood Wasm |
+
+## Example JSON-RPC 2.0 MCP Calls
+
+```bash
+curl -s -X POST https://substrate.createsomething.agency/mcp \
+  -H "content-type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+
+curl -s -X POST https://substrate.createsomething.agency/mcp \
+  -H "content-type: application/json" \
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read_doc","arguments":{"slug":"migration"}}}'
+```
+"#,
+        html_body: r#"<p class="doc-lead">Both the Substrate macOS desktop app and <code class="inline-code">https://substrate.createsomething.agency</code> (landing page, docs, search, tracking validation, and MCP server) are written in <strong>Blood 0.0.26</strong> (<code class="inline-code">caps: []</code> to <code class="inline-code">wasm32-unknown-unknown</code>).</p>
+
+<h2 id="mcp-connect">Connect an agent via MCP</h2>
+<p>Point Claude Code, Codex, Cursor, or any Streamable HTTP MCP client at <code class="inline-code">https://substrate.createsomething.agency/mcp</code> (read-only, zero auth required):</p>
+<div class="doc-code-wrap"><div class="doc-code-head"><span>json</span><button type="button" class="doc-copy-code">Copy</button></div><pre class="doc-code"><code>{
+  "mcpServers": {
+    "substrate-docs": {
+      "type": "http",
+      "url": "https://substrate.createsomething.agency/mcp"
+    }
+  }
+}</code></pre></div>
+
+<h2 id="mcp-primitives">Exposed MCP tools and resources</h2>
+<table class="doc-table">
+  <thead><tr><th>Primitive</th><th>Name</th><th>Purpose</th></tr></thead>
+  <tbody>
+    <tr><td>Tool</td><td><code class="inline-code">search_docs</code></td><td>Ranked lexical search across all 9 guides (<code class="inline-code">query</code>, optional <code class="inline-code">limit</code>)</td></tr>
+    <tr><td>Tool</td><td><code class="inline-code">read_doc</code></td><td>Return clean Markdown for any doc slug (<code class="inline-code">migration</code>, <code class="inline-code">spaces</code>, <code class="inline-code">workspace</code>, <code class="inline-code">automations</code>, <code class="inline-code">connectors</code>, <code class="inline-code">cli</code>, etc.)</td></tr>
+    <tr><td>Tool</td><td><code class="inline-code">get_release_manifest</code></td><td>Verified Build 138 SHA-256 digest, Apple notarization ID, and repo links</td></tr>
+    <tr><td>Resource</td><td><code class="inline-code">substrate://docs/&lt;slug&gt;.md</code></td><td>Direct read-only Markdown resource for every documentation page</td></tr>
+  </tbody>
+</table>
+
+<h2 id="http-matrix">HTTP and content-negotiation matrix</h2>
+<table class="doc-table">
+  <thead><tr><th>Route</th><th>Response</th><th>Runtime</th></tr></thead>
+  <tbody>
+    <tr><td><code class="inline-code">GET /docs/&lt;slug&gt;</code></td><td>HTML (or Markdown when <code class="inline-code">Accept: text/markdown</code>)</td><td>Blood 0.0.26 Wasm</td></tr>
+    <tr><td><code class="inline-code">GET /docs/&lt;slug&gt;.md</code></td><td>Raw Markdown (<code class="inline-code">text/markdown</code>)</td><td>Blood 0.0.26 Wasm</td></tr>
+    <tr><td><code class="inline-code">GET /llms.txt</code> / <code class="inline-code">/llms-full.txt</code></td><td>Machine index / full plain-Markdown corpus</td><td>Blood 0.0.26 Wasm</td></tr>
+    <tr><td><code class="inline-code">GET /api/docs/search?q=...</code></td><td>Ranked JSON search hits and snippets</td><td>Blood 0.0.26 Wasm</td></tr>
+    <tr><td><code class="inline-code">POST /mcp</code></td><td>JSON-RPC 2.0 Streamable HTTP MCP server</td><td>Blood 0.0.26 Wasm</td></tr>
+    <tr><td><code class="inline-code">POST /api/track</code> / <code class="inline-code">/api/stats</code></td><td>First-party aggregate telemetry (0 cookies)</td><td>Blood Wasm + Cloudflare KV</td></tr>
+    <tr><td><code class="inline-code">GET /api/download</code></td><td>Apple-notarized Build 138 ZIP (143,102,217 bytes)</td><td>Cloudflare R2 + Blood Wasm</td></tr>
+  </tbody>
+</table>
+"#,
+    })
+
+    docs
+}

@@ -1,0 +1,56 @@
+namespace substrate
+
+fn canon_test_record() -> CanonRead {
+    CanonRead {key:"CRE-918273645",viewer:"01234567-89ab-4cde-8f01-23456789abcd",binding:output_digest("local-test-only")}
+}
+
+fn canon_test_bot() -> FleetBot {
+    let bot = fleet_slack_fixture()
+    bot.name = "Canon"
+    bot.soul = "You are a synthetic verification bot."
+    bot.connectors = ["Linear (2)"]
+    bot.skills = [FleetSkill {path:"hidden",body:"PRIVATE_SKILL",nested:false}]
+    move bot
+}
+
+test "fleet Canon manual verification rejects mismatched identity and preloaded answers" {
+    let read = canon_test_record()
+    let bot = canon_test_bot()
+    assert canon_probe_state(bot,read).is_some()
+    bot.name = "Other"
+    assert canon_probe_state(bot,read).is_none()
+    bot.name = "Canon"
+    bot.soul = "Already contains CRE-918273645"
+    assert canon_probe_state(bot,read).is_none()
+    bot.soul = "Fixture"
+    read.key = "CRE-123 · private title"
+    assert canon_probe_state(bot,read).is_none()
+    read.key = "CRE-123"
+    read.viewer = ""
+    assert canon_probe_state(bot,read).is_none()
+}
+
+test "fleet Canon local roster opening keeps issue and credential material out of instructions" {
+    provide {std.sys.Host} {
+        if std.sys.Env.var("SUBSTRATE_FLEET_CHAT_QA") != .Some("1") {return}
+        let .Some(source) = fleet_open("../substrate-blood-roster/.cs-fleet") else {assert false;return}
+        let .Some(i) = linear_check_canon(source.fleet) else {assert false;return}
+        let read = canon_test_record()
+        let .Some(s) = canon_probe_state(source.fleet[i],read) else {assert false;return}
+        let cmds = ui.Cmds.new<Msg>()
+        fleet_begin(mut s,mut cmds)
+        fleet_probe_action(mut s,.Connect)
+        assert bot_target(s) && s.bot.name == "Canon" && s.fleet_skill.is_none()
+        assert !s.memory.saving && s.memory.resume.is_empty() && !s.memory.detail
+        s.bot.stage = .Checked
+        s.bot.account_checked = true
+        fleet_probe_action(mut s,.StartChat)
+        let wire = ChatWire {phase:.Checked}
+        let .Some(line) = fleet_launch_open(mut wire,s.bot) else {assert false;return}
+        let p = rpc_field(std.json.decode<std.json.Value>(line)?,"params")
+        assert rpc_text(p,"developerInstructions").contains(source.fleet[i].soul)
+        assert !line.contains(read.key) && !line.contains(read.binding) && !line.contains(read.viewer)
+        assert line.contains(fleet_tool_name("linear")) && wire.tool.channels == read.key
+        assert rpc_field(p,"isolatedDynamicTools").as_bool() == .Some(true)
+    }
+}

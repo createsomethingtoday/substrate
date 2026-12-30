@@ -1,0 +1,49 @@
+namespace substrate
+
+test "cook quote and branch preserve drafts and never run commands or providers" {
+    let s = cook_desk()
+    let v = current(s.desk)
+    let chat = s.desk.spaces[v.space].chats[v.chat].clone()
+    let target = reply_target(s,chat.lines[1])
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s,.Reply(target,.Copy),mut cmds)
+    assert s.copy_target == .Some(target)
+    assert reply_text(s,target) == .Some(chat.lines[1].body.clone())
+    on(mut s,.Reply(target,.Quote),mut cmds)
+    let quoted = s.desk.spaces[v.space].chats[v.chat].draft.clone()
+    assert quoted.starts_with("> ") && quoted.ends_with(chat.draft)
+    on(mut s,.Reply(target,.Branch),mut cmds)
+    let next = current(s.desk)
+    assert next != v && s.desk.spaces[next.space].chats[next.chat].draft.starts_with("> ")
+    assert s.desk.spaces[v.space].chats[v.chat].draft == quoted
+    assert reply_text(s,target).is_none()
+    let count = s.desk.spaces[next.space].chats.len()
+    on(mut s,.Reply(target,.Branch),mut cmds)
+    assert count == s.desk.spaces[next.space].chats.len() && live_count(s.desk) == 0 && s.bot.requests == 0
+}
+
+test "cook completed bot quote stays in composer and unconfirmed messages have no actions" {
+    let s = bot_view_fixture("completed")
+    let cmds = ui.Cmds.new<Msg>()
+    let t = reply_target(s,s.bot.lines[1])
+    let before = s.bot.requests
+    let old = s.bot.revision
+    on(mut s,.Reply(t,.Quote),mut cmds)
+    assert s.bot.draft.starts_with("> ") && s.bot.revision > old
+    assert s.bot.stage == .Completed && s.bot.requests == before
+    on(mut s,.Bot(t.visit,t.stamp,.Submit(old)),mut cmds)
+    assert s.bot.stage == .Completed && s.bot.requests == before
+    let uncertain = bot_view_fixture("uncertain")
+    assert reply_text(uncertain,reply_target(uncertain,uncertain.bot.lines[1])).is_none()
+}
+
+test "cook chat references require exact titles and local handles" {
+    let s = cook_desk()
+    let d = s.desk
+    let id = chat_id(d.active,2)
+    let .Some(link) = local_bullet(d,"[Review the project brief](${id}) Local notes") else {assert false;return}
+    assert link.visit == Visit {space:d.active,chat:2} && link.tail == "Local notes"
+    for untrusted in ["[Unknown](${id})","[Review the project brief](https://example.org)","[Review the project brief](blood_99_999)","[Review the project brief](${id} )"] {
+        assert local_bullet(d,untrusted).is_none()
+    }
+}

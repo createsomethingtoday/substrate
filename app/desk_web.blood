@@ -1,0 +1,127 @@
+namespace substrate
+
+@repr(C) @derive(Copy)
+struct WebRect {x:f64,y:f64,width:f64,height:f64}
+struct DeskWeb {view:u64=0,window:u64=0,title:str="",loading:bool=false}
+extern service DeskWebNative {
+    fn cls(name:std.ffi.CStr) -> u64 = "objc_getClass"
+    fn sel(name:std.ffi.CStr) -> u64 = "sel_registerName"
+    fn send(receiver:u64,selector:u64) -> u64 = "objc_msgSend"
+    fn two(receiver:u64,selector:u64,a:u64,b:u64) -> u64 = "objc_msgSend"
+    fn seconds(receiver:u64,selector:u64,value:f64) -> u64 = "objc_msgSend"
+    fn one(receiver:u64,selector:u64,arg:u64) -> u64 = "objc_msgSend"
+    fn object_argument(receiver:u64,selector:u64,@ptr object:[u64],index:u64) = "objc_msgSend"
+    fn object_result(receiver:u64,selector:u64,mut object:u64) = "objc_msgSend"
+    fn buffer(receiver:u64,selector:u64,@ptr mut bytes:[f64]) = "objc_msgSend"
+    fn argument(receiver:u64,selector:u64,@ptr bytes:[f64],index:u64) = "objc_msgSend"
+    fn string(allocator:u64,@ptr bytes:[u8],length:i64,encoding:u32,external:u8) -> u64 = "CFStringCreateWithBytes"
+    fn copy_string(value:u64,@ptr mut output:[u8],capacity:i64,encoding:u32) -> u8 = "CFStringGetCString"
+    fn release(value:u64) = "CFRelease"
+}
+fn web_text(value:u64) -> str needs {DeskWebNative} {
+    if value==0 {return ""}
+    let bytes:Vec<u8> = []
+    for i in 0..16384 {bytes.push(0)}
+    if DeskWebNative.copy_string(value,mut bytes,16384,0x08000100)==0 {return ""}
+    let n = 0u64
+    while n<bytes.len() && bytes[n]!=0 {n=n+1}
+    try {std.text.from_utf8_slice(bytes[0..n])?} catch {_=>""}
+}
+fn web_send(receiver:u64,sel:std.ffi.CStr) -> u64 needs {DeskWebNative} {DeskWebNative.send(receiver,DeskWebNative.sel(sel))}
+fn web_one(receiver:u64,sel:std.ffi.CStr,arg:u64) -> u64 needs {DeskWebNative} {DeskWebNative.one(receiver,DeskWebNative.sel(sel),arg)}
+fn web_invocation(receiver:u64,selector:std.ffi.CStr) -> u64 needs {DeskWebNative} {
+    let sel=DeskWebNative.sel(selector)
+    let signature=web_one(receiver,c"methodSignatureForSelector:",sel)
+    let invocation=web_one(DeskWebNative.cls(c"NSInvocation"),c"invocationWithMethodSignature:",signature)
+    web_one(invocation,c"setSelector:",sel)
+    invocation
+}
+fn web_rect(receiver:u64) -> WebRect needs {DeskWebNative} {
+    let invocation=web_invocation(receiver,c"bounds")
+    web_one(invocation,c"invokeWithTarget:",receiver)
+    let data:Vec<f64>=[0.0,0.0,0.0,0.0]
+    DeskWebNative.buffer(invocation,DeskWebNative.sel(c"getReturnValue:"),mut data)
+    WebRect {x:data[0],y:data[1],width:data[2],height:data[3]}
+}
+fn web_set_rect(receiver:u64,rect:WebRect) needs {DeskWebNative} {
+    let invocation=web_invocation(receiver,c"setFrame:")
+    let data:Vec<f64>=[rect.x,rect.y,rect.width,rect.height]
+    DeskWebNative.argument(invocation,DeskWebNative.sel(c"setArgument:atIndex:"),data,2)
+    let _=web_one(invocation,c"invokeWithTarget:",receiver)
+}
+fn web_init(receiver:u64,rect:WebRect,config:u64) -> u64 needs {DeskWebNative} {
+    let invocation=web_invocation(receiver,c"initWithFrame:configuration:")
+    let data:Vec<f64>=[rect.x,rect.y,rect.width,rect.height]
+    DeskWebNative.argument(invocation,DeskWebNative.sel(c"setArgument:atIndex:"),data,2)
+    // Reuse a separate typed pointer argument dispatch for the object slot.
+    DeskWebNative.object_argument(invocation,DeskWebNative.sel(c"setArgument:atIndex:"),[config],3)
+    web_one(invocation,c"invokeWithTarget:",receiver)
+    let result=0u64
+    DeskWebNative.object_result(invocation,DeskWebNative.sel(c"getReturnValue:"),mut result)
+    result
+}
+fn web_body(rect:WebRect,flipped:bool) -> WebRect {
+    WebRect {x:0.0,y:if flipped {94.0} else {0.0},width:std.num.max(0.0,rect.width),height:std.num.max(0.0,rect.height-94.0)}
+}
+fn web_window() -> u64 needs {DeskWebNative} {
+    let app=web_send(DeskWebNative.cls(c"NSApplication"),c"sharedApplication")
+    let windows=web_send(app,c"windows")
+    let count=web_send(windows,c"count")
+    for i in 0..count {
+        let win=web_one(windows,c"objectAtIndex:",i)
+        if web_text(web_send(win,c"title"))=="Substrate Browser" {return win}
+    }
+    0
+}
+// Call from the native window's main-thread update; never from a worker.
+// A fresh configuration uses a nonpersistent website store (memory only).
+fn web_step(mut w:DeskWeb,action:str,url:str) -> str needs {DeskWebNative} {
+    provide {DeskWebNative} {
+        if web_send(DeskWebNative.cls(c"NSThread"),c"isMainThread")==0 {return ""}
+        let current=web_window()
+        if w.window!=0 && w.window!=current {web_close(mut w)}
+        if current==0 {return ""}
+        if w.view==0 {
+            w.window=web_send(current,c"retain")
+            if w.window==0 {return ""}
+            let content=web_send(w.window,c"contentView")
+            let config=web_send(web_send(DeskWebNative.cls(c"WKWebViewConfiguration"),c"alloc"),c"init")
+            let store=web_send(DeskWebNative.cls(c"WKWebsiteDataStore"),c"nonPersistentDataStore")
+            web_one(config,c"setWebsiteDataStore:",store)
+            let rect=web_rect(content)
+            let body=web_body(rect,web_send(content,c"isFlipped")!=0)
+            w.view=web_init(web_send(DeskWebNative.cls(c"WKWebView"),c"alloc"),body,config)
+            web_send(config,c"release")
+            if w.view==0 {web_send(w.window,c"release");w.window=0;return ""}
+            // Width + height sizable; keep the toolbar edge anchored.
+            web_one(w.view,c"setAutoresizingMask:",18)
+            web_one(content,c"addSubview:",w.view)
+        }
+        let content=web_send(w.window,c"contentView")
+        let rect=web_rect(content)
+        web_set_rect(w.view,web_body(rect,web_send(content,c"isFlipped")!=0))
+        if action=="go" && observer_url(url) {
+            let bytes=std.bytes.of_str(url)
+            let text=DeskWebNative.string(0,bytes,url.len().to_i64(),0x08000100,0)
+            if text!=0 {
+                let target=web_one(DeskWebNative.cls(c"NSURL"),c"URLWithString:",text)
+                if target!=0 {
+                    let request=web_one(DeskWebNative.cls(c"NSURLRequest"),c"requestWithURL:",target)
+                    web_one(w.view,c"loadRequest:",request)
+                }
+                DeskWebNative.release(text)
+            }
+        }
+        w.title=web_text(web_send(w.view,c"title"))
+        w.loading=web_send(w.view,c"isLoading")!=0
+        web_text(web_send(web_send(w.view,c"URL"),c"absoluteString"))
+    }
+}
+fn web_close(mut w:DeskWeb) needs {DeskWebNative} {
+    provide {DeskWebNative} {
+        if web_send(DeskWebNative.cls(c"NSThread"),c"isMainThread")==0 {return}
+        if w.view!=0 {web_send(w.view,c"stopLoading");web_send(w.view,c"removeFromSuperview");web_send(w.view,c"release")}
+        if w.window!=0 {web_send(w.window,c"release")}
+        w.view=0;w.window=0;w.title="";w.loading=false
+    }
+}

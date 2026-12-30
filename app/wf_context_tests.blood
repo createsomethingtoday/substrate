@@ -1,0 +1,41 @@
+namespace substrate
+
+test "Webflow references use only an assigned skill, bounded text and public coordination rules" {
+    let b=portable_lead()
+    b.skills=[
+        FleetSkill {path:"skills/wf-case/SKILL.md",body:"Primary procedure\n/Users/private/name\n\n```\nunsafe snippet\n```",nested:false},
+        FleetSkill {path:"skills/extra-case/SKILL.md",body:"Alternate procedure",nested:false}
+    ]
+    let policy="# Webflow Marketplace coordination\n| Templates Line | Swatch |\nprivate discussion\n"
+    let first=wf_context_text(b,"Review a case",policy)
+    assert first.contains("Primary procedure") && first.contains("Swatch") && first.len()<=6500
+    assert !first.contains("private") && !first.contains("unsafe snippet") && !first.contains("Alternate procedure")
+    let second=wf_context_text(b,"Use extra-case",policy)
+    assert second.contains("Alternate procedure") && !second.contains("Primary procedure")
+    b.skills[0].body="Bearer example"
+    assert wf_context_text(b,"Review a case",policy).is_empty()
+    b.skills[0].body="Review"
+    b.skills[0].path="skills/../SKILL.md"
+    assert wf_context_text(b,"Review a case",policy).is_empty()
+    b.paused=true
+    assert wf_context_text(b,"extra-case",policy).is_empty()
+    assert wf_policy_excerpt("${policy}password=example").is_empty()
+}
+
+test "Webflow references verify all local assigned identities and reject changed metadata" {
+    provide {std.sys.Host} {
+        if std.sys.Env.var("SUBSTRATE_PORTABLE_REVIEW")!=.Some("1") {return}
+        let .Some(home)=sub_user_home() else {assert false;return}
+        let .Some(copy)=wf_read(wf_folder(home)) else {assert false;return}
+        let .Some(view)=wf_profiles(copy) else {assert false;return}
+        assert view.members.len()==11
+        for m in view.members {
+            let context=wf_context(home,m,"What is the next step?")
+            assert context.len()<=6500 && context.contains("Assigned skill skills/wf-")
+            assert context.contains("coordination.md excerpt") && context.contains("Swatch") && context.contains("Beacon")
+            let modified=m.clone()
+            modified.role="changed role"
+            assert wf_context(home,modified,"What is the next step?").is_empty()
+        }
+    }
+}

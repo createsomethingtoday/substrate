@@ -1,0 +1,159 @@
+namespace substrate
+
+test "bot guard regression blocks requests without responding to tools" {
+    let wire = ChatWire {phase:.Streaming,thread:"t",turn:"v",accepted:true,started:true,requests:1}
+    let req = r#"{"id":900,"method":"item/tool/call","params":{"threadId":"t","turnId":"v","tool":"synthetic","arguments":{"text":"must never run"}}}"#
+    assert chat_wire_frame(mut wire,req).is_empty()
+    assert wire.phase == .Failed && wire.fault == .Tool && wire.text.is_empty() && wire.requests == 1
+    assert chat_wire_send(mut wire,"please repeat").is_none()
+}
+
+test "bot guard regression completion requires the matching turn to have started" {
+    let w = ChatWire {phase:.Streaming,thread:"t",turn:"v",accepted:true,message_done:true,message:"m",text:"OK"}
+    let frame = r#"{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"v","status":"completed","error":null}}}"#
+    assert chat_wire_frame(mut w,frame).is_empty()
+    assert w.phase == .Failed && w.fault == .Protocol
+}
+
+test "bot guard regression never renders an item with no start or a hidden fatal error" {
+    for frame in [
+        r#"{"method":"item/completed","params":{"threadId":"t","turnId":"v","item":{"type":"agentMessage","id":"m","text":"unstarted"}}}"#,
+        r#"{"method":"item/completed","params":{"threadId":"t","turnId":"v","item":{"type":"error","id":"e","severity":"error","message":"private"}}}"#
+    ] {
+        let w = ChatWire {phase:.Streaming,thread:"t",turn:"v",accepted:true,started:true}
+        assert chat_wire_frame(mut w,frame).is_empty()
+        assert w.phase == .Failed && w.text.is_empty() && !w.message_done
+    }
+}
+
+test "bot guard regression advisory counts exclude usage and disabled remote control" {
+    let w = ChatWire {phase:.Streaming,thread:"t",turn:"v",accepted:true,started:true}
+    for frame in [
+        r#"{"method":"remoteControl/status/changed","params":{"status":"disabled"}}"#,
+        r#"{"method":"thread/tokenUsage/updated","params":{"threadId":"t","turnId":"v","tokenUsage":{}}}"#,
+        r#"{"method":"configWarning","params":{"message":"private diagnostic"}}"#,
+        r#"{"method":"warning","params":{"threadId":null,"turnId":null,"message":"private diagnostic"}}"#
+    ] { assert chat_wire_frame(mut w,frame).is_empty() }
+    assert w.phase == .Streaming && w.warnings == 2 && w.text.is_empty()
+}
+
+test "bot guard regression a late sign-in error cannot promise non-delivery" {
+    let b = BotChat {stage:.Sending,route:.Codex,requests:1,uncertain:true}
+    bot_failed(mut b,.SignIn)
+    assert b.uncertain && !bot_issue(b).contains("No message was sent")
+}
+
+test "bot guard regression an oversized replacement cannot send the previous draft" {
+    let s = bot_test_state()
+    bot_test_attach(mut s)
+    s.bot.stage = .Ready
+    s.bot.opened = true
+    bot_test_event(mut s,.Draft("obsolete"))
+    let old = s.bot.revision
+    bot_test_event(mut s,.Draft(std.text.repeat("z",MAX_INPUT+1)))
+    bot_test_event(mut s,.Submit(old))
+    assert s.bot.stage == .Ready && s.bot.requests == 0 && !bot_can_send(s.bot)
+    bot_test_send(mut s,"replacement")
+    assert s.bot.stage == .Queued && s.bot.draft == "replacement"
+}
+
+test "bot guard regression delayed start and shutdown with the same identity are safe" {
+    let w = ChatWire {phase:.Sending,thread:"t",pending:4,requests:1}
+    for frame in [
+        r#"{"method":"thread/started","params":{"thread":{"id":"t"}}}"#,
+        r#"{"method":"turn/started","params":{"threadId":"t","turnId":"v","turn":{"id":"v","status":"inProgress"}}}"#,
+        r#"{"id":4,"result":{"turn":{"id":"v","status":"inProgress"}}}"#
+    ] { assert chat_wire_frame(mut w,frame).is_empty() }
+    assert w.phase == .Streaming && w.accepted && w.started && w.turn == "v"
+    w.phase = .Complete
+    assert chat_wire_frame(mut w,r#"{"method":"thread/closed","params":{"threadId":"t"}}"#).is_empty()
+    assert w.phase == .Complete
+    assert chat_wire_send(mut w,"after close").is_none()
+}
+
+test "bot guard regression known service failures stay actionable without raw detail" {
+    for row in [("usageLimitExceeded",ChatFault.Limit),("unauthorized",.Auth),("other",.Service)] {
+        let (info,expected) = row
+        let w = ChatWire {phase:.Streaming,thread:"t",turn:"v",accepted:true,started:true}
+        let body = r#"{"method":"error","params":{"threadId":"t","turnId":"v","willRetry":false,"error":{"message":"private","codexErrorInfo":"CODE"}}}"#
+        assert chat_wire_frame(mut w,body.replace("CODE",info)).is_empty()
+        assert w.phase == .Failed && w.fault == expected && w.text.is_empty()
+    }
+}
+
+test "bot guard regression embedded tools cannot hide behind a complete status" {
+    let w = ChatWire {phase:.Streaming,thread:"t",turn:"v",accepted:true,started:true,message:"m",text:"OK",message_done:true}
+    let frame = r#"{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"v","status":"completed","error":null,"items":[{"type":"commandExecution","id":"i","command":"never"}]}}}"#
+    assert chat_wire_frame(mut w,frame).is_empty()
+    assert w.phase == .Failed && w.fault == .Tool
+}
+
+test "bot guard regression a retry or network failure is terminal and exposes no raw text" {
+    let base = r#"{"method":"error","params":{"threadId":"t","turnId":"v","willRetry":false,"error":{"message":"do not log","codexErrorInfo":{"httpConnectionFailed":{"httpStatusCode":503}}}}}"#
+    for retry in [true,false] {
+        let w = ChatWire {phase:.Streaming,thread:"t",turn:"v",accepted:true,started:true,requests:1}
+        let frame = if retry { base.replace("false","true") } else { base.clone() }
+        assert chat_wire_frame(mut w,frame).is_empty()
+        assert w.phase == .Failed && w.fault == (if retry { ChatFault.Retry } else { ChatFault.Network })
+        assert chat_wire_send(mut w,"another").is_none() && w.text.is_empty() && w.requests == 1
+    }
+}
+
+test "bot guard regression accepts an exact early echo but binds the reply independently" {
+    for good in [true,false] {
+        let w = ChatWire {phase:.Ready,thread:"t"}
+        assert chat_wire_send(mut w,"desk note").is_some()
+        let echo = r#"{"method":"item/completed","params":{"threadId":"t","turnId":"v","item":{"id":"u","type":"userMessage","content":[{"type":"text","text":"desk note"}]}}}"#
+        let frame = if good { echo.clone() } else { echo.replace("desk note","wrong message") }
+        assert chat_wire_frame(mut w,frame).is_empty() && w.text.is_empty()
+        if !good { assert w.phase == .Failed && w.fault == .Mismatch; continue }
+        assert !w.accepted && !w.started && w.phase == .Sending && chat_wire_stop(mut w).is_none()
+        assert chat_wire_frame(mut w,r#"{"id":4,"result":{"turn":{"id":"different","status":"inProgress"}}}"#).is_empty()
+        assert w.phase == .Failed && w.fault == .Mismatch
+    }
+}
+
+test "bot guard regression harmless status events cannot turn an auth recovery into a retry" {
+    let w = ChatWire {phase:.Streaming,thread:"t",turn:"v",accepted:true,started:true,requests:1}
+    for frame in [
+        r#"{"method":"app/list/updated","params":{"data":[]}}"#,
+        r#"{"method":"thread/readState/changed","params":{"threadId":"t"}}"#,
+        r#"{"method":"turn/moderationMetadata","params":{"threadId":"t","turnId":"v"}}"#,
+        r#"{"method":"deprecationNotice","params":{"summary":"private"}}"#
+    ] { assert chat_wire_frame(mut w,frame).is_empty() }
+    assert w.phase == .Streaming && w.warnings == 1 && w.text.is_empty()
+    assert chat_wire_frame(mut w,r#"{"method":"modelProvider/authRecoveryStarted","params":{}}"#).is_empty()
+    assert w.phase == .Failed && w.fault == .Auth && w.requests == 1
+}
+
+test "bot guard regression a status before the thread response grants no authority" {
+    for match_id in [true,false] {
+        let w = ChatWire {phase:.Opening}
+        let status = r#"{"method":"thread/status/changed","params":{"threadId":"t","status":{"type":"idle"}}}"#
+        assert chat_wire_frame(mut w,status).is_empty()
+        assert w.phase == .Opening && chat_wire_send(mut w,"too soon").is_none()
+        let answer = r#"{"id":3,"result":{"thread":{"id":"t","path":null,"ephemeral":true,"modelProvider":"openai","turns":[]},"model":"fixture","modelProvider":"openai","approvalPolicy":"on-request","sandbox":{"type":"readOnly","networkAccess":false}}}"#
+        let frame = if match_id { answer.clone() } else { answer.replace("\"id\":\"t\"","\"id\":\"other\"") }
+        assert chat_wire_frame(mut w,frame).is_empty()
+        if match_id { assert w.phase == .Ready && w.thread == "t" }
+        else { assert w.phase == .Failed && w.fault == .Mismatch }
+    }
+}
+
+test "bot guard regression retry preserves a safe cause while refusing any retry" {
+    let w = ChatWire {phase:.Streaming,thread:"t",turn:"v",accepted:true,started:true,requests:1}
+    let frame = r#"{"method":"error","params":{"threadId":"t","turnId":"v","willRetry":true,"error":{"message":"sensitive details","codexErrorInfo":{"httpConnectionFailed":{"httpStatusCode":429}}}}}"#
+    assert chat_wire_frame(mut w,frame).is_empty()
+    let b = BotChat {stage:.Sending,requests:1,uncertain:true}
+    bot_progress(mut b,w)
+    assert b.stage == .Failed && b.issue == .Retry && b.uncertain
+    assert bot_issue(b).contains("limit") && !bot_issue(b).contains("sensitive")
+    assert chat_wire_send(mut w,"again").is_none() && w.requests == 1
+}
+
+test "bot guard regression unrelated statuses remain distinct from tool requests" {
+    let w = ChatWire {phase:.Streaming,thread:"t",turn:"v",accepted:true,started:true}
+    let frame = r#"{"method":"unrecognizedProviderNotice","params":{"threadId":"t","turnId":"v"}}"#
+    assert chat_wire_frame(mut w,frame).is_empty()
+    assert w.phase == .Failed && w.fault == .Protocol
+}

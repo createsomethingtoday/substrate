@@ -1,0 +1,85 @@
+namespace substrate
+
+test "connect disclosure lost opening reply distinguishes role from user message" {
+    provide { std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let s = connect_regression_state()
+        let original = std.json.encode(s.desk)
+        let pool = Vec.new<BotWorker>()
+        defer bot_shutdown(move pool)
+        assert connect_fixture(mut pool,s.bot,exe,"lost-open")
+        assert connect_pump_to(mut pool[0],mut s,.Checked)
+        bot_test_event(mut s,.StartChat)
+        assert connect_pump_to(mut pool[0],mut s,.Failed)
+        assert s.bot.issue == .Transport && s.bot.open_requested && !s.bot.opened
+        assert s.bot.requests == 0 && !s.bot.uncertain && s.bot.lines.is_empty()
+        let scene = ui.Scene.open<Msg>(1024,550.0,460.0)
+        frame(mut scene,s)
+        let card = bot_page().child("check")
+        let note = card.child("role")
+        assert inside_output(scene,bot_page(),note)
+        assert native_label(scene,note).contains("role") && native_label(scene,note).contains("may")
+        assert native_label(scene,card.child("delivery")) == "No message was sent."
+        assert !bot_can_send(s.bot) && std.json.encode(s.desk) == original
+        bot_test_event(mut s,.StartChat)
+        assert s.bot.stage == .Failed && s.bot.requests == 0
+    }
+}
+
+test "connect disclosure opening timeout and local cancel preserve uncertainty" {
+    let s = bot_view_fixture("opening")
+    bot_failed(mut s.bot,.Deadline)
+    assert bot_issue(s.bot).contains("timed out") && !s.bot.uncertain
+    for size in [(550.0f32,460.0f32),(880.0f32,540.0f32),(1120.0f32,740.0f32)] {
+        let (width,height) = size
+        let scene = ui.Scene.open<Msg>(1024,width,height)
+        frame(mut scene,s)
+        let card = bot_page().child("check")
+        assert native_label(scene,card.child("role")).contains("may")
+        assert inside_output(scene,bot_page(),card.child("delivery"))
+    }
+    let cancelled = bot_view_fixture("opening")
+    bot_test_event(mut cancelled,.Stop)
+    assert cancelled.bot.at.is_none() && cancelled.notice.contains("role") && cancelled.notice.contains("may")
+    let checked = bot_view_fixture("checked")
+    bot_test_event(mut checked,.Leave)
+    assert checked.bot.at.is_none() && !checked.notice.contains("role")
+}
+
+test "connect disclosure all eight role previews match the opening and exclude the local note" {
+    let count = 0u64
+    for entry in DIRECTORY {
+        if !bot_eligible(entry) { continue }
+        let s = State {desk:new_desk(),bot:BotChat {enabled:true}}
+        open_space(mut s.desk,entry.key)
+        new_chat(mut s.desk)
+        draft(mut s.desk,"local note for preview isolation")
+        let original = std.json.encode(s.desk)
+        let at = current(s.desk)
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s,.Service(at,0,.Open),mut cmds)
+        bot_test_event(mut s,.Connect)
+        bot_progress(mut s.bot,ChatWire {phase:.Checked})
+        assert s.bot.stage == .Checked && bot_target(s) && !s.bot.open_requested
+        let opening = bot_opening(entry.key)
+        let request = std.json.decode<std.json.Value>(opening)?
+        let instructions = rpc_text(rpc_field(request,"params"),"developerInstructions")
+        assert !opening.contains("local note for preview isolation")
+        for size in [(550.0f32,460.0f32),(880.0f32,540.0f32),(1120.0f32,740.0f32)] {
+            let (width,height) = size
+            let scene = ui.Scene.open<Msg>(1024,width,height)
+            frame(mut scene,s)
+            let card = bot_page().child("check")
+            let role = card.child("preview")
+            assert inside_output(scene,card,role)
+            let preview = native_label(scene,role)
+            assert !preview.is_empty() && preview == bot_role(entry.key)
+            assert instructions.starts_with("${preview} ") && !preview.contains("local note for preview isolation")
+            assert inside_output(scene,bot_page(),card.child("privacy"))
+            assert inside_output(scene,bot_page(),bot_page().child("bot-input").child("buttons").child("start"))
+        }
+        assert !s.bot.open_requested && s.bot.requests == 0 && std.json.encode(s.desk) == original
+        count += 1
+    }
+    assert count == 8
+}

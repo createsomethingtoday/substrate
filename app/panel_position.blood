@@ -1,0 +1,142 @@
+namespace substrate
+
+// Native screen coordinates are signed logical points, including displays
+// left of or below the primary screen. Never multiply by backing scale.
+@derive(Copy,Eq,std.Json)
+struct PanelPoint {x:i64,y:i64}
+
+fn panel_valid(p:PanelPoint) -> bool {
+    p.x >= -1000000 && p.x <= 1000000 && p.y >= -1000000 && p.y <= 1000000
+}
+
+fn panel_fit(d:ui.DisplayMetrics,preferred:Option<PanelPoint>) -> Option<PanelPoint> {
+    let a = std.simd.f32x4.to_array(d.visible)
+    if !(a[2] > 0.0 && a[3] > 0.0) {return .None}
+    let left = a[0].to_i64()
+    let bottom = a[1].to_i64()
+    let right = left + std.num.max(0i64,a[2].to_i64()-344)
+    let top = bottom + std.num.max(0i64,a[3].to_i64()-296)
+    let p = PanelPoint {x:right-16,y:if d.flags & ui.DISPLAY_TOP_LEFT_ORIGIN != 0 {bottom+16} else {top-16}}
+    if preferred is .Some(point) {p = point}
+    .Some(PanelPoint {x:std.num.clamp(p.x,left,right),y:std.num.clamp(p.y,bottom,top)})
+}
+
+const PANEL_FILE:str = "activity-position-v1.json"
+
+fn panel_load(root:str) -> Option<PanelPoint> needs {std.sys.Fs} {
+    try {
+        if !(std.sys.Fs.lstat(root)?.kind is .Dir) {return .None}
+        let raw = sub_artifact("${root}/${PANEL_FILE}",128)?
+        let p = std.json.decode<PanelPoint>(raw)?
+        if panel_valid(p) && raw == "${std.json.encode(p)}\n" {.Some(p)} else {.None}
+    } catch {_ => .None}
+}
+
+fn panel_save(root:str,p:PanelPoint) -> bool needs {std.sys.Fs} {
+    if !panel_valid(p) {return false}
+    try {
+        if !std.sys.Fs.exists(root)? {std.sys.Fs.create_dir_mode(root,448u32)?}
+        if !(std.sys.Fs.lstat(root)?.kind is .Dir) {return false}
+        let path = "${root}/${PANEL_FILE}"
+        for entry in std.sys.Fs.list(root)? {
+            if entry.name == PANEL_FILE && !(std.sys.Fs.lstat(path)?.kind is .File) {return false}
+        }
+        std.sys.Fs.write_atomic(path,std.bytes.of_str("${std.json.encode(p)}\n"))?
+        true
+    } catch {_ => false}
+}
+
+struct PanelTracker {
+    active:bool = false
+    observed:Option<PanelPoint> = .None
+    saved:Option<PanelPoint> = .None
+    since:u64 = 0
+    next:u64 = 0
+}
+
+fn panel_flush(mut t:PanelTracker,root:str) -> bool needs {std.sys.Fs} {
+    if t.observed is .Some(p) && t.saved != t.observed {
+        if !panel_save(root,p) {return false}
+        t.saved = .Some(p)
+    }
+    true
+}
+
+fn panel_observe(mut t:PanelTracker,p:PanelPoint,now:u64) -> bool {
+    if t.observed != .Some(p) {
+        t.observed = .Some(p)
+        t.since = now
+        return false
+    }
+    now >= t.since && now-t.since >= 400_000_000
+}
+
+fn panel_put(mut win:ui.Window,p:PanelPoint) -> bool needs {ui.WindowHost} {
+    panel_valid(p) && win.set_panel_origin(p.x.to_f32(),p.y.to_f32())
+}
+
+fn panel_place(mut win:ui.Window,saved:Option<PanelPoint>) needs {ui.WindowHost} {
+    // The host rejects origins that miss every connected screen.
+    if saved is .Some(p) && panel_put(mut win,p) {return}
+    if win.display_at_pointer() is .Some(d) && panel_fit(d,.None) is .Some(p) {
+        let _ = panel_put(mut win,p)
+    }
+}
+
+// An unplugged display can leave an existing window without a screen.
+// Consult the pointer display only in that case, never during normal movement.
+fn panel_recover(p:PanelPoint,screen:Option<ui.DisplayMetrics>,fallback:Option<ui.DisplayMetrics>) -> Option<PanelPoint> {
+    if screen is .Some(d) {return panel_fit(d,.Some(p))}
+    if fallback is .Some(d) {return panel_fit(d,.None)}
+    .None
+}
+
+fn panel_track(mut r:ui.app.Runner<DesktopWindow,Msg>,mut t:PanelTracker,mut s:State,root:str,now:u64)
+    needs {ui.WindowHost,std.sys.Fs} {
+    if !s.floating.open || r.open_count() < 2 {
+        if t.active {
+            if !panel_flush(mut t,root) {s.floating.notice = "Couldn’t save panel position.";r.invalidate_all()}
+            t = PanelTracker {}
+            r.set_idle_wait_ms(ui.app.DEFAULT_IDLE_WAIT_MS)
+        }
+        return
+    }
+    if t.active && now < t.next && !s.floating.recenter {return}
+    if r.slot_id(1) != .Activity {return}
+    let lease = r.take_slot(1)
+    if move lease is .Some(slot) {
+        let notice = s.floating.notice.clone()
+        defer {
+            r.restore_slot(1,move slot)
+            if notice != s.floating.notice {r.invalidate_all()}
+        }
+        if slot.sh.panel_origin().is_none() {return}
+        if !t.active {
+            t.saved = panel_load(root)
+            panel_place(mut slot.sh,t.saved)
+            t.active = true
+            r.set_idle_wait_ms(350)
+        }
+        if s.floating.recenter {
+            panel_place(mut slot.sh,.None)
+            s.floating.recenter = false
+        }
+        t.next = now+150_000_000
+        let .Some((x,y)) = slot.sh.panel_origin() else {return}
+        let p = PanelPoint {x:x.to_i64(),y:y.to_i64()}
+        if !panel_valid(p) {return}
+        if panel_observe(mut t,p,now) {
+            let screen = slot.sh.window_display()
+            let fallback = if screen.is_none() {slot.sh.display_at_pointer()} else {Option<ui.DisplayMetrics>.None}
+            let .Some(fit) = panel_recover(p,screen,fallback) else {return}
+            if fit != p {
+                if !panel_put(mut slot.sh,fit) {return}
+                t.observed = .Some(fit)
+            }
+            if !panel_flush(mut t,root) {
+                t.next = now+10_000_000_000
+                s.floating.notice = "Couldn’t save panel position."
+            } else if s.floating.notice == "Couldn’t save panel position." {s.floating.notice = ""}
+        }
+    }
+}

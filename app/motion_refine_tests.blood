@@ -1,0 +1,192 @@
+namespace substrate
+
+test "unified motion attachment portrait settles without shifting composer controls" {
+    for pref in [ui.MotionPref.Full,.Reduced,.Instant] {
+        let s = picker_fixture()
+        let scene = ui.Scene.open<Msg>(8192,1120.0,740.0)
+        scene.prefer(pref)
+        interaction_frame(mut scene,mut s,1)
+        let input = bot_page().child("bot-input")
+        let send = input.child("buttons").child("send")
+        let .Some(before_send) = scene.rect_of(send) else {assert false;return}
+        let sample_lines:Vec<FleetResumeLine> = [FleetResumeLine {author:"",body:"Check plan"},FleetResumeLine {author:"Canon",body:"Ready"}]
+        s.bot.attachment = ThreadClip {
+            data:std.json.encode(sample_lines),
+            origin:"Canon",
+            title:"Canon · 2 messages"
+        }
+        scene.invalidate()
+        interaction_frame(mut scene,mut s,2)
+        interaction_frame(mut scene,mut s,45)
+        let chip = input.child("attached-thread")
+        assert scene.rect_of(chip.child("portrait")).is_some()
+        let .Some(mid_review) = scene.rect_of(chip.child("review")) else {assert false;return}
+        if pref == .Full {assert scene.wants_frame_now()}
+        interaction_frame(mut scene,mut s,1200)
+        interaction_frame(mut scene,mut s,1300)
+        assert !scene.wants_frame_now()
+        assert scene.rect_of(chip.child("review")) == .Some(mid_review)
+        let .Some(after_send) = scene.rect_of(send) else {assert false;return}
+        assert after_send.x == before_send.x
+    }
+}
+
+test "unified motion context inspector and exchange toggles animate and rest cleanly" {
+    for pref in [ui.MotionPref.Full,.Reduced,.Instant] {
+        let s = picker_fixture()
+        let scene = ui.Scene.open<Msg>(8192,1120.0,740.0)
+        scene.prefer(pref)
+        interaction_frame(mut scene,mut s,1)
+        let cmds = ui.Cmds.new<Msg>()
+        picker_action(mut s,.Open,mut cmds)
+        picker_action(mut s,.Choose(false,0),mut cmds)
+        scene.invalidate()
+        interaction_frame(mut scene,mut s,2)
+        interaction_frame(mut scene,mut s,40)
+        let root = bot_page().child("split").child("inspect").child("picker")
+        let toggle = root.child("exchanges").child("pair-0").child("top").child("toggle")
+        let attach = root.child("footer").child("attach")
+        let .Some(btn_before) = scene.rect_of(toggle) else {assert false;return}
+        let .Some(attach_before) = scene.rect_of(attach) else {assert false;return}
+        if pref == .Full {assert scene.wants_frame_now()}
+        assert click(mut scene,mut s,toggle)
+        interaction_frame(mut scene,mut s,80)
+        let .Some(btn_after) = scene.rect_of(toggle) else {assert false;return}
+        assert btn_after.x == btn_before.x && btn_after.y == btn_before.y
+        assert scene.rect_of(attach) == .Some(attach_before)
+        interaction_frame(mut scene,mut s,1200)
+        interaction_frame(mut scene,mut s,1300)
+        assert !scene.wants_frame_now()
+    }
+}
+
+test "unified motion agent delegation transfers between bot portraits and respects reduced motion" {
+    provide {ui.WindowHost,std.sys.Host} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let s = parallel_fixture()
+        s.autonomous = true
+        s.bot.stage = .Queued
+        s.bot.consultation = Consultation {
+            waiting:true,
+            started:true,
+            key:"fixture",
+            names:"Loupe, Scout",
+            progress:["Loupe · Working","Scout · Searching CTX"]
+        }
+        tool_motion_step(mut s,1100)
+        // Full motion animates relay dots between portraits.
+        let full = ui.Scene.open<Msg>(4096,1120.0,740.0)
+        full.prefer(.Full)
+        frame(mut full,s)
+        let badge = bot_page().child("tool-activity")
+        assert native_label(full,badge.child("tool-working")) == "Consulting Loupe, Scout…"
+        assert full.rect_of(badge.child("transfer").child("peer-0")).is_some()
+        let .Some(low) = full.rect_of(badge.child("transfer").child("relay-0")) else {assert false;return}
+        tool_motion_step(mut s,1400)
+        full.invalidate()
+        frame(mut full,s)
+        let .Some(high) = full.rect_of(badge.child("transfer").child("relay-0")) else {assert false;return}
+        assert high.h != low.h
+        // Reduced and Instant preferences render the static arrow even when instant_ink is false.
+        for pref in [ui.MotionPref.Reduced,.Instant] {
+            let quiet = ui.Scene.open<Msg>(4096,1120.0,740.0)
+            quiet.prefer(pref)
+            frame(mut quiet,s)
+            assert quiet.rect_of(badge.child("transfer").child("arrow")).is_some()
+            assert quiet.rect_of(badge.child("transfer").child("relay-0")).is_none()
+        }
+        assert capture(s,"plan/motion-delegation",1120,740)
+        assert capture(s,"plan/motion-delegation",550,460)
+        // Explicit instant_ink also disables relay motion under Full preference.
+        s.instant_ink = true
+        full.invalidate()
+        frame(mut full,s)
+        assert full.rect_of(badge.child("transfer").child("arrow")).is_some()
+    }
+}
+
+test "unified motion new result settles quietly and background completion never steals focus" {
+    for pref in [ui.MotionPref.Full,.Reduced,.Instant] {
+        let s = picker_fixture()
+        s.bot.stage = .Sending
+        s.bot.uncertain = true
+        s.bot.action_stamp = 0
+        s.bot.requests = s.bot.completions + 1
+        s.bot.settled_line = 0
+        let bg_id = s.parked[0].bot.session
+        s.parked[0].bot.stage = .Sending
+        s.parked[0].unread = false
+        let scene = ui.Scene.open<Msg>(8192,1120.0,740.0)
+        scene.prefer(pref)
+        interaction_frame(mut scene,mut s,1)
+        assert click(mut scene,mut s,bot_field())
+        assert scene.focused() == bot_field()
+        let bg_tab = ui.key("root").child("tabs").child("tab-${bg_id}")
+        let .Some(tab_before) = scene.rect_of(bg_tab) else {assert false;return}
+        // Foreground completes and background completes simultaneously.
+        s.bot.completions = s.bot.requests
+        s.bot.uncertain = false
+        s.bot.stage = .Completed
+        let last_id = s.bot.lines[s.bot.lines.len()-1].id
+        s.bot.settled_line = last_id
+        s.parked[0].bot.stage = .Completed
+        s.parked[0].unread = true
+        scene.invalidate()
+        interaction_frame(mut scene,mut s,2)
+        interaction_frame(mut scene,mut s,45)
+        let actions = bot_page().child("bot-lines-${s.bot.session}-${s.bot.lines.len()}").child("actions-${last_id}")
+        let .Some(copy_mid) = scene.rect_of(actions.child("copy")) else {assert false;return}
+        let .Some(branch_mid) = scene.rect_of(actions.child("branch")) else {assert false;return}
+        assert scene.focused() == bot_field()
+        assert scene.rect_of(bg_tab) == .Some(tab_before)
+        if pref == .Full {assert scene.wants_frame_now()}
+        interaction_frame(mut scene,mut s,1500)
+        interaction_frame(mut scene,mut s,1600)
+        assert scene.focused() == bot_field()
+        assert scene.rect_of(bg_tab) == .Some(tab_before)
+        // Response action hit targets never shift during or after result settling.
+        assert scene.rect_of(actions.child("copy")) == .Some(copy_mid)
+        assert scene.rect_of(actions.child("branch")) == .Some(branch_mid)
+        // Verify springs settle completely once the composer is unfocused (no caret blink).
+        let unfocus = ui.Scene.open<Msg>(8192,1120.0,740.0)
+        unfocus.prefer(pref)
+        s.bot.stage = .Sending
+        s.bot.uncertain = true
+        s.bot.requests = s.bot.completions + 1
+        s.parked[0].bot.stage = .Sending
+        s.parked[0].unread = false
+        interaction_frame(mut unfocus,mut s,1)
+        s.bot.completions = s.bot.requests
+        s.bot.uncertain = false
+        s.bot.stage = .Completed
+        s.bot.settled_line = s.bot.lines[s.bot.lines.len()-1].id
+        s.parked[0].bot.stage = .Completed
+        s.parked[0].unread = true
+        unfocus.invalidate()
+        interaction_frame(mut unfocus,mut s,2)
+        interaction_frame(mut unfocus,mut s,45)
+        if pref == .Full {assert unfocus.wants_frame_now()}
+        interaction_frame(mut unfocus,mut s,1500)
+        interaction_frame(mut unfocus,mut s,1600)
+        assert !unfocus.wants_frame_now()
+    }
+}
+
+test "unified motion context usage ring respects reduced motion and settles cleanly" {
+    for pref in [ui.MotionPref.Full,.Reduced,.Instant] {
+        let s = usage_fixture()
+        let scene = ui.Scene.open<Msg>(4096,910.0,600.0)
+        scene.prefer(pref)
+        interaction_frame(mut scene,mut s,1)
+        let .Some(before) = scene.rect_of(usage_button()) else {assert false;return}
+        s.bot.usage.used = 236000
+        scene.invalidate()
+        interaction_frame(mut scene,mut s,2)
+        interaction_frame(mut scene,mut s,45)
+        assert scene.rect_of(usage_button()) == .Some(before)
+        if pref == .Full {assert scene.wants_frame_now()}
+        interaction_frame(mut scene,mut s,1400)
+        interaction_frame(mut scene,mut s,1500)
+        assert !scene.wants_frame_now()
+    }
+}

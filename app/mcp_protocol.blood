@@ -1,0 +1,124 @@
+namespace substrate
+
+// Pure MCP 2025-06-18 JSON-RPC framing. The caller owns connection authority,
+// pagination limits across pages, assigned-tool filtering and argument schemas.
+struct McpTool { name: str, description: str, schema: str }
+struct McpPage { tools: Vec<McpTool>, cursor: str }
+
+fn mcp_text_safe(value: str, limit: u64, multiline: bool = false) -> bool {
+    if value.len() > limit { return false }
+    for b in std.bytes.of_str(value) {
+        if b == 127 || (b < 32 && !(multiline && (b == 9 || b == 10 || b == 13))) { return false }
+    }
+    for i in 0..value.len() {
+        if value.byte(i) == 194 && i+1 < value.len() && value.byte(i+1) >= 128 && value.byte(i+1) <= 159 { return false }
+    }
+    for bad in ["\u{061c}","\u{200b}","\u{200c}","\u{200d}","\u{200e}","\u{200f}","\u{2028}","\u{2029}","\u{202a}","\u{202b}","\u{202c}","\u{202d}","\u{202e}","\u{2060}","\u{2066}","\u{2067}","\u{2068}","\u{2069}","\u{feff}"] {
+        if value.contains(bad) { return false }
+    }
+    true
+}
+
+fn mcp_name(value: str) -> bool {
+    !value.is_empty() && value == value.trim() && mcp_text_safe(value,128)
+}
+
+// Validate decoded strings too: escaped terminal/bidi controls must not bypass
+// validation in metadata, nested schemas or outbound argument objects.
+fn mcp_safe_tree(value: std.json.Value) -> bool {
+    if value.as_str() is .Some(text) { return mcp_text_safe(text,1048576,true) }
+    match value {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if !mcp_text_safe(keys[i],4096) || !mcp_safe_tree(values[i]) { return false }
+            }
+        }
+        .List { items } => {
+            for idx in 0..items.len() {let item = items[idx]; if !mcp_safe_tree(item) { return false } }
+        }
+        _ => {}
+    }
+    true
+}
+
+fn mcp_initialize() -> str {
+    r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"substrate_blood","version":"0.1.0"}}}"#
+}
+fn mcp_initialized() -> str { r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"# }
+fn mcp_list(id: u64, cursor: str) -> str {
+    if id <= 1 || !mcp_text_safe(cursor,1024) { return "" }
+    let params = if cursor.is_empty() { "{}" } else { "{\"cursor\":${std.json.encode(cursor)}}" }
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"tools/list\",\"params\":${params}}"
+}
+fn mcp_call(id: u64, name: str, args: str) -> str {
+    if id <= 1 || !mcp_name(name) || args.len() > 16384 { return "" }
+    let value = try { std.json.decode<std.json.Value>(args)? } catch { _ => return "" }
+    if !(value is .Object { .. }) || !unique_object_tree(value) || !mcp_safe_tree(value) { return "" }
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"tools/call\",\"params\":{\"name\":${std.json.encode(name)},\"arguments\":${value.encode()}}}"
+}
+
+fn mcp_envelope(raw: str, id: u64) -> Option<std.json.Value> {
+    if raw.len() > 1048576 { return .None }
+    let frame = try { std.json.decode<std.json.Value>(raw)? } catch { _ => return .None }
+    if !unique_object_tree(frame) || !mcp_safe_tree(frame) || rpc_text(frame,"jsonrpc") != "2.0" ||
+        rpc_field(frame,"id").as_u64() != .Some(id) || rpc_has(frame,"error") ||
+        rpc_has(frame,"method") || rpc_has(frame,"params") { return .None }
+    let result = rpc_field(frame,"result")
+    if !(result is .Object { .. }) { return .None }
+    .Some(move result)
+}
+
+fn mcp_ready(raw: str) -> bool {
+    let .Some(result) = mcp_envelope(raw,1) else { return false }
+    if rpc_text(result,"protocolVersion") != "2025-06-18" { return false }
+    let caps = rpc_field(result,"capabilities")
+    let tools = rpc_field(caps,"tools")
+    if !(caps is .Object { .. }) || !(tools is .Object { .. }) { return false }
+    if rpc_has(tools,"listChanged") && rpc_field(tools,"listChanged").as_bool().is_none() { return false }
+    let info = rpc_field(result,"serverInfo")
+    if !(info is .Object { .. }) || !mcp_name(rpc_text(info,"name")) || !mcp_name(rpc_text(info,"version")) { return false }
+    true
+}
+
+fn mcp_page(raw: str, id: u64) -> Option<McpPage> {
+    if id <= 1 { return .None }
+    let .Some(result) = mcp_envelope(raw,id) else { return .None }
+    let .List { items } = rpc_field(result,"tools") else { return .None }
+    if items.len() > 128 { return .None }
+    let tools: Vec<McpTool> = []
+    for idx in 0..items.len() {let row = items[idx]
+        if !(row is .Object { .. }) { return .None }
+        let name = rpc_text(row,"name")
+        if !mcp_name(name) { return .None }
+        for previous in tools { if previous.name == name { return .None } }
+        let description = rpc_text(row,"description")
+        if rpc_has(row,"description") && rpc_field(row,"description").as_str().is_none() { return .None }
+        if !mcp_text_safe(description,4096,true) { return .None }
+        let schema = rpc_field(row,"inputSchema")
+        if !(schema is .Object { .. }) || rpc_text(schema,"type") != "object" || schema.encode().len() > 16384 { return .None }
+        tools.push(McpTool { name: name, description: description, schema: schema.encode() })
+    }
+    let cursor = rpc_text(result,"nextCursor")
+    if rpc_has(result,"nextCursor") && rpc_field(result,"nextCursor").as_str().is_none() { return .None }
+    if !mcp_text_safe(cursor,1024) || (rpc_has(result,"nextCursor") && cursor.is_empty()) { return .None }
+    .Some(McpPage { tools: tools, cursor: cursor })
+}
+
+fn mcp_result(raw: str, id: u64) -> Option<str> {
+    if id <= 1 { return .None }
+    let .Some(result) = mcp_envelope(raw,id) else { return .None }
+    if rpc_has(result,"isError") && rpc_field(result,"isError").as_bool() != .Some(false) { return .None }
+    if rpc_has(result,"structuredContent") { return .None }
+    let .List { items } = rpc_field(result,"content") else { return .None }
+    if items.len() == 0 || items.len() > 128 { return .None }
+    let out = ""
+    for idx in 0..items.len() {let row = items[idx]
+        if rpc_text(row,"type") != "text" { return .None }
+        let .Some(text) = rpc_field(row,"text").as_str() else { return .None }
+        if !mcp_text_safe(text,16384,true) { return .None }
+        if !out.is_empty() { out.push("\n") }
+        out.push(text)
+        if out.len() > 16384 { return .None }
+    }
+    .Some(move out)
+}

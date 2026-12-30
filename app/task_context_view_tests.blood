@@ -1,0 +1,41 @@
+namespace substrate
+
+test "task context disclosure shows exact source digests and leaves instructions unchanged" {
+    provide {ui.WindowHost,std.sys.Host} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for size in [(550u64,460u64),(910u64,600u64)] {
+            let (w,h) = size
+            let s = fleet_picker_fixture()
+            s.fleet_tab = 4
+            s.fleet_skill = .Some(0)
+            let scene = ui.Scene.open<Msg>(4096,w.to_f32(),h.to_f32())
+            scene.prefer(.Instant)
+            let reader = ui.key("fleet").child("reader")
+            let page = reader.child("page-0-4-0")
+            let panel = page.child("task-context")
+            let toggle = panel.child("heading").child("toggle")
+            let details = panel.child("details")
+            let expected = fleet_instructions(s.fleet[0],s.fleet_skill)
+            frame(mut scene,s)
+            assert !s.context_expanded && scene.rect_of(details).is_none()
+            assert scene.rect_of(page.child("instructions")).is_none()
+            assert inside_output(scene,page,toggle)
+            assert capture(s,"plan/cook-task-context-closed",w,h)
+            assert click(mut scene,mut s,toggle) && s.context_expanded
+            assert native_label(scene,details.child("order")).contains("Selected skill")
+            assert native_label(scene,details.child("soul-hash"))==output_digest(s.fleet[0].soul)
+            assert native_label(scene,details.child("skill-hash"))==output_digest(s.fleet[0].skills[0].body)
+            assert native_label(scene,details.child("scope")).contains("Optional references stay optional")
+            assert native_label(scene,page.child("instructions"))==expected
+            assert inside_output(scene,reader,reader.child("chat-actions").child("continue"))
+            assert capture(s,"plan/cook-task-context-open",w,h)
+            assert click(mut scene,mut s,toggle) && !s.context_expanded
+            assert click(mut scene,mut s,page.child("clear-skill")) && s.fleet_skill.is_none()
+            assert click(mut scene,mut s,toggle) && s.context_expanded
+            assert !native_label(scene,details.child("order")).contains("Selected skill")
+            assert scene.rect_of(details.child("skill-hash")).is_none()
+            assert click(mut scene,mut s,reader.child("tabs").child("tab-0"))
+            assert !s.context_expanded && !s.fleet_session && s.bot.requests==0
+        }
+    }
+}

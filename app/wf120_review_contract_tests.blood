@@ -1,0 +1,11 @@
+namespace substrate
+
+test "Build120 review separates capped mobile evidence from a verified defect" {
+    let prompt=wf_review_triage_prompt("reckjVma6Iid5A3jl")
+    assert prompt.contains("mobile_diagnostic")
+    assert prompt.contains("clean_isolated")
+    assert prompt.contains("both request counts")
+    assert prompt.contains("not reproduced")
+    assert prompt.contains("inconclusive")
+    assert prompt.contains("never a confirmed defect")
+}

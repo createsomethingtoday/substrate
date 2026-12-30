@@ -1,0 +1,65 @@
+namespace substrate
+
+// A read-only ledger of recorded contributions. Names and roles come from each
+// node, never the current picker or the graph's most recent group metadata.
+fn graph_history_view(s:State,mut v:ui.View<Msg>,small:bool) {
+    let b=s.bot
+    let nodes=b.thread_graph.nodes
+    if nodes.is_empty() {return}
+    let quiet=label_style(mut v,11.5,MUTED,false)
+    let heading=label_style(mut v,12.5,INK,true)
+    let body=label_style(mut v,if small {12.5} else {13.0},BODY,false)
+    let panel=v.style(ui.Style {bg:.Some(rgb(CHROME)),radius:10.0,border_w:1.0,border:.Some(rgb(LINE))})
+    let action=action_style(mut v,PAPER,INK,12.0,true)
+    let blocked=b.picker.open || b.leaving || s.branch.mode!=.Closed
+    let toggle_msg:Msg=if blocked {.Locked} else {.Bot(current(s.desk),s.service_token,.ToggleGraph)}
+    let storage=if b.graph_saved {"Saved on this Mac"} else {"In memory · not saved"}
+    let last_page=(nodes.len()-1)/4
+    let page=std.num.min(b.graph_page,last_page)
+    let start=page*4
+    let end=std.num.min(start+4,nodes.len())
+    v.col("graph-history",ui.Box {w:.Fill,gap:7.0,pad:ui.Insets.xy(10.0,8.0),style:panel}) {mut v =>
+        v.button_styled("toggle",if b.graph_open {"Hide team history · ${nodes.len()}"} else {"Team history · ${nodes.len()}"},action,toggle_msg)
+        v.describe(if blocked {ui.DISABLED} else {0u8},if b.graph_open {"Collapse recorded team contributions"} else {"Read recorded team contributions, latest first"})
+        if b.graph_open {
+            v.text_box("storage",storage,.Fill,.Hug,quiet)
+            for offset in start..end {
+                let index=nodes.len()-1-offset
+                let node=nodes[index]
+                let role=if node.role=="critic" {"Critic"} else if node.role=="worker" {"Worker"} else {node.role.clone()}
+                let status=if node.status=="needs_revision" {"Needs revision"} else if node.status=="verified" {"Verified"} else if node.status=="unavailable" {"Unavailable"} else if node.status=="unverified" {"Unverified"} else {node.status.clone()}
+                let outcome=if node.role=="worker" && node.status=="verified" {"Replied"} else if node.role=="critic" && node.status=="verified" && node.verdict=="pass" {"Passed"} else {status.clone()}
+                let summary=history_excerpt(node.summary)
+                let ink=if node.status=="verified" {TOPO_EMERALD} else if node.status=="needs_revision" || node.status=="unavailable" {ALERT} else {MUTED}
+                v.col("node-${index}",ui.Box {w:.Fill,gap:4.0,pad:ui.Insets.xy(9.0,7.0),style:surface(mut v,PAPER,7.0)}) {mut v =>
+                    v.text_box("name",node.bot_name,.Fill,.Hug,heading)
+                    v.text_box("status","${role} · Wave ${node.wave+1} · ${outcome}",.Fill,.Hug,label_style(mut v,11.5,ink,true))
+                    if !summary.is_empty() && node.status!="unavailable" {v.text_box("summary",summary,.Fill,.Hug,body)}
+                    if graph_follow_target(s,index).is_some() {
+                        v.button_styled("follow","Follow up with ${node.bot_name}",chat_outline(mut v),.Bot(current(s.desk),s.service_token,.GraphFollow(index,graph_follow_pin(s,index))))
+                        v.describe(0u8,"Open a new chat with this summary in an editable draft. This chat stays open.")
+                    }
+                }
+            }
+            v.row("pages",ui.Box {w:.Fill,align:.Center,gap:7.0}) {mut v =>
+                if page>0 {
+                    v.button_styled("newer","Newer",action,if blocked {.Locked} else {.Bot(current(s.desk),s.service_token,.GraphNewer)})
+                    v.describe(if blocked {ui.DISABLED} else {0u8},"Show newer recorded team contributions")
+                }
+                v.text("range","${start+1}–${end} of ${nodes.len()}",quiet)
+                v.space()
+                if page<last_page {
+                    v.button_styled("older","Older",action,if blocked {.Locked} else {.Bot(current(s.desk),s.service_token,.GraphOlder)})
+                    v.describe(if blocked {ui.DISABLED} else {0u8},"Show older recorded team contributions")
+                }
+            }
+        }
+    }
+}
+
+fn history_excerpt(text:str) -> str {
+    for marker in ["VERDICT: REVISE ","VERDICT: PASS ","VERDICT: BLOCKED "] {
+        if text.starts_with(marker) {return text[marker.len()..].trim().clone()}
+    }
+    text.clone()
+}

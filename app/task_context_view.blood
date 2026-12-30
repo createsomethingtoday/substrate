@@ -1,0 +1,44 @@
+namespace substrate
+
+// Display only. Neither the disclosure state nor these captions enter the wire.
+fn task_context_view(s:State,mut v:ui.View<Msg>,bot:FleetBot) {
+    let expanded = s.context_expanded
+    let title = v.style(ui.Style {font:font(13.0,true),color:.Some(rgb(INK)),
+        hover_bg:.Some(rgb(WASH)),pressed_bg:.Some(rgb(ACTIVE)),radius:7.0,
+        pad:ui.Insets {left:28.0,top:6.0,bottom:6.0}})
+    v.col("task-context",ui.Box {w:.Fill,style:surface(mut v,CHROME,8.0)}) {mut v =>
+        v.stack("heading",ui.Box {w:.Fill,h:.Fixed(32.0)}) {mut v =>
+            v.button_box("toggle","Task context and instructions",.Fill,.Fill,title,.Fleet(.ToggleContext))
+            v.describe(if expanded {ui.EXPANDED} else {0u8},if expanded {"Hide full instructions and document versions"} else {"Show full instructions and document versions"})
+            v.row("mark",ui.Box {h:.Fill,align:.Center,pad:ui.Insets {left:6.0}}) {mut v =>
+                v.decorative()
+                v.system_symbol("arrow",if expanded {"chevron.down"} else {"chevron.right"},16.0,11.0,1,.Color(rgb(MUTED)))
+            }
+        }
+        if expanded {
+            let body = label_style(mut v,13.0,BODY,false)
+            let label = label_style(mut v,12.0,MUTED,true)
+            let hash = v.style(ui.Style {font:ui.Font.sized(11.5,ui.FACE_USER),color:.Some(rgb(MUTED))})
+            v.col("details",ui.Box {w:.Fill,pad:ui.Insets {left:12.0,right:12.0,bottom:12.0,top:2.0},gap:6.0}) {mut v =>
+                let order = if s.fleet_skill.is_some() {"Your message → Selected skill → SOUL.md"} else {"Your message → SOUL.md"}
+                v.text_box("order",order,.Fill,.Hug,label_style(mut v,13.0,INK,true))
+                let wm_n = s.workspace_memory.notes.len()
+                let wm_note = if wm_n == 0 {
+                    "No learned preferences or coordinator overrides are added."
+                } else if wm_n == 1 {
+                    "1 operator-approved workspace memory rule applies automatically."
+                } else {
+                    "${wm_n} operator-approved workspace memory rules apply automatically."
+                }
+                v.text_box("scope","Selected access rules apply automatically; blocked tool actions are declined. Optional references stay optional. Saved history provides context only. ${wm_note}",.Fill,.Hug,body)
+                separator(mut v,"rule",false)
+                if s.fleet_skill is .Some(i) && i<bot.skills.len() {
+                    v.text_box("skill","Skill · SHA-256",.Fill,.Hug,label)
+                    v.text_box("skill-hash",output_digest(bot.skills[i].body),.Fill,.Hug,hash)
+                }
+                v.text_box("soul","SOUL.md · SHA-256",.Fill,.Hug,label)
+                v.text_box("soul-hash",output_digest(bot.soul),.Fill,.Hug,hash)
+            }
+        }
+    }
+}

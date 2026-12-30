@@ -1,0 +1,199 @@
+namespace substrate
+
+fn branch_two_turn_fixture() -> State {
+    let s = picker_fixture()
+    s.bot.lines.push(Line {id:3,body:"Compare the rollout risks for week one."})
+    s.bot.lines.push(Line {id:4,parent:3,author:s.bot.name.clone(),body:"Start with a single pilot cohort, verify rollback, then widen."})
+    s.bot.requests = 2
+    s.bot.completions = 2
+    s.bot.stage = .Completed
+    move s
+}
+
+test "branching from an earlier response preserves origin and supports return navigation" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let s = branch_two_turn_fixture()
+        let origin_session = s.bot.session
+        let origin_draft = s.bot.draft.clone()
+        let first_prompt = s.bot.lines[0].body.clone()
+        let second_prompt = s.bot.lines[2].body.clone()
+        let scene = ui.Scene.open<Msg>(8192,1120.0,740.0)
+        scene.prefer(.Instant)
+        frame(mut scene,s)
+        let scroll = bot_page().child("bot-lines-${origin_session}-4")
+        // Both completed responses offer contextual actions.
+        assert scene.rect_of(scroll.child("actions-2").child("branch").child("action")).is_some()
+        assert scene.rect_of(scroll.child("actions-4").child("branch").child("action")).is_some()
+        assert click(mut scene,mut s,scroll.child("actions-2").child("branch").child("action"))
+        assert !s.fleet_session && s.fleet_tab == 4
+        assert s.memory.prior.len() == 2 && s.memory.prior[0].body == first_prompt && !s.memory.resume.contains(second_prompt)
+        let .Some(origin) = s.memory.branch_origin else {assert false;return}
+        assert origin.session == origin_session && origin.exchange == 1 && origin.total == 2
+        assert capture(s,"plan/branch-staged",1120,740)
+        assert capture(s,"plan/branch-staged",550,460)
+        // Connecting carries origin metadata and never requires local saving.
+        let cmds = ui.Cmds.new<Msg>()
+        let staged = s.clone()
+        fleet_begin(mut staged,mut cmds)
+        assert staged.fleet_session && staged.service == .Some(.Codex)
+        fleet_session_action(mut staged,.Bot(current(staged.desk),staged.service_token,.Connect),mut cmds)
+        assert staged.bot.branch_origin == .Some(origin.clone())
+        staged.bot.opened = true
+        staged.bot.stage = .Ready
+        staged.bot.lines = staged.memory.prior.clone()
+        assert capture(staged,"plan/branch-live",1120,740)
+        assert capture(staged,"plan/branch-live",550,460)
+        // Jumping back from the live branched chat returns to the intact origin.
+        let live_scene = ui.Scene.open<Msg>(8192,1120.0,740.0)
+        live_scene.prefer(.Instant)
+        frame(mut live_scene,staged)
+        let live_scroll = bot_page().child("bot-lines-${staged.bot.session}-2")
+        assert click(mut live_scene,mut staged,live_scroll.child("branch-origin").child("jump"))
+        assert staged.fleet_session && staged.bot.session == origin_session
+        assert staged.bot.draft == origin_draft && staged.bot.lines.len() == 4
+        // If origin was closed, jumping reports cleanly without losing state.
+        let closed = s.clone()
+        closed.parked = []
+        on(mut closed,branch_msg(closed,.JumpOrigin(origin_session)),mut cmds)
+        assert !closed.fleet_session && closed.notice.contains("closed")
+    }
+}
+
+test "contextual more actions support ask another bot and attach to another chat without sending" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let s = branch_two_turn_fixture()
+        let origin_session = s.bot.session
+        let target_session = s.parked[0].bot.session
+        s.parked[0].bot.draft = "Existing target draft"
+        let scene = ui.Scene.open<Msg>(8192,1120.0,740.0)
+        scene.prefer(.Instant)
+        frame(mut scene,s)
+        let scroll = bot_page().child("bot-lines-${origin_session}-4")
+        assert click(mut scene,mut s,scroll.child("actions-4").child("more").child("action"))
+        assert s.bot.reply_menu == 4
+        assert capture(s,"plan/branch-more-actions",1120,740)
+        // Ask another bot stages a quoted draft with navigable origin and leaves current chat open.
+        let ask = s.clone()
+        let ask_scene = ui.Scene.open<Msg>(8192,1120.0,740.0)
+        ask_scene.prefer(.Instant)
+        frame(mut ask_scene,ask)
+        assert click(mut ask_scene,mut ask,scroll.child("more-4").child("ask-bot"))
+        assert ask.branch.mode == .AskBot
+        assert capture(ask,"plan/branch-ask-bot",1120,740)
+        assert capture(ask,"plan/branch-ask-bot",550,460)
+        let drawer = bot_page().child("split").child("inspect").child("branch-drawer")
+        assert click(mut ask_scene,mut ask,drawer.child("bots").child("bot-0").child("pick"))
+        assert !ask.fleet_session && ask.desk.active == 0 && ask.fleet_tab == 4
+        assert ask.memory.draft.contains("pilot cohort") && ask.memory.branch_origin.is_some()
+        assert ask.parked.len() == 2 && ask.bot.requests == 0
+        // Attach to another chat attaches this exchange while preserving destination draft.
+        assert click(mut scene,mut s,scroll.child("more-4").child("attach-to"))
+        assert s.branch.mode == .AttachTo
+        assert click(mut scene,mut s,drawer.child("chats").child("chat-${target_session}").child("attach"))
+        assert s.fleet_session && s.bot.session == target_session
+        assert s.bot.draft == "Existing target draft"
+        assert s.bot.attachment.data.contains("pilot cohort") && s.bot.attachment.title.contains("Exchange 2")
+        assert s.bot.requests == 1
+    }
+}
+
+test "reusable prompts save deduplicate persist insert and delete without sending" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let root = sub_scratch()?
+        defer {let _ = try std.sys.Fs.remove_tree(root)}
+        let s = branch_two_turn_fixture()
+        s.bot.draft = ""
+        let scene = ui.Scene.open<Msg>(8192,1120.0,740.0)
+        scene.prefer(.Instant)
+        frame(mut scene,s)
+        let scroll = bot_page().child("bot-lines-${s.bot.session}-4")
+        // Save from user prompt bubble bookmark.
+        assert click(mut scene,mut s,scroll.child("post-3").child("save-prompt").child("action"))
+        assert s.saved_prompts.len() == 1 && s.prompts_dirty
+        assert s.saved_prompts[0].body == "Compare the rollout risks for week one."
+        // Duplicate save is ignored cleanly.
+        assert click(mut scene,mut s,scroll.child("post-3").child("save-prompt").child("action"))
+        assert s.saved_prompts.len() == 1 && s.bot.clip_note.contains("Already saved")
+        // Disk persistence roundtrip.
+        prompts_commit(mut s,root)
+        assert !s.prompts_dirty && s.prompts_revision == 1
+        let reloaded = branch_two_turn_fixture()
+        prompts_restore(mut reloaded,root)
+        assert reloaded.saved_prompts == s.saved_prompts && reloaded.prompts_revision == 1
+        // Open reusable prompts drawer from composer toolbar and insert into draft.
+        let buttons = bot_page().child("bot-input").child("buttons")
+        assert click(mut scene,mut s,buttons.child("prompts"))
+        assert s.branch.mode == .Prompts
+        assert capture(s,"plan/branch-prompts",1120,740)
+        let drawer = bot_page().child("split").child("inspect").child("branch-drawer")
+        assert click(mut scene,mut s,drawer.child("prompts").child("prompt-0").child("top").child("insert"))
+        assert s.branch.mode == .Closed && s.bot.draft == "Compare the rollout risks for week one."
+        assert s.bot.requests == 2 && scene.focused() == bot_field()
+        // Reachable via Command Palette (Shift+Cmd+P) and supports delete.
+        event(mut scene,mut s,.Key {key:.Char(112u32),mods:ui.Mods {cmd:true,shift:true}})
+        event(mut scene,mut s,.Commit {text:"Reusable prompts"})
+        event(mut scene,mut s,.Key {key:.Enter})
+        assert !s.palette.open && s.branch.mode == .Prompts
+        assert click(mut scene,mut s,drawer.child("prompts").child("prompt-0").child("top").child("delete").child("action"))
+        assert s.saved_prompts.is_empty() && s.prompts_dirty
+        event(mut scene,mut s,.Key {key:.Escape})
+        assert s.branch.mode == .Closed && scene.focused() == bot_field()
+    }
+}
+
+test "branching guards enforce 4-tab capacity boundary before parking and refuse uncertain chats" {
+    let s = branch_two_turn_fixture()
+    let cmds = ui.Cmds.new<Msg>()
+    // 3 parked + 1 foreground = 4 active chats: branching or asking another bot must refuse BEFORE parking.
+    while s.parked.len() < 3 {
+        let extra = s.parked[0].clone()
+        extra.bot.session += s.parked.len() + 10
+        s.parked.push(move extra)
+    }
+    let t = reply_target(s,s.bot.lines[3])
+    on(mut s,.Reply(t,.Branch),mut cmds)
+    assert s.fleet_session && s.parked.len() == 3 && s.bot.clip_note.contains("4 chat slots")
+    on(mut s,.Reply(t,.AskBot),mut cmds)
+    assert s.branch.mode == .AskBot
+    on(mut s,branch_msg(s,.PickBot(0)),mut cmds)
+    assert s.fleet_session && s.parked.len() == 3 && s.branch.note.contains("4 chat slots")
+    // Uncertain chat refuses branching.
+    let u = bot_view_fixture("uncertain")
+    assert !branch_can_fork(u)
+}
+
+test "reusable prompts surface disk save failure visibly and recover via retry" {
+    provide {std.sys.Host,ui.WindowHost} {
+        let root = sub_scratch()?
+        defer {let _ = try std.sys.Fs.remove_tree(root)}
+        let lock = "${root}/${SAVED_PROMPTS_LEAF}.lock"
+        std.sys.Fs.create_dir_mode(lock,448u32)?
+        let s = branch_two_turn_fixture()
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s,branch_msg(s,.SavePrompt("Check rollback plan before deploy.")),mut cmds)
+        assert s.saved_prompts.len() == 1 && s.prompts_dirty
+        prompts_commit(mut s,root)
+        assert s.prompts_save_failed && !s.prompts_dirty
+        assert s.bot.clip_note.contains("Couldn’t save")
+        let scene = ui.Scene.open<Msg>(8192,1120.0,740.0)
+        scene.prefer(.Instant)
+        frame(mut scene,s)
+        let buttons = bot_page().child("bot-input").child("buttons")
+        assert click(mut scene,mut s,buttons.child("prompts"))
+        assert s.branch.mode == .Prompts
+        let drawer = bot_page().child("split").child("inspect").child("branch-drawer")
+        assert scene.rect_of(drawer.child("save-error").child("retry")).is_some()
+        // Release the lock and retry save from the drawer.
+        std.sys.Fs.remove_tree(lock)?
+        assert click(mut scene,mut s,drawer.child("save-error").child("retry"))
+        assert s.prompts_dirty
+        prompts_commit(mut s,root)
+        assert !s.prompts_save_failed && !s.prompts_dirty && s.prompts_revision == 1
+        let reloaded = branch_two_turn_fixture()
+        prompts_restore(mut reloaded,root)
+        assert !reloaded.prompts_save_failed && reloaded.saved_prompts.len() == 1
+    }
+}

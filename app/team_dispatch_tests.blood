@@ -1,0 +1,161 @@
+namespace substrate
+
+test "dispatch guard keeps an unroutable social request out of the parent pipe" {
+    provide {std.sys.Host,ui.WindowHost} {
+        let s=team_picker_ready_fixture()
+        let _=s.fleet.pop()?
+        let draft="Let's work with the team to create socials about a private desktop experiment."
+        bot_test_send(mut s,draft)
+        assert s.bot.stage==.Ready && s.bot.draft==draft && s.bot.requests==0
+        assert s.bot.submitted_task.is_none() && s.bot.action_stamp==0 && !s.bot.consultation.waiting
+        assert s.bot.consultation.problem.starts_with("No teammates started")
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        assert capture(s,"plan/blocked-wide",1120,740)
+        assert capture(s,"plan/blocked-small",550,460)
+        bot_test_send(mut s,"Summarize this draft locally.")
+        assert s.bot.stage==.Queued && !s.bot.consultation.waiting && s.bot.consultation.problem.is_empty()
+    }
+}
+
+test "dispatch guard refuses stale selected teammates without disturbing a completed chat" {
+    let s=team_picker_ready_fixture()
+    s.bot.team_picks=["fleet/missing"]
+    s.bot.completions=1
+    s.bot.requests=1
+    s.bot.stage=.Completed
+    bot_test_send(mut s,"Check the prototype.")
+    assert s.bot.stage==.Completed && s.bot.requests==1 && s.bot.draft=="Check the prototype."
+}
+
+test "dispatch guard no launched worker cannot advance a synthesis turn" {
+    provide {std.sys.Host,ui.WindowHost} {
+        if std.sys.Env.var("SUBSTRATE_PARALLEL_PEER")!=.Some("1") {return}
+        let exe=std.sys.Fs.resolve(".blood/worker-candidate")?
+        let parents=Vec.new<BotWorker>()
+        defer bot_shutdown(move parents)
+        let kids=Vec.new<BotWorker>()
+        defer bot_shutdown(move kids)
+        let s=fleet_picker_fixture()
+        s.autonomous=true
+        s.ctx_default=true
+        let cmds=ui.Cmds.new<Msg>()
+        fleet_action(mut s,.Pick(3),mut cmds)
+        fleet_action(mut s,.Tab(4),mut cmds)
+        let root=sub_scratch()?
+        defer {let _=try std.sys.Fs.remove_tree(root)}
+        memory_action(mut s,"fleet/canon",.Save)
+        memory_disk(mut s,root)
+        fleet_action(mut s,.OpenChat(s.service_token,s.desk.active),mut cmds)
+        assert bot_child(mut parents,s.bot,bot_fixture_command(exe,"team-owner"),"")
+        assert daily_wait(mut parents[0],mut s,.Ready)
+        let draft="Ask Bobbin, Loupe and Scout to review the source brief for Friday."
+        bot_test_send(mut s,draft)
+        for i in 0..4 {bot_pump(mut parents[0],mut s,BotAccess {desktop:true})}
+        let batch=TeamBatch {}
+        team_step(mut batch,mut kids,mut parents,mut s,"",false)
+        assert batch.local && batch.jobs.len()==3 && kids.is_empty()
+        for i in 0..batch.jobs.len() {bot_failed(mut batch.jobs[i].child,.Unsupported)}
+        team_step(mut batch,mut kids,mut parents,mut s,"",false)
+        assert s.bot.stage==.Ready && s.bot.draft==draft && !s.bot.consultation.waiting
+        assert s.bot.consultation.problem.starts_with("No verified replies")
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        assert capture(s,"plan/ended-wide",1120,740)
+        assert !parents[0].turn_written && s.bot.requests==0 && s.bot.consultation.report.is_empty()
+    }
+}
+
+test "dispatch guard preserves intentional solo drafts and ordinary email text" {
+    for draft in ["Draft a request to work with the team. Do not delegate.", "Summarize a note from sample@example.com"] {
+        let s=team_picker_ready_fixture()
+        bot_test_send(mut s,draft)
+        assert s.bot.stage==.Queued && !s.bot.consultation.waiting && s.bot.consultation.problem.is_empty()
+    }
+}
+
+test "blocked team submission keeps the prior review and page without reusing a dispatch" {
+    let s=team_picker_ready_fixture()
+    s.bot.stage=.Completed
+    s.bot.completions=1
+    s.bot.requests=1
+    s.bot.lines=[Line {id:1,body:"Review the prototype."},Line {id:2,parent:1,author:"Canon",body:"The comparison is ready."}]
+    let notes:Vec<TeamNote> = [TeamNote {name:"Flick",body:"Compare the frames."},TeamNote {name:"Loupe",body:"Verify the result."}]
+    s.bot.consultation=Consultation {started:true,key:"previous",names:"Flick, Loupe",report:"Old report",notes:notes.clone(),expanded:true,focus_note:1}
+    s.page=1
+    for draft in ["@Flick @Flick Review this.", "@Loupe @Loupe Try again."] {
+        bot_test_send(mut s,draft)
+        assert s.bot.stage==.Completed && s.bot.draft==draft && s.bot.requests==1
+        assert s.bot.consultation.notes==notes && s.bot.consultation.expanded && s.bot.consultation.focus_note==1
+        assert s.page==1 && !s.bot.consultation.problem.is_empty()
+        assert !s.bot.consultation.started && !s.bot.consultation.waiting && s.bot.consultation.key.is_empty()
+        assert s.bot.consultation.report.is_empty() && s.bot.submitted_task.is_none()
+    }
+    bot_test_event(mut s,.Draft("Ask Flick and Loupe to review the new prototype."))
+    assert s.bot.consultation.problem.is_empty() && s.bot.consultation.notes==notes
+    bot_test_event(mut s,.Submit(s.bot.revision))
+    assert s.page==0 && s.bot.stage==.Queued && s.bot.consultation.waiting
+    assert s.bot.consultation.notes.is_empty() && !s.bot.consultation.expanded && s.bot.consultation.focus_note == -1
+}
+
+test "corrected team draft replaces a long scrolled review with visible progress" {
+    let s=team_picker_ready_fixture()
+    s.bot.stage=.Completed
+    s.bot.requests=1
+    s.bot.completions=1
+    s.bot.lines=[Line {id:1,body:"Check the draft."},Line {id:2,parent:1,author:"Canon",body:"Ready."}]
+    let body="Prior review."
+    for i in 0..64 {body.push("\n\nReview item ${i}. Check the wording on this page.")}
+    s.bot.consultation=Consultation {started:true,expanded:true,notes:[TeamNote {name:"Flick",body}]}
+    let scene=ui.Scene.open<Msg>(4096,1120.0,740.0)
+    scene.prefer(.Instant)
+    let list=bot_page().child("bot-lines-${s.bot.session}-2")
+    frame(mut scene,s)
+    event(mut scene,mut s,.Wheel {x:750.0,y:250.0,dy:100000.0})
+    assert scene.scroll_of(list)>500.0
+    bot_test_send(mut s,"@Flick @Flick Review the draft.")
+    scene.invalidate()
+    frame(mut scene,s)
+    assert !s.bot.consultation.problem.is_empty()
+    bot_test_send(mut s,"Ask Flick and Loupe to review the draft.")
+    scene.invalidate()
+    frame(mut scene,s)
+    assert s.bot.consultation.waiting
+    list=bot_page().child(transcript_scroll_key(s.bot,2))
+    let .Some(view)=scene.rect_of(list) else {assert false;return}
+    let .Some(progress)=scene.rect_of(list.child("team-review").child("waiting-head")) else {assert false;return}
+    assert progress.y>=view.y && progress.y+progress.h<=view.y+view.h
+    bot_test_event(mut s,.Stop)
+    scene.invalidate()
+    frame(mut scene,s)
+    assert s.bot.stage==.Completed && !s.bot.consultation.waiting && s.bot.requests==1
+    assert team_scroll_text_visible(scene,list,list.child("reply-2").child("answer"))
+}
+
+
+test "duplicate mention warning names the resolved specialist and keeps the rejected draft" {
+    for draft in ["@Loupe @Loupe Review this.", "@loupe, @LOUPE! Review this.", "@Flick\n@flick: Review this."] {
+        let s=team_picker_ready_fixture()
+        bot_test_send(mut s,draft)
+        let name=if draft.contains("Loupe") || draft.contains("loupe") {"Loupe"} else {"Flick"}
+        assert s.bot.consultation.problem=="No teammates started. Remove the extra @${name} mention and send again."
+        assert s.bot.stage==.Ready && s.bot.draft==draft && s.bot.requests==0
+        assert s.bot.submitted_task.is_none() && s.bot.action_stamp==0 && !s.bot.consultation.waiting
+    }
+}
+
+test "nonduplicate mention rejection keeps the general routing guidance" {
+    for draft in ["@Unknown Review this.", "@Canon Review this.", "@Loupe @Unknown Review this.", "@Loupe @loupe @Unknown Review this."] {
+        let s=team_picker_ready_fixture()
+        bot_test_send(mut s,draft)
+        assert s.bot.consultation.problem=="No teammates started. Review your draft or use the Team picker."
+        assert s.bot.stage==.Ready && s.bot.requests==0 && s.bot.submitted_task.is_none()
+    }
+}
+
+
+test "ambiguous repeated mention preserves fail closed routing guidance" {
+    let s=team_picker_ready_fixture()
+    s.fleet[0].name="Loupe"
+    bot_test_send(mut s,"@Loupe @loupe Review this.")
+    assert s.bot.consultation.problem=="No teammates started. Review your draft or use the Team picker."
+    assert s.bot.stage==.Ready && s.bot.requests==0 && s.bot.submitted_task.is_none()
+}

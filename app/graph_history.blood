@@ -1,0 +1,27 @@
+namespace substrate
+
+fn graph_history_visible(s:State) -> bool {
+    let b=s.bot
+    if !s.fleet_session || !b.graph_loaded || b.key.is_empty() || b.thread_graph.nodes.is_empty() ||
+        b.thread_graph.thread_key!=b.graph_key || b.consultation.waiting || s.memory.load {return false}
+    if graph_durable_key(s) is .Some(key) {
+        return s.memory.owner==b.key && key==b.graph_key
+    }
+    if b.graph_saved || !s.memory.active.is_empty() {return false}
+    let key=if s.memory.fork_from.is_empty() {"${b.key}#ephemeral/${b.session}"} else {"${b.key}#fork/${s.memory.fork_from}/s${b.session}"}
+    b.graph_key==key
+}
+
+fn graph_history_action(mut s:State,action:BotAction) {
+    if s.page!=0 || s.bot.leaving || s.bot.picker.open || s.branch.mode!=.Closed || !graph_history_visible(s) {return}
+    if action is .ToggleGraph {
+        s.bot.graph_open = !s.bot.graph_open
+        s.bot.graph_page=0
+    } else if s.bot.graph_open {
+        let last=(s.bot.thread_graph.nodes.len()-1)/4
+        if action is .GraphOlder && s.bot.graph_page<last {s.bot.graph_page+=1}
+        else if action is .GraphNewer && s.bot.graph_page>0 {s.bot.graph_page-=1}
+        else {return}
+    } else {return}
+    s.refresh=true
+}

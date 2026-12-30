@@ -1,0 +1,148 @@
+namespace substrate
+
+// Only exact operator verbs can activate a built-in extension. Model text,
+// restored history and tool output are never evaluated as application code.
+struct Studio {
+    prompt:str = ""
+    undo_prompt:Option<str> = .None
+    pending_prompt:Option<str> = .None
+    undoing:bool = false
+    shortcut:u64 = 3
+    dirty:bool = false
+    arrival:u64 = 0
+    target:u64 = 3
+    actor:str = ""
+}
+
+fn studio_click(s:State,tab:u64) -> f32 {
+    if s.instant_ink || tab>=3 || s.studio.target!=tab || s.observed_at<s.studio.arrival {return 0.0}
+    let elapsed = s.observed_at-s.studio.arrival
+    if elapsed>=420000000 {return 0.0}
+    let t = 1.0f32-elapsed.to_f32()/420000000.0
+    t*t*(3.0-2.0*t)
+}
+
+fn studio_label(t:u64) -> str {
+    if t==0 {"Soul"} else if t==1 {"Skills"} else if t==2 {"Connectors"} else {""}
+}
+
+fn studio_open(mut s:State,t:u64,mut cmds:ui.Cmds<Msg>) {
+    if t>2 || !s.autonomous || !tab_switchable(s) || s.parked.len()>=4 || s.inbox.open {return}
+    let actor = s.bot.name.clone()
+    let stamp = s.service_token
+    tab_action(mut s,stamp,.Home,mut cmds)
+    if s.fleet_session {return}
+    fleet_action(mut s,.Tab(t),mut cmds)
+    s.studio.target = t
+    s.studio.actor = actor.clone()
+    s.studio.arrival = s.observed_at
+    s.refresh = true
+}
+
+fn studio_command(mut s:State,mut cmds:ui.Cmds<Msg>) -> bool {
+    if !s.autonomous || !s.fleet_session || quick_chat(s.bot) || s.aside.shown {return false}
+    let text = std.text.ascii_lower_str(s.bot.draft.trim())
+    for t in 0..4 {
+        let name = std.text.ascii_lower_str(studio_label(t))
+        let open = t<3 && (text=="open my ${name}" || text=="show my ${name}" || text=="open ${name}")
+        let pin = if t==3 {text=="remove shortcut"} else {text=="add a shortcut to ${name}" || text=="add ${name} shortcut"}
+        if !pin && !open {continue}
+        if open && (!tab_switchable(s) || s.parked.len()>=4 || s.inbox.open) {
+            s.bot.studio_note = "Finish the current action or close a tab first."
+            s.refresh = true
+            return true
+        }
+        let original = s.bot.draft.clone()
+        s.bot.draft = ""
+        s.bot.revision += 1
+        s.refresh = true
+        s.bot.studio_note = ""
+        if pin {
+            s.studio.shortcut = t
+            s.studio.dirty = true
+        } else {
+            studio_open(mut s,t,mut cmds)
+            if s.fleet_session {s.bot.draft = original.clone();s.bot.studio_note = "Could not open this tab."}
+        }
+        return true
+    }
+    false
+}
+
+fn studio_load(root:str) -> u64 needs {std.sys.Fs} {
+    if !archive_directory(root) {return 3}
+    try {
+        let raw = std.sys.Fs.read_regular_bounded_nofollow("${root}/chat-shortcut",16)?.to_str()?
+        for t in 0..3 {if raw==studio_label(t) {return t}}
+        3u64
+    } catch {_ => 3u64}
+}
+
+fn studio_code(text:str) -> str {
+    let chunks = text.split("```")
+    if chunks.len()!=3 || !chunks[1].starts_with("blood\n") || !chunks[1].ends_with("\n") {return ""}
+    let lines = chunks[1].split("\n")
+    let code = ""
+    for i in 1..lines.len()-1 {code.push(lines[i]);code.push("\n")}
+    if code.trim().is_empty() || code.len()>32768 || !harness_shareable(code) {return ""}
+    move code
+}
+
+fn studio_save(root:str,code:str) -> str needs {std.sys.Fs} {
+    if code.is_empty() || !archive_directory(root) {return ""}
+    try {
+        let dir = "${root}/extension-drafts"
+        if !std.sys.Fs.exists(dir)? {std.sys.Fs.create_dir_mode(dir,448u32)?}
+        if !archive_directory(dir) {return ""}
+        let path = "${dir}/${output_digest(code)}.blood"
+        if !std.sys.Fs.exists(path)? {
+            let fd = std.sys.Fs.open(path,.CreateNew)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd,std.bytes.of_str(code))?
+            std.sys.Fs.sync(fd,.Stable)?
+        }
+        if std.sys.Fs.read_regular_bounded_nofollow(path,32768)?.to_str()?!=code {return ""}
+        std.sys.Fs.resolve(path)?
+    } catch {_ => ""}
+}
+
+fn studio_step(mut s:State,root:str) needs {std.sys.Fs} {
+    if !s.autonomous {return}
+    if s.studio.pending_prompt.is_some() {prompt_save(mut s,root)}
+    if s.studio.dirty {
+        s.studio.dirty = false
+        let ok = try {
+            if !archive_directory(root) {false} else {
+                std.sys.Fs.write_atomic("${root}/chat-shortcut",std.bytes.of_str(studio_label(s.studio.shortcut)))?
+                studio_load(root)==s.studio.shortcut
+            }
+        } catch {_ => false}
+        if !ok {s.studio.shortcut = studio_load(root)}
+        s.bot.studio_note = if !ok {"Shortcut could not be saved."} else if s.studio.shortcut==3 {"Shortcut removed."} else {"Shortcut saved on this Mac."}
+        s.refresh = true
+    }
+    if s.studio.target<3 {
+        if s.fleet_session || s.fleet_tab!=s.studio.target || s.observed_at<s.studio.arrival ||
+            s.observed_at-s.studio.arrival>=1400000000 {s.studio.target = 3}
+        if s.studio.target==3 || (!s.instant_ink && s.observed_at-s.studio.arrival<600000000) {s.refresh = true}
+    }
+    if !s.fleet_session || s.bot.stage!=.Completed || s.bot.requests==0 || s.bot.requests!=s.bot.completions ||
+        s.bot.studio_turn==s.bot.requests || s.bot.lines.len()<2 || quick_chat(s.bot) || !bot_target(s) {return}
+    s.bot.studio_turn = s.bot.requests
+    let i = s.bot.lines.len()-1
+    if !s.bot.lines[i-1].author.is_empty() || s.bot.lines[i].author!=s.bot.name ||
+        !std.text.ascii_lower_str(s.bot.lines[i-1].body.trim()).starts_with("extend substrate:") {return}
+    let path = studio_save(root,studio_code(s.bot.lines[i].body))
+    if !path.is_empty() {s.bot.prompt_offer = reusable_prompt(studio_code(s.bot.lines[i].body))}
+    s.bot.studio_note = if !s.bot.prompt_offer.is_empty() {""} else if path.is_empty() {"No Blood draft saved. Expected one Blood code block."} else {"Draft only · ${path}"}
+    s.refresh = true
+}
+
+fn studio_view(s:State,mut v:ui.View<Msg>) {
+    if !s.autonomous || !tab_switchable(s) || bot_busy(s.bot) {return}
+    prompt_view(s,mut v)
+    if s.studio.shortcut<3 {
+        v.button_styled("shortcut","Open ${studio_label(s.studio.shortcut)}",action_style(mut v,CHROME,LINK,13.0,true),.Bot(current(s.desk),s.service_token,.Shortcut))
+    }
+    if !s.bot.studio_note.is_empty() {v.text_box("studio-note",s.bot.studio_note,.Fill,.Hug,label_style(mut v,12.0,MUTED,false))}
+}

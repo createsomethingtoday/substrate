@@ -1,0 +1,152 @@
+namespace substrate
+
+fn drive_fixture(now:i64) -> DriveSession {
+    DriveSession {client:output_digest(google_client_fixture().id),permission:"fixture-drive-id",
+        grant:GoogleGrant {access:"ya29.synthetic_access_123456",refresh:"1//synthetic_refresh_123456",expires:now+3600000000000}}
+}
+
+test "google desktop session validates client grant account expiry and redaction" {
+    let now = 1700000000000000000i64
+    let client = google_client_fixture()
+    let session = drive_fixture(now)
+    let encoded = std.json.encode(session)
+    let reg = "{\"installed\":{\"client_id\":${std.json.encode(client.id)},\"client_secret\":${std.json.encode(client.secret)}}}"
+    assert drive_registration(reg).is_some()
+    assert drive_registration(reg.replace("installed","web")).is_none()
+    assert drive_registration(reg.replace("client_id","redirect_uri")).is_none()
+    assert drive_registration(reg.replace("\"installed\":","\"installed\":{},\"installed\":")).is_none()
+    assert drive_response(encoded,session.client,session.permission,now).is_some()
+    assert drive_response(encoded,session.client,"other-account",now).is_none()
+    assert drive_response(encoded,output_digest("other-client"),session.permission,now).is_none()
+    assert drive_response(encoded,session.client,session.permission,session.grant.expires).is_none()
+    assert drive_session(encoded.replace(session.grant.refresh,"")).is_none()
+    assert !drive_due(session,session.grant.expires-120000000001)
+    assert drive_due(session,session.grant.expires-120000000000)
+    let cmd = drive_command("/fixture/substrate","/Users/fixture")
+    assert cmd.args == ["--drive-exchange"] && cmd.cwd == "/"
+    assert !std.json.encode(cmd.env).contains(session.grant.refresh)
+    let a = ConnectorAccess {drive_expiry:session.grant.expires}
+    assert connector_health(a,0,now).contains("60 min")
+    assert connector_health(a,0,session.grant.expires-1).contains("due")
+    assert connector_health(a,0,session.grant.expires).contains("expired")
+    assert connector_health(ConnectorAccess {verified_at:1},900000000001,now).contains("Check again")
+}
+
+test "google desktop synthetic sign in uses worker pipes slot review cancel and consent" {
+    provide {std.sys.Host,ui.WindowHost,FleetKeychain,ConnectorPrompt,std.Unsafe,std.os.Libc} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for scenario in ["save","cancel","replace","stale","wrong-client"] {
+            let s = access_fixture()
+            s.fleet[0].connectors = ["Google"]
+            let owner = "fleet/kata"
+            let scene = ui.Scene.open<Msg>(4096,1120.0,740.0)
+            scene.prefer(.Instant)
+            let card = ui.key("fleet").child("reader").child("page-0-2-0").child("google")
+            frame(mut scene,s)
+            if scenario == "save" {assert capture(s,"plan/google-start",550,460)}
+            assert click(mut scene,mut s,card.child("browser"))
+            assert grant_valid(s,"google","kata") && s.memory.access.pending == .Some(.Browser)
+            let session = drive_fixture(std.sys.Clock.wall().ns)
+            let raw = std.json.encode(session)
+            let cmd = std.sys.command("/bin/cat")
+            cmd.cwd = "/"
+            cmd.env = .Some([])
+            let pool = Vec.new<SlackProbe>()
+            defer {for p in move pool {slack_close(move p)}}
+            let child = std.sys.spawn_io(cmd,std.sys.SpawnOptions {stdin:.Pipe,stdout:.Capture,stderr:.Null,own_group:true,reset_sigpipe:true})?
+            pool.push(SlackProbe {child:move child,owner:"kata",provider:"google",start:std.sys.Clock.now(),listing:false,
+                rotation:s.rotation_generation,drive_client_hash:if scenario == "wrong-client" {output_digest("another")} else {session.client.clone()},
+                prior_digest:if scenario == "replace" {output_digest("previous")} else {""}})
+            pool[0].child.write_all(std.bytes.of_str(raw))?
+            pool[0].child.close_stdin()
+            if scenario == "stale" {s.desk.active = 1}
+            let deadline = std.sys.Clock.now()+3000000000
+            while s.memory.access.pending == .Some(.Browser) && std.sys.Clock.now() < deadline {
+                grant_step(mut pool,mut s)
+                std.sys.Clock.sleep(std.time.millis(8))
+            }
+            if scenario == "stale" || scenario == "wrong-client" {
+                assert pool.is_empty() && s.memory.verified.is_empty() && s.memory.access.candidate_id.is_empty()
+                continue
+            }
+            assert s.memory.access.pending == .Some(.Review) && !s.memory.share
+            assert s.memory.access.new_slot == (scenario != "replace")
+            assert s.memory.access.candidate_id == session.permission
+            scene.invalidate()
+            frame(mut scene,s)
+            if scenario == "save" {assert capture(s,"plan/google-review",1120,740)}
+            if scenario == "cancel" {
+                assert click(mut scene,mut s,card.child("decision").child("keep"))
+                grant_step(mut pool,mut s)
+                assert pool.is_empty() && s.memory.verified.is_empty()
+            } else {
+                assert click(mut scene,mut s,card.child("decision").child("apply"))
+                assert rotation_ready(s,pool[0],std.sys.Clock.now())
+                // Simulate the native return. No user Keychain call.
+                rotation_finish(mut s,session.permission,output_digest(raw),true)
+                s.memory.access.pending = .None
+                s.memory.access.drive_expiry = session.grant.expires
+                s.memory.access.note = "Drive connected. Credentials saved in this bot’s Keychain slot."
+                s.connector_wall = session.grant.expires-1800000000000
+                if scenario == "save" {assert capture(s,"plan/google-health",550,460)}
+                assert s.memory.verified == session.permission && s.memory.channels.is_empty()
+            }
+        }
+    }
+}
+
+test "google desktop missing registration stops before Keychain or browser" {
+    provide {std.sys.Host,std.os.Libc,ConnectorPrompt,FleetKeychain,std.Unsafe,ui.WindowHost} {
+        let s = access_fixture()
+        s.fleet[0].connectors = ["Google"]
+        let pool = Vec.new<SlackProbe>()
+        defer {for p in move pool {slack_close(move p)}}
+        let home = sub_scratch()?
+        defer {let _ = try std.sys.Fs.remove_tree(home)}
+        memory_action(mut s,"fleet/kata",.Grant("google",.Browser))
+        grant_step(mut pool,mut s,home)
+        assert s.memory.access.note == DRIVE_SETUP && s.memory.access.pending.is_none() && pool.is_empty()
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        assert capture(s,"plan/google-setup",550,460)
+        let dir = "${home}/Library/Application Support/Substrate Blood"
+        std.sys.Fs.make_dir_all(dir)?
+        let path = "${dir}/google-desktop.json"
+        let raw = r#"{"installed":{"client_id":"123456-fixture.apps.googleusercontent.com","client_secret":"synthetic"}} "#
+        std.sys.Fs.write_atomic(path,std.bytes.of_str(raw))?
+        let mode = std.sys.command("/bin/chmod"); mode.args = ["600",path.clone()]; let _ = std.sys.Process.run(mode)?
+        assert drive_client(home).is_some()
+        mode.args = ["644",path.clone()]; let _ = std.sys.Process.run(mode)?
+        assert drive_client(home).is_none()
+    }
+}
+
+test "google desktop ephemeral loopback receives actual HTTP callback without opening browser" {
+    provide {std.sys.Host} {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(2130706433),0),std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let host = "127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let cmd = std.sys.command("/usr/bin/curl")
+        cmd.args = ["-q","--proxy","","--noproxy","*","--max-time","3","--silent","http://${host}/oauth2callback?state=synthetic&code=4%2Ffixture"]
+        cmd.env = .Some([])
+        let child = std.sys.spawn_io(cmd,std.sys.SpawnOptions {stdin:.Null,stdout:.Null,stderr:.Null,own_group:true,reset_sigpipe:true})?
+        defer child.abort()
+        std.sys.Net.set_nonblocking(listener,true)?
+        let deadline = std.sys.Clock.now()+3000000000
+        let socket = loop {
+            fleet_loopback_deadline(deadline)?
+            let client = try {std.sys.Net.accept_nonblocking(listener)?} catch {
+                error => {
+                    if error.kind != .WouldBlock {fail error}
+                    std.sys.Clock.sleep(std.time.millis(5))
+                    continue
+                }
+            }
+            break move client
+        }
+        defer std.sys.Net.close_quiet(move socket)
+        let .Some(raw) = google_browser_receive(socket,deadline) else {assert false;return}
+        let .Code(code) = google_browser_callback(raw,host,"synthetic") else {assert false;return}
+        assert code == "4/fixture"
+        assert google_browser_callback(raw,host,"different") is .Invalid
+    }
+}

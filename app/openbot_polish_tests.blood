@@ -1,0 +1,288 @@
+namespace substrate
+
+fn openbot_parked(b: BotChat) -> ParkedChat {
+    ParkedChat {
+        bot: b.clone(),
+        memory: FleetMemory {},
+        side: SideChat {},
+        skill: .None,
+        daily: DailyConfig {},
+        page: 0
+    }
+}
+
+fn openbot_test_state() -> State {
+    let s = starter_fleet()
+    s.fleet_chat_enabled = true
+    s.daily_enabled = true
+    s.fleet_session = true
+    s.sidebar = true
+    s.instant_ink = true
+    s.memory.host = true
+    s.memory.ctx_only = true
+    let at = current(s.desk)
+    let bot = s.fleet[at.space]
+    let key = s.desk.spaces[at.space].entry.key.clone()
+    let instr = session_instructions(bot, .None, s.memory)
+    s.bot = BotChat {
+        enabled: true,
+        at: .Some(at),
+        session: 1,
+        route: .Codex,
+        key: key.clone(),
+        name: bot.name.clone(),
+        stage: .Sending,
+        opened: true,
+        account_checked: true,
+        requests: 1,
+        completions: 0,
+        fleet_context: .Some(FleetContext {
+            provider: "host",
+            key: key.clone(),
+            name: bot.name.clone(),
+            instructions: instr.clone(),
+            checksum: output_digest(instr),
+            channels: CTX_MARK
+        }),
+        lines: [
+            Line { id: 1, author: "", body: "Review the Q3 launch checklist." },
+            Line { id: 2, author: bot.name.clone(), body: "Checking the checklist items now…" }
+        ]
+    }
+    move s
+}
+
+test "openbot mid-turn queue parks, coalesces, edits, removes and bounds size" {
+    let s = openbot_test_state()
+    let at = current(s.desk)
+    let cmds = ui.Cmds.new<Msg>()
+
+    s.bot.draft = "Also verify the rollback note."
+    s.bot.revision = 3
+    bot_action(mut s, at, s.service_token, .Queue(.Park(3)), mut cmds)
+    assert s.bot.followup_queue.messages.len() == 1
+    assert s.bot.followup_queue.messages[0] == "Also verify the rollback note."
+    assert s.bot.draft.is_empty()
+    assert s.bot.revision == 4
+
+    // Coalesce a second breath into the same follow-up turn.
+    s.bot.draft = "Keep it under 5 bullets."
+    bot_action(mut s, at, s.service_token, .Queue(.Park(4)), mut cmds)
+    assert s.bot.followup_queue.messages.len() == 2
+    assert ob_queue_combined(s.bot.followup_queue) == "Also verify the rollback note.\n\nKeep it under 5 bullets."
+
+    // Edit pulls queued text back into the editable draft without sending.
+    bot_action(mut s, at, s.service_token, .Queue(.Edit), mut cmds)
+    assert s.bot.followup_queue.messages.is_empty()
+    assert s.bot.draft == "Also verify the rollback note.\n\nKeep it under 5 bullets."
+
+    // Re-park and remove cleanly.
+    bot_action(mut s, at, s.service_token, .Queue(.Park(s.bot.revision)), mut cmds)
+    assert s.bot.followup_queue.messages.len() == 1
+    bot_action(mut s, at, s.service_token, .Queue(.Remove), mut cmds)
+    assert s.bot.followup_queue.messages.is_empty() && s.bot.draft.is_empty()
+}
+
+test "openbot queue send-now stops active reply and drains on clean settlement only" {
+    let s = openbot_test_state()
+    let at = current(s.desk)
+    let cmds = ui.Cmds.new<Msg>()
+
+    s.bot.draft = "Switch to the pricing section instead."
+    s.bot.revision = 1
+    bot_action(mut s, at, s.service_token, .Queue(.Park(1)), mut cmds)
+    assert s.bot.followup_queue.messages.len() == 1
+
+    // Send now marks up-next and requests a clean stop.
+    bot_action(mut s, at, s.service_token, .Queue(.SendNow), mut cmds)
+    assert s.bot.followup_queue.send_now
+    assert s.bot.stage == .Stopping
+
+    // Clean cancellation after Send now drains into Queued via normal submit.
+    s.bot.stage = .Cancelled
+    ob_queue_on_settled(mut s, .Stopping)
+    assert s.bot.followup_queue.messages.is_empty()
+    assert s.bot.stage == .Queued
+    assert s.bot.draft == "Switch to the pricing section instead."
+}
+
+test "openbot queue never auto-sends after failure, uncertainty, or manual stop" {
+    // 1. Failed turn restores to draft instead of sending.
+    let s1 = openbot_test_state()
+    let at = current(s1.desk)
+    let cmds = ui.Cmds.new<Msg>()
+    s1.bot.draft = "Follow up after reply"
+    s1.bot.revision = 1
+    bot_action(mut s1, at, s1.service_token, .Queue(.Park(1)), mut cmds)
+    s1.bot.stage = .Failed
+    ob_queue_on_settled(mut s1, .Sending)
+    assert s1.bot.stage == .Failed
+    assert s1.bot.draft == "Follow up after reply"
+    assert s1.bot.followup_queue.messages.is_empty()
+    assert !s1.bot.followup_queue.note.is_empty()
+
+    // 2. Manual stop without Send now restores to draft instead of sending.
+    let s2 = openbot_test_state()
+    s2.bot.draft = "Hold this until I check"
+    s2.bot.revision = 1
+    bot_action(mut s2, at, s2.service_token, .Queue(.Park(1)), mut cmds)
+    s2.bot.stage = .Cancelled
+    ob_queue_on_settled(mut s2, .Stopping)
+    assert s2.bot.stage == .Cancelled
+    assert s2.bot.draft == "Hold this until I check"
+    assert s2.bot.followup_queue.messages.is_empty()
+
+    // 3. Clean completion drains normally.
+    let s3 = openbot_test_state()
+    s3.bot.draft = "Now summarize the risks."
+    s3.bot.revision = 1
+    bot_action(mut s3, at, s3.service_token, .Queue(.Park(1)), mut cmds)
+    s3.bot.completions = 1
+    s3.bot.stage = .Completed
+    ob_queue_on_settled(mut s3, .Sending)
+    assert s3.bot.stage == .Queued
+    assert s3.bot.draft == "Now summarize the risks."
+}
+
+test "openbot slash skill trigger parses clean tokens and ignores URLs or paths" {
+    let .Some(t1) = ob_slash_trigger("/") else { assert false; return }
+    assert t1.start == 0 && t1.query == ""
+    let .Some(t2) = ob_slash_trigger("Please run /rev") else { assert false; return }
+    assert t2.start == 11 && t2.query == "rev"
+    assert ob_slash_trigger("Check https://open.bot/docs").is_none()
+    assert ob_slash_trigger("Edit packages/space/app").is_none()
+    assert ob_slash_trigger("/foo/bar").is_none()
+}
+
+test "openbot slash skill picker matches, inserts without sending, and respects dismiss" {
+    let s = openbot_test_state()
+    s.bot.stage = .Ready
+    let at = current(s.desk)
+    s.fleet[at.space].skills = [
+        FleetSkill { path: "skills/canon-review/SKILL.md", body: "---\ndescription: \"Audit draft against Canon brief\"\n---\nCheck alignment.", nested: false },
+        FleetSkill { path: "skills/release-check/SKILL.md", body: "# Release\nVerify artifacts before promotion.", nested: false }
+    ]
+    s.bot.draft = "/can"
+    s.bot.revision = 2
+    let matches = ob_slash_matches_for_state(s)
+    assert matches.len() == 1 && matches[0] == 0
+
+    let cmds = ui.Cmds.new<Msg>()
+    // Dismiss hides for current revision.
+    bot_action(mut s, at, s.service_token, .SlashSkill(.Dismiss), mut cmds)
+    assert ob_slash_matches_for_state(s).is_empty()
+
+    // Editing bumps revision and shows again; Apply inserts directive without sending.
+    s.bot.revision += 1
+    assert ob_slash_matches_for_state(s).len() == 1
+    bot_action(mut s, at, s.service_token, .SlashSkill(.Apply(0)), mut cmds)
+    assert s.bot.draft == "Use skill canon-review: "
+    assert s.bot.stage == .Ready && s.bot.requests == 1
+}
+
+test "openbot home needs-you summary and working-now pill keep one-count parity" {
+    let s = starter_fleet()
+    s.fleet_chat_enabled = true
+    assert ob_needs_you_summary(s).total == 0
+    assert ob_working_now(s).is_none()
+
+    // Add one parked chat needing approval and one parked chat actively working.
+    let at0 = Visit { space: 0, chat: 0 }
+    let at1 = Visit { space: 1, chat: 0 }
+    s.parked = [
+        openbot_parked(BotChat {
+            enabled: true, at: .Some(at0), session: 10, route: .Codex,
+            key: s.desk.spaces[0].entry.key.clone(), name: s.fleet[0].name.clone(),
+            stage: .Sending, opened: true, read_request: "req-1", host_kind: "ctx_search"
+        }),
+        openbot_parked(BotChat {
+            enabled: true, at: .Some(at1), session: 11, route: .Codex,
+            key: s.desk.spaces[1].entry.key.clone(), name: s.fleet[1].name.clone(),
+            stage: .Sending, opened: true
+        })
+    ]
+    let sum1 = ob_needs_you_summary(s)
+    assert sum1.total == 1
+    assert sum1.single_session == .Some(10)
+    assert sum1.first_title.contains(s.fleet[0].name)
+    assert ob_needs_you_headline(sum1.total) == "1 thing needs you"
+
+    let .Some(w) = ob_working_now(s) else { assert false; return }
+    assert w.session == 11 && w.bot_name == s.fleet[1].name
+
+    // Adding an automation attention item increments the same single count and routes to Inbox.
+    s.automations.attention.items.push(AttentionItem { id: "a1", title: "Weekly brief failed" })
+    let sum2 = ob_needs_you_summary(s)
+    assert sum2.total == 2 && sum2.more == 1 && sum2.single_session.is_none()
+    assert ob_needs_you_headline(sum2.total) == "2 things need you"
+}
+
+test "openbot approval receipts preserve bounded allow and deny history" {
+    let b = BotChat {}
+    ob_record_approval_receipt(mut b, true, "ctx_search", false, false, "CTX", true)
+    ob_record_approval_receipt(mut b, true, "mac_command", false, false, "Mac", false)
+    assert b.approval_receipts.len() == 2
+    assert b.approval_receipts[0].verdict == "Allowed once" && b.approval_receipts[0].action == "Search local CTX" && b.approval_receipts[0].allowed
+    assert b.approval_receipts[1].verdict == "Denied" && b.approval_receipts[1].action == "Run Mac command" && !b.approval_receipts[1].allowed
+    assert ob_approval_reach_note(true, "ctx_search", false).contains("this action")
+    assert ob_approval_reach_note(true, "save_memory", false).contains("locally on this Mac")
+}
+
+test "openbot polish renders clean headless captures at wide and compact sizes" {
+    provide { std.sys.Host, ui.WindowHost } {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+
+        // 1. Mid-turn queue card + Queue button beside Stop.
+        let sq = openbot_test_state()
+        let at = current(sq.desk)
+        sq.bot.followup_queue = FollowupQueue { messages: ["Also check the mobile spacing and keep the rollback note concise."] }
+        sq.bot.draft = "And list any open blockers."
+        assert capture(sq, "plan/openbot-queue", 1120, 740)
+        assert capture(sq, "plan/openbot-queue", 550, 460)
+
+        // 2. Slash skill picker tray in composer.
+        let ss = openbot_test_state()
+        ss.bot.stage = .Completed
+        ss.bot.completions = 1
+        ss.fleet[at.space].skills = [
+            FleetSkill { path: "skills/canon-review/SKILL.md", body: "---\ndescription: \"Audit draft against the approved Canon brief\"\n---\nCheck.", nested: false },
+            FleetSkill { path: "skills/release-check/SKILL.md", body: "# Release\nVerify notarization, Gatekeeper and rollback slots.", nested: false },
+            FleetSkill { path: "skills/interaction-critique/SKILL.md", body: "# Critique\nWalk keyboard navigation, focus and state recovery.", nested: false }
+        ]
+        ss.bot.draft = "/"
+        ss.bot.revision = 2
+        assert capture(ss, "plan/openbot-slash", 1120, 740)
+
+        // 3. Inline approval receipts in transcript.
+        let sr = openbot_test_state()
+        sr.bot.stage = .Completed
+        sr.bot.completions = 1
+        sr.bot.lines = [
+            Line { id: 1, author: "", body: "Check our latest brief notes and verify the local build." },
+            Line { id: 2, author: sr.bot.name.clone(), body: "I checked the local CTX brief notes and skipped the shell command as requested. Ready for review." }
+        ]
+        ob_record_approval_receipt(mut sr.bot, true, "ctx_search", false, false, "CTX", true)
+        ob_record_approval_receipt(mut sr.bot, true, "mac_command", false, false, "Mac", false)
+        assert capture(sr, "plan/openbot-receipts", 1120, 740)
+
+        // 4. Home Needs-you summary strip + Working-now live pill.
+        let sh = starter_fleet()
+        sh.fleet_chat_enabled = true
+        sh.sidebar = true
+        sh.instant_ink = true
+        sh.parked = [
+            openbot_parked(BotChat {
+                enabled: true, at: .Some(Visit { space: 0, chat: 0 }), session: 10, route: .Codex,
+                key: sh.desk.spaces[0].entry.key.clone(), name: sh.fleet[0].name.clone(),
+                stage: .Sending, opened: true, read_request: "req-1", host_kind: "ctx_search"
+            }),
+            openbot_parked(BotChat {
+                enabled: true, at: .Some(Visit { space: 1, chat: 0 }), session: 11, route: .Codex,
+                key: sh.desk.spaces[1].entry.key.clone(), name: sh.fleet[1].name.clone(),
+                stage: .Sending, opened: true
+            })
+        ]
+        assert capture(sh, "plan/openbot-home", 1120, 740)
+        assert capture(sh, "plan/openbot-home", 550, 460)
+    }
+}

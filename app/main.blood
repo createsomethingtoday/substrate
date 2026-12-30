@@ -1,0 +1,611 @@
+namespace substrate
+
+fn shell(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    declare_main(s,mut sh,ui.app.MAIN)
+}
+
+fn declare_main<W:std.Copy+std.Eq>(s:State,mut sh:ui.app.Shell<W,Msg>,id:W) {
+    sh.window_with(id, "Substrate Blood", ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.Size.new(1120.0, 740.0), min: .Some(ui.Size.new(550.0, 460.0)) },
+        theme: .Light, motion: if s.instant_ink || s.fleet.is_empty() {.Reduced} else {.Full}, capacity: if s.fleet.is_empty() {1024} else {4096}
+    })
+    // Register against this window before every() clears the shell's last window.
+    if s.floating.open || browser_visible(s) {sh.on_close(.Quit)}
+    if s.fleet_tab == 2 && !s.memory.verified.is_empty() {sh.every("account-health",std.time.millis(30000),.Pulse)}
+    if !s.memory.lookup.pending.is_empty() || s.memory.access.pending.is_some() || s.memory.slack || live_count(s.desk) > 0 || history_active(s) || bot_watching(s.bot) || aside_running(s.aside.chat) || background_active(s) || !s.automations.running_job.is_empty() || !s.automations.pending_run.is_empty() || s.bot.suggestions.loading || !s.wf_inbox.pending_hold.is_empty() || s.saved.scanning || s.saved.pending.is_some() { sh.every("provider-pipes", std.time.millis(50), .Pulse) }
+    if s.onboarding.setup.waiting || s.profiles.adding {sh.every("profile-login",std.time.millis(200),.Pulse)}
+    if s.software.busy {sh.every("update-check",std.time.millis(150),.Pulse)}
+    else if s.software.enabled && s.software.automatic {sh.every("update-clock",std.time.millis(60000),.Pulse)}
+    if s.devour.wanted {sh.every("devour-health",std.time.millis(250),.Pulse)}
+    if s.custom.demo.playing || !s.ink.batches.is_empty() {sh.every("reply-ink",std.time.millis(17),.Pulse)}
+    if pending_count(s.desk) > 0 { sh.every("local-tools", std.time.millis(800), .Tick) }
+}
+
+fn draw(_id: ui.app.Main, s: State, mut v: ui.View<Msg>) {
+    if s.software.open {updates_view(s,mut v);return}
+    if s.settings.open {settings_view(s,mut v);return}
+    if s.migration.open {migrate_view(s,mut v);return}
+    if s.workspace_memory_panel.open {workspace_memory_view(s,mut v);return}
+    if s.task_dispatch.open {task_dispatch_view(s,mut v);return}
+    if s.orca_sidebar.quick_start_open {quick_start_view(s,mut v);return}
+    if s.palette.open {palette_view(s,mut v);return}
+    if palette_available(s) {
+        v.key(.Char(112u32),ui.Mods {cmd:true,shift:true},palette_msg(s,.Open))
+        v.key(.Char(44u32),ui.Mods {cmd:true},.Settings(s.service_token,.Toggle(.Preferences)))
+        v.key(.Char(47u32),ui.Mods {cmd:true},.Settings(s.service_token,.Toggle(.Shortcuts)))
+        if closed_chat_can_reopen(s.closed_chats,s.fleet) && orca_can_stage(s).is_empty() {
+            v.key(.Char(116u32),ui.Mods {cmd:true,shift:true},.ReopenClosed(s.service_token))
+        }
+    }
+    if s.spaces_open {let small=v.width()<680.0;space_panel(mut v,s,small);return}
+    if s.onboarding.open {onboarding_view(s,mut v);return}
+    if !s.fleet.is_empty() {
+        if s.inbox.open {inbox_view(s,mut v)} else if s.automations.open {automations_view(s,mut v)} else if s.saved.open {saved_view(s,mut v)} else if s.compact.open {compact_view(s,mut v)} else if s.aside.shown {aside_view(s,mut v)} else if s.fleet_session {fleet_chat_view(s,mut v)} else {fleet_view(s,mut v)}
+        return
+    }
+    if s.activation_review { activation_view(s,mut v); return }
+    if s.package_preview.is_some() { import_view(s,mut v); return }
+    if s.form.visible { edit_view(s, mut v); return }
+    let width = v.width()
+    let compact = width < 790.0
+    let desktop = width >= 1500.0
+    let side_w = if desktop { 356.0 } else if width < 680.0 { 188.0 } else if width < 880.0 { 238.0 } else { 270.0 }
+    let remaining = if s.sidebar { width - side_w - (if compact { 0.0 } else if desktop { 53.0 } else { 47.0 }) } else { width }
+    let base = surface(mut v, CHROME, 0.0)
+    v.key(.Char(102u32), ui.Mods { cmd: true }, .Find(desktop))
+    v.key(.Char(98u32), ui.Mods { cmd: true }, .Sidebar)
+    v.key(.Char(116u32), ui.Mods { cmd: true }, .New)
+    v.key(.Char(119u32), ui.Mods { cmd: true }, .Close)
+    v.key(.Char(113u32), ui.Mods { cmd: true }, .Quit)
+    if bot_visible(s) {
+        v.key(.Escape,ui.Mods {},.Escape)
+        if bot_busy(s.bot) { v.key(.Char(46u32),ui.Mods {cmd:true},.Bot(current(s.desk),s.service_token,.Stop)) }
+    } else if s.service.is_some() {
+        v.key(.Escape,ui.Mods {},.Escape)
+    } else if s.history.stage != .Closed {
+        let owner = s.history.at
+        if !s.query.is_empty() || s.browsing { v.key(.Escape, ui.Mods {}, .Escape) }
+        else { v.key(.Escape, ui.Mods {}, .History(owner,s.history.token,.Back)) }
+        v.key(.Char(46u32), ui.Mods { cmd: true }, .History(owner,s.history.token,.Back))
+    } else if s.log.is_none() && s.review.is_none() {
+        let at = current(s.desk)
+        let token = stop_token(at, s.desk.spaces[at.space].chats[at.chat])
+        if !token.is_empty() {
+            v.key(.Char(46u32), ui.Mods { cmd: true }, .Stop(at, token.clone()))
+            if s.query.is_empty() && !s.browsing { v.key(.Escape, ui.Mods {}, .Stop(at, token.clone())) }
+        }
+    }
+    for i in 0..9u64 { v.key(.Char(49u32 + i.to_u32()), ui.Mods { cmd: true }, .Shortcut(i)) }
+    v.row("root", ui.Box { h: .Fill, style: base }) { mut v =>
+        if s.sidebar && desktop {
+            v.col("nav",ui.Box {w:.Fixed(409.0),h:.Fill}) { mut v =>
+                sidebar_title(s,mut v,409.0)
+                v.row("sides",ui.Box {h:.Fill}) { mut v =>
+                    rail_desktop(s,mut v)
+                    sidebar(s,mut v,side_w,false)
+                }
+            }
+        } else if s.sidebar {
+            if !compact { rail(s, mut v) }
+            sidebar(s, mut v, side_w, compact)
+        }
+        workspace_view(s, mut v, remaining)
+    }
+}
+
+// Shared by the AppKit window and the headless native host tests. The runner
+// owns event order. No provider can be launched after the last window closes.
+fn desktop_step(mut runner: ui.app.Runner<ui.app.Main, Msg>, mut workers: Vec<Worker>, mut state: State,
+    exe: str, root: str = STORE_DIR) -> bool needs { ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    state.observed_at = std.sys.Clock.now()
+    let live = runner.next(mut state, shell, draw, on)
+    desktop_services(mut workers,mut state,exe,root,live)
+    if live && state.refresh { runner.invalidate(ui.app.MAIN); state.refresh = false }
+    live
+}
+
+fn desktop_services(mut workers:Vec<Worker>,mut state:State,exe:str,root:str,live:bool)
+    needs {std.sys.Fs,std.sys.Process,std.sys.Clock} {
+    if live && (!workers.is_empty() || live_count(state.desk) > 0 || history_active(state)) {
+        pump_workers(mut workers, mut state, exe, std.sys.Clock.now(), root)
+    }
+    if live && (state.memory.load || state.memory.erase) {memory_disk(mut state,root)}
+    if state.profiles.dirty {profile_commit(mut state.profiles,root);state.refresh=true; if state.profiles.store_failed && state.onboarding.open {state.onboarding.setup.note="Account added. Couldn’t save profile choices for next time."}}
+    if live && state.prompts_dirty {prompts_commit(mut state,root)}
+    if live && state.pins.pending.is_some() {tab_disk(mut state,root)}
+    if live && state.saved.open {saved_step(mut state,root)}
+    if live && state.totals.loading {usage_history_step(mut state,root)}
+    if live && !state.bot.art_pending.is_empty() {art_apply(mut state,root)}
+    if live && state.custom.pending {custom_commit(mut state,root)}
+    if live && state.bot_controls.dirty && !state.bot_controls.save_failed {bot_controls_commit(mut state.bot_controls,root)}
+    if live && state.orca_sidebar.dirty && !state.orca_sidebar.save_failed {sidebar_prefs_commit(mut state.orca_sidebar,root)}
+    if live && state.workspace_memory_panel.dirty {workspace_memory_commit(mut state,root)}
+    if live && state.migration.open && (state.migration.pending_scan || state.migration.pending_custom || state.migration.pending_apply || !state.migration.pending_rollback.is_empty()) {
+        migrate_desktop_step(mut state,root,state.space_home)
+    }
+    if state.onboarding.pending {onboarding_disk(mut state,root)}
+    if live && state.pending_role { role_commit(mut state,root) }
+    if live && state.save_preference { daily_commit(mut state,root) }
+    if state.dirty {
+        if state.local { state.save_failed = !save_desk(state.desk, root) }
+        state.dirty = false
+        state.refresh = true
+    }
+}
+
+fn desktop(move desk: Desk, local: bool, bot_enabled: bool = false) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, DeviceNative,ConnectorPrompt,FleetKeychain,std.os.Libc,std.Unsafe } {
+    let state = State { desk: move desk, local }
+    if bot_enabled && !local {
+        new_chat(mut state.desk)
+        state.bot.enabled = true
+        daily_restore(mut state,STORE_DIR)
+        state.saved_chat = connection_saved()
+        state.live_history = live_saved()
+        state.account_record = live_previous_account()
+    }
+    // Optional local evidence only. Missing or malformed receipts leave the
+    // provider disconnected and cannot authorize any request.
+    state.saved_probe = match sub_saved() { .Some(status) => status, .None => .EvidenceMissing }
+    desktop_run(move state)
+}
+
+fn desktop_run(move state:State) -> u8 needs {ui.WindowHost,std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Env,DeviceNative,ConnectorPrompt,FleetKeychain,std.os.Libc,std.Unsafe} {
+    state.instant_ink = std.sys.Env.var("SUBSTRATE_REDUCE_MOTION") == .Some("1")
+    let exe = try { std.sys.Process.self_path()? } catch { _ => "" }
+    let workers = Vec.new<Worker>()
+    defer shutdown(move workers)
+    let chats = Vec.new<BotWorker>()
+    defer bot_shutdown(move chats)
+    let claude_jobs=Vec.new<HostJob>()
+    let grant_jobs=Vec.new<HostJob>()
+    defer host_shutdown(move grant_jobs)
+    defer host_shutdown(move claude_jobs)
+    let parked = Vec.new<BotWorker>()
+    defer bot_shutdown(move parked)
+    let replacement = Vec.new<BotWorker>()
+    defer bot_shutdown(move replacement)
+    let team=TeamBatch {}
+    let monitor=DevourSession {}
+    state.devour.desktop=true
+    defer devour_session_end(move monitor)
+    let teammates=Vec.new<BotWorker>()
+    defer bot_shutdown(move teammates)
+    let side = Vec.new<BotWorker>()
+    defer bot_shutdown(move side)
+    let mcp = Vec.new<McpWorker>()
+    defer {for p in move mcp {mcp_close(move p)}}
+    let grants = Vec.new<SlackProbe>()
+    defer {for p in move grants {slack_close(move p)}}
+    let update_jobs=Vec.new<UpdateJob>()
+    defer update_stop(move update_jobs)
+    let logins=Vec.new<ProfileLogin>()
+    defer {for job in move logins {job.child.abort()}}
+    let probes = Vec.new<SlackProbe>()
+    defer {for p in move probes {slack_close(move p)}}
+    let runner = ui.app.Runner.open<DesktopWindow, Msg>()
+    defer runner.close()
+    runner.set_quit_policy(.LastWindowClosed)
+    // The data directory may differ from the executable's directory.
+    // Resolve fonts beside the binary, never from a selected bot package.
+    let base = desktop_assets(exe)
+    state.art_base=base.clone()
+    if !base.is_empty() {
+        runner.font(ui.FACE_USER,"${base}/fonts/OpenMono-Regular.ttf")
+        runner.font(ui.FACE_USER + 1u8,"${base}/fonts/OpenMono-Bold.ttf")
+        runner.font(CHROME_REGULAR,"${base}/fonts/Geist-Regular.ttf")
+        runner.font(CHROME_MEDIUM,"${base}/fonts/Geist-Medium.ttf")
+        runner.font(CHROME_SEMIBOLD,"${base}/fonts/Geist-SemiBold.ttf")
+    }
+    if state.autonomous {state.studio.shortcut = studio_load(STORE_DIR); state.studio.prompt = prompt_load(STORE_DIR)}
+    let terminals = Vec.new<HostJob>()
+    defer {console_stop(mut terminals);host_shutdown(move terminals)}
+    let auto_jobs = Vec.new<HostJob>()
+    defer host_shutdown(move auto_jobs)
+    let wf_inbox_jobs = Vec.new<HostJob>()
+    defer host_shutdown(move wf_inbox_jobs)
+    let suggest_jobs = Vec.new<HostJob>()
+    defer host_shutdown(move suggest_jobs)
+    let upload_jobs = Vec.new<HostJob>()
+    defer host_shutdown(move upload_jobs)
+    let pictures_ready = false
+    let writer = WorkspaceWriter {last:state.recovery.previous.clone()}
+    let panel = PanelTracker {}
+    let web = DeskWeb {}
+    defer {provide {DeskWebNative} {web_close(mut web)}}
+    loop {
+        state.observed_at = std.sys.Clock.now()
+        if state.fleet_tab == 2 {state.connector_wall = std.sys.Clock.wall().ns}
+        let live = desktop_next(mut runner,mut state)
+        if live && state.software.enabled {
+            update_schedule(mut state,std.sys.Clock.wall().ns)
+            if state.software.busy {update_poll(mut update_jobs,mut state,exe,state.space_home.clone())}
+            update_save(mut state.software,STORE_DIR)
+        }
+        if live && (state.devour.wanted || !monitor.root.is_empty()) {
+            let before=state.devour.clone()
+            devour_desktop_step(mut monitor,mut state.devour,exe)
+            if before!=state.devour {runner.invalidate(.Main)}
+        }
+        if live && (state.onboarding.setup.waiting || state.profiles.adding || !logins.is_empty()) {
+            if sub_user_home() is .Some(user) {profile_tick(mut logins,mut state,user)}
+            else if state.onboarding.setup.waiting {setup_finish(mut state,"")}
+        }
+        if live && state.device_status.pending {device_status_step(mut state)}
+        if live && state.pending_space_switch.is_some() {
+            let .Some(target_space) = state.pending_space_switch.clone() else { continue }
+            let open_bot = state.pending_space_bot
+            state.pending_space_switch = .None
+            state.pending_space_bot = .None
+            if space_switch_apply(mut chats, mut parked, mut writer, mut state, target_space, open_bot, std.sys.Clock.now()) {
+                pictures_ready = attach_portraits(mut runner, mut state, base)
+            }
+            runner.invalidate_all()
+        }
+        let active_root = state.active_store_root.clone()
+        if live {panel_track(mut runner,mut panel,mut state,STORE_DIR,std.sys.Clock.now())}
+        else if panel.active {let _ = panel_flush(mut panel,STORE_DIR)}
+        desktop_services(mut workers,mut state,exe,active_root,live)
+        if live && state.refresh {runner.invalidate_all();state.refresh = false}
+        if live && (mcp_account_pending(state) || (!mcp.is_empty() && ext_provider(mcp[0].provider))) {
+            mcp_account_step(mut mcp,mut state,exe,sub_user_home() ?? "")
+            runner.invalidate(.Main)
+        }
+        if live && (mcp.is_empty() || !ext_provider(mcp[0].provider)) && (!state.memory.lookup.pending.is_empty() || !mcp.is_empty()) {
+            mcp_step(mut mcp,mut state,exe,sub_user_home() ?? "")
+            runner.invalidate(.Main)
+        }
+        if live && !mcp_account_pending(state) && (state.memory.access.pending.is_some() || !grants.is_empty()) {
+            grant_step(mut grants,mut state,sub_user_home() ?? "")
+            runner.invalidate(.Main)
+        }
+        if live && (state.memory.slack || !probes.is_empty()) {
+            slack_step(mut probes,mut state)
+            runner.invalidate(.Main)
+        }
+        if live && !pictures_ready && !state.activation_review && state.package_preview.is_none() {
+            pictures_ready = attach_portraits(mut runner,mut state,base)
+        }
+        if live && (state.studio_space.chat.phase!=.Idle || !claude_jobs.is_empty()) {
+            let before=state.studio_space.chat.phase
+            claude_tick(mut state,mut claude_jobs)
+            if before!=state.studio_space.chat.phase {runner.invalidate(.Main)}
+        }
+        if live && state.studio_space.grants.open && state.studio_space.busy {
+            if wf_panel_tick(mut state,mut grant_jobs,exe) {runner.invalidate(.Main)}
+        } else if live && state.studio_space.busy {
+            space_service(mut runner,mut state)
+            runner.invalidate(.Main)
+        }
+        if live {look_sync(mut runner,mut state,active_root)}
+        if live && state.aside.copy {aside_copy(mut state,mut runner)}
+        if live && bot_visible(state) {composer_host(mut state,mut runner)}
+        if live && state.copy_target.is_some() {flush_reply_copy(mut state,mut runner)}
+        if live {picker_saved_tick(mut state,active_root)}
+        if live && state.package_pending {
+            let source = state.package_source.clone()
+            import_commit(mut state,source)
+            runner.invalidate(.Main)
+        }
+        if live && state.activation_requested {
+            activation_transition(mut state)
+            runner.invalidate(.Main)
+        }
+        if live && state.activation_review && state.activation_pending {
+            activation_commit(mut state)
+            runner.invalidate(.Main)
+        }
+        if live && (!side.is_empty() || aside_running(state.aside.chat)) {
+            aside_step(mut side,mut state,exe,true)
+        }
+        if live && (!parked.is_empty() || !state.parked.is_empty()) {tab_route(mut chats,mut parked,mut state)}
+        if live && background_active(state) {background_step(mut parked,mut state,active_root)}
+        if live && state.recovery.pending.is_some() {restore_open(mut state,active_root)}
+        if live && state.bot.stage == .Queued {restore_sync(mut state,mut writer,active_root,std.sys.Clock.now(),true)}
+        if live && (!chats.is_empty() || bot_watching(state.bot)) {
+            bot_step(mut chats,mut state,exe,BotAccess {desktop:true},active_root)
+            memory_commit(mut state,active_root)
+        }
+        if live {team_step(mut team,mut teammates,mut chats,mut state,exe,true)}
+        if live {provide {DeskWebNative} {browser_tick(mut web,mut state,mut chats,mut runner)}}
+        if live && state.memory.host {
+            if state.aside.shown && state.aside.worker && !state.aside.confirm && !side.is_empty() && worker_bound(state) {
+                if device_step(mut side[0],mut state.aside.chat) {state.aside.focus = true;state.refresh = true}
+            } else if !state.aside.shown && !chats.is_empty() && !state.inbox.open && bot_visible(state) && bot_target(state) {
+                if device_step(mut chats[0],mut state.bot) {state.service_token += 1;state.refresh = true}
+            }
+        }
+        if live {linear_live_desktop(mut chats,mut parked,mut state)}
+        if live {creative_sync(mut runner,mut state)}
+        if live {upload_pick_tick(mut upload_jobs,mut state,active_root)}
+        if live {upload_texture_sync(mut runner,mut state)}
+        if live {device_texture_sync(mut runner,mut state)}
+        if live && (!replacement.is_empty() || bot_watching(state.compact.chat)) {
+            compact_step(mut chats,mut replacement,mut state,exe,true)
+        }
+        if live && (state.console.open || !terminals.is_empty()) {console_step(mut state,mut terminals)}
+        if live && state.fleet_chat_enabled {automations_disk_step(mut auto_jobs,mut state,exe,STORE_DIR)}
+        if live && state.fleet_chat_enabled {
+            if state.wf_inbox.dirty {wf_inbox_sync(mut state,STORE_DIR)}
+            if !state.wf_inbox.pending_hold.is_empty() || !state.wf_inbox.dismiss_pending.is_empty() || !wf_inbox_jobs.is_empty() {
+                wf_inbox_tick(mut wf_inbox_jobs,mut state,exe,STORE_DIR)
+            }
+            graph_sync_session(mut state,active_root)
+        }
+        if live && state.fleet_chat_enabled {suggest_step(mut suggest_jobs,mut state,exe,active_root)}
+        if live {studio_step(mut state,active_root)}
+        if live && (state.tool_ms!=0 || state.fleet_session || state.fleet_tab==2 || !state.parked.is_empty()) {
+            tool_motion_step(mut state,std.sys.Clock.now()/1000000)
+        }
+        if live && (state.think_ms!=0 || state.fleet_session || bot_visible(state) || state.aside.shown) {
+            thinking_motion_step(mut state,std.sys.Clock.now()/1000000)
+        }
+        if live && follow_changed(mut state) {runner.invalidate(.Activity)}
+        if live && state.custom.demo.playing {reply_demo_step(mut state,std.sys.Clock.now()/1000000)}
+        if live && (state.bot.stage == .Sending || state.ink.line != 0 || state.refresh) {
+            stream_step(mut state,std.sys.Clock.now()/1000000)
+            if state.refresh { runner.invalidate_all(); state.refresh = false }
+        }
+        if state.recovery.enabled {
+            restore_sync(mut state,mut writer,active_root,std.sys.Clock.now(),!live)
+            if !panel.active {runner.set_idle_wait_ms(if !grant_jobs.is_empty() || !claude_jobs.is_empty() {40u64} else if writer.pending.is_some() {450u64} else {ui.app.DEFAULT_IDLE_WAIT_MS})}
+            if state.refresh {runner.invalidate_all();state.refresh = false}
+        }
+        if runner.has_open_error(.Main) { return 2u8 }
+        if !live { break }
+    }
+    if state.software.enabled && state.software.queued>state.software.current {
+        state.software.attempted=state.software.queued
+        state.software.dirty=true
+        update_save(mut state.software,STORE_DIR)
+        if update_idle(state) {let _=update_on_exit(state,exe,state.space_home)}
+    }
+    if state.save_failed { 3u8 } else { 0u8 }
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, std.sys.Host, DeviceNative, ConnectorPrompt, FleetKeychain, BundleDirectory, std.os.Libc, std.Unsafe } {
+        let args = std.os.args()
+        if args.len()==1 && args[0]=="--updates" {
+            std.sys.Stdio.eprintln("Run substrate-update beside SubstrateBlood. Use status, channel stable, channel beta, check, apply or rollback SLOT. Quit Substrate Blood before applying or rolling back.")
+            return 0u8
+        }
+        if !args.is_empty() && args[0]=="--devour-relay" {return devour_cli(args)}
+        let exe = try {std.sys.Process.self_path()?} catch {_ => ""}
+        if !args.is_empty() && args[0]=="--test-ui" {return trial_cli(args,exe)}
+        if args.len()==1 && args[0]=="--check-devour" {return devour_self_check(exe)}
+        let home = match std.sys.Env.var("HOME") {.Some(value) => value,.None => ""}
+        if !args.is_empty() && (args[0]=="--webflow-grant" || args[0]=="--webflow-grant-panel") {
+            if args.len()!=4 {return 2}
+            return wf_manage_cli(home,args[1],args[2],args[3],args[0]=="--webflow-grant-panel")
+        }
+        if args.len()==1 && args[0]=="--webflow-connectors" {return wf_scopes(home)}
+        if args.len()==4 && args[0]=="--webflow-eval" && args[1]=="--live-one" && profile_uuid(args[2]) {return wf_eval(home,args[3],true,false,args[2])}
+        if args.len()==3 && args[0]=="--webflow-eval" && args[1]=="--live-read" {return wf_eval(home,args[2],true,true)}
+        if args.len()==3 && args[0]=="--webflow-eval" && (args[1]=="--dry" || args[1]=="--live") {return wf_eval(home,args[2],args[1]=="--live")}
+        if args.len()==3 && args[0]=="--webflow-read" {return wf_scope_cli(home,args[1],args[2])}
+        if !args.is_empty() && (args[0]=="--create-space" || args[0]=="--check-space" || args[0]=="--space-route") {return space_command(args)}
+        if !args.is_empty() && (args[0]=="--tunnel-status" || args[0]=="--tunnel-spaces" || args[0]=="--tunnel-handoff") {return tunnel_command(args)}
+        if args.len()==1 && args[0]=="--verify-webflow-claude" {return claude_probe(home)}
+        if args.len()==3 && args[0]=="--space-image" && bundle_home_valid(home) {return space_image_command(home,args[1],args[2])}
+        if args.len()==1 && (args[0]=="--snapshot-webflow" || args[0]=="--check-webflow") {return webflow_command(home,args[0]=="--snapshot-webflow")}
+        if args.len()==1 && args[0]=="--audit-schedules-stdin" {return schedule_audit()}
+        if !args.is_empty() && (args[0]=="--turbopuffer-status" || args[0]=="--turbopuffer-search" || args[0]=="--turbopuffer-path") {return turbopuffer_cli(args,home)}
+        if args.len()==1 && args[0]=="--suggest-next" {return suggest_cli(exe,home)}
+        if args.len()==2 && args[0]=="--mcp-webflow-review" && wf121_private(args[1]) {return wf_hub_mcp_serve(home,args[1])}
+        if args.len()==1 && args[0]=="--mcp-webflow-review" {
+            return wf_hub_mcp_serve(home)
+        }
+        if args.len()==1 && args[0]=="--webflow-hub-health" {
+            return wf_hub_cli_health(home)
+        }
+        if args.len()==2 && args[0]=="--webflow-hold-check" {
+            return wf_hub_cli_hold_check(home, args[1])
+        }
+        if !args.is_empty() && args[0]=="--webflow-review-run" {
+            let target = if args.len()==3 && args[1]=="--version" { args[2].clone() } else { "" }
+            return wf_review_cli_run(exe, STORE_DIR, home, target)
+        }
+        if args.len()==2 && args[0]=="--webflow-designer-check" {
+            return wf_review_cli_designer(STORE_DIR, home, args[1])
+        }
+        if args.len()>=4 && args[0]=="--webflow-review-decide" && args[2]=="--action" {
+            let dry = args.len()==4 || (args.len()==5 && args[4]=="--dry-run")
+            return wf_review_cli_decide(STORE_DIR, args[1], args[3], dry)
+        }
+        if args.len()==1 && args[0]=="--automations-list" {return auto_cli_list(STORE_DIR)}
+        if !args.is_empty() && (args[0]=="--migrate-scan" || args[0]=="--migrate-preview" || args[0]=="--migrate-apply" || args[0]=="--migrate-rollback") {
+            return migrate_cli(args,home,STORE_DIR)
+        }
+        if args.len()==2 && args[0]=="--automations-import" {return auto_cli_import(STORE_DIR,args[1])}
+        if args.len()==2 && args[0]=="--automations-enable" {return auto_cli_toggle(STORE_DIR,args[1],true)}
+        if args.len()==2 && args[0]=="--automations-disable" {return auto_cli_toggle(STORE_DIR,args[1],false)}
+        if args.len()==1 && args[0]=="--automations-tick" {
+            let .Some(s) = fleet_open(FLEET_ROOT) else {std.sys.Stdio.eprintln("No verified Create Something snapshot in this folder.");return 2u8}
+            return auto_cli_tick(STORE_DIR,s.fleet)
+        }
+        if (args.len()==2 || (args.len()==3 && args[2]=="--skip-precheck")) && args[0]=="--automations-run" {
+            let .Some(s) = fleet_open(FLEET_ROOT) else {std.sys.Stdio.eprintln("No verified Create Something snapshot in this folder.");return 2u8}
+            return auto_cli_run(STORE_DIR,s.fleet,args[1],args.len()==3)
+        }
+        if args.len()==1 && args[0]=="--verify-identity-stdin" {return verify_identity_stdin()}
+        if args.len() == 1 && args[0] == "--drive-exchange" {return drive_worker()}
+        if args.len() == 2 && args[0] == "--mcp-server" {return mcp_server(args[1])}
+        if args.len() == 1 && args[0] == "--check-mcp-offline" {return mcp_check(exe)}
+        if args.len()==1 && args[0]=="--check-context-parity" {return provide {ContextAccess} {context_parity(exe,home)}}
+        if args.len()==1 && args[0]=="--check-context-sample" {return provide {ContextAccess} {context_smoke(exe)}}
+        if args.len()==1 && args[0]=="--check-context" {
+            let setup=provide {ContextAccess} {context_probe(exe,home)}
+            std.sys.Stdio.eprintln(context_summary(setup))
+            return if setup.bundled {0u8} else {2u8}
+        }
+        let startup = bundle_start(exe,home,args)
+        if startup == .Invalid {std.sys.Stdio.eprintln("Invalid Substrate Blood application or home directory.");return 2u8}
+        if startup == .Workspace || startup == .Check {
+            let s=starter_fleet()
+            if startup == .Check {
+                if !bundle_assets_check(exe,s) {return 2u8}
+                return fleet_check(s)
+            }
+            if update_exchange_pending(exe,home) {std.sys.Stdio.eprintln("Substrate Blood is changing builds. Reopen it after the update finishes.");return 2u8}
+            if !bundle_enter(home) {std.sys.Stdio.eprintln("Cannot open a private Substrate Blood folder in Application Support.");return 2u8}
+            fleet_enable(mut s,STORE_DIR)
+            s.ctx_default=true
+            s.autonomous=true
+            portable_spaces(mut s,home)
+            restore_start(mut s,STORE_DIR)
+            onboarding_start(mut s,STORE_DIR)
+            s.profiles=profile_catalog(home)
+            profile_restore(mut s.profiles,STORE_DIR)
+            s.onboarding.setup=setup_probe(home,s.profiles)
+            s.software=update_start(home,STORE_DIR)
+            s.onboarding.context=provide {ContextAccess} {context_probe(exe,home)}
+            if std.sys.Env.var("SUBSTRATE_BUNDLE_PREFLIGHT")==.Some("1") {
+                if !portable_preview(mut s,exe) {return 2u8}
+                std.sys.Stdio.eprintln("Standalone workspace rendered offscreen.")
+                return fleet_check(s)
+            }
+            return desktop_run(move s)
+        }
+        if args.len() == 1 && args[0] == "--verify-canon-codex" {return verify_canon_codex()}
+        if args.len() == 1 && args[0] == "--verify-canon-linear" {return verify_canon_linear()}
+        if args.len() == 1 && args[0] == "--verify-ctx-tool" {return verify_ctx_tool(.None)}
+        if args.len() == 1 && args[0] == "--verify-fleet-codex-tool" {return verify_fleet_codex_tool()}
+        if args.len() == 1 && args[0] == "--verify-splice-slack" {return verify_splice_slack()}
+        if args.len() == 1 && args[0] == "--snapshot-create-something" {return fleet_snapshot()}
+        if args.len() == 1 && (args[0] == "--workspace" || args[0] == "--fleet-chat" || args[0] == "--create-something" || args[0] == "--check-create-something") {
+            let .Some(s) = fleet_open(FLEET_ROOT) else {std.sys.Stdio.eprintln("No verified Create Something snapshot in this folder.");return 2u8}
+            if args[0] == "--check-create-something" {return fleet_check(s)}
+            if args[0] == "--fleet-chat" || args[0] == "--workspace" {fleet_enable(mut s,STORE_DIR);s.ctx_default = true;s.autonomous = true}
+            if args[0] == "--workspace" {s.space_home=home.clone();space_catalog(mut s,home);restore_start(mut s,STORE_DIR);onboarding_start(mut s,STORE_DIR);s.profiles=profile_catalog(home);profile_restore(mut s.profiles,STORE_DIR);s.onboarding.context=provide {ContextAccess} {context_probe(exe,home)}}
+            return desktop_run(move s)
+        }
+        if args.len() == 1 && (args[0] == "--bots" || args[0] == "--check-bots") {
+            let .Some(s) = roster_load() else {
+                std.sys.Stdio.eprintln("No usable roster. Check the activation directory, verified packages and 64-bot limit.")
+                return 2u8
+            }
+            if args[0] == "--check-bots" {
+                std.sys.Stdio.eprintln("Verified local bots: ${s.roster.len()}. No connection opened.")
+                return 0u8
+            }
+            return desktop_run(move s)
+        }
+        if args.len() == 1 && args[0] == "--prepare-nib" { return nib_prepare() }
+        if args.len() == 1 && args[0] == "--nib" { return activation_open(activation_fixture().hash,false) }
+        if args.len() == 2 && args[0] == "--activate-bot" { return activation_open(args[1],true) }
+        if args.len() == 2 && args[0] == "--open-bot" { return activation_open(args[1],false) }
+        if args.len() == 2 && args[0] == "--confirm-nib" { return nib_confirm(args[1]) }
+        if args.len() == 1 && args[0] == "--activation-sample" { return activation_check(false,"") }
+        if args.len() == 2 && args[0] == "--activation-once" { return activation_check(true,args[1]) }
+        if args.len() == 1 && args[0] == "--check-import-source" { return import_upstream() }
+        if args.len() == 2 && import_in(["--preview-bot","--import-bot","--review-bot","--inspect-bot"],args[0]) { return import_cli(args[0],args[1]) }
+        if args.len() == 3 && args[0] == "--stage-bot" { return import_cli(args[0],args[1],args[2]) }
+        if args.len() == 1 && args[0] == "--daily-read-sample" { return daily_observe(false,"") }
+        if args.len() == 2 && args[0] == "--daily-read-once" { return daily_observe(true,args[1]) }
+        if args.len() == 1 && args[0] == "--account-result" { return account_report() }
+        if args.len() == 1 && args[0] == "--account-view" { return account_render_record() }
+        if args.len() == 1 && args[0] == "--compare-live" { return resolver_prior() }
+        if args.len() == 1 && args[0] == "--compare-account" { return live_handoff() }
+        if args.len() == 1 && args[0] == "--previous-account" { return live_previous_report() }
+        if args.len() == 1 && args[0] == "--live-result" { return live_report() }
+        if args.len() == 1 && args[0] == "--live-view" { return live_render_record() }
+        if args.len() == 2 && args[0] == "--live-peer" { return live_peer(args[1]) }
+        if args.len() == 2 && args[0] == "--live-sample" { return live_sample_command(args[1]) }
+        if args.len() == 1 && args[0] == "--live-rehearse" { return live_rehearse() }
+        if args.len() == 2 && args[0] == "--live-once" { return live_once(args[1]) }
+        if args.len() == 2 && args[0] == "--account-fixture" { return account_peer(args[1]) }
+        if args.len() == 2 && args[0] == "--account-sample" { return account_sample_command(args[1]) }
+        if args.len() == 1 && args[0] == "--compare-connect" { return account_handoff() }
+        if args.len() == 1 && args[0] == "--bot-result" { return bot_report() }
+        if args.len() == 1 && args[0] == "--bot-result-view" { return bot_render_record() }
+        if args.len() == 1 && args[0] == "--chat-preflight" { return bot_preflight() }
+        if args.len() == 1 && args[0] == "--compare-chat" { return connection_handoff() }
+        if args.len() == 2 && args[0] == "--detail-fixture" {
+            return try {
+                let data = plan_line()?
+                let body = if args[1] == "linear" && data == profile_header("linear","lin_api_synthetic_fixture_123456") {
+                    r#"{"data":{"issue":{"id":"01234567-89ab-4cde-8f01-23456789abcd","description":"Reviewed excerpt"}}}"#
+                } else if args[1] == "notion" && data == profile_header("notion","ntn_synthetic_fixture_123456") {
+                    r#"{"object":"list","results":[{"object":"block","id":"01234567-89ab-4cde-8f01-23456789abcd","type":"paragraph","paragraph":{"rich_text":[{"type":"text","plain_text":"Reviewed excerpt"}]}}]}"#
+                } else if args[1] == "slack" && data == profile_header("slack","xoxb-synthetic-fixture-123456") {
+                    r#"{"ok":true,"messages":[{"type":"message","text":"Reviewed excerpt","user":"hidden"}]}"#
+                } else {return 2u8}
+                std.sys.Stdio.write_out(std.bytes.of_str("${body}\n200"))?
+                0u8
+            } catch {_ => 2u8}
+        }
+        if args.len() == 2 && (args[0] == "--profile-fixture" || args[0] == "--titles-fixture") {
+            return try {
+                let data = plan_line()?
+                let body = if args[1] == "linear" && data == "header = \"Authorization: lin_api_synthetic_fixture_123456\"\n" {
+                    r#"{"data":{"viewer":{"id":"01234567-89ab-4cde-8f01-23456789abcd"}}}"#
+                } else if args[1] == "notion" && data == "header = \"Authorization: Bearer ntn_synthetic_fixture_123456\"\n" {
+                    r#"{"object":"user","type":"bot","id":"01234567-89ab-4cde-8f01-23456789abcd"}"#
+                } else {return 2u8}
+                let payload = if args[0] == "--profile-fixture" {body.clone()} else if args[1] == "linear" {
+                    r#"{"data":{"viewer":{"assignedIssues":{"nodes":[{"identifier":"QA-42","title":"Review navigation","description":"hidden"}]}}}}"#
+                } else {
+                    r#"{"object":"list","results":[{"object":"page","properties":{"Name":{"type":"title","title":[{"plain_text":"Review navigation"}]}},"url":"hidden"}]}"#
+                }
+                std.sys.Stdio.write_out(std.bytes.of_str("${payload}\n200"))?
+                0u8
+            } catch {_ => 2u8}
+        }
+        if args.len() == 2 && args[0] == "--slack-fixture" && args[1] == "identity" {
+            return try {
+                if plan_line()? != "header = \"Authorization: Bearer xoxb-synthetic-fixture-123456\"\n" {return 2u8}
+                std.sys.Stdio.write_out(std.bytes.of_str("{\"ok\":true,\"team_id\":\"T123\",\"user_id\":\"U456\"}\n200"))?
+                0u8
+            } catch {_ => 2u8}
+        }
+        if args.len() == 2 && args[0] == "--bot-chat-fixture" { return chat_peer(args[1]) }
+        if args.len() == 1 && args[0] == "--scripted-provider" { return scripted_provider() }
+        if args.len() == 1 && args[0] == "--codex-fixture" { return codex_peer() }
+        if args.len() == 1 && args[0] == "--codex-session" { return session_peer() }
+        if args.len() == 1 && args[0] == "--codex-history" { return history_peer() }
+        if args.len() == 2 && args[0] == "--diagnostic-sample" { return diagnostic_example(args[1]) }
+        if args.len() == 2 && args[0] == "--subscription-fixture" { return sub_fixture(args[1]) }
+        if args.len() == 1 && args[0] == "--diagnostics" { return list_diagnostics() }
+        if args.len() == 1 && args[0] == "--receipt" { return display_receipt(false) }
+        if args.len() == 1 && args[0] == "--prior-receipt" { return display_receipt(true) }
+        if args.len()==1 && args[0]=="--check-codex-offline" {
+            // The offline schema suite reads synthetic examples relative to its working directory.
+            if exe.ends_with(".app/Contents/MacOS/SubstrateBlood") && !bundle_chdir(desktop_assets(exe)) {return 2u8}
+            return check_signed_out()
+        }
+        if args.len() == 1 && args[0] == "--check-native" { return inspect_native() }
+        if args.len() == 1 && args[0] == "--reproduce" { return reproduce() }
+        if args.len() == 1 && args[0] == "--compare-diagnostics" { return bot_handoff() }
+        if args.len() == 1 && args[0] == "--compare-native" { return compare_native() }
+        if args.len() == 1 && args[0] == "--compare-media" { return compare_media() }
+        if args.len() == 2 && args[0] == "--inventory" { return inventory(args[1]) }
+        if !args.is_empty() && args[0] == "--upstream" {
+            if args.len() == 1 { return upstream_check("",false) }
+            if args.len() == 2 { return upstream_check(args[1],false) }
+            if args.len() == 3 && args[2] == "--full" { return upstream_check(args[1],true) }
+            return 2u8
+        }
+        if args.is_empty() || (args.len() == 1 && args[0] == "--chat") { return desktop(new_desk(),false,true) }
+        if args.len() == 1 && args[0] == "--temporary" { return desktop(new_desk(),false) }
+        let inspect = args.len() == 1 && args[0] == "--check-local"
+        if args.len() != 1 || (!inspect && args[0] != "--local") || !prepare_store() {
+            std.sys.Stdio.eprintln("Use ./substrate --local for an isolated saved workspace, or ./substrate for a temporary one.")
+            return 2u8
+        }
+        let code = try {
+            std.sys.Fs.with_lock(STORE_LOCK, .ExclusiveNonBlocking) {
+                let .Some(d) = load_desk() else {
+                    std.sys.Stdio.eprintln("Cannot restore desk.json. The existing file has been preserved.")
+                    return 3u8
+                }
+                if inspect { 0u8 } else { desktop(move d, true) }
+            }?
+        } catch {
+            _ => {
+                std.sys.Stdio.eprintln("Could not acquire the local workspace lock. Another window may be using it.")
+                4u8
+            }
+        }
+        code
+    }
+}

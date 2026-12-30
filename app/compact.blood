@@ -1,0 +1,238 @@
+namespace substrate
+
+const CARRY_LIMIT:u64 = 8192
+enum CompactAction {Open,Reconnect,Saved(str,str),Toggle(u64),Recent,Reset,Cancel,Check,Start,Stage}
+struct CompactPlan {
+    reconnect:bool=false
+    profile:str=""
+    config:DailyConfig=DailyConfig {}
+    open:bool = false
+    epoch:u64 = 0
+    source:str = ""
+    key:str = ""
+    session:u64 = 0
+    stamp:u64 = 0
+    draft:str = ""
+    revision:u64 = 0
+    lines:Vec<Line> = []
+    chosen:Vec<bool> = []
+    sizes:Vec<u64> = []
+    bytes:u64 = 0
+    pairs:u64 = 0
+    note:str = ""
+    chat:BotChat = BotChat {}
+    focus:bool = false
+}
+
+fn compact_visible(s:State) -> bool {
+    let b = s.bot
+    !b.missing_thread && b.attachment.data.is_empty() && !b.picker.open && s.fleet_session && !s.memory.host && !s.aside.shown && !aside_running(s.aside.chat) && b.fleet_context.is_some() &&
+        !quick_chat(b) && b.stage == .Completed && b.opened && b.requests == b.completions &&
+        !b.leaving && !b.uncertain && !b.oversized && b.read_request.is_empty() &&
+        !b.lines.is_empty() && b.lines.len() <= FLEET_ARCHIVE_LINES && b.lines.len()%2 == 0 &&
+        !s.memory.failed && (!s.memory.saving || (s.memory.committed == b.completions &&
+            s.memory.archive.chats.len() < FLEET_ARCHIVE_CHATS))
+}
+
+fn compact_plan(lines:Vec<Line>,key:str,id:str,epoch:u64,stamp:u64,session:u64) -> CompactPlan {
+    let p = CompactPlan {open:true,lines:lines.clone(),key:key.clone(),source:id.clone(),epoch,stamp,session}
+    for n in 0..lines.len()/2 {
+        let q = lines[n*2]
+        let a = lines[n*2+1]
+        let bytes = if q.body.len()+a.body.len() > CARRY_LIMIT {CARRY_LIMIT+1}
+            else {
+                let pair:Vec<FleetResumeLine> = [FleetResumeLine {author:"",body:q.body.clone()},FleetResumeLine {author:a.author.clone(),body:a.body.clone()}]
+                std.json.encode(pair).len()
+            }
+        p.chosen.push(false)
+        p.sizes.push(bytes)
+    }
+    move p
+}
+
+// Re-number complete pairs in their original order. No executable records,
+// old meter stamps or unselected text are serialized into the next thread.
+fn compact_lines(p:CompactPlan) -> Vec<Line> {
+    let out:Vec<Line> = []
+    for i in 0..p.chosen.len() {
+        if !p.chosen[i] {continue}
+        let id = out.len()+1
+        let answer = p.lines[i*2+1]
+        out.push(Line {id,body:p.lines[i*2].body.clone()})
+        out.push(Line {id:id+1,parent:id,author:answer.author.clone(),body:answer.body.clone()})
+    }
+    move out
+}
+
+fn compact_history(p:CompactPlan) -> Option<str> {
+    if p.pairs == 0 {return .Some("")}
+    let lines = compact_lines(p)
+    if lines.len() >= FLEET_ARCHIVE_LINES || lines.len() != p.pairs*2 {return .None}
+    let raw = fleet_resume_context(FleetRecordChat {id:output_digest("handoff"),lines:move lines})
+    if raw.len() != p.bytes || raw.len() > CARRY_LIMIT || !fleet_resume_fits(raw) {return .None}
+    .Some(move raw)
+}
+
+// Share the exact JSON framing cost and reserved reply slot across both modes.
+fn compact_include(mut p:CompactPlan,i:u64) -> bool {
+    let size = p.sizes[i]
+    let next = p.bytes + (if p.pairs == 0 {size} else {size-1})
+    if next > CARRY_LIMIT || p.pairs+1 >= FLEET_ARCHIVE_LINES/2 {return false}
+    p.chosen[i] = true
+    p.bytes = next
+    p.pairs += 1
+    true
+}
+
+// An unconfirmed request is always outside the selectable prefix.
+fn reconnect_allowed(s:State) -> bool {
+    let b=s.bot
+    if b.issue!=.Transport && b.issue!=.Offline && !(b.issue==.Retry && b.retry_cause==.Offline) {return false}
+    if recovery_text(s).is_empty() || quick_chat(b) || b.leaving || !b.opened || !b.account_checked ||
+        !b.read_request.is_empty() || s.memory.failed || s.aside.shown || b.requests!=b.completions+1 ||
+        (s.memory.saving && (s.memory.committed!=b.completions || s.memory.archive.chats.len()>=FLEET_ARCHIVE_CHATS)) {return false}
+    let n=s.memory.prior.len()+2*b.completions
+    if n%2!=0 || n>FLEET_ARCHIVE_LINES || (b.lines.len()!=n+1 && b.lines.len()!=n+2) ||
+        !b.lines[n].author.is_empty() || (b.lines.len()==n+2 && b.lines[n+1].author!=b.name) {return false}
+    for i in 0..n {
+        let l=b.lines[i]
+        if l.id!=i+1 || l.body.trim().is_empty() || l.root_sequence!=0 ||
+            (i%2==0 && (!l.author.is_empty() || l.parent!=0)) ||
+            (i%2==1 && (l.author!=b.name || l.parent!=i)) ||
+            (i<s.memory.prior.len() && (l.body!=s.memory.prior[i].body || l.author!=s.memory.prior[i].author)) {return false}
+    }
+    true
+}
+
+fn reconnect_prefix(s:State) -> Vec<Line> {
+    let lines:Vec<Line>=[]
+    let count=s.memory.prior.len()+2*s.bot.completions
+    for i in 0..count {lines.push(s.bot.lines[i].clone())}
+    move lines
+}
+
+fn reconnect_matches(s:State) -> bool {
+    let lines=s.compact.lines
+    if lines.len()!=s.memory.prior.len()+2*s.bot.completions {return false}
+    for i in 0..lines.len() {
+        if lines[i].body!=s.bot.lines[i].body || lines[i].author!=s.bot.lines[i].author {return false}
+    }
+    true
+}
+
+fn compact_bound(s:State) -> bool {
+    let p = s.compact
+    p.open && p.source.is_empty() && p.stamp == s.service_token && p.session == s.bot.session &&
+        p.key == s.bot.key && p.draft == s.bot.draft && p.revision == s.bot.revision &&
+        bot_target(s) && (if p.reconnect {reconnect_allowed(s) && p.profile==s.bot.profile &&
+            p.config==s.bot.config && reconnect_matches(s)} else {compact_visible(s)})
+}
+
+fn compact_reset(mut s:State) {
+    s.compact = CompactPlan {epoch:s.compact.epoch+1}
+    s.refresh = true
+}
+
+fn compact_action(mut s:State,stamp:u64,epoch:u64,action:CompactAction,mut cmds:ui.Cmds<Msg>) {
+    if stamp != s.service_token || epoch != s.compact.epoch || s.aside.shown || !s.fleet_chat_enabled || s.local {return}
+    if !s.compact.open {
+        if action is .Reconnect && reconnect_allowed(s) {
+            s.compact=compact_plan(reconnect_prefix(s),s.bot.key,"",epoch+1,stamp,s.bot.session)
+            s.compact.reconnect=true
+            s.compact.draft=s.bot.draft.clone()
+            s.compact.revision=s.bot.revision
+            s.compact.profile=s.bot.profile.clone()
+            s.compact.config=s.bot.config.clone()
+            let count=s.compact.chosen.len()
+            for offset in 0..count {
+                if !compact_include(mut s.compact,count-1-offset) {break}
+            }
+        } else if action is .Open && compact_visible(s) && bot_target(s) {
+            s.compact = compact_plan(s.bot.lines,s.bot.key,"",epoch+1,stamp,s.bot.session)
+            s.compact.draft = s.bot.draft.clone()
+            s.compact.revision = s.bot.revision
+        } else if action is .Saved(key,id) && !s.fleet_session && s.fleet_tab == 6 && !s.memory.load &&
+            !s.memory.failed && !s.memory.erase && !s.memory.confirm && s.memory.selected == id &&
+            s.memory.owner == key && s.memory.archive.chats.len() < FLEET_ARCHIVE_CHATS &&
+            s.desk.active < s.fleet.len() && key == "fleet/${s.fleet[s.desk.active].id}" {
+            for c in s.memory.archive.chats {
+                if c.id == id {s.compact = compact_plan(c.lines,key,id,epoch+1,stamp,0)}
+            }
+        }
+        if s.compact.open {cmds.focus(ui.key("compact").child("top").child("cancel"));s.refresh = true}
+        return
+    }
+    if action is .Cancel {
+        let from_chat = s.compact.source.is_empty()
+        let reconnect=s.compact.reconnect
+        compact_reset(mut s)
+        if reconnect {cmds.focus(bot_page().child("outcome").child("options").child("continue"))}
+        else if from_chat {cmds.focus(usage_button())}
+        else {cmds.focus(ui.key("fleet").child("reader").child("page-${s.desk.active}-6-0").child("compact"))}
+        return
+    }
+    if s.compact.stamp != stamp {return}
+    s.refresh = true
+    if action is .Start && s.compact.chat.stage == .Checked && compact_bound(s) && daily_can_start(s.compact.chat) {
+        s.compact.chat.stage = .Starting
+        s.compact.chat.action_stamp = epoch
+        return
+    }
+    if s.compact.chat.stage != .Closed {return}
+    s.compact.note = ""
+    if action is .Toggle(i) && i < s.compact.chosen.len() {
+        let size = s.compact.sizes[i]
+        if s.compact.chosen[i] {
+            s.compact.pairs -= 1
+            s.compact.bytes -= if s.compact.pairs == 0 {size} else {size-1}
+            s.compact.chosen[i] = false
+        } else if !compact_include(mut s.compact,i) {
+            s.compact.note = "This turn won’t fit. Choose fewer or shorter turns."
+        }
+        return
+    }
+    if action is .Recent {
+        if s.compact.pairs != 0 {return}
+        let n = s.compact.chosen.len()
+        for offset in 0..n {
+            let i = n-1-offset
+            if !compact_include(mut s.compact,i) {
+                s.compact.note = if offset == 0 {"The latest turn exceeds 8,192 bytes. Choose earlier turns manually."}
+                    else if offset+1 >= FLEET_ARCHIVE_LINES/2 {"Left out the oldest turn to make room for a new reply."}
+                    else {"Turn ${i+1} wouldn’t fit. Only newer turns are selected."}
+                break
+            }
+        }
+        if s.compact.pairs > 0 {cmds.focus(ui.key("compact").child("actions").child("reset"))}
+        return
+    }
+    if action is .Reset {
+        for i in 0..s.compact.chosen.len() {s.compact.chosen[i] = false}
+        s.compact.bytes = 0
+        cmds.focus(ui.key("compact").child("top").child("recent"))
+        s.compact.pairs = 0
+        return
+    }
+    let .Some(history) = compact_history(s.compact) else {return}
+    if action is .Stage && !s.compact.source.is_empty() && !history.is_empty() && !s.fleet_session &&
+        s.fleet_tab == 6 && s.memory.selected == s.compact.source && s.memory.owner == s.compact.key &&
+        !s.memory.erase && !s.memory.failed && !s.memory.load {
+        s.memory = FleetMemory {owner:s.compact.key.clone(),archive:s.memory.archive.clone(),saving:true,
+            fork_from:s.compact.source.clone(),prior:compact_lines(s.compact),resume:move history}
+        s.fleet_skill = .None
+        s.fleet_tab = 4
+        compact_reset(mut s)
+        cmds.focus(ui.key("fleet").child("reader").child("chat-actions").child("continue"))
+        return
+    }
+    if !(action is .Check) {return}
+    if !compact_bound(s) {s.compact.note = "The source chat changed. Cancel and review it again.";return}
+    let b = s.bot
+    let instructions = fleet_instructions(s.fleet[s.desk.active],.None)
+    if instructions.is_empty() {s.compact.note = "This role cannot open a fresh chat.";return}
+    let controls = if b.fleet_context is .Some(prev) {prev.controls} else {BotControlFlags {}}
+    let context = FleetContext {controls,key:b.key.clone(),name:b.name.clone(),history:move history,
+        checksum:output_digest(instructions),instructions}
+    s.compact.chat = BotChat {profile:b.profile.clone(),enabled:true,session:stamp+1,at:b.at,stage:.Connecting,route:.Codex,
+        key:b.key.clone(),name:b.name.clone(),config:b.config.clone(),catalog:b.catalog.clone(),fleet_context:.Some(move context)}
+}

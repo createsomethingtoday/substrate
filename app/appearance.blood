@@ -1,0 +1,131 @@
+namespace substrate
+
+// Chat prose and editing use the native system face at all widths.
+// Use Geist for interface labels and OpenMono for code and identifiers.
+const CHAT_TEXT:f32 = 13.0
+const CHAT_CODE:f32 = 12.0
+const CHAT_LEADING:f32 = 20.0
+const CHAT_COLUMN:f32 = 736.0
+const CHAT_UI:f32 = 14.0
+
+fn transcript_inset(small:bool) -> f32 {if small {7.0} else {33.0}}
+
+// Orca light palette with neutral surfaces and text.
+const PAPER: u32 = 0xffffff
+const CHROME: u32 = 0xf5f5f5
+const LINE: u32 = 0xe5e5e5
+const WASH: u32 = 0xeaeaea
+const ACTIVE: u32 = 0xdddddd
+const INK: u32 = 0x0a0a0a
+const BODY: u32 = 0x272727
+const MUTED: u32 = 0x565656
+const LINK: u32 = 0x0969da
+const ALERT: u32 = 0x9b4119
+
+fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+fn font(size: f32, bold: bool) -> ui.Font {
+    ui.Font.sized(size, if bold { CHROME_SEMIBOLD } else { CHROME_REGULAR })
+}
+
+fn label_style(mut v: ui.View<Msg>, size: f32, color: u32, bold: bool) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(rgb(color)), font: font(size, bold) })
+}
+
+fn surface(mut v: ui.View<Msg>, color: u32, radius: f32) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(rgb(color)), radius })
+}
+
+fn action_style(mut v: ui.View<Msg>, fill: u32, color: u32, size: f32, bold: bool) -> ui.StyleId {
+    let dark = fill == INK || fill == 0x171717
+    v.style(ui.Style {
+        bg: .Some(rgb(fill)), color: .Some(rgb(color)),
+        hover_bg: .Some(rgb(if dark { 0x303030 } else { WASH })),
+        pressed_bg: .Some(rgb(if dark { 0x404040 } else { ACTIVE })),
+        pressed_color: .Some(rgb(if dark { color } else { INK })),
+        font: font(size, bold), radius: 7.0, pad: ui.Insets.xy(9.0, 5.0)
+    })
+}
+
+fn field_style(mut v: ui.View<Msg>, fill: u32, size: f32, face:u8 = CHROME_REGULAR) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(rgb(fill)), color: .Some(rgb(INK)), font: ui.Font.sized(size,face),
+        radius: 8.0, pad: ui.Insets.xy(10.0, 6.0), caret_ink: .Some(rgb(LINK))
+    })
+}
+
+// Use a real button for focus, activation and the accessibility name. Its
+// decorative symbol is drawn separately so all glyphs have a readable label.
+fn icon_button(mut v: ui.View<Msg>, key: str, label: str, icon: str, size: f32, active: bool, move msg: Msg, unavailable: bool = false) {
+    let style = v.style(ui.Style {
+        bg: .Some(if active { rgb(ACTIVE) } else { ui.Color.clear() }),
+        color: .Some(ui.Color.clear()), hover_bg: .Some(rgb(WASH)),
+        pressed_bg: .Some(rgb(0xd4d4d4)), font: font(1.0, false), radius: 7.0, pad: ui.Insets.zero()
+    })
+    v.stack(key, ui.Box { w: .Fixed(size), h: .Fixed(size) }) { mut v =>
+        v.button_box("action", label, .Fill, .Fill, style, move msg)
+        if unavailable { v.describe(ui.DISABLED, "No destination") }
+        else if active { v.describe(ui.SELECTED, "") }
+        if icon=="doc.on.doc" || icon=="arrowshape.turn.up.left" || icon=="sidebar.left" {
+            workspace_icon(mut v,icon,size,if unavailable {0xa3a3a3} else if active {INK} else {MUTED})
+            return
+        }
+        v.system_symbol("icon", icon, size, if size > 30.0 { 16.0 } else if size == 26.0 { 15.0 } else { 13.0 }, if size == 26.0 {2} else {1}, .Color(rgb(if unavailable {0xa3a3a3} else if active { INK } else { MUTED })))
+        v.decorative()
+    }
+}
+
+fn separator(mut v: ui.View<Msg>, key: str, vertical: bool) {
+    let style = surface(mut v, LINE, 0.0)
+    if vertical { v.rect(key, ui.Box { w: .Fixed(1.0), h: .Fill, style }) }
+    else { v.rect(key, ui.Box { h: .Fixed(1.0), style }) }
+    v.decorative()
+}
+
+fn avatar(mut v: ui.View<Msg>, entry: Entry) {
+    if entry.kind == .Project {
+        v.system_symbol("folder", "folder", 29.0, 17.0, 1, .Color(rgb(MUTED)))
+        v.decorative()
+        return
+    }
+    if entry.kind == .Group {
+        let base = surface(mut v, entry.color, 12.0)
+        v.col("group", ui.Box { w: .Fixed(31.0), h: .Fixed(31.0), style: base, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            v.system_symbol("team", "person.2.fill", 22.0, 15.0, 1, .Color(rgb(PAPER)))
+        }
+        return
+    }
+    let base = surface(mut v, 0x252729, 8.0)
+    let face = v.style(ui.Style {
+        bg: .Some(rgb(entry.color)), border: .Some(rgb(0xcbb69c)), border_w: 1.0, radius: 5.0
+    })
+    let eye = surface(mut v, 0xffe2a8, 2.0)
+    v.col("avatar", ui.Box { w: .Fixed(31.0), h: .Fixed(31.0), style: base, align: .Center, justify: .Center, gap: 2.0 }) { mut v =>
+        v.decorative()
+        v.rect("antenna", ui.Box { w: .Fixed(6.0), h: .Fixed(2.0), style: eye })
+        v.row("face", ui.Box { w: .Fixed(21.0), h: .Fixed(15.0), align: .Center, justify: .Center, gap: 5.0, style: face }) { mut v =>
+            v.rect("left", ui.Box { w: .Fixed(3.0), h: .Fixed(5.0), style: eye })
+            v.rect("right", ui.Box { w: .Fixed(3.0), h: .Fixed(5.0), style: eye })
+        }
+    }
+}
+
+fn fit(mut v: ui.View<Msg>, text: str, width: f32, size: f32, bold: bool) -> str {
+    let f = font(size, bold)
+    if v.measure_text(text, f) <= width { return text.clone() }
+    let low = 0u64
+    let high = text.len()
+    let available = width - v.measure_text("…", f)
+    while low < high {
+        let mid = (low + high + 1) / 2
+        let end = text.floor_char_boundary(mid)
+        if v.measure_text(text[0..end], f) > available { high = mid - 1 }
+        else { low = mid }
+    }
+    let end = text.floor_char_boundary(low)
+    "${text[0..end]}…"
+}
+
+fn metadata_style(mut v:ui.View<Msg>,size:f32,color:u32) -> ui.StyleId {
+    v.style(ui.Style {font:font(size,false),color:.Some(rgb(color))})
+}

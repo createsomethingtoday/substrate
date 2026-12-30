@@ -1,0 +1,41 @@
+namespace substrate
+
+test "daily role accepts a bounded visible line and inherits the built-in" {
+    assert daily_role_valid("")
+    assert daily_role("local/kata",DailyConfig {}) == bot_role("local/kata")
+    let custom = DailyConfig {role:"Review the café layout and clarify next steps."}
+    assert daily_config_valid(custom)
+    assert daily_role("local/kata",custom) == custom.role
+    assert daily_role("local/unknown",custom).is_empty()
+    assert daily_role("../kata",custom).is_empty()
+    assert daily_role("local/kata",DailyConfig {role:"line\nbreak"}).is_empty()
+    assert daily_role_valid(std.text.repeat("a",240))
+    assert !daily_role_valid(std.text.repeat("a",241))
+    assert daily_role_valid(std.text.repeat("🌿",120))
+    assert !daily_role_valid(std.text.repeat("🌿",121))
+    assert daily_role_valid(std.text.repeat("é",240))
+    assert daily_role_valid("x")
+    for bad in [" "," leading","trailing ","a\tb","a\nb","a\rb",std.text.repeat("a",4096)] {
+        assert !daily_role_valid(bad)
+        assert !daily_config_valid(DailyConfig {role:bad.clone()})
+    }
+}
+
+test "daily role rejects disguised bidi invisible and non-line Unicode" {
+    // JSON escapes keep invisible test inputs visible in this source.
+    for raw in [r#""a\u0000b""#,r#""a\u0085b""#,r#""a\u00adb""#,
+        r#""a\u034fb""#,r#""a\u061cb""#,r#""a\u200bb""#,
+        r#""a\u200db""#,r#""a\u2028b""#,r#""a\u202eb""#,
+        r#""a\u2066b""#,r#""a\u2800b""#,r#""a\u3164b""#,
+        r#""a\ufe0fb""#,r#""a\ufeffb""#,r#""a\udb40\udc01b""#] {
+        let role = std.json.decode<str>(raw)?
+        assert !daily_role_valid(role)
+    }
+}
+
+test "daily role survives launch resets and is validated with other settings" {
+    let config = DailyConfig {model:"gpt-6.1-sol",effort:"high",role:"Review this layout."}
+    assert daily_config_agent(config,.Codex) == config
+    assert daily_config_agent(config,.Claude) == DailyConfig {agent:.Claude,role:config.role.clone()}
+    assert daily_role("local/kata",DailyConfig {model:"bad value",role:"Review."}).is_empty()
+}

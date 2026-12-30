@@ -1,0 +1,221 @@
+namespace substrate
+
+// A single foreground read owns one scoped server until its clean exit.
+// The server catalog supplies neither executable paths nor authority.
+@derive(Copy,Eq)
+enum McpPhase {Starting,Listing,Reading,Closing}
+struct McpWorker {
+    child:std.sys.IoChild,start:u64,generation:u64,owner:str,provider:str,query:str,
+    phase:McpPhase = .Starting,id:u64 = 1,data:Vec<u8> = [],result:str = "",
+    names:Vec<str> = [],cursors:Vec<str> = [],found:bool = false
+}
+
+fn mcp_tool_for(provider:str) -> str {
+    if provider == "role-context" {return "read_role_context"}
+    if provider == "repository-context" {return "search_repository_paths"}
+    mcp_extra_tool(provider)
+}
+
+fn mcp_compatible(provider:str,schema:str) -> bool {
+    let obj = try {std.json.decode<std.json.Value>(schema)?} catch {_ => return false}
+    let .Object {keys,..} = obj else {return false}
+    if !unique_object_tree(obj) || keys.len() != 4 || rpc_text(obj,"type") != "object" ||
+        rpc_field(obj,"additionalProperties").encode() != "false" {return false}
+    let props = rpc_field(obj,"properties")
+    let required = rpc_field(obj,"required").encode()
+    if provider == "scoped-input" {return obj.encode() == mcp_extra_schema(provider)}
+    if provider == "role-context" || !mcp_extra_tool(provider).is_empty() {return props.encode() == "{}" && required == "[]"}
+    let .Object {keys:fields,..} = props else {return false}
+    let q = rpc_field(props,"query")
+    let .Object {keys:constraints,..} = q else {return false}
+    provider == "repository-context" && fields.len() == 1 && constraints.len() == 3 &&
+        required == "[\"query\"]" && rpc_text(q,"type") == "string" &&
+        rpc_field(q,"minLength").encode() == "1" && rpc_field(q,"maxLength").encode() == "512"
+}
+
+fn mcp_command(exe:str,mode:str,bot:FleetBot,home:str,query:str = "") -> Option<std.sys.Command> needs {std.sys.Fs,std.os.Libc} {
+    if !exe.starts_with("/") {return .None}
+    let cmd = diagnostic_command(exe,mode)
+    cmd.args[3] = "--mcp-server"
+    if mode == "fixture" || mode == "timeout" || mode == "malformed" {return .Some(move cmd)}
+    if !(local_assigned(bot,mode) || (ext_provider(mode) && profile_eligible(bot,mode))) || !home.starts_with("/") || home == "/" {return .None}
+    let scope = FleetBot {id:bot.id.clone(),folder:bot.folder.clone(),name:bot.name.clone(),agent:"codex",
+        avatar:"",soul:"Local",skills:[],connectors:["MCP · ${mode}"],paused:false}
+    cmd.env = .Some(["HOME=${home}","SUBSTRATE_MCP_BOT=${std.json.encode(scope)}"])
+    let files = Vec.new<str>()
+    if mode == "chrome-devtools" || ext_provider(mode) {
+        cmd.args[1].push(" (allow process-exec (literal \"/usr/bin/curl\"))")
+        if mode == "chrome-devtools" {cmd.args[1].push(" (allow network-outbound (remote ip \"localhost:9222\"))")}
+        else {cmd.args[1].push(" (allow network-outbound (remote tcp \"*:443\") (remote udp \"*:53\") (remote tcp \"*:53\") (remote unix-socket (path \"/private/var/run/mDNSResponder\")))")}
+        cmd.timeout_ns = FLEET_SLACK_LIMIT
+        return .Some(move cmd)
+    }
+    if mcp_extra_local(mode) {
+        files = if mode == "scoped-input" {mcp_scoped_files(home,bot,query.trim())} else {mcp_sources(home,bot,mode)}
+        if files.is_empty() {return .None}
+    } else if mode == "role-context" {
+        let dir = "${home}/Library/Application Support/orca-dev-business-suggestions/bots/${bot.folder}"
+        files = ["${dir}/bot.json","${dir}/ROLE-CONTEXT.md"]
+    } else {
+        let link = "${home}/.local/bin/cs-complete-search"
+        let reader = try {std.sys.Fs.resolve(link)?} catch {_ => return .None}
+        let dir = try {std.path.parent(reader)?} catch {_ => return .None}
+        files = [link,reader,"${dir}/approved-manifest.sha256","${dir}/manifest.json","${dir}/revision.txt"]
+    }
+    cmd.args[1].push(" (allow file-read-metadata)")
+    for path in files {cmd.args[1].push(" (allow file-read* (literal ${std.json.encode(path)}))")}
+    .Some(move cmd)
+}
+
+fn mcp_close(move p:McpWorker) needs {std.sys.Process} {
+    let McpWorker {child,..} = move p
+    child.abort()
+}
+
+fn mcp_stop(mut pool:Vec<McpWorker>) needs {std.sys.Process} {
+    if !pool.is_empty() {try {mcp_close(pool.swap_remove(0)?)} catch {_ => {}}}
+}
+
+fn mcp_start(mut pool:Vec<McpWorker>,cmd:std.sys.Command,generation:u64,owner:str,provider:str,query:str,token:str = "") -> bool needs {std.sys.Process,std.sys.Clock} {
+    if !pool.is_empty() || (!local_connector(provider) && !ext_provider(provider)) ||
+        (ext_provider(provider) && !profile_token_valid(provider,token)) ||
+        (provider == "scoped-input" && !sub_digest(query.trim())) ||
+        (provider == "repository-context" && (query.trim().is_empty() || query.len() > 512)) {return false}
+    try {
+        let child = std.sys.spawn_io(cmd,std.sys.SpawnOptions {stdin:.Pipe,stdout:.Capture,stderr:.Null,own_group:true,reset_sigpipe:true})?
+        pool.push(McpWorker {child:move child,generation,owner:owner.clone(),provider:provider.clone(),query:query.clone(),start:std.sys.Clock.now()})
+        if ext_provider(provider) && !fleet_write_open(mut pool[0].child,std.json.encode(token)) {mcp_stop(mut pool);return false}
+        if !fleet_write_open(mut pool[0].child,mcp_initialize()) {mcp_stop(mut pool);return false}
+        true
+    } catch {_ => false}
+}
+
+fn mcp_advance(mut p:McpWorker,raw:str) -> bool needs {std.sys.Process} {
+    if p.phase == .Starting {
+        if !mcp_ready(raw) || !fleet_write_open(mut p.child,mcp_initialized()) {return false}
+        p.phase = .Listing
+        p.id += 1
+        return fleet_write_open(mut p.child,mcp_list(p.id,""))
+    }
+    if p.phase == .Listing {
+        let .Some(page) = mcp_page(raw,p.id) else {return false}
+        let name = mcp_tool_for(p.provider)
+        for tool in page.tools {
+            if p.names.len() >= 128 {return false}
+            for seen in p.names {if seen == tool.name {return false}}
+            p.names.push(tool.name.clone())
+            if name == tool.name {
+                if !mcp_compatible(p.provider,tool.schema) {return false}
+                p.found = true
+            }
+        }
+        p.id += 1
+        if !page.cursor.is_empty() {
+            if p.cursors.len() >= 7 {return false}
+            for seen in p.cursors {if seen == page.cursor {return false}}
+            p.cursors.push(page.cursor.clone())
+            return fleet_write_open(mut p.child,mcp_list(p.id,page.cursor))
+        }
+        if !p.found {return false}
+        p.phase = .Reading
+        let args = if p.provider == "scoped-input" {"{\"digest\":${std.json.encode(p.query.trim())}}"} else if p.provider != "repository-context" {"{}"} else {"{\"query\":${std.json.encode(p.query.trim())}}"}
+        return fleet_write_open(mut p.child,mcp_call(p.id,name,args))
+    }
+    if p.phase != .Reading {return false}
+    let .Some(result) = mcp_result(raw,p.id) else {return false}
+    if result.trim().is_empty() || std.json.encode(result).len() > 24000 {return false}
+    p.result = result.clone()
+    p.phase = .Closing
+    p.child.close_stdin()
+    true
+}
+
+fn mcp_poll(mut p:McpWorker,limit:u64 = 5000000000) -> Option<str> needs {std.sys.Process,std.sys.Clock} {
+    let now = std.sys.Clock.now()
+    if now < p.start || now-p.start >= limit {return .Some("")}
+    let bytes = std.bytes.Bytes.new()
+    let n = try {p.child.read_stdout_within(mut bytes,0)?} catch {
+        std.sys.IoError {kind:.TimedOut,..} => return .None
+        _ => return .Some("")
+    }
+    if n == 0 {
+        if p.phase != .Closing || !p.data.is_empty() {return .Some("")}
+        try {
+            let .Some(code) = p.child.wait_within(1000000)? else {return .None}
+            if code == .Code(0u8) {return .Some(p.result.clone())}
+        } catch {_ => {}}
+        return .Some("")
+    }
+    // One outstanding request. Extra bytes after a reply would predate the next request.
+    if p.phase == .Closing || n > 1048576-p.data.len() {return .Some("")}
+    let remaining = n
+    for byte in bytes.view_of() {
+        remaining -= 1
+        if byte == 10 {
+            if remaining != 0 {return .Some("")}
+            let raw = try {std.text.from_utf8(p.data)?} catch {_ => return .Some("")}
+            p.data = []
+            if !mcp_advance(mut p,raw) {return .Some("")}
+            return .None
+        }
+        p.data.push(byte)
+    }
+    .None
+}
+
+fn mcp_step(mut pool:Vec<McpWorker>,mut s:State,exe:str,home:str) needs {std.sys.Process,std.sys.Clock,std.sys.Fs,std.os.Libc} {
+    let provider = s.memory.lookup.pending.clone()
+    let owner = s.memory.lookup.owner.clone()
+    let query = if provider == "scoped-input" {s.memory.lookup.digest.clone()} else {s.memory.lookup.query.clone()}
+    let i = s.desk.active
+    if home.is_empty() || s.fleet_session || !s.fleet_chat_enabled || s.fleet_tab != 2 || i >= s.fleet.len() ||
+        i >= s.desk.spaces.len() || s.desk.spaces[i].entry.key != "fleet/${owner}" ||
+        s.fleet[i].id != owner || !local_assigned(s.fleet[i],provider) || s.memory.access.removing ||
+        s.memory.access.pending.is_some() || s.memory.slack || provider != s.memory.snapshot_provider ||
+        owner != s.memory.access.owner || provider != s.memory.access.provider {
+        mcp_stop(mut pool)
+        s.memory.lookup.pending = ""
+        return
+    }
+    if !pool.is_empty() && (pool[0].generation != s.mcp_generation || pool[0].owner != owner ||
+        pool[0].provider != provider || pool[0].query != query) {mcp_stop(mut pool)}
+    if pool.is_empty() {
+        let cmd = mcp_command(exe,provider,s.fleet[i],home,query)
+        if cmd is .Some(command) && mcp_start(mut pool,command,s.mcp_generation,owner,provider,query) {return}
+        local_finish(mut s.memory,.None)
+        return
+    }
+    if mcp_poll(mut pool[0]) is .Some(text) {
+        mcp_stop(mut pool)
+        local_finish(mut s.memory,if text.is_empty() {.None} else {.Some(text.clone())})
+        s.refresh = true
+    } else {
+        s.memory.lookup.note = match pool[0].phase {
+            .Starting => "Connecting to local MCP…"
+            .Listing => "Checking available tools…"
+            .Reading => "Reading local context…"
+            .Closing => "Verifying response…"
+        }
+    }
+}
+
+fn mcp_check(exe:str) -> u8 needs {std.sys.Process,std.sys.Clock,std.sys.Fs,std.sys.Stdio,std.os.Libc} {
+    let pool = Vec.new<McpWorker>()
+    defer {for p in move pool {mcp_close(move p)}}
+    let bot = FleetBot {id:"fixture",folder:"fixture",name:"Fixture",agent:"codex",avatar:"",soul:"Local",skills:[],connectors:[],paused:false}
+    for provider in ["role-context","repository-context"] {
+        let .Some(cmd) = mcp_command(exe,"fixture",bot,"") else {return 2}
+        if !mcp_start(mut pool,cmd,1,bot.id,provider,"README") {return 3}
+        let expected = if provider == "role-context" {"Fixture role"} else {"Fixture paths"}
+        loop {
+            if mcp_poll(mut pool[0]) is .Some(text) {
+                if text != expected {std.sys.Stdio.eprintln("MCP check failed at request ${pool[0].id}");return 4}
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(8))
+        }
+        mcp_stop(mut pool)
+    }
+    std.sys.Stdio.eprintln("Substrate MCP offline · 2 scoped tools verified")
+    0
+}

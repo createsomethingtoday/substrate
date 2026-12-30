@@ -1,0 +1,94 @@
+namespace substrate
+
+fn failed_question() -> State {
+    let s = fleet_picker_fixture()
+    s.ctx_default = true
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s,.Fleet(.Tab(4)),mut cmds)
+    on(mut s,.Fleet(.Host),mut cmds)
+    on(mut s,.Fleet(.Continue),mut cmds)
+    bot_test_event(mut s,.Connect)
+    s.bot.opened = true
+    s.bot.account_checked = true
+    s.bot.stage = .Sending
+    s.bot.uncertain = true
+    s.bot.requests = 2
+    s.bot.completions = 1
+    s.bot.lines = [Line {id:1,body:"Earlier question"},Line {id:2,parent:1,author:s.bot.name.clone(),body:"Earlier answer"},
+        Line {id:3,body:"What changed in the Webflow validator?"},Line {id:4,parent:3,author:s.bot.name.clone(),body:"Partial response"}]
+    bot_failed(mut s.bot,.Deadline)
+    move s
+}
+
+test "timeout recovery requires explicit confirmation before carrying the question" {
+    let s = failed_question()
+    assert bot_target(s) && s.memory.host
+    bot_test_event(mut s,.ConfirmDraft)
+    assert s.fleet_session && !s.bot.leaving
+    bot_test_event(mut s,.RecoverDraft)
+    assert s.fleet_session && s.bot.leaving && s.bot.requests==2
+    let stamp = s.service_token
+    bot_test_event(mut s,.Keep)
+    assert !s.bot.leaving && s.bot.lines.len()==4
+    bot_test_event(mut s,.RecoverDraft)
+    let cmds = ui.Cmds.new<Msg>()
+    let at = current(s.desk)
+    on(mut s,.Bot(at,stamp,.ConfirmDraft),mut cmds)
+    assert s.fleet_session && s.bot.leaving
+    bot_test_event(mut s,.ConfirmDraft)
+    assert !s.fleet_session && s.bot.at.is_none() && s.service.is_none() && s.fleet_tab==4
+    assert s.memory.draft=="What changed in the Webflow validator?" && s.memory.timeout_draft
+    assert !s.memory.host && !s.memory.share && s.memory.resume.is_empty() && !s.memory.saving
+    assert s.bot.requests==0 && s.bot.lines.is_empty() && s.bot.read_request.is_empty()
+}
+
+test "timeout carry rejects unsaved work mismatched binding and other terminal states" {
+    let s = failed_question()
+    assert !recovery_text(s).is_empty()
+    s.bot.draft = "Unsent edits"
+    assert recovery_text(s)=="Unsent edits"
+    s.bot.draft = ""
+    s.aside.exists = true
+    assert recovery_text(s).is_empty()
+    s.aside.exists = false
+    s.memory.saving = true
+    assert recovery_text(s).is_empty()
+    s.memory.committed = s.bot.completions
+    assert !recovery_text(s).is_empty()
+    s.memory.failed = true
+    assert recovery_text(s).is_empty()
+    s.memory.failed = false
+    s.bot.issue = .Transport
+    assert !recovery_text(s).is_empty()
+    s.bot.issue = .SignIn
+    assert recovery_text(s).is_empty()
+    s.bot.issue = .Deadline
+    s.bot.uncertain = false
+    assert recovery_text(s).is_empty()
+    s.bot.uncertain = true
+    s.bot.key = "fleet/wrong-bot"
+    assert recovery_text(s).is_empty()
+}
+
+test "timeout carry compact review focuses Keep and never sends" {
+    provide {ui.WindowHost,std.sys.Host} {
+        let s = failed_question()
+        let scene = ui.Scene.open<Msg>(4096,550.0,460.0)
+        scene.prefer(.Instant)
+        frame(mut scene,s)
+        let outcome = bot_page().child("outcome")
+        let review = outcome.child("recover-draft")
+        assert inside_output(scene,outcome,review)
+        assert click(mut scene,mut s,review)
+        let actions = bot_page().child("end-actions")
+        assert scene.focused() == actions.child("keep")
+        assert inside_output(scene,actions,actions.child("confirm-draft"))
+        assert s.bot.requests == 2 && s.bot.recovering_draft
+        assert click(mut scene,mut s,actions.child("keep"))
+        assert !s.bot.recovering_draft && !s.bot.leaving && s.bot.requests == 2
+        assert click(mut scene,mut s,review)
+        assert click(mut scene,mut s,actions.child("confirm-draft"))
+        assert !s.fleet_session && s.memory.timeout_draft
+        assert s.memory.draft == "What changed in the Webflow validator?"
+    }
+}

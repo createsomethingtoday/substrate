@@ -1,0 +1,39 @@
+namespace substrate
+
+test "Webflow candidate eligibility requires the assigned reader and safe input" {
+    let m=SpaceProfile {id:"d61f78c3-bf78-47c4-84fe-77bb7d87a0ca",name:"Fixture",model:"claude-opus-5-5",
+        folder:"relay-marketplace-coordinator",skills:[],connectors:["GitHub","MCP · composio","MCP · webflow-runlayer"]}
+    let value="synthetic-input-00000001"
+    for key in ["github","composio","runlayer"] {
+        assert wf_verify_eligible(m,key,value)
+        for invalid in ["","short","\n"," bad value","${value}\nheader = x","${value}\"","${value}\\"] {
+            assert !wf_verify_eligible(m,key,invalid)
+        }
+    }
+    for key in ["cloudflare","zendesk","templates","other"] {assert !wf_verify_eligible(m,key,value)}
+    m.folder="marketplace-engineer"
+    m.connectors=["MCP · cloudflare"]
+    assert wf_verify_eligible(m,"cloudflare",value)
+    assert !wf_verify_eligible(m,"composio",value)
+    m.folder="library-reviewer"
+    m.connectors=["MCP · webflow-zendesk"]
+    assert wf_verify_eligible(m,"zendesk",value)
+    m.model="claude-opus-5-5 · Paused"
+    assert !wf_verify_eligible(m,"zendesk",value)
+}
+
+test "Webflow candidate verification rejects unrelated tools and false positive envelopes" {
+    let good=r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"zendesk_get_ticket","inputSchema":{"type":"object"}}]}}"#
+    assert wf_verify_discovery("zendesk",good)
+    assert !wf_verify_discovery("zendesk",good.replace("zendesk_get_ticket","zendesk_get_ticket_other"))
+    assert !wf_verify_discovery("github",good)
+    assert wf_verify_discovery("runlayer",good.replace("zendesk_get_ticket","fixture"))
+    for service in ["runlayer","zendesk"] {
+        assert !wf_verify_discovery(service,r#"{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}"#)
+        assert !wf_verify_discovery(service,good.replace("\"id\":1","\"id\":2"))
+        assert !wf_verify_discovery(service,good.replace("\"result\":","\"error\":{},\"result\":"))
+        assert !wf_verify_discovery(service,good.replace("\"tools\":","\"isError\":true,\"tools\":"))
+        assert !wf_verify_discovery(service,good.replace("inputSchema","bad"))
+    }
+    assert !wf_github_active(r#"{"state":"active","organization":{"login":"webflow"},"errors":[]}"#)
+}

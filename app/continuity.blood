@@ -1,0 +1,184 @@
+namespace substrate
+
+// Recorded metadata for one dispatched turn. A blank turn means the write
+// was reserved locally but no matching turn/start reply has been observed.
+@derive(std.Json)
+struct SessionLink {
+    thread: str
+    turn: str = ""
+    number: u64
+    refusals: u64 = 0
+    reviewed: bool = false
+}
+
+@derive(Copy, Eq, std.Json) enum Trial { Normal, Wait, Busy, Mismatch, Lost }
+@derive(Copy, Eq, std.Json) enum Unsent { None, Cancelled, Busy, Restart, Refused, Save }
+@derive(std.Json)
+struct Acquisition {
+    refusals: u64 = 0
+    trial: Trial = .Normal
+}
+
+// Fixture process bootstrap only, outside the app-server stream. Recreate
+// the isolated server's state from this single chat, never from a profile.
+@derive(std.Json)
+struct SessionSeed {
+    thread: str
+    turn: str
+    resume: bool
+    previous: str
+    count: u64
+    mode: str
+}
+
+fn trial_mode(trial: Trial) -> str {
+    match trial {
+        .Normal => "normal"
+        .Wait => "wait"
+        .Busy => "busy"
+        .Mismatch => "mismatch"
+        .Lost => "lost"
+    }
+}
+
+fn active_chat(c: Chat) -> bool { c.opening.is_some() || running(c) }
+
+fn latest_link(c: Chat) -> Option<u64> {
+    let n = c.turns.len()
+    while n > 0 {
+        n -= 1
+        if c.turns[n].link.is_some() { return .Some(n) }
+    }
+    .None
+}
+
+fn review_required(t: Turn) -> bool {
+    if t.end == .Uncertain || t.end == .Interrupted || t.end == .Invalid ||
+       t.end == .Unconfirmed || t.end == .TimedOut { return true }
+    if t.end != .Failed || t.events.is_empty() { return false }
+    let tail = t.events[t.events.len() - 1].kind
+    tail != .ContextLimit && tail != .Fail
+}
+
+fn recovery_target(c: Chat) -> Option<u64> {
+    let .Some(k) = latest_link(c) else { return .None }
+    let .Some(link) = c.turns[k].link else { return .None }
+    if !link.reviewed && review_required(c.turns[k]) { return .Some(k) }
+    .None
+}
+
+fn confirm_recovery(mut d: Desk, at: Visit, run: str) -> bool {
+    if at != current(d) { return false }
+    let c = d.spaces[at.space].chats[at.chat]
+    if active_chat(c) || c.pending > 0 { return false }
+    let .Some(k) = recovery_target(c) else { return false }
+    if c.turns[k].events[0].run != run { return false }
+    let .Some(link) = c.turns[k].link else { return false }
+    let updated = link.clone()
+    updated.reviewed = true
+    d.spaces[at.space].chats[at.chat].turns[k].link = .Some(move updated)
+    true
+}
+
+fn acquire_token(at: Visit, epoch: u64) -> str { "open_${at.space}_${at.chat}_${epoch}" }
+
+fn queued_prompt(c: Chat) -> str {
+    let text = c.draft.trim()
+    if !text.starts_with("/codex ") { return "" }
+    text[7..text.len()].trim().clone()
+}
+
+fn begin_resume(mut c: Chat, prompt: str) -> Outcome {
+    if recovery_target(c).is_some() { return .ReviewFirst }
+    if c.epoch >= 4_294_967_295 { return .Full }
+    if queued_prompt(c) != prompt.trim() { c.draft = "/codex ${prompt.trim()}" }
+    c.epoch += 1
+    c.opening = .Some(Acquisition { trial: c.trial })
+    c.trial = .Normal
+    c.unsent = .None
+    .Started
+}
+
+fn leave_unsent(mut c: Chat, reason: Unsent) {
+    c.opening = .None
+    c.unsent = reason
+    c.trial = .Normal
+}
+
+fn make_seed(c: Chat, run: str) -> SessionSeed {
+    let thread = "thr_${run}"
+    let previous = ""
+    let count = 0u64
+    for t in c.turns {
+        if t.link is .Some(link) {
+            thread = link.thread.clone()
+            // Recall is a read of the fixture, not a new subject. Consecutive
+            // reads should still return the most recent ordinary prompt.
+            if t.end == .Complete && t.events[0].text != "recall" {
+                previous = t.events[0].text.clone()
+                count += 1
+            }
+        }
+    }
+    if c.archive is .Some(a) {
+        thread = a.thread.clone()
+        if count == 0 {
+            previous = a.entries[a.entries.len()-1].prompt.clone()
+            count = 1
+        }
+    }
+    let mode = if c.opening is .Some(opening) { trial_mode(opening.trial) } else { "normal" }
+    SessionSeed { thread: move thread, turn: "turn_${run}", resume: c.opening.is_some(), previous: move previous, count, mode }
+}
+
+fn valid_links(c: Chat, at: Visit) -> bool {
+    let thread = ""
+    let number = 0u64
+    let blocked = false
+    if c.archive is .Some(a) {
+        if !valid_archive(a,at) { return false }
+        thread = a.thread.clone()
+        number = ARCHIVE_COUNT
+    }
+    for t in c.turns {
+        if t.events.is_empty() { return false }
+        let .Some(link) = t.link else {
+            if t.end == .Uncertain || (t.provider == .Codex && number > 0) { return false }
+            continue
+        }
+        if blocked || t.provider != .Codex || link.refusals > 40 || (link.reviewed && !review_required(t)) { return false }
+        let run = run_id(at, t.root)
+        if number == 0 {
+            if link.refusals != 0 { return false }
+            thread = "thr_${run}"
+        }
+        number += 1
+        if link.thread != thread || link.number != number { return false }
+        if link.turn.is_empty() {
+            if t.end != .Active && t.end != .Uncertain && t.end != .Unconfirmed { return false }
+            if t.events.len() > 2 || (t.events.len() == 2 && t.events[1].kind != .StopRequest) { return false }
+        } else if link.turn != "turn_${run}" || t.end == .Uncertain { return false }
+        blocked = !link.reviewed && review_required(t)
+    }
+    if c.epoch > 4_294_967_295 || (number == 0 && (c.epoch != 0 || c.trial != .Normal || c.unsent != .None)) { return false }
+    // Ordinary threads start once. An archive always resumes, including
+    // its first local turn. Imported exchanges never consume local epochs.
+    let resumes = if c.archive.is_some() { number - ARCHIVE_COUNT } else if number > 0 { number - 1 } else { 0u64 }
+    if c.epoch < resumes { return false }
+    if c.trial != .Normal && (c.draft != "/codex recall" || c.trial == .Mismatch || blocked ||
+        c.unsent != .None || active_chat(c) || c.pending != 0) { return false }
+    if c.unsent != .None && (blocked || c.epoch <= resumes || active_chat(c) || c.pending != 0) { return false }
+    if c.opening is .Some(pending) {
+        if number == 0 || blocked || c.epoch == 0 || c.epoch <= resumes || c.pending != 0 || running(c) { return false }
+        if pending.refusals > 40 || c.unsent != .None || c.trial != .Normal || c.lines.len()+2 > MAX_LINES { return false }
+    }
+    if c.unsent != .None || c.opening.is_some() {
+        let prompt = queued_prompt(c)
+        if prompt.is_empty() || prompt.len() > 1024 { return false }
+        if prompt.starts_with("task ") {
+            let title = prompt[5..prompt.len()].trim()
+            if title.len() > 512 || !single_line(title, 512) { return false }
+        }
+    }
+    true
+}

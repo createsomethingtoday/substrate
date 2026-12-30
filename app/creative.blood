@@ -1,0 +1,77 @@
+namespace substrate
+
+const CREATIVE:str = "images"
+const CREATIVE_SCOPE:str = "Generate one PNG per message with Codex. Uses your subscription and saves the image on this Mac. Requires image support on your account."
+const CREATIVE_BASE:str = "You are creating a finished image for the user. Use the built-in image_generation tool once, requesting PNG output. Produce the requested image, not a brief or instructions. Do not use a shell, read files, call connectors, or claim an image exists without a successful result. Substrate saves the actual image. Do not include local paths."
+
+fn creative_chat(b:BotChat) -> bool {
+    let .Some(c) = b.fleet_context else {return false}
+    b.route==.Codex && !b.sample_check && !c.quick && !c.detail && (
+        (c.provider==CREATIVE && c.channels.is_empty() && c.instructions.ends_with(CREATIVE_BASE)) ||
+        (c.provider=="host" && c.channels==HOST_MARK && c.instructions.ends_with(HOST_BASE)))
+}
+
+// Paths are local presentation state. They never become the user's draft,
+// provider history, or authorized input to a file-reading tool.
+fn creative_collect(mut w:BotWorker,mut b:BotChat,root:str) needs {std.sys.Fs} {
+    if !w.wire.creative || w.wire.image_result.is_empty() || b.stage!=.Completed {return}
+    if !creative_chat(b) || w.fixed || w.observe_only || !w.turn_written || b.leaving ||
+        w.wire.phase!=.Complete || w.session!=b.session || b.at!=.Some(w.owner) ||
+        !task_matches(w.wire,b) || b.requests!=w.wire.requests || b.lines.is_empty() ||
+        b.lines[b.lines.len()-1].author.is_empty() {
+        w.wire.image_result = ""
+        bot_failed(mut b,.Unsupported)
+        return
+    }
+    let path:Option<str> = if !root.is_empty() && archive_directory(root) {
+        let dir = try {std.sys.Fs.resolve(root)?} catch {_ => ""}
+        creative_store(dir,w.wire.image_result)
+    } else {Option.None}
+    w.wire.image_result = ""
+    let last = b.lines.len()-1
+    if path is .Some(saved) {
+        b.image_path = saved.clone()
+        b.art_status=""
+        b.art_pending=""
+        b.image_line = b.lines[last].id
+        if b.lines[last].body.trim().is_empty() {b.lines[last].body = "PNG saved on this Mac."}
+    } else {
+        b.lines[last].body = "The image could not be verified and saved. Nothing was resent."
+    }
+}
+
+fn creative_upload(mut win:ui.Window,path:str) -> DeviceTexture needs {ui.WindowHost,std.sys.Fs} {
+    let texture = DeviceTexture {key:path.clone()}
+    try {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path,CREATIVE_PNG_BYTES)?
+        let digest = std.enc.hex_str_in(std.crypto.sha256(bytes.view_of()),.Lower)
+        if !path.ends_with("/images/${digest}.png") || !creative_png_header(bytes.view_of()) {return move texture}
+        let img = image.png_decode(bytes.view_of(),image.Caps {max_pixels:CREATIVE_PNG_PIXELS,max_chunks:8192},.Libpng)?
+        texture.handle = win.upload_image(img.pixels.view_of(),img.w.to_u64(),img.h.to_u64())
+        texture.w = img.w.to_f32()
+        texture.h = img.h.to_f32()
+    } catch {_ => {}}
+    move texture
+}
+
+fn creative_sync<W: std.Storable>(mut runner:ui.app.Runner<W,Msg>,mut s:State) needs {ui.WindowHost,std.sys.Fs} {
+    let path = if s.aside.shown {s.aside.chat.image_path.clone()} else {s.bot.image_path.clone()}
+    if path==s.artwork.key {return}
+    let lease = runner.take_slot(0)
+    if move lease is .Some(slot) {
+        defer runner.restore_slot(0,move slot)
+        if !s.artwork.handle.is_none() {slot.sh.release_image(s.artwork.handle)}
+        s.artwork = if path.is_empty() {DeviceTexture {}} else {creative_upload(mut slot.sh,path)}
+        s.refresh = true
+    }
+}
+
+fn creative_preview(mut v:ui.View<Msg>,t:DeviceTexture,b:BotChat,width:f32) {
+    if b.image_path.is_empty() {return}
+    if t.key==b.image_path && !t.handle.is_none() && t.w>0.0 && t.h>0.0 {
+        let scale = std.num.min(1.0f32,std.num.min(width/t.w,420.0/t.h))
+        v.image_styled("artwork",ui.Size {w:t.w*scale,h:t.h*scale},t.handle,surface(mut v,CHROME,6.0))
+        v.describe(0u8,"Generated image")
+    }
+    v.text_box("image-path",b.image_path,.Fill,.Hug,label_style(mut v,12.0,MUTED,false))
+}

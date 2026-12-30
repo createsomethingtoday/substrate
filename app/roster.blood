@@ -1,0 +1,42 @@
+namespace substrate
+
+// Use the selected key for new chats and the original owner for a worker
+// already in flight. A display name never selects a role or sign-in.
+fn roster_identity(s:State,key:str) -> Option<ActivatedBot> {
+    if s.roster.is_empty() {return s.activation.clone()}
+    for bot in s.roster {
+        if bot.key == key {return .Some(bot.clone())}
+    }
+    .None
+}
+
+// Only full, revalidated activation records enter the roster. Reject partial
+// catalogs so a changed package cannot silently disappear or take a new slot.
+fn roster_load(root:str = IMPORT_HOME,settings:str = STORE_DIR) -> Option<State> needs {std.sys.Fs} {
+    try {
+        if !(std.sys.Fs.lstat(root)?.kind is .Dir) {return .None}
+        let hashes:Vec<str> = []
+        let suffix = ".activation.json"
+        for item in std.sys.Fs.list(root)? {
+            if !item.name.ends_with(suffix) {continue}
+            if hashes.len() >= MAX_SPACES || item.name.len() != 64+suffix.len() {return .None}
+            let hash = item.name[0..64].clone()
+            if !sub_digest(hash) {return .None}
+            hashes.push(move hash)
+        }
+        if hashes.is_empty() {return .None}
+        hashes.sort()
+        let s = State {desk:Desk {},daily_enabled:true,bot:BotChat {enabled:true}}
+        for hash in hashes {
+            let .Some(bot) = activation_load(hash,root) else {return .None}
+            let one = activation_restore(bot,settings)
+            let space = one.desk.spaces[0].clone()
+            space.entry.summary = "Codex · ${hash[0..10]}"
+            s.desk.spaces.push(move space)
+            s.preferences.push(one.preferences[0].clone())
+            s.roster.push(bot.clone())
+        }
+        s.activation = .Some(s.roster[0].clone())
+        .Some(move s)
+    } catch { _ => .None }
+}

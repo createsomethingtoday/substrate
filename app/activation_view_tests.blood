@@ -1,0 +1,73 @@
+namespace substrate
+
+fn activation_review_fixture() -> State {
+    State {desk:new_desk(),activation_review:true,activation:.Some(ActivatedBot {
+        hash:"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        key:"imported/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",name:"Review sample",
+        role:"Synthetic role for review only. Help organize the sample checklist. Ask before changing a task. Do not use private history."
+    })}
+}
+
+test "activation review shows exact staged identity role and consent at three sizes" {
+    for size in [(550.0f32,460.0f32),(880.0f32,540.0f32),(1120.0f32,740.0f32)] {
+        let (w,h) = size
+        let s = activation_review_fixture()
+        let scene = ui.Scene.open<Msg>(1024,w,h)
+        scene.prefer(.Instant)
+        frame(mut scene,s)
+        let page = ui.key("activation-review")
+        let details = page.child("details")
+        let .Some(bot) = s.activation else { assert false; return }
+        assert native_label(scene,details.child("name")) == bot.name
+        assert native_label(scene,details.child("role")) == bot.role
+        assert native_label(scene,details.child("digest")) == bot.hash
+        assert native_label(scene,page.child("provider")).contains("Check sign-in")
+        assert native_label(scene,page.child("boundaries")).contains("No private history")
+        let actions = page.child("actions")
+        for id in [page.child("provider"),page.child("boundaries"),actions.child("cancel"),actions.child("activate")] {
+            assert inside_output(scene,page,id)
+        }
+        assert !s.activation_pending && !bot_watching(s.bot)
+        event(mut scene,mut s,.Key {key:.Tab})
+        assert scene.focused() == actions.child("cancel")
+        event(mut scene,mut s,.Key {key:.Tab})
+        assert scene.focused() == actions.child("activate")
+        assert click(mut scene,mut s,actions.child("activate"))
+        assert s.activation_pending && !bot_watching(s.bot)
+        assert scene.rect_of(actions.child("activate")).is_none()
+    }
+}
+
+test "activation review error and missing artifact keep cancellation available" {
+    let s = activation_review_fixture()
+    s.notice = "Synthetic activation failure. The staged artifact changed."
+    let scene = ui.Scene.open<Msg>(1024,550.0,460.0)
+    scene.prefer(.Instant)
+    frame(mut scene,s)
+    let page = ui.key("activation-review")
+    assert native_label(scene,page.child("error")) == s.notice
+    assert inside_output(scene,page,page.child("actions").child("cancel"))
+    s.activation = .None
+    scene.invalidate()
+    frame(mut scene,s)
+    assert scene.rect_of(page.child("actions").child("activate")).is_none()
+    assert native_label(scene,page.child("actions").child("cancel")) == "Close"
+    assert click(mut scene,mut s,page.child("actions").child("cancel"))
+    assert !s.activation_pending
+}
+
+test "activation review synthetic offscreen evidence at three sizes" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for size in [(550u64,460u64),(880u64,540u64),(1120u64,740u64)] {
+            let (w,h) = size
+            let s = activation_review_fixture()
+            assert capture(s,"plan/activate-review",w,h)
+            s.notice = "Synthetic activation failure. The staged artifact changed."
+            assert capture(s,"plan/activate-error",w,h)
+            s.notice = ""
+            s.activation_pending = true
+            assert capture(s,"plan/activate-pending",w,h)
+        }
+    }
+}

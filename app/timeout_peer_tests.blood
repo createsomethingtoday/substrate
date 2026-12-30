@@ -1,0 +1,53 @@
+namespace substrate
+
+// Recovery uses only the denied-network peer pipe and never submits the draft.
+test "CTX timeout recovery opens a fresh peer with only the unanswered question" {
+    provide {std.sys.Host} {
+        if std.sys.Env.var("SUBSTRATE_HOST_PEER")!=.Some("1") {return}
+        let s = fleet_live_fixture()
+        s.fleet[0].connectors = []
+        s.memory = FleetMemory {}
+        s.ctx_default = true
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s,.Fleet(.Continue),mut cmds)
+        fleet_probe_action(mut s,.Connect)
+        let question = "Which acceptance checks remain for the CTX reader?"
+        s.bot.stage = .Sending
+        s.bot.requests = 2
+        s.bot.completions = 1
+        s.bot.opened = true
+        s.bot.acknowledged = true
+        s.bot.started = true
+        s.bot.uncertain = true
+        s.bot.lines = [
+            Line {id:1,body:"Read the earlier CTX notes."},
+            Line {id:2,author:"Codex",body:"Earlier synthetic answer."},
+            Line {id:3,body:question.clone()},
+            Line {id:4,author:"Codex",body:"Partial synthetic answer that must not become a draft."}
+        ]
+        bot_failed(mut s.bot,.Deadline)
+        assert s.bot.stage==.Failed && s.bot.issue==.Deadline && s.bot.uncertain
+        fleet_probe_action(mut s,.RecoverDraft)
+        fleet_probe_action(mut s,.ConfirmDraft)
+        assert !s.fleet_session && s.memory.draft==question
+        on(mut s,.Fleet(.Continue),mut cmds)
+        fleet_probe_action(mut s,.Connect)
+        let pool = Vec.new<BotWorker>()
+        defer bot_shutdown(move pool)
+        let cmd = bot_fixture_command(std.sys.Fs.resolve(".blood/host-candidate")?,"host-ctx")
+        assert cmd.program==SUB_SANDBOX && cmd.args[1].contains("(deny network*)")
+        assert bot_child(mut pool,s.bot,cmd,"")
+        let budget = bot_begin()
+        while bot_left(budget)>18_000_000_000 && s.bot.stage!=.Ready {
+            bot_pump(mut pool[0],mut s,BotAccess {desktop:true})
+            assert s.bot.stage!=.Failed && s.bot.stage!=.Cancelled
+            if s.bot.stage==.Checked {fleet_probe_action(mut s,.StartChat)}
+            std.sys.Clock.sleep(std.time.millis(12))
+        }
+        assert s.bot.stage==.Ready && s.bot.draft==question
+        assert s.bot.requests==0 && s.bot.completions==0 && pool[0].wire.requests==0
+        assert s.bot.lines.is_empty() && !s.bot.uncertain
+        assert s.bot.read_request.is_empty() && s.bot.read_choice.is_none()
+        assert s.bot.host_output.is_empty() && pool[0].wire.tool.channels==CTX_MARK
+    }
+}

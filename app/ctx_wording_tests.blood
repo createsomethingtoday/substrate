@@ -1,0 +1,37 @@
+namespace substrate
+
+test "CTX wording keeps ranked terms out of the draft and preserves evidence" {
+    let q="whether visible lengthy"
+    let ctx=SuggestionSource {kind:"local_ctx",label:"CTX",citation:"session-1",excerpt:"Earlier discussion: the transcript stays visible during lengthy conversations."}
+    let req=SuggestRequest {user_prompt:"Check previous decisions",assistant_reply:"The latest answer stays visible."}
+    let items=suggest_build_items(req,q,"Local CTX",[ctx.clone()],TurbopufferResult {},[])
+    assert items.len()==1 && items[0].id=="sug-ctx-2"
+    assert items[0].text=="Does this reply conflict with any decisions in CTX?"
+    assert items[0].why.contains("Local CTX") && items[0].why.contains(q)
+    assert items[0].sources[0].citation==ctx.citation && items[0].sources[0].excerpt==ctx.excerpt
+}
+
+test "CTX wording distinguishes team advice from workspace rules" {
+    let req=SuggestRequest {user_prompt:"Check previous decisions",assistant_reply:"Flick recommends a retry."}
+    let q="retry visible lengthy"
+    let ctx=SuggestionSource {kind:"blood_ctx",label:"Blood CTX",citation:"session-2",excerpt:"Earlier decision: keep retry visible"}
+    let mem=suggest_match_memory(["Keep the retry button visible."],q)
+    let both=suggest_build_items(req,q,"Blood CTX",[ctx],TurbopufferResult {},mem)
+    assert both.len()==1 && both[0].sources.len()==2
+    assert both[0].text=="Check the team’s next steps against decisions in CTX."
+    let rules=suggest_build_items(req,q,"none",[],TurbopufferResult {},mem)
+    assert rules.len()==1 && rules[0].text=="Check the team’s next steps against the workspace rules."
+    req.assistant_reply="Retry now."
+    let single=suggest_build_items(req,q,"none",[],TurbopufferResult {},mem)
+    assert single.len()==1 && single[0].text=="Does this reply conflict with the workspace rules?"
+}
+
+test "CTX wording never treats ranked terms as a topic in other cards" {
+    let req=SuggestRequest {user_prompt:"Review a.blood and b.blood",assistant_reply:"Check both files."}
+    let q="whether visible lengthy"
+    let repo=TurbopufferResult {hits:[TurbopufferHit {path:"a.blood",citation:"a"},TurbopufferHit {path:"b.blood",citation:"b"}]}
+    let cards=suggest_build_items(req,q,"none",[],repo,[])
+    assert cards.len()==2 && cards[1].text.contains("b.blood") && !cards[1].text.contains(q)
+    let fallback=suggest_build_items(req,q,"none",[],TurbopufferResult {},[])
+    assert fallback.len()==1 && !fallback[0].text.contains(q)
+}

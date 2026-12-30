@@ -1,0 +1,132 @@
+namespace substrate
+
+fn live_test_complete() -> LiveTrace {
+    LiveTrace {outcome:.Confirmed,phase:.Complete,catalog:.ChatGPT,pressed:true,launched:true,init_sent:true,ready_sent:true,account_reads:1,
+        read_written:true,account_checked:true,check_visible:true,start_pressed:true,thread_requests:1,
+        role_written:true,thread_opened:true,composer_focused:true,send_pressed:true,send_reserved:true,
+        turn_requests:1,turn_written:true,turn_accepted:true,turn_started:true,message_done:true,completed:true,
+        exact_text:true,visible_in_chat:true,eof:true,clean_exit:true,reaped:true,cleaned_up:true,desk_unchanged:true}
+}
+fn live_test_failure() -> LiveTrace {
+    LiveTrace {outcome:.Provider,phase:.Account,catalog:.RpcError,pressed:true,launched:true,init_sent:true,ready_sent:true,account_reads:1,
+        read_written:true,signal:.Internal,reason:.CloudRequestFailed,detail:.AccountCheckFailed,issue:.Service,
+        eof:true,clean_exit:true,reaped:true,cleaned_up:true,desk_unchanged:true}
+}
+fn live_test_binding() -> LiveBinding {
+    LiveBinding {source_sha256:output_digest("sources"),samples_sha256:output_digest("samples"),
+        executable_sha256:output_digest("binary"),folder_sha256:output_digest("local-folder"),
+        system_ca_sha256:output_digest("synthetic-ca"),protocol_sha256:live_protocol_digest(),
+        qualified:account_test_moment("12:00:00"),example:live_test_complete()}
+}
+fn live_test_result(guard: str, trace: LiveTrace) -> str {
+    let r = LiveReceipt {source:.ExistingSignIn,reservation:output_digest(guard),began:account_test_moment("12:01:01"),
+        ended:account_test_moment("12:01:04"),trace:trace.clone(),verified:live_complete(trace)}
+    "${std.json.encode(r)}\n"
+}
+
+test "live storage crashed reservations cannot be renewed and durable send marker is exclusive" {
+    provide { std.sys.Host } {
+        for sent in [false,true] {
+            let root = sub_scratch()?
+            defer { let _ = try std.sys.Fs.remove_tree(root) }
+            let p = live_test_binding()
+            let raw = "${std.json.encode(p)}\n"
+            let g = LiveReservation {binding:output_digest(raw),reserved:account_test_moment("12:01:00")}
+            let guard = "${std.json.encode(g)}\n"
+            let digest = output_digest(guard)
+            let folder = "${root}/live-check"
+            assert live_store_at(root,p.source_sha256,p.executable_sha256,p.folder_sha256,p.samples_sha256).kind == .Missing
+            assert sub_write_once(root,LIVE_REHEARSAL,raw)
+            assert !sub_write_once(root,LIVE_REHEARSAL,raw)
+            assert live_reserve_at(root,guard) && !live_reserve_at(root,guard)
+            assert live_pending_at(root,digest,false) && !live_pending_at(root,digest,true)
+            assert !live_mark_at(root,output_digest("other"))
+            assert live_store_at(root,p.source_sha256,p.executable_sha256,p.folder_sha256,p.samples_sha256).kind == .Invalid
+            if sent {
+                assert live_mark_at(root,digest) && !live_mark_at(root,digest)
+                assert live_pending_at(root,digest,true) && !live_pending_at(root,digest,false)
+                assert !sub_write_once(folder,"send-once.sha256","changed")
+                assert live_store_at(root,p.source_sha256,p.executable_sha256,p.folder_sha256,p.samples_sha256).kind == .Invalid
+            }
+            let trace = if sent { live_test_complete() } else { live_test_failure() }
+            let result = live_test_result(guard,trace)
+            assert sub_write_once(folder,"result.json",result)
+            assert !live_pending_at(root,digest,sent) && !live_reserve_at(root,guard) && !live_mark_at(root,digest)
+            assert live_store_at(root,p.source_sha256,p.executable_sha256,p.folder_sha256,p.samples_sha256).kind == .Invalid
+            assert sub_write_once(folder,"result.sha256","${output_digest(result)}\n")
+            let h = live_store_at(root,p.source_sha256,p.executable_sha256,p.folder_sha256,p.samples_sha256)
+            assert h.kind == .Saved && h.when == "2026-12-24 12:01 UTC" && live_complete(h.trace) == sent
+            let old = output_digest("old")
+            assert live_store_at(root,old,p.executable_sha256,p.folder_sha256,p.samples_sha256).kind == .Invalid
+            assert live_store_at(root,p.source_sha256,old,p.folder_sha256,p.samples_sha256).kind == .Invalid
+            assert live_store_at(root,p.source_sha256,p.executable_sha256,old,p.samples_sha256).kind == .Invalid
+            assert live_store_at(root,p.source_sha256,p.executable_sha256,p.folder_sha256,old).kind == .Invalid
+            assert sub_write_once(folder,"extra","")
+            assert live_store_at(root,p.source_sha256,p.executable_sha256,p.folder_sha256,p.samples_sha256).kind == .Invalid
+            std.sys.Fs.remove("${folder}/extra")?
+            let target = if sent { "send-once.sha256" } else { "result.json" }
+            std.sys.Fs.rename("${folder}/${target}","${root}/outside")?
+            std.sys.Fs.symlink("${root}/outside","${folder}/${target}")?
+            assert live_store_at(root,p.source_sha256,p.executable_sha256,p.folder_sha256,p.samples_sha256).kind == .Invalid
+            assert !live_reserve_at(root,guard) && !live_mark_at(root,digest)
+        }
+    }
+}
+
+test "live storage full validation refuses false completion and altered scope" {
+    let p = live_test_binding()
+    let raw = "${std.json.encode(p)}\n"
+    let g = LiveReservation {binding:output_digest(raw),reserved:account_test_moment("12:01:00")}
+    let guard = "${std.json.encode(g)}\n"
+    let marker = live_marker(output_digest(guard))
+    let result = live_test_result(guard,live_test_complete())
+    assert live_decode(p,raw,guard,marker,result).kind == .Saved
+    assert live_decode(p,raw,guard,"",result).kind == .Invalid
+    assert live_decode(p,raw,guard,"other",result).kind == .Invalid
+    assert live_decode(p,raw,guard,marker,live_test_result(guard,live_test_failure())).kind == .Invalid
+    assert !live_binding_ok(p,raw,output_digest("previous"))
+    assert !live_binding_ok(p,raw.trim(),output_digest(raw.trim()))
+    for key in ["pressed","launched","init_sent","ready_sent","read_written","account_checked","check_visible","start_pressed",
+        "role_written","thread_opened","composer_focused","send_pressed","send_reserved","turn_written",
+        "turn_accepted","turn_started","message_done","completed","exact_text","visible_in_chat","eof",
+        "clean_exit","reaped","cleaned_up","desk_unchanged","verified"] {
+        let bad = result.replace("\"${key}\":true","\"${key}\":false")
+        assert bad != result && live_decode(p,raw,guard,marker,bad).kind == .Invalid
+    }
+    for row in [("source","\"ExistingSignIn\"","\"Simulation\""),("schema","1","5"),
+        ("account_reads","1","2"),("thread_requests","1","2"),("turn_requests","1","0"),
+        ("tool_replies","0","1"),("refresh_requested","false","true"),("automatic_retry","false","true"),
+        ("signal","\"None\"","\"Internal\""),("issue","\"None\"","\"Tool\""),("phase","\"Complete\"","\"Sending\"")] {
+        let (key,before,after) = row
+        let bad = result.replace("\"${key}\":${before}","\"${key}\":${after}")
+        assert bad != result && live_decode(p,raw,guard,marker,bad).kind == .Invalid
+    }
+    for bad in [result.trim(),result.replace("{","{\"verified\":true,"),result.replace("{","{\"stale\":true,"),
+        result.replace("12:01:04","12:05:04"),result.replace("12:01:01","12:00:59")] {
+        assert bad != result && live_decode(p,raw,guard,marker,bad).kind == .Invalid
+    }
+    for modified in [guard.replace("12:01:00","12:10:00"),guard.replace("12:01:00","11:59:59"),
+        guard.replace("turns\":1","turns\":2"),guard.replace("threads\":1","threads\":2"),
+        guard.replace("reads\":1","reads\":2"),guard.replace("retry\":false","retry\":true")] {
+        let changed = live_test_result(modified,live_test_complete())
+        assert modified != guard && live_decode(p,raw,modified,live_marker(output_digest(modified)),changed).kind == .Invalid
+    }
+}
+
+test "live storage signed client keeps system trust and one read only auth link separate from test peers" {
+    let cmd = live_command("/signed/codex","/private/tmp/placeholder","/Users/fixture")
+    let .Some(env) = cmd.env else { assert false; return }
+    assert env.len() == 5 && env[4] == "CODEX_CA_CERTIFICATE=/private/etc/ssl/cert.pem"
+    for setting in env {
+        for denied in ["PROXY","API_KEY","TOKEN=","SSL_CERT_FILE","/Users/","DYLD_"] { assert !setting.contains(denied) }
+    }
+    let policy = cmd.args[1]
+    assert policy.contains("(deny mach-lookup (global-name \"com.apple.securityd\"))")
+    assert policy.contains("(deny file-write* (literal \"/Users/fixture/.codex/auth.json\")")
+    assert !policy.contains("Keychains") && !policy.contains("config.toml")
+    assert cmd.args.contains(r#"forced_login_method="chatgpt""#) && cmd.args.contains(r#"model_provider="openai""#)
+    assert cmd.args.contains(r#"history.persistence="none""#) && cmd.args.contains("mcp_servers={}")
+    assert cmd.args.contains("features.shell_tool=false") && cmd.args.contains("features.hooks=false")
+    assert cmd.timeout_ns == LIVE_LIMIT_NS && !cmd.args.contains("login") && !cmd.args.contains("logout")
+    assert live_contract()
+}

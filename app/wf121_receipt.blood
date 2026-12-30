@@ -1,0 +1,63 @@
+namespace substrate
+
+// Only the review's stdio child knows this per-run directory. Never use a
+// path supplied by a tool argument or a model-generated case.
+fn wf121_private(root:str)->bool needs {std.sys.Fs} {
+    let prefix="/private/tmp/substrate-blood-"
+    if !root.starts_with(prefix) || root.len()<=prefix.len() {return false}
+    for b in std.bytes.of_str(root[prefix.len()..]) {
+        if b!=45u8 && (b<48u8 || b>57u8) {return false}
+    }
+    try {std.sys.Fs.resolve(root)?==root && std.sys.Fs.lstat(root)?.kind is .Dir} catch {_=>false}
+}
+
+fn wf121_proven_page(root_url:str,result:str)->str {
+    let doc=try {std.json.decode<std.json.Value>(result)?} catch {_=>return ""}
+    let envelope=rpc_field(doc,"structuredContent")
+    let data=rpc_field(envelope,"data")
+    if !unique_object_tree(doc) || !wf_preview_url_valid(root_url) ||
+        rpc_field(envelope,"ok").as_bool()!=.Some(true) || rpc_field(data,"coverage_complete").as_bool()!=.Some(true) {return ""}
+    let .List {items:runs}=rpc_field(data,"isolated_runs") else {return ""}
+    if runs.len()==0 || runs.len()>3 || rpc_text(runs[0],"source_url")!=root_url {return ""}
+    let verified=""
+    for i in 0..runs.len() {
+        let run=runs[i]
+        let diag=rpc_field(run,"mobile_diagnostic")
+        if rpc_text(diag,"outcome")!="clean_isolated" {continue}
+        let url=rpc_text(run,"source_url")
+        let args=try {std.json.decode<std.json.Value>("{\"published_url\":${std.json.encode(url)}}")?} catch { _ => return "" }
+        if !verified.is_empty() || wf_url_authority(url)!=wf_url_authority(root_url) ||
+            !wf120_diagnostic_eligible(args,run) || !wf120_mobile_clean(run,rpc_field(diag,"isolated_run")) {return ""}
+        verified=url.clone()
+    }
+    verified
+}
+
+fn wf121_record(root:str,last_asset:str,base:str,result:str) needs {std.sys.Fs} {
+    if !wf121_private(root) {return}
+    try {
+        // Multiple batches are ambiguous. Invalidate the first receipt.
+        if std.sys.Fs.exists("${root}/batch")? {
+            std.sys.Fs.create_dir_mode("${root}/multiple",448u32)?
+            return
+        }
+        std.sys.Fs.create_dir_mode("${root}/batch",448u32)?
+        let page=wf121_proven_page(base,result)
+        if page.is_empty() {return}
+        let context=std.json.decode<std.json.Value>(last_asset)?
+        let data=rpc_field(rpc_field(context,"structuredContent"),"data")
+        let version=rpc_text(data,"version_id")
+        let asset=rpc_text(rpc_field(data,"asset"),"assetId")
+        if !wf_record_id_valid(version) || !wf_record_id_valid(asset) {return}
+        let fields:Vec<str>=[version,asset,base.clone(),page]
+        std.sys.write_text("${root}/batch/verified",std.json.encode(fields))?
+    } catch {_=>return}
+}
+
+fn wf121_page(root:str,c:WfReviewCase)->str needs {std.sys.Fs} {
+    if !wf121_private(root) || (try {std.sys.Fs.exists("${root}/multiple")?} catch {_=>true}) {return ""}
+    let .Some(raw)=auto_read_bounded("${root}/batch","verified") else {return ""}
+    let a=try {std.json.decode<Vec<str>>(raw)?} catch {_=>return ""}
+    if a.len()!=4 || a[0]!=c.version_id || a[1]!=c.asset_id || a[2]!=c.preview_url {return ""}
+    a[3].clone()
+}

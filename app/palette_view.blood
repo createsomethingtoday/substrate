@@ -1,0 +1,129 @@
+namespace substrate
+
+fn palette_view(s:State,mut v:ui.View<Msg>) {
+    if s.palette.devour {devour_view(s,mut v);return}
+    let p=s.palette
+    let stamp=s.service_token
+    let epoch=p.epoch
+    let small=v.height()<650.0
+    let width=std.num.min(640.0,v.width()-36.0)
+    let filters=palette_has_chats(s) || p.filter!=.All
+    let rows=if small && filters && !p.note.is_empty() {4u64} else if small {5u64} else if filters && v.height()<710.0 {7u64} else {8u64}
+    let count=p.rows.len()
+    let start=p.cursor/rows*rows
+    let end=std.num.min(start+rows,count)
+    let muted=label_style(mut v,12.5,MUTED,false)
+    let quiet=action_style(mut v,CHROME,MUTED,12.5,true)
+    let bg=surface(mut v,CHROME,0.0)
+    let card=v.style(ui.Style {bg:.Some(rgb(PAPER)),radius:15.0,border_w:1.0,border:.Some(rgb(0xdcdde2)),shadow_blur:16.0,shadow_dy:6.0,shadow_alpha:0.08})
+    let esc_keycap=v.style(ui.Style {bg:.Some(rgb(OB_CARD_SURFACE)),hover_bg:.Some(rgb(WASH)),pressed_bg:.Some(rgb(ACTIVE)),border_w:1.0,border:.Some(rgb(LINE)),color:.Some(rgb(MUTED)),font:md_font(.Code,11.0,true),radius:6.0,pad:ui.Insets.xy(7.0,4.0)})
+    v.key(.Escape,ui.Mods {},palette_msg(s,.Cancel))
+    v.key(.Char(112u32),ui.Mods {cmd:true,shift:true},palette_msg(s,.Cancel))
+    v.key(.Char(119u32),ui.Mods {cmd:true},palette_msg(s,.Cancel))
+    v.key(.Char(113u32),ui.Mods {cmd:true},.Quit)
+    v.col("commands",ui.Box {w:.Fill,h:.Fill,style:bg,align:.Center,pad:ui.Insets.xy(0.0,if small {40.0} else {64.0})}) {mut v =>
+        v.col("card",ui.Box {w:.Fixed(width),style:card,gap:8.0,pad:ui.Insets.xy(12.0,12.0)}) {mut v =>
+            v.row("find",ui.Box {align:.Center,gap:6.0}) {mut v =>
+                workspace_icon(mut v,"magnifyingglass",22.0,MUTED)
+                let query_style = v.style(ui.Style {bg:.Some(rgb(PAPER)),color:.Some(rgb(if p.query.is_empty() {0x7c828d} else {INK})),font:ui.Font.sized(16.0,CHROME_REGULAR),radius:8.0,pad:ui.Insets.xy(10.0,6.0),caret_ink:.Some(rgb(OB_PROGRESS_FG))})
+                v.field("query",if p.filter==.All {"Search chats, bots, skills, and actions"} else {"Search filtered chats"},p.query,ui.FieldSpec {w:.Fill,h:.Fixed(40.0),style:query_style},{move q => Msg.Palette(stamp,epoch,.Query(move q))})
+                v.on_key(.Down,ui.Mods {},palette_msg(s,.Next))
+                v.on_key(.Up,ui.Mods {},palette_msg(s,.Prev))
+                v.on_key(.Enter,ui.Mods {},palette_msg(s,.Run))
+                v.button_styled("cancel","Esc",esc_keycap,palette_msg(s,.Cancel))
+            }
+            if filters {
+                v.row("filters",ui.Box {align:.Center,gap:6.0}) {mut v =>
+                    for f in [InboxFilter.All,InboxFilter.Attention,InboxFilter.Unread,InboxFilter.Working] {
+                        let label=match f {.All=>"All",.Attention=>"Needs you",.Unread=>"Unread",.Working=>"Working"}
+                        let n=inbox_count(s,f)
+                        let text=if f==.All {"All  ${count}"} else {"${label}  ${n}"}
+                        let active=p.filter==f
+                        let muted_zero = !active && f != .All && n == 0
+                        let style=if active {
+                            v.style(ui.Style {bg:.Some(rgb(OB_PROGRESS_BG)),border_w:1.0,border:.Some(rgb(OB_PROGRESS_BORDER)),color:.Some(rgb(OB_PROGRESS_FG)),font:font(12.5,true),radius:7.0,pad:ui.Insets.xy(9.0,4.5)})
+                        } else if muted_zero {
+                            action_style(mut v,OB_CARD_SURFACE,0x6b7280,12.5,false)
+                        } else {quiet}
+                        v.button_styled(label,text,style,palette_msg(s,.Filter(f)))
+                        v.describe(if active {ui.SELECTED} else {ui.SELECTABLE},if f==.All {"All commands"} else {"Filter open chats"})
+                    }
+                }
+            }
+            separator(mut v,"rule",false)
+            if !p.note.is_empty() {v.text_box("notice",p.note,.Fill,.Hug,muted)}
+            if count==0 {v.text_box("empty",if p.filter==.All {"No matches. Try a bot name or “usage”."} else {"No matching chats. Choose All to search every destination."},.Fill,.Hug,muted)}
+            for i in start..end {
+                let row=p.rows[i]
+                let selected=i==p.cursor && p.note.is_empty()
+                let style=v.style(ui.Style {bg:.Some(rgb(if selected {OB_PROGRESS_BG} else {PAPER})),hover_bg:.Some(rgb(if selected {OB_PROGRESS_BG} else {OB_CARD_SURFACE})),pressed_bg:.Some(rgb(WASH)),border_w:if selected {1.0} else {0.0},border:.Some(rgb(0xc7dafc)),radius:8.0,color:.Some(ui.Color.clear()),font:font(1.0,false),pad:ui.Insets.zero()})
+                let icon=match row.target {
+                    .Chat(_) => "bubble.left"
+                    .Profile(_) => "person.crop.circle"
+                    .Skill(_,_) => "book"
+                    .Connectors(_) => "link"
+                    .Usage => "chart.bar"
+                    .Float => "rectangle.on.rectangle"
+                    .Context => "paperclip"
+                    .Prompts => "bookmark"
+                    .Inbox => "tray"
+                    .Automations => "clock"
+                    .WorkspaceMemory => "bookmark"
+                    .Migrate => "tray.and.arrow.down"
+                    .Settings => "slider.horizontal.3"
+                    .Shortcuts => "command"
+                    .Devour => "waveform.path.ecg"
+                    .SendTask => "paperplane"
+                    .QuickStart => "square.and.pencil"
+                    .ToggleUnified => "sidebar.left"
+                    .ReopenClosed => "arrow.uturn.backward"
+                    .Saved | .SavedQuery => "magnifyingglass"
+                }
+                v.stack("result-${i}",ui.Box {w:.Fill,h:.Fixed(if small {39.0} else {45.0})}) {mut v =>
+                    v.button_box("choose","${row.title} · ${row.detail}",.Fill,.Fill,style,palette_msg(s,.Choose(i,row.target)))
+                    v.describe(if selected {ui.SELECTED} else {ui.SELECTABLE},if row.recent {"Recent · Result ${i+1} of ${count}"} else {"Result ${i+1} of ${count}"})
+                    v.row("label",ui.Box {h:.Fill,align:.Center,gap:10.0,pad:ui.Insets.xy(12.0,0.0)}) {mut v =>
+                        v.decorative()
+                        v.system_symbol("icon",if row.recent {"clock"} else {icon},18.0,14.0,1,.Color(rgb(if selected {OB_PROGRESS_FG} else {MUTED})))
+                        v.text("title",fit(mut v,row.title,width-276.0,14.0,selected),label_style(mut v,14.0,INK,selected))
+                        v.space()
+                        let is_shortcut = row.detail.contains("⌘") || row.detail.contains("⇧")
+                        if is_shortcut {
+                            let cap_box = v.style(ui.Style {bg:.Some(rgb(if selected {PAPER} else {OB_CARD_SURFACE})),border_w:1.0,border:.Some(rgb(if selected {OB_PROGRESS_BORDER} else {LINE})),radius:5.0})
+                            v.row("shortcut-cap",ui.Box {w:.Hug,pad:ui.Insets.xy(6.0,2.0),style:cap_box}) {mut v =>
+                                v.text("detail",row.detail,v.style(ui.Style {color:.Some(rgb(if selected {OB_PROGRESS_FG} else {MUTED})),font:md_font(.Code,11.0,true)}))
+                            }
+                        } else {
+                            v.text("detail",fit(mut v,row.detail,176.0,12.5,false),muted)
+                        }
+                        if selected {v.system_symbol("enter","return",16.0,12.0,1,.Color(rgb(OB_PROGRESS_FG)))}
+                    }
+                }
+            }
+            separator(mut v,"bottom",false)
+            v.row("foot",ui.Box {align:.Center,gap:10.0}) {mut v =>
+                let cap_box = v.style(ui.Style {bg:.Some(rgb(OB_CARD_SURFACE)),border_w:1.0,border:.Some(rgb(LINE)),radius:5.0})
+                let cap_txt = v.style(ui.Style {color:.Some(rgb(BODY)),font:md_font(.Code,10.5,true)})
+                let hint_txt = label_style(mut v,11.5,MUTED,false)
+                v.row("k-nav",ui.Box {w:.Hug,align:.Center,gap:4.0}) {mut v =>
+                    v.row("up",ui.Box {w:.Hug,pad:ui.Insets.xy(4.5,1.5),style:cap_box}) {mut v => v.text("t","↑",cap_txt)}
+                    v.row("dn",ui.Box {w:.Hug,pad:ui.Insets.xy(4.5,1.5),style:cap_box}) {mut v => v.text("t","↓",cap_txt)}
+                    v.text("l",if p.note.is_empty() {"Navigate"} else {"Select"},hint_txt)
+                }
+                if p.note.is_empty() {
+                    v.row("k-open",ui.Box {w:.Hug,align:.Center,gap:4.0}) {mut v =>
+                        v.row("ret",ui.Box {w:.Hug,pad:ui.Insets.xy(5.0,1.5),style:cap_box}) {mut v => v.text("t","↵",cap_txt)}
+                        v.text("l","Open",hint_txt)
+                    }
+                }
+                if p.filter==.All && !s.recent_commands.is_empty() && p.query.trim().is_empty() {v.button_styled("clear","Clear recent",quiet,palette_msg(s,.ClearRecent))}
+                v.space()
+                if count>0 {
+                    v.button_styled("prev","↑",esc_keycap,palette_msg(s,.Prev))
+                    v.text("position","${p.cursor+1} of ${count}",muted)
+                    v.button_styled("next","↓",esc_keycap,palette_msg(s,.Next))
+                }
+            }
+        }
+    }
+}

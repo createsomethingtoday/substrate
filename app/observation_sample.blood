@@ -1,0 +1,86 @@
+namespace substrate
+
+// The last event comes from the second recording in Compare results.
+// The earlier events are independent, synthetic examples. No timeline or
+// program is read from the user's profile, desktop or network.
+fn timeline_sample(thread: str, row: ComparedResult) -> str {
+    let id = row.pair.saved.id
+    let roster = row.exchange == 2
+    let scan_one = row.exchange == 5 && id == "i_${row.turn}_2"
+    let lead = "{\"type\":\"dynamicToolCall\",\"id\":${std.json.encode(id)},"
+    let running = r#""status":"inProgress""#
+    let start = if roster { 1000u64 } else if scan_one { 2000u64 } else { 3000u64 }
+    let invocation = if roster { r#""tool":"studio_roster","arguments":{"project":"sample"}"# }
+        else if scan_one { r#""tool":"proof_check","arguments":{"scan":1,"note":"/task Check the printed proof"}"# }
+        else { r#""tool":"proof_check","arguments":{"scan":2,"sides":["front","back"]}"# }
+    let raw = "{\"threadId\":${std.json.encode(thread)},\"turnId\":${std.json.encode(row.turn)},"
+    raw.push("\"callId\":${std.json.encode(id)},\"observations\":[")
+    raw.push("${lead}${invocation},${running},\"startedAtMs\":${start}},")
+    if roster {
+        let partial = r#""contentItems":[{"type":"inputText","text":"Three replies so far."}]"#
+        let finish = r#""status":"completed","success":true,"contentItems":[{"type":"inputText","text":"Spring workshop · 6 editors"},{"type":"inputText","text":"All six asked to try the next session."}],"completedAtMs":1750"#
+        raw.push("${lead}${running},${partial}},${lead}${finish}},${lead}${finish}},${lead}\"durationMs\":750},")
+    } else if scan_one {
+        let footer = r#""contentItems":[{"type":"inputText","text":"The first scan cuts off the footer."}]"#
+        raw.push("${lead}${running},${footer}},")
+        raw.push("{\"id\":${std.json.encode(id)},\"ownerEnd\":\"interrupted\"},")
+        raw.push("${lead}\"status\":\"failed\",\"success\":false},")
+    } else {
+        let finish = r#""status":"completed","success":true,"contentItems":[{"type":"inputText","text":"Friday is printed. The time is blank."}],"completedAtMs":3490"#
+        raw.push("${lead}${finish}},${lead}${running}},")
+    }
+    raw.push(row.pair.observed.raw)
+    raw.push("]}")
+    move raw
+}
+
+fn agrees_with_archive(saved: HistoryPart, result: ToolFacts) -> bool {
+    if result.settled_at.is_none() || result.stage == .Running || result.stage == .Unverified { return false }
+    if (saved.kind == .Completed) != (result.stage == .Completed) { return false }
+    if saved.duration_ms.is_some() && result.duration_ms != saved.duration_ms { return false }
+    std.json.encode(result.text) == std.json.encode(saved.text)
+}
+
+fn checked_timeline(thread: str, row: ComparedResult, raw: str) -> Option<ToolTimeline> {
+    let .Some(log) = read_timeline(thread,row.turn,row.pair.saved,raw) else { return .None }
+    // The later observation cannot supply a missing saved result or rewrite it.
+    if log.index < 1 || log.steps[log.index].update.call.raw != row.pair.observed.raw ||
+       !agrees_with_archive(row.pair.saved,log.steps[log.index-1].result) ||
+       !agrees_with_archive(row.pair.saved,log.steps[log.index].result) { return .None }
+    .Some(move log)
+}
+
+fn selected_update(review: ResultComparison) -> Option<u64> {
+    if review.timeline is .Some(log) { return .Some(log.index) }
+    .None
+}
+
+fn timeline_index(h: HistoryPanel) -> Option<u64> {
+    if h.comparison is .Some(review) { return selected_update(review) }
+    .None
+}
+
+// Invalid button messages do nothing. A changed source instead closes the
+// comparison and returns the operator to history recovery.
+fn timeline_action(mut review: ResultComparison, action: HistoryAction, c: Chat, a: Archive, at: Visit, entries: [HistoryEntry]) -> bool {
+    if review.fields { return true }
+    if review.index >= review.rows.len() || history_gap(c,at,a.thread,entries) != .Some(0u64) { return false }
+    if review.timeline is .Some(log) {
+        if action == .Back {
+            review.timeline = .None
+        } else if action is .Moment(row,prior,target) {
+            if row != review.index || prior != log.index || target >= log.steps.len() || prior == target { return true }
+            let next = log.clone()
+            next.index = target
+            review.timeline = .Some(move next)
+        }
+        return true
+    }
+    let .Timeline(index) = action else { return true }
+    if index != review.index { return true }
+    if !same_result_source(review,a,at) { return false }
+    let row = review.rows[index]
+    let .Some(log) = checked_timeline(a.thread,row,timeline_sample(a.thread,row)) else { return false }
+    review.timeline = .Some(move log)
+    true
+}

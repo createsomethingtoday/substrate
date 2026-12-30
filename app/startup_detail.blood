@@ -1,0 +1,87 @@
+namespace substrate
+
+// This closed value is the only diagnostic retained. The caller must first
+// observe a Service failure, and pass the phase from before that failure.
+@derive(Copy, Eq, std.Json)
+enum StartupDetail {
+    None, StartupFailed, AccountCheckFailed, ChatOpeningFailed,
+    StartupBusy, AccountCheckBusy, ChatOpeningBusy,
+    WorkspaceRoutingFailed, WorkspaceRoutingTimedOut, WorkspaceRoutingUnauthorized,
+    SelectedWorkspaceMissing, WorkspacePolicy, WorkspaceAccountChanged, WorkspaceConfigChanged, DuplicateWorkspace
+}
+
+fn startup_keys(value: std.json.Value, allowed: Vec<str>) -> bool {
+    let .Object {keys,..} = value else { return false }
+    for key in std.buf.view_of(keys) { if !allowed.contains(key) { return false } }
+    true
+}
+
+fn startup_detail(phase: ChatWirePhase, raw: str) -> StartupDetail {
+    let generic: StartupDetail = match phase {
+        .Initialize => .StartupFailed
+        .Account => .AccountCheckFailed
+        .Opening => .ChatOpeningFailed
+        _ => return .None
+    }
+    // Unknown or untrusted input still identifies the known failing step,
+    // never a guessed cause. No substrings, raw strings or IDs escape.
+    if raw.is_empty() || raw.len() > 65536 { return generic }
+    let f = try { std.json.decode<std.json.Value>(raw)? } catch { _ => return generic }
+    if !unique_object_tree(f) || !startup_keys(f,["jsonrpc","id","error"]) ||
+        (rpc_has(f,"jsonrpc") && rpc_text(f,"jsonrpc") != "2.0") { return generic }
+    let expected: u64 = if phase == .Initialize { 1 } else if phase == .Account { 2 } else { 3 }
+    if rpc_field(f,"id").as_u64() != .Some(expected) { return generic }
+    let error = rpc_field(f,"error")
+    if !startup_keys(error,["code","message","data"]) || rpc_field(error,"message").as_str().is_none() { return generic }
+    let code = rpc_field(error,"code").as_i64()
+    // Reject attached data for exact public-message signals: it could carry
+    // conflicting structured causes. Null and omitted data are equivalent.
+    let data = rpc_field(error,"data")
+    if code == .Some(-32001) && data is .Null {
+        return match phase {
+            .Initialize => .StartupBusy
+            .Account => .AccountCheckBusy
+            _ => .ChatOpeningBusy
+        }
+    }
+    // These exact fixed messages belong only to pinned account/read.
+    // Error notifications and other RPCs cannot establish this provenance.
+    if phase != .Account { return generic }
+    if code == .Some(-32603) && data is .Null {
+        return match rpc_text(error,"message") {
+            "workspace routing discovery failed" => .WorkspaceRoutingFailed
+            "workspace routing discovery timed out" => .WorkspaceRoutingTimedOut
+            "workspace routing discovery unauthorized (401)" => .WorkspaceRoutingUnauthorized
+            "selected workspace missing from routing discovery" => .SelectedWorkspaceMissing
+            "account changed during workspace routing discovery" => .WorkspaceAccountChanged
+            "configuration changed during workspace routing discovery; retry account/read" => .WorkspaceConfigChanged
+            "duplicate workspace in routing discovery" => .DuplicateWorkspace
+            _ => generic
+        }
+    }
+    if code == .Some(-32600) && startup_keys(data,["reason","action"]) &&
+        rpc_text(data,"reason") == "governmentWorkspaceRequired" && rpc_text(data,"action") == "relogin" {
+        return .WorkspacePolicy
+    }
+    generic
+}
+
+fn startup_label(detail: StartupDetail) -> str {
+    match detail {
+        .None => ""
+        .StartupFailed => "Codex couldn’t start. Check that the standalone client opens on this Mac."
+        .AccountCheckFailed => "Codex couldn’t confirm your account. Check your ChatGPT sign-in in Codex."
+        .ChatOpeningFailed => "Codex couldn’t confirm that the chat opened."
+        .StartupBusy => "Codex is busy during startup. Wait before reconnecting."
+        .AccountCheckBusy => "Codex is busy during the account check. Wait before reconnecting."
+        .ChatOpeningBusy => "Codex is busy opening this chat. Wait before reconnecting."
+        .WorkspaceRoutingFailed => "Codex couldn’t reach your workspace. Check its availability in Codex."
+        .WorkspaceRoutingTimedOut => "Codex timed out while looking up your workspace. Check your connection."
+        .WorkspaceRoutingUnauthorized => "Access to the workspace list was denied. Check your Codex sign-in and workspace permissions."
+        .SelectedWorkspaceMissing => "The selected workspace was missing. Check which workspace is selected in Codex."
+        .WorkspaceAccountChanged => "The account changed during the workspace check. Verify the selected account in Codex."
+        .WorkspaceConfigChanged => "Workspace settings changed. Codex asked for a new check."
+        .DuplicateWorkspace => "Codex found the same workspace twice. Check the workspace list in Codex."
+        .WorkspacePolicy => "This account requires a government workspace. Check which workspace is selected in Codex."
+    }
+}

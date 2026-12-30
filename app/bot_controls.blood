@@ -1,0 +1,277 @@
+namespace substrate
+
+// Per-bot work controls (Orca v1.4.326): "Use worker agents" and "Track tasks
+// and questions". A global default plus optional per-bot overrides. Preferences
+// only: no account, permission or credential fields.
+@derive(Copy, Eq, std.Json)
+struct BotControlFlags {
+    use_worker_agents: bool = true
+    track_tasks_and_questions: bool = true
+}
+
+// `.None` inherits the global default.
+@derive(Eq, std.Json)
+struct BotControlOverride {
+    bot_id: str
+    use_worker_agents: Option<bool> = .None
+    track_tasks_and_questions: Option<bool> = .None
+}
+
+@derive(Eq, std.Json)
+struct BotControlsFile {
+    revision: u64 = 0
+    defaults: BotControlFlags = BotControlFlags {}
+    overrides: Vec<BotControlOverride> = []
+}
+
+enum BotControlOp {
+    ToggleGlobalWorkers,
+    ToggleGlobalTracking,
+    SetBotWorkers(str, Option<bool>),
+    SetBotTracking(str, Option<bool>),
+    ResetBot(str),
+}
+
+struct BotControlsState {
+    file: BotControlsFile = BotControlsFile {}
+    loaded: bool = false
+    load_failed: bool = false
+    dirty: bool = false
+    save_failed: bool = false
+}
+
+// Fail closed when a saved controls file failed to restore: never silently
+// re-enable worker delegation or tracking if the stored policy could not load.
+fn bot_controls_effective(state: BotControlsState, bot_id: str) -> BotControlFlags {
+    if state.load_failed { return BotControlFlags { use_worker_agents: false, track_tasks_and_questions: false } }
+    bot_controls_resolve(state.file, bot_id)
+}
+
+const BOT_CONTROLS_LEAF: str = "bot-controls-v1.json"
+const BOT_CONTROLS_BYTES: u64 = 65536
+const BOT_CONTROLS_MAX: u64 = 128
+
+fn bot_controls_resolve(c: BotControlsFile, bot_id: str) -> BotControlFlags {
+    let flags = c.defaults
+    for o in c.overrides {
+        if o.bot_id == bot_id {
+            flags.use_worker_agents = o.use_worker_agents ?? flags.use_worker_agents
+            flags.track_tasks_and_questions = o.track_tasks_and_questions ?? flags.track_tasks_and_questions
+        }
+    }
+    flags
+}
+
+fn bot_uses_workers(c: BotControlsFile, bot_id: str) -> bool {
+    bot_controls_resolve(c, bot_id).use_worker_agents
+}
+
+fn bot_tracks_tasks(c: BotControlsFile, bot_id: str) -> bool {
+    bot_controls_resolve(c, bot_id).track_tasks_and_questions
+}
+
+fn bot_controls_has_override(c: BotControlsFile, bot_id: str) -> bool {
+    for o in c.overrides {
+        if o.bot_id == bot_id { return o.use_worker_agents.is_some() || o.track_tasks_and_questions.is_some() }
+    }
+    false
+}
+
+fn bot_controls_row(c: BotControlsFile, bot_id: str) -> BotControlOverride {
+    for o in c.overrides {
+        if o.bot_id == bot_id { return o.clone() }
+    }
+    BotControlOverride { bot_id: bot_id.clone() }
+}
+
+// A new change clears the last failure, so a host loop can gate its commit on
+// `dirty && !save_failed` without retrying a failed write every turn.
+fn bot_controls_changed(mut state: BotControlsState) {
+    state.dirty = true
+    state.save_failed = false
+}
+
+// Store one row. A row that inherits both settings is removed, so the file
+// stays compact. An invalid id or a full table changes nothing.
+fn bot_controls_put(mut state: BotControlsState, row: BotControlOverride) {
+    if !inv_leaf(row.bot_id) { return }
+    let inherits = row.use_worker_agents.is_none() && row.track_tasks_and_questions.is_none()
+    for i in 0..state.file.overrides.len() {
+        if state.file.overrides[i].bot_id == row.bot_id {
+            if inherits {
+                let _ = try state.file.overrides.remove(i)
+                bot_controls_changed(mut state)
+            } else if state.file.overrides[i] != row {
+                state.file.overrides[i] = row.clone()
+                bot_controls_changed(mut state)
+            }
+            return
+        }
+    }
+    if inherits || state.file.overrides.len() >= BOT_CONTROLS_MAX { return }
+    state.file.overrides.push(row.clone())
+    bot_controls_changed(mut state)
+}
+
+fn bot_controls_apply(mut state: BotControlsState, op: BotControlOp) {
+    match op {
+        .ToggleGlobalWorkers => {
+            state.file.defaults.use_worker_agents = !state.file.defaults.use_worker_agents
+            bot_controls_changed(mut state)
+        }
+        .ToggleGlobalTracking => {
+            state.file.defaults.track_tasks_and_questions = !state.file.defaults.track_tasks_and_questions
+            bot_controls_changed(mut state)
+        }
+        .SetBotWorkers(bot_id, value) => {
+            let row = bot_controls_row(state.file, bot_id)
+            row.use_worker_agents = value
+            bot_controls_put(mut state, row)
+        }
+        .SetBotTracking(bot_id, value) => {
+            let row = bot_controls_row(state.file, bot_id)
+            row.track_tasks_and_questions = value
+            bot_controls_put(mut state, row)
+        }
+        .ResetBot(bot_id) => {
+            bot_controls_put(mut state, BotControlOverride { bot_id: bot_id.clone() })
+        }
+    }
+}
+
+// Behaviour guidance for the bot's instructions. Empty when both settings are
+// on, so the default adds no prompt overhead.
+fn bot_controls_prompt_note(flags: BotControlFlags) -> str {
+    if !flags.use_worker_agents && !flags.track_tasks_and_questions {
+        return "Direct reply mode: handle this request directly in chat without delegating to worker agents or creating tracked tasks/questions."
+    }
+    if !flags.use_worker_agents {
+        return "Direct work mode: do this work yourself. Do not delegate to or start worker agents."
+    }
+    if !flags.track_tasks_and_questions {
+        return "No tracking mode: do not create tracked tasks or questions. Ask and answer directly in chat."
+    }
+    ""
+}
+
+fn bot_controls_summary(c: BotControlsFile, bot_id: str) -> str {
+    let flags = bot_controls_resolve(c, bot_id)
+    if !flags.use_worker_agents && !flags.track_tasks_and_questions { return "Direct reply · No task tracking" }
+    if !flags.use_worker_agents { return "Workers off" }
+    if !flags.track_tasks_and_questions { return "Tracking off" }
+    "Default (workers + tasks)"
+}
+
+fn bot_controls_valid(file: BotControlsFile) -> bool {
+    if file.overrides.len() > BOT_CONTROLS_MAX { return false }
+    let ids: Vec<str> = []
+    for o in file.overrides {
+        if !inv_leaf(o.bot_id) || ids.contains(o.bot_id) ||
+            (o.use_worker_agents.is_none() && o.track_tasks_and_questions.is_none()) { return false }
+        ids.push(o.bot_id.clone())
+    }
+    true
+}
+
+// root is the isolated .substrate-blood data directory. A missing root or file
+// is the default. A redirected, oversized, malformed or non-canonical file is
+// `.None`, and is never overwritten.
+fn bot_controls_load(root: str) -> Option<BotControlsFile> needs { std.sys.Fs } {
+    try {
+        if !std.sys.Fs.exists(root)? {
+            let linked = try {let _ = std.sys.Fs.lstat(root)?; true} catch {_ => false}
+            if linked { return .None }
+            return .Some(BotControlsFile {})
+        }
+        if !archive_directory(root) { return .None }
+        let leaf_state = store_leaf_state(root, BOT_CONTROLS_LEAF)
+        if leaf_state < 0 { return .None }
+        if leaf_state == 0 { return .Some(BotControlsFile {}) }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow("${root}/${BOT_CONTROLS_LEAF}", BOT_CONTROLS_BYTES)?
+        let raw = bytes.to_str()?
+        let file = std.json.decode<BotControlsFile>(raw)?
+        if file.revision == 0 || !bot_controls_valid(file) || raw != "${std.json.encode(file)}\n" { return .None }
+        .Some(move file)
+    } catch { _ => .None }
+}
+
+// Writes `next` only if the stored revision is still `old_rev`. A held or
+// abandoned lock refuses the write.
+fn bot_controls_save(root: str, old_rev: u64, next: BotControlsFile) -> bool needs { std.sys.Fs } {
+    if old_rev == 18446744073709551615u64 || next.revision != old_rev + 1 || !bot_controls_valid(next) { return false }
+    let raw = "${std.json.encode(next)}\n"
+    if raw.len() > BOT_CONTROLS_BYTES { return false }
+    try {
+        if !std.sys.Fs.exists(root)? { std.sys.Fs.create_dir_mode(root, 448u32)? }
+        if !archive_directory(root) { return false }
+        let lock = "${root}/${BOT_CONTROLS_LEAF}.lock"
+        std.sys.Fs.create_dir_mode(lock, 448u32)?
+        defer {let _ = try std.sys.Fs.remove_tree(lock)}
+        let .Some(current) = bot_controls_load(root) else { return false }
+        if current.revision != old_rev { return false }
+        std.sys.Fs.write_atomic("${root}/${BOT_CONTROLS_LEAF}", std.bytes.of_str(raw))?
+        bot_controls_load(root) == .Some(next.clone())
+    } catch { _ => false }
+}
+
+// Read once. A failed read raises `load_failed`, which fails closed and blocks commits.
+fn bot_controls_restore(mut state: BotControlsState, root: str) needs { std.sys.Fs } {
+    if state.loaded { return }
+    let .Some(file) = bot_controls_load(root) else {
+        state.loaded = false
+        state.load_failed = true
+        state.save_failed = true
+        return
+    }
+    state = BotControlsState { file: move file, loaded: true, load_failed: false }
+}
+
+// Persist pending changes. A failure keeps `dirty` set and raises `save_failed`.
+fn bot_controls_commit(mut state: BotControlsState, root: str) needs { std.sys.Fs } {
+    if !state.dirty { return }
+    state.save_failed = true
+    if !state.loaded || state.file.revision == 18446744073709551615u64 { return }
+    let next = state.file.clone()
+    next.revision += 1
+    if !bot_controls_save(root, state.file.revision, next) { return }
+    state.file = move next
+    state.dirty = false
+    state.save_failed = false
+}
+
+// The caller supplies every message, so this card needs no `Msg` variant of its
+// own. `flags` are the resolved bot settings and `defaults` the global ones.
+// A bot button should send `.Some(!flags.…)`; `on_reset` should send `ResetBot`.
+fn bot_controls_card(mut v: ui.View<Msg>, flags: BotControlFlags, has_override: bool, defaults: BotControlFlags,
+    move on_workers: Msg, move on_tracking: Msg, move on_global_workers: Msg, move on_global_tracking: Msg,
+    move on_reset: Msg, load_failed: bool = false, save_failed: bool = false) {
+    let title = label_style(mut v, 14.0, INK, true)
+    let hint = label_style(mut v, 12.5, MUTED, false)
+    let alert = label_style(mut v, 12.5, ALERT, true)
+    let on = action_style(mut v, WASH, INK, 13.0, true)
+    let off = action_style(mut v, PAPER, MUTED, 13.0, false)
+    let link = action_style(mut v, CHROME, if has_override {LINK} else {MUTED}, 12.5, has_override)
+    v.col("bot-controls", ui.Box { gap: 6.0, pad: ui.Insets.xy(12.0, 10.0), style: surface(mut v, CHROME, 10.0) }) { mut v =>
+        v.text("heading", "Work style · Applies to new chats", title)
+        if load_failed {
+            v.text_box("load-error", "Saved work-style settings could not be read. Workers and task tracking are held off for safety.", .Fill, .Hug, alert)
+        } else if save_failed {
+            v.text_box("save-error", "Couldn’t save work-style settings to this Mac. Next change will retry.", .Fill, .Hug, alert)
+        }
+        v.button_styled("workers", if flags.use_worker_agents {"Use worker agents · On"} else {"Use worker agents · Off"},
+            if flags.use_worker_agents {on} else {off}, move on_workers)
+        v.describe_switch(flags.use_worker_agents)
+        v.button_styled("tracking", if flags.track_tasks_and_questions {"Track tasks and questions · On"} else {"Track tasks and questions · Off"},
+            if flags.track_tasks_and_questions {on} else {off}, move on_tracking)
+        v.describe_switch(flags.track_tasks_and_questions)
+        v.button_styled("reset", if has_override {"Use global settings"} else {"Following global settings"}, link, move on_reset)
+        if !has_override { v.describe(ui.DISABLED, "This bot has no settings of its own") }
+        v.text("global-heading", "All bots without their own setting", hint)
+        v.button_styled("global-workers", if defaults.use_worker_agents {"Worker agents for all · On"} else {"Worker agents for all · Off"},
+            if defaults.use_worker_agents {on} else {off}, move on_global_workers)
+        v.describe_switch(defaults.use_worker_agents)
+        v.button_styled("global-tracking", if defaults.track_tasks_and_questions {"Task tracking for all · On"} else {"Task tracking for all · Off"},
+            if defaults.track_tasks_and_questions {on} else {off}, move on_global_tracking)
+        v.describe_switch(defaults.track_tasks_and_questions)
+    }
+}

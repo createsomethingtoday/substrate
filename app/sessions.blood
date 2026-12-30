@@ -1,0 +1,136 @@
+namespace substrate
+
+// Workspace and chat slots are append-only. Closing a tab hides its session
+// without discarding drafts. Its index stays valid for in-flight completions.
+const MAX_CHATS: u64 = 48
+const MAX_LINES: u64 = 256
+const MAX_INPUT: u64 = 4096
+@derive(std.Json)
+struct Chat {
+    title: str = "Home"
+    open: bool = true
+    draft: str = ""
+    lines: Vec<Line> = []
+    pending: u64 = 0
+    turns: Vec<Turn> = []
+    opening: Option<Acquisition> = .None
+    epoch: u64 = 0
+    trial: Trial = .Normal
+    unsent: Unsent = .None
+    archive: Option<Archive> = .None
+}
+
+@derive(std.Json)
+struct Space {
+    entry: Entry
+    members: Vec<str> = []
+    current: u64 = 0
+    chats: Vec<Chat> = []
+}
+
+@derive(std.Json)
+struct Desk {
+    format: u64 = 6
+    expanded: Vec<str> = []
+    spaces: Vec<Space> = []
+    items: Vec<Item> = []
+    active: u64 = 0
+}
+
+fn space_index(d: Desk, key: str) -> Option<u64> {
+    for i in 0..d.spaces.len() { if d.spaces[i].entry.key == key { return .Some(i) } }
+    .None
+}
+
+fn exchange(mut c: Chat, question: str, author: str, answer: str) {
+    let next = c.lines.len() + 1
+    c.lines.push(Line { id: next, body: question.clone() })
+    c.lines.push(Line { id: next + 1, parent: next, author: author.clone(), body: answer.clone() })
+}
+
+fn seed(entry: Entry) -> Chat {
+    let c = Chat {}
+    if entry.key == "local/studio" {
+        for line in ROOM { c.lines.push(line.clone()) }
+    } else if entry.key == "local/kata" {
+        exchange(mut c, "What should we review before launch?", "Kata",
+            "Start with the new sidebar. Bobbin works across teams. Each entry should open the same conversation.")
+        exchange(mut c, "How can I check that?", "Kata",
+            "Open Client Success and Business Operations. Write a draft with Bobbin, then open Bobbin in the other group. The draft should still be there.")
+    } else if entry.key == "local/client" {
+        exchange(mut c, "Is the handoff ready?", "Bobbin", "The brief is ready. Folio has the review notes.")
+    } else if entry.key == "local/ops" {
+        exchange(mut c, "What needs a decision?", "Canon", "The team is ready to review the launch plan.")
+    } else if entry.key == "local/systems" {
+        exchange(mut c, "How did the checks go?", "Loupe", "The sample build passed. Scout has the release notes.")
+    } else if entry.kind == .Project {
+        exchange(mut c, "Which workspace is this?", "Local guide", "This is the sample project ${entry.name}. Its chats stay separate from the other project.")
+    } else if entry.key == "runtime:lab/bobbin" {
+        exchange(mut c, "Where am I?", "Bobbin", "This is the Lab sample. Its workspace is separate from Bobbin on Local Mac.")
+    } else {
+        exchange(mut c, "What are you working on?", entry.name, entry.summary)
+    }
+    move c
+}
+
+fn new_desk() -> Desk {
+    let d = Desk {}
+    for entry in DIRECTORY {
+        let space = Space { entry: entry.clone() }
+        for edge in MEMBERS {
+            if edge.group == entry.key { space.members.push(edge.member.clone()) }
+        }
+        space.chats.push(seed(entry))
+        if entry.key == "local/kata" {
+            let sample = Chat { title: "Weekly review" }
+            exchange(mut sample, "What did we finish?", "Kata", "The first room is ready. The next review covers navigation and session restore.")
+            space.chats.push(move sample)
+        }
+        d.spaces.push(move space)
+    }
+    move d
+}
+
+fn open_space(mut d: Desk, key: str) {
+    let .Some(i) = space_index(d, key) else { return }
+    d.active = i
+    reveal(mut d, key)
+}
+
+fn new_chat(mut d: Desk) {
+    let i = d.active
+    let n = d.spaces[i].chats.len()
+    if n >= MAX_CHATS { return }
+    d.spaces[i].chats.push(Chat { title: "Chat ${n}" })
+    d.spaces[i].current = n
+}
+
+fn select_chat(mut d: Desk, n: u64) {
+    let i = d.active
+    if n >= d.spaces[i].chats.len() { return }
+    d.spaces[i].chats[n].open = true
+    d.spaces[i].current = n
+}
+
+fn close_chat(mut d: Desk, n: u64) {
+    let i = d.active
+    if n == 0 || n >= d.spaces[i].chats.len() { return }
+    d.spaces[i].chats[n].open = false
+    if d.spaces[i].current == n {
+        let next = n - 1
+        while next > 0 && !d.spaces[i].chats[next].open { next -= 1 }
+        d.spaces[i].current = next
+    }
+}
+
+fn draft(mut d: Desk, value: str) {
+    if value.len() > MAX_INPUT { return }
+    let i = d.active
+    let n = d.spaces[i].current
+    if d.spaces[i].chats[n].opening.is_some() { return }
+    d.spaces[i].chats[n].unsent = .None
+    // Editing a sample makes it an ordinary prompt. Never attach a hidden
+    // busy or lost-reply simulation to new text.
+    if value != d.spaces[i].chats[n].draft { d.spaces[i].chats[n].trial = .Normal }
+    d.spaces[i].chats[n].draft = value.clone()
+}

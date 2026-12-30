@@ -1,0 +1,262 @@
+namespace substrate
+
+enum SideAction {Show,Delegate,Decide(str,bool),Back,Check,Start,Draft(str),Send(u64),Stop,Copy,Clear,Keep,Discard}
+struct SideChat {
+    worker:bool = false
+    task:str = ""
+    preference:DailyConfig = DailyConfig {}
+    recommendation:str = ""
+    epoch:u64 = 0
+    owner:u64 = 0
+    exists:bool = false
+    shown:bool = false
+    confirm:bool = false
+    copy:bool = false
+    copied:bool = false
+    copy_failed:bool = false
+    focus:bool = false
+    chat:BotChat = BotChat {}
+}
+
+const WORKER_BASE:str = "Answer one delegated task using only the supplied role, any selected skill and the user's exact task. No tools, commands, browsing, files, other sessions or further delegation. State missing context."
+
+// Routing selects identifiers from this worker's signed-in catalog only. Task
+// text is classification input, never a provider name or authorization source.
+fn worker_complex(task:str) -> bool {
+    let text = std.text.ascii_lower_str(task)
+    if task.len() > 1200 {return true}
+    for word in ["creative","design","architect","strategy","complex","research","story","campaign","compose","image","illustrat","visual","reason","review","debug","implement"] {
+        if text.contains(word) {return true}
+    }
+    false
+}
+
+fn worker_model_config(c:DailyCatalog,preference:DailyConfig,task:str,recommendation:str = "") -> DailyConfig {
+    // An explicit owner choice survives even when unavailable: daily_matches
+    // blocks Start instead of silently substituting another model.
+    if !preference.model.is_empty() {return preference.clone()}
+    if !c.ready || c.failed || c.models.is_empty() {return DailyConfig {}}
+    let complex = if recommendation.is_empty() {worker_complex(task)} else {recommendation=="astra"}
+    let pick:Option<DailyModel> = .None
+    let best = 0u64
+    for model in c.models {
+        let choice = DailyConfig {model:model.id.clone(),effort:model.default_effort.clone()}
+        if !daily_matches(c,choice) {continue}
+        let name = std.text.ascii_lower_str("${model.id} ${model.label}")
+        let astra = name.contains("astra")
+        let light = name.contains("mini") || name.contains("nano") || name.contains("spark") || name.contains("fast")
+        let score = if complex && astra {50u64} else if !complex && light {40u64} else if model.is_default {30u64} else if !astra {20u64} else {10u64}
+        if score > best {best = score;pick = .Some(model.clone())}
+    }
+    let .Some(model) = pick else {return DailyConfig {}}
+    DailyConfig {model:model.id.clone(),effort:model.default_effort.clone()}
+}
+
+fn worker_select(mut a:SideChat) {
+    if a.worker && a.chat.stage == .Checked && a.chat.account_checked && a.chat.catalog.ready {
+        a.chat.config = worker_model_config(a.chat.catalog,a.preference,a.task,a.recommendation)
+    }
+}
+
+fn worker_chat(b:BotChat) -> bool {
+    if b.fleet_context is .Some(c) {return c.worker}
+    false
+}
+
+fn worker_creative(s:State) -> bool {
+    !s.memory.host && !s.memory.share && s.memory.snapshot_provider == CREATIVE
+}
+
+fn worker_memory(s:State) -> FleetMemory {
+    FleetMemory {host:s.memory.host,ctx_only:s.memory.ctx_only,workspace_memory:s.memory.workspace_memory.clone(),snapshot_provider:if worker_creative(s) {CREATIVE} else {"slack"}}
+}
+
+fn worker_valid(c:FleetContext) -> bool {
+    !c.quick && !c.detail && c.history.is_empty() &&
+        (((c.provider == "slack" || c.provider == CREATIVE) && c.channels.is_empty()) || (c.provider == "host" && (c.channels == HOST_MARK || c.channels == CTX_MARK)))
+}
+
+// Honor the session's pinned work-style controls so changes apply to new chats only.
+fn worker_permitted(s:State) -> bool {
+    if s.bot.fleet_context is .Some(c) { return c.controls.use_worker_agents }
+    let at = current(s.desk)
+    if at.space >= s.fleet.len() {return false}
+    bot_controls_effective(s.bot_controls,s.fleet[at.space].id).use_worker_agents
+}
+
+fn worker_available(s:State) -> bool {
+    worker_permitted(s) && !s.bot.missing_thread && s.bot.attachment.data.is_empty() && !s.bot.picker.open && s.aside.shown && s.aside.exists && !s.aside.worker && !s.aside.confirm &&
+        s.aside.chat.stage == .Closed && aside_available(s) && !s.bot.oversized &&
+        !s.bot.draft.trim().is_empty() && s.bot.draft.len() <= MAX_INPUT && fleet_bound(s,current(s.desk))
+}
+
+fn worker_bound(s:State) -> bool {
+    if !worker_permitted(s) {return false}
+    let b = s.aside.chat
+    let .Some(c) = b.fleet_context else {return false}
+    if (b.requests==0 && (s.bot.missing_thread || !s.bot.attachment.data.is_empty())) || !s.aside.worker || !c.worker || !fleet_route(b) || b.config != worker_model_config(if b.catalog.ready {b.catalog.clone()} else {DailyCatalog {}},if b.catalog.ready {s.aside.preference.clone()} else {DailyConfig {}},s.aside.task,s.aside.recommendation) ||
+        b.key != s.bot.key || b.name != s.bot.name || b.at != s.bot.at || !fleet_bound(s,current(s.desk)) {return false}
+    if b.requests == 0 && (s.aside.task != b.draft || b.draft.trim().is_empty() || b.draft.len()>MAX_INPUT) {return false}
+    (c.provider == CREATIVE) == worker_creative(s) && (c.provider == "host") == s.memory.host && (c.channels == CTX_MARK) == s.memory.ctx_only && c.instructions == session_instructions(s.fleet[current(s.desk).space],s.fleet_skill,worker_memory(s))
+}
+
+fn aside_available(s:State) -> bool {
+    if s.bot.consultation.waiting {return false}
+    s.fleet_session && s.fleet_chat_enabled && bot_visible(s) && !s.local && !s.bot.leaving &&
+        s.bot.opened && s.bot.route == .Codex && !quick_chat(s.bot) && s.bot.fleet_context.is_some() &&
+        s.bot.read_request.is_empty() && (s.aside.exists || s.bot.stage == .Ready || s.bot.stage == .Completed || bot_busy(s.bot))
+}
+
+fn aside_running(b:BotChat) -> bool {bot_watching(b) && b.stage != .Completed}
+
+fn aside_action(mut s:State,session:u64,epoch:u64,action:SideAction,mut cmds:ui.Cmds<Msg>) {
+    if session != s.bot.session || epoch != s.aside.epoch || !s.fleet_session {return}
+    if action is .Show {
+        if !aside_available(s) || s.aside.shown {return}
+        if !s.aside.exists {s.aside = SideChat {owner:session,exists:true,epoch:epoch+1}}
+        s.aside.shown = true
+        cmds.focus(aside_focus(s.aside.chat,s.autonomous))
+    } else {
+        if !s.aside.shown || !s.aside.exists || session != s.aside.owner {return}
+        let stage = s.aside.chat.stage
+        if s.aside.chat.read_choice.is_some() {return}
+        if action is .Decide(request,allow) {
+            if s.autonomous {return}
+            if allow && !device_ready(s,s.aside.chat) {return}
+            if !s.memory.host || s.aside.confirm || !worker_bound(s) || stage != .Sending ||
+                request.is_empty() || request != s.aside.chat.read_request {return}
+            s.aside.chat.read_choice = .Some(allow)
+        } else if action is .Back && !s.aside.confirm {
+            s.aside.shown = false
+            s.aside.focus = false
+            if stage == .Closed {s.aside = SideChat {epoch:epoch+1}}
+            if !s.autonomous && !s.bot.read_request.is_empty() {cmds.focus(bot_page().child("read-actions").child("deny"))}
+            else {cmds.focus(bot_page().child("bot-title").child("aside"))}
+        } else if s.aside.confirm {
+            if action is .Discard {
+                s.aside = SideChat {epoch:epoch+1}
+                cmds.focus(bot_page().child("bot-title").child("aside"))
+            } else if action is .Keep || action is .Back {
+                s.aside.confirm = false
+                cmds.focus(aside_focus(s.aside.chat,s.autonomous))
+            }
+        } else if action is .Delegate && worker_available(s) {
+            let instructions = session_instructions(s.fleet[current(s.desk).space],s.fleet_skill,worker_memory(s))
+            if instructions.is_empty() {return}
+            let c = FleetContext {worker:true,provider:if worker_creative(s) {CREATIVE} else if s.memory.host {"host"} else {"slack"},
+                channels:if s.memory.ctx_only {CTX_MARK} else if s.memory.host {HOST_MARK} else {""},key:s.bot.key.clone(),name:s.bot.name.clone(),checksum:output_digest(instructions),instructions}
+            s.aside = SideChat {worker:true,task:s.bot.draft.clone(),preference:worker_preference(s),recommendation:worker_recommendation(s.bot),epoch:epoch+1,owner:session,exists:true,shown:true,
+                chat:BotChat {profile:s.bot.profile.clone(),enabled:true,discover:true,session:epoch+1,at:s.bot.at,route:.Codex,key:s.bot.key.clone(),
+                    name:s.bot.name.clone(),draft:s.bot.draft.clone(),fleet_context:.Some(move c)}}
+            cmds.focus(aside_focus(s.aside.chat,s.autonomous))
+        } else if action is .Clear && stage == .Closed && s.aside.worker {
+            s.aside = SideChat {epoch:epoch+1,owner:session,exists:true,shown:true}
+            cmds.focus(aside_focus(s.aside.chat,s.autonomous))
+        } else if action is .Copy && aside_copyable(s) {
+            s.aside.copy = true
+        } else if action is .Clear {
+            s.aside.confirm = true
+            cmds.focus(ui.key("aside").child("buttons").child("keep"))
+        } else if action is .Check && stage == .Closed && aside_available(s) {
+            if s.aside.worker {
+                if !worker_bound(s) {return}
+                s.aside.chat.stage = .Connecting
+            } else {
+            // Fixed synthetic identity. Neither the primary configuration nor the
+            // workspace, memory, archive and connector references enter this chat.
+            let c = FleetContext {quick:true,key:"fleet/quick",name:"Codex",instructions:QUICK_INSTRUCTIONS,checksum:output_digest(QUICK_INSTRUCTIONS)}
+            s.aside.chat = BotChat {profile:s.bot.profile.clone(),enabled:true,session:epoch,at:s.bot.at,stage:.Connecting,route:.Codex,
+                key:"fleet/quick",name:"Codex",fleet_context:.Some(move c)}
+            }
+        } else if action is .Start && stage == .Checked && s.aside.chat.account_checked && daily_can_start(s.aside.chat) {
+            if s.aside.worker && !worker_bound(s) {return}
+            s.aside.chat.action_stamp = epoch
+            s.aside.chat.stage = .Starting
+        } else if action is .Draft(value) && !s.aside.worker && stage == .Ready {
+            s.aside.chat.revision += 1
+            s.aside.chat.oversized = value.len() > MAX_INPUT
+            if !s.aside.chat.oversized {s.aside.chat.draft = value.clone()}
+        } else if action is .Send(rev) && rev == s.aside.chat.revision && bot_can_send(s.aside.chat) {
+            if s.aside.worker && !worker_bound(s) {return}
+            let .Some(context) = s.aside.chat.fleet_context else {return}
+            s.aside.chat.submitted_task = .Some(TaskBrief {original:s.aside.chat.draft.clone(),source_pin:task_pin(context)})
+            s.aside.chat.revision += 1
+            s.aside.chat.action_stamp = epoch
+            s.aside.chat.stage = .Queued
+        } else if action is .Stop {
+            if stage == .Queued {
+                s.aside.chat.submitted_task = .None
+                s.aside.chat.action_stamp = 0
+                s.aside.chat.stage = .Ready
+                cmds.focus(aside_focus(s.aside.chat,s.autonomous))
+            } else if stage == .Sending {s.aside.chat.stage = .Stopping}
+        }
+    }
+    s.refresh = true
+}
+
+// At most one nonblocking pipe read per desktop pass. Never replace the
+// main worker, share its output buffer or commit the side answer to disk.
+fn aside_step(mut pool:Vec<BotWorker>,mut s:State,exe:str,launch:bool)
+    needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock} {
+    if !pool.is_empty() && (!aside_running(s.aside.chat) || pool[0].session != s.aside.epoch) {
+        if !bot_reap(mut pool) {s.notice = "Quick ask cleanup failed."}
+    }
+    if !aside_running(s.aside.chat) {return}
+    let review = s.aside.chat.read_request.clone()
+    let catalog_ready = s.aside.chat.catalog.ready
+    let prior = s.aside.chat.stage
+    let deltas = s.aside.chat.deltas
+    let accepted = s.aside.chat.acknowledged
+    let started = s.aside.chat.started
+    if !s.fleet_session || !s.fleet_chat_enabled || !s.aside.exists || s.local ||
+        s.aside.owner != s.bot.session || s.aside.chat.session != s.aside.epoch ||
+        s.aside.chat.at != s.bot.at || s.bot.at != .Some(current(s.desk)) ||
+        (s.aside.worker && !worker_bound(s)) || (!s.aside.worker && (!quick_chat(s.aside.chat) ||
+        !fleet_route(s.aside.chat) || s.aside.chat.config != (DailyConfig {}) || s.aside.chat.key != "fleet/quick")) {
+        bot_failed(mut s.aside.chat,.Unsupported)
+    } else if pool.is_empty() {
+        if launch && prior == .Connecting && s.aside.shown {
+            let issue = bot_launch(mut pool,s.aside.chat,exe,BotAccess {desktop:true})
+            if issue != .None {bot_failed(mut s.aside.chat,issue)}
+        } else {bot_failed(mut s.aside.chat,.Transport)}
+    } else {
+        if s.autonomous {s.aside.chat.read_choice = .None}
+        bot_poll(mut pool[0],mut s.aside.chat,BotAccess {desktop:true})
+        worker_select(mut s.aside)
+        creative_collect(mut pool[0],mut s.aside.chat,STORE_DIR)
+        if s.autonomous && s.aside.worker && worker_bound(s) {
+            let foreground = s.aside.shown && !s.aside.confirm && !s.inbox.open
+            harness_step(mut pool[0],mut s.aside.chat,foreground)
+        } else if !s.autonomous && s.memory.host && s.aside.worker && s.aside.shown && !s.aside.confirm &&
+            s.aside.chat.read_choice == .Some(true) && s.aside.chat.host_output.is_empty() {
+            host_execute(mut pool[0],mut s.aside.chat,BotAccess {desktop:true})
+        }
+    }
+    let stage = s.aside.chat.stage
+    if review != s.aside.chat.read_request {s.refresh = true;s.aside.focus = s.aside.shown && !s.aside.confirm}
+    if catalog_ready!=s.aside.chat.catalog.ready || prior != stage || deltas != s.aside.chat.deltas || accepted != s.aside.chat.acknowledged || started != s.aside.chat.started {
+        s.refresh = true
+        if stage != prior && s.aside.shown && !s.aside.confirm {s.aside.focus = true}
+    }
+    if !aside_running(s.aside.chat) && !bot_reap(mut pool) {s.notice = "Quick ask cleanup failed."}
+}
+
+fn aside_copyable(s:State) -> bool {
+    let b = s.aside.chat
+    s.aside.shown && !s.aside.confirm && s.aside.owner == s.bot.session && b.session == s.aside.epoch &&
+        b.stage == .Completed && !b.uncertain && b.lines.len() == 2 && b.lines[1].author == (if s.aside.worker {b.name.clone()} else {"Codex"})
+}
+
+fn aside_copy<W: std.Storable>(mut s:State,mut runner:ui.app.Runner<W,Msg>) needs {ui.WindowHost} {
+    s.aside.copy = false
+    if !aside_copyable(s) {return}
+    let lease = runner.take_slot(0)
+    s.aside.copied = false
+    if move lease is .Some(slot) {
+        defer runner.restore_slot(0,move slot)
+        s.aside.copied = slot.sh.clipboard_write(s.aside.chat.lines[1].body)
+    }
+    s.aside.copy_failed = !s.aside.copied
+    s.refresh = true
+}

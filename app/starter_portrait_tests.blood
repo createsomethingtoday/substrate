@@ -1,0 +1,24 @@
+namespace substrate
+
+test "portable starter portraits bind to four built-in identities" {
+    provide {std.sys.Host,ui.WindowHost} {
+        let win=ui.Window.open(550.0,460.0,"Portraits",.Light,.Headless {scale:.Scale1x})
+        defer win.close()
+        assert win.is_open()
+        let s=starter_fleet()
+        let art=starter_portraits(s,mut win,".")
+        assert art.len()==4
+        assert starter_portraits(s,mut win,".blood/missing").is_empty()
+        let other=s.fleet[0].clone()
+        other.id="custom-canon"
+        assert starter_revision(other).is_empty()
+        other.id="starter-canon"
+        other.name="Nib"
+        assert starter_revision(other).is_empty()
+        for i in 0..4u64 {
+            assert art[i].key==s.desk.spaces[i].entry.key
+            assert art[i].name==s.fleet[i].name
+            assert !art[i].handle.is_none() && !art[i].circle.is_none()
+        }
+    }
+}

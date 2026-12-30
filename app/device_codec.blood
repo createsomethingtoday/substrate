@@ -1,0 +1,86 @@
+namespace substrate
+
+const DEVICE_JPEG_PREFIX:str = "data:image/jpeg;base64,"
+const DEVICE_IMAGE_LIMIT:u64 = 48000
+
+// CoreGraphics provides opaque BGRA. Resize the four channels together
+// before swapping red and blue so we only swizzle a preview-sized buffer.
+fn device_encode(frame:DeviceFrame) -> str {
+    let w = frame.width
+    let h = frame.height
+    if w == 0 || h == 0 || w > 16384 || h > 16384 || w*h > 32000000 ||
+        frame.pixels.len() != w*h*4 {return ""}
+    let width = std.num.min(w,960u64)
+    let height = std.num.min(h,640u64)
+    if width*h > height*w {width = std.num.max(1u64,height*w/h)}
+    else {height = std.num.max(1u64,width*h/w)}
+    try {
+        let source = image.Image {w:w.to_u32(),h:h.to_u32(),pixels:frame.pixels.clone()}
+        let preview = image.resize(source,width.to_u32(),height.to_u32())?
+        for i in 0..(width*height) {
+            let at = i*4
+            let blue = preview.pixels[at]
+            preview.pixels[at] = preview.pixels[at+2]
+            preview.pixels[at+2] = blue
+            preview.pixels[at+3] = 255u8
+        }
+        // Preserve fine text when the scene compresses well. For busy scenes,
+        // step down resolution instead of truncating JPEG bytes.
+        for quality in [82u32,68u32,60u32,54u32,48u32,42u32] {
+            let bytes = image.jpeg_encode_420(preview,quality)?
+            if DEVICE_JPEG_PREFIX.len()+std.enc.base64_encoded_len(bytes.len(),.Standard) <= DEVICE_IMAGE_LIMIT {
+                return "${DEVICE_JPEG_PREFIX}${std.enc.base64_str(bytes.view_of(),.Standard)}"
+            }
+            width = std.num.max(1u64,width*3/4)
+            height = std.num.max(1u64,height*3/4)
+            preview = image.resize(preview,width.to_u32(),height.to_u32())?
+        }
+        ""
+    } catch {_ => ""}
+}
+
+// Preview exactly the bytes offered for disclosure. ui.Window.upload_image
+// accepts the decoder's RGBA output directly.
+fn device_decode(url:str) -> Option<image.Image> {
+    if url.len()>DEVICE_IMAGE_LIMIT || !url.starts_with(DEVICE_JPEG_PREFIX) {return .None}
+    try {
+        let payload = url[DEVICE_JPEG_PREFIX.len()..]
+        let bytes = std.enc.base64_decode_vec_with(std.bytes.of_str(payload),.Standard,.Strict)?
+        let img = image.jpeg_decode(bytes.view_of(),image.Caps {max_pixels:614400,max_chunks:512},8)?
+        if img.w == 0 || img.h == 0 || img.w>960 || img.h>640 ||
+            img.pixels.len() != img.w.to_u64()*img.h.to_u64()*4 {return .None}
+        .Some(move img)
+    } catch {_ => .None}
+}
+
+fn preview_requested(command:str) -> bool {
+    command.contains("$$SUBSTRATE_PREVIEW") || command.contains("$${SUBSTRATE_PREVIEW}")
+}
+
+// Only accept a single command's private PNG. Re-encode decoded pixels
+// over white so neither metadata nor hidden RGB in transparent areas leaves.
+fn render_preview(root:str) -> str needs {std.sys.Fs} {
+    try {
+        if root.is_empty() || !(std.sys.Fs.lstat(root)?.kind is .Dir) {return ""}
+        let bytes=std.sys.Fs.read_regular_bounded_nofollow("${root}/render.png",8388608)?
+        if !creative_png_header(bytes.view_of()) {return ""}
+        let w=creative_be32(bytes.view_of(),16)
+        let h=creative_be32(bytes.view_of(),20)
+        if w*h>4194304 {return ""}
+        let src=image.png_decode(bytes.view_of(),image.Caps {max_pixels:w*h,max_chunks:2048},.Libpng)?
+        if src.w.to_u64()!=w || src.h.to_u64()!=h || src.pixels.len()!=w*h*4 {return ""}
+        let image.Image {pixels,..}=move src
+        for i in 0..w*h {
+            let at=i*4
+            let a=pixels[at+3].to_u64()
+            let r=pixels[at]
+            pixels[at]=pixels[at+2]
+            pixels[at+2]=r
+            if a<255 {
+                for c in 0..3u64 {pixels[at+c]=((pixels[at+c].to_u64()*a+127)/255+255-a).to_u8()}
+                pixels[at+3]=255u8
+            }
+        }
+        device_encode(DeviceFrame {width:w,height:h,pixels:move pixels})
+    } catch {_=>""}
+}

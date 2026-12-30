@@ -1,0 +1,55 @@
+namespace substrate
+
+// The same tests run against a private copy of the preceding desk. These
+// commands never accept an account, a prompt, a role or a path.
+test "account baseline a missing check can be inspected without a desktop" {
+    provide { std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let cmd = std.sys.command(exe)
+        cmd.args = ["--account-result"]
+        cmd.cwd = "/"
+        cmd.env = .Some([])
+        cmd.stdout = .Capture
+        cmd.stderr = .Capture
+        cmd.timeout_ns = 4_000_000_000
+        let out = std.sys.Process.run_status(cmd)?
+        assert !out.timed_out && out.status == .Code(2u8)
+        assert out.stdout.contains("No account check is available") && out.stderr.is_empty()
+    }
+}
+
+test "account baseline synthetic check ends at sign in with no fourth frame" {
+    provide { std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let cmd = std.sys.command(exe)
+        cmd.args = ["--account-sample","ok"]
+        cmd.cwd = "/"
+        cmd.env = .Some([SUB_PATH])
+        cmd.stdout = .Capture
+        cmd.stderr = .Capture
+        cmd.timeout_ns = 10_000_000_000
+        let out = std.sys.Process.run_status(cmd)?
+        assert !out.timed_out && out.status == .Code(0u8)
+        assert out.stdout.contains("Simulation") && out.stdout.contains("Confirmed")
+        assert out.stdout.contains("\"account_reads\":1") && out.stdout.contains("\"thread_requests\":0")
+        assert out.stdout.contains("\"turn_requests\":0") && !out.stdout.contains("example.invalid")
+    }
+}
+
+test "account baseline an unconfirmed workspace read stays separate from an unsent turn" {
+    provide { std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let cmd = std.sys.command(exe)
+        cmd.args = ["--account-sample","workspace-timeout"]
+        cmd.cwd = "/"
+        cmd.env = .Some([SUB_PATH])
+        cmd.stdout = .Capture
+        cmd.stderr = .Capture
+        cmd.timeout_ns = 10_000_000_000
+        let out = std.sys.Process.run_status(cmd)?
+        assert !out.timed_out && out.status == .Code(1u8)
+        assert out.stdout.contains("WorkspaceTimeout") && out.stdout.contains("\"verified\":false")
+        assert out.stdout.contains("\"account_reads\":1") && out.stdout.contains("\"turn_requests\":0")
+        assert !out.stdout.contains("discovery timed out")
+    }
+}

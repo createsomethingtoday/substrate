@@ -1,0 +1,46 @@
+namespace substrate
+
+// A local byte-stream fixture. A bounded delay exercises the deadline.
+// It has no filesystem, provider or process
+// capability and cannot create a reservation or produce account evidence.
+fn sub_fixture(scenario: str) -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    try {
+        if history_line()? != "${PLAN_PROMPT}\n" { return 2u8 }
+        let tail = std.bytes.Bytes.new()
+        if std.sys.Stdio.read_in_max(mut tail,1)? != 0 { return 2u8 }
+        peer_send(r#"{"type":"thread.started","thread_id":"fixture-private-ID"}"#)?
+        peer_send(r#"{"type":"item.completed","item":{"type":"error","id":"notice","message":"Fixture café","severity":"warning"}}"#)?
+        if scenario == "early" || scenario == "warning-only" { return 0u8 }
+        peer_send(r#"{"type":"turn.started"}"#)?
+        if scenario == "delayed" { std.sys.Clock.sleep(std.time.millis(60)) }
+        if scenario == "timeout" { std.sys.Clock.sleep(std.time.millis(2000)) }
+        if scenario == "stream-error" || scenario == "late-reply" {
+            peer_send(r#"{"type":"error","message":"Synthetic PRIVATE_DIAGNOSTIC_SENTINEL stream failure"}"#)?
+            if scenario == "stream-error" { return 0u8 }
+        }
+        if scenario == "turn-failed" {
+            peer_send(r#"{"type":"turn.failed","error":{"message":"Synthetic PRIVATE_DIAGNOSTIC_SENTINEL turn failure"}}"#)?
+            return 0u8
+        }
+        if scenario == "bad-error" {
+            peer_send(r#"{"type":"error","message":"Synthetic PRIVATE_DIAGNOSTIC_SENTINEL ambiguous failure","tool":"inert"}"#)?
+            return 0u8
+        }
+        if scenario == "tool" {
+            peer_send(r#"{"type":"item.completed","item":{"type":"mcp_tool_call","id":"inert"}}"#)?
+            return 0u8
+        }
+        if scenario == "cut" {
+            std.sys.Stdio.write_out(b"{\"type\":\"item.")?
+            return 0u8
+        }
+        peer_send(r#"{"type":"item.completed","item":{"type":"agent_message","id":"synthetic-item","text":"SUBSTRATE_BLOOD_OK"}}"#)?
+        if scenario == "failed-after-match" {
+            peer_send(r#"{"type":"turn.failed","error":{"message":"Synthetic PRIVATE_DIAGNOSTIC_SENTINEL turn failure"}}"#)?
+            return 0u8
+        }
+        peer_send(r#"{"type":"turn.completed","usage":{"output_tokens":5}}"#)?
+        if scenario == "extra" { peer_send(r#"{"type":"turn.started"}"#)? }
+        if scenario == "ok" || scenario == "late-reply" || scenario == "delayed" || scenario == "timeout" { 0u8 } else { 2u8 }
+    } catch { _ => 2u8 }
+}

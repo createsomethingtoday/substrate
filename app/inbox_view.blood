@@ -1,0 +1,409 @@
+namespace substrate
+
+fn inbox_ghost_style(mut v:ui.View<Msg>,color:u32) -> ui.StyleId {
+    v.style(ui.Style {bg:.Some(ui.Color.clear()),color:.Some(rgb(color)),hover_bg:.Some(rgb(WASH)),pressed_bg:.Some(rgb(ACTIVE)),
+        pressed_color:.Some(rgb(INK)),font:font(12.5,true),radius:7.0,pad:ui.Insets.xy(8.0,5.0)})
+}
+
+fn inbox_card_style(mut v:ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {bg:.Some(rgb(PAPER)),radius:10.0,border_w:1.0,border:.Some(rgb(LINE))})
+}
+
+fn inbox_pill(mut v:ui.View<Msg>,key:str,label:str,color:u32,fill:u32) {
+    let ink = medium_style(mut v,11.5,color)
+    let pretty = if label == "completed" { "Completed" }
+        else if label == "failed" { "Failed" }
+        else if label == "timeout" { "Timed out" }
+        else if label == "running" { "Running" }
+        else if label == "uncertain" { "Uncertain" }
+        else { label.clone() }
+    v.row("pill",ui.Box {w:.Hug,align:.Center,gap:5.0,style:surface(mut v,fill,7.0),pad:ui.Insets.xy(8.0,3.0)}) {mut v =>
+        ob_status_dot(mut v,"dot",color)
+        v.text(key,pretty,ink)
+    }
+}
+
+fn inbox_button(s:State,mut v:ui.View<Msg>,live:bool) {
+    let total = inbox_count(s,.Attention)+inbox_count(s,.Unread)+auto_attention_total(s)+wf_inbox_count(s)
+    let op = Msg.Inbox(s.service_token,.Show)
+    let live_face = if total > 0 {CHROME_SEMIBOLD} else {CHROME_REGULAR}
+    let style = v.style(ui.Style {bg:.Some(rgb(CHROME)),hover_bg:.Some(rgb(WASH)),pressed_bg:.Some(rgb(ACTIVE)),
+        color:.Some(rgb(if total > 0 {INK} else {MUTED})),
+        font:if live {ui.Font.aligned(12.5,live_face,.Center)} else {font(13.0,total > 0)},
+        radius:7.0,pad:ui.Insets.xy(if live {4.0} else {8.0},5.0)})
+    let label = if live {"Inbox"} else {"Activity inbox"}
+    let caption = if total > 0 {"${label} · ${total}"} else {label.clone()}
+    if live && s.fleet_session && !tab_navigable(s) {
+        v.button_box("inbox",caption,.Fixed(68.0),.Fixed(28.0),style,.Locked)
+        v.describe(ui.DISABLED,"Activity inbox, ${total} unread or needing attention")
+        return
+    }
+    v.key(.Char(105u32),ui.Mods {cmd:true,shift:true},op.clone())
+    if !live {
+        profile_tool(mut v,"inbox","tray",caption,"Activity inbox, ${total} unread or needing attention. Command Shift I.",false,total>0,move op)
+        return
+    }
+    v.button_box("inbox",caption,
+        if live {.Fixed(68.0)} else {.Fill},.Fixed(if live {28.0} else {33.0}),style,move op)
+    v.describe(0u8,"Activity inbox, ${total} unread or needing attention. Command Shift I.")
+}
+
+fn inbox_row(s:State,mut v:ui.View<Msg>,t:ParkedChat,selected:bool = false) {
+    let b = t.bot
+    let .Some(at) = b.at else {return}
+    if !saved_owner(s,at.space,b.key) {return}
+    let n = 1u64
+    for item in s.parked {if item.bot.session < b.session {n += 1}}
+    let name = session_label(s,b)
+    let active = inbox_group(t)
+    let state = if active == .All {if b.completions == 0 {"Ready"} else {"Completed"}}
+        else if active == .Unread {"New reply"} else {tab_activity(t)}
+    let review = !b.auto_working && !b.read_request.is_empty()
+    let dot = match active {.Attention => if review {OB_WARNING_FG} else {OB_DESTRUCTIVE_FG},.Unread => OB_SUCCESS_FG,.Working => OB_PROGRESS_FG,.All => MUTED}
+    let badge_bg = match active {.Attention => if review {OB_WARNING_BG} else {OB_DESTRUCTIVE_BG},.Unread => OB_SUCCESS_BG,.Working => OB_PROGRESS_BG,.All => PAPER}
+    let badge = if active == .All {ui.StyleId.none()} else {
+        v.style(ui.Style {bg:.Some(rgb(badge_bg)),radius:7.0,pad:ui.Insets.xy(8.0,3.5)})
+    }
+    let emphatic = active == .Attention || active == .Unread
+    let status = medium_style(mut v,11.5,if active == .All {MUTED} else {dot})
+    let title = label_style(mut v,14.5,if emphatic || selected {INK} else {BODY},emphatic || selected)
+    let preview_st = label_style(mut v,12.0,if emphatic {BODY} else {MUTED},false)
+    let detail = label_style(mut v,11.0,MUTED,false)
+    let hovered = v.is_hovered(v.scope_id().child("row-${b.session}").child("open"))
+    let lift = std.num.clamp(v.spring("row-wash-${b.session}",if hovered {1.0} else {0.0},motion.SWIFT),0.0,1.0)
+    let base_bg = if selected { 0xf5f9ffu32 } else { PAPER }
+    let hover_bg_c = if selected { 0xebf3ffu32 } else { CHROME }
+    let button = v.style(ui.Style {
+        bg:.Some(motion_mix(base_bg,hover_bg_c,lift)),pressed_bg:.Some(rgb(ACTIVE)),
+        border_w:if selected { 1.0 } else { 0.0 }, border:if selected { .Some(rgb(0xdbeafe)) } else { .None },
+        radius:10.0,pad:ui.Insets.zero(),color:.Some(ui.Color.clear()),font:font(1.0,false)
+    })
+    let count = if b.requests == 1 {"1 turn"} else {"${b.requests} turns"}
+    let draft = if b.draft.is_empty() {""} else {" · Draft"}
+    let desc = if tab_uncertain(b) {"Kept open · Nothing resent${draft}"} else {"Tab ${n} · ${count}${draft}"}
+    let preview_line = if review {
+        "Waiting for review: ${shorten(b.read_request.replace("\n", " "), 72)}"
+    } else if !b.lines.is_empty() {
+        shorten(b.lines[b.lines.len() - 1].body.replace("\n", " "), 78)
+    } else if !b.draft.is_empty() {
+        "Draft: ${shorten(b.draft.replace("\n", " "), 72)}"
+    } else {
+        if tab_uncertain(b) {"Kept open · Nothing resent"} else {"Ready for your message"}
+    }
+    let mark_btn = v.style(ui.Style {
+        bg:.Some(rgb(PAPER)),hover_bg:.Some(rgb(WASH)),pressed_bg:.Some(rgb(ACTIVE)),
+        border_w:1.0,border:.Some(rgb(LINE)),color:.Some(rgb(BODY)),
+        font:font(11.0,true),radius:6.0,pad:ui.Insets.xy(7.0,3.0)
+    })
+    v.stack("row-${b.session}",ui.Box {w:.Fill,h:.Fixed(66.0)}) {mut v =>
+        v.button_box("open",if review {"Review ${name}"} else {"Open ${name}"},.Fill,.Fill,button,.Inbox(s.service_token,.Open(b.session)))
+        v.describe(if selected { ui.SELECTED } else { ui.SELECTABLE },"${name}, ${desc}, ${state}")
+        v.row("content",ui.Box {h:.Fill,align:.Center,gap:11.0,pad:ui.Insets.xy(10.0,0.0)}) {mut v =>
+            v.decorative()
+            if quick_chat(b) {chat_badge(mut v,36.0)} else {fleet_face(s,mut v,at.space,36.0)}
+            v.col("info",ui.Box {w:.Fill,gap:2.5}) {mut v =>
+                v.row("identity",ui.Box {gap:7.0,align:.Center}) {mut v =>
+                    v.text("name",fit(mut v,name,160.0,14.5,emphatic || selected),title)
+                    v.text("meta",if tab_uncertain(b) {"Kept open"} else {"Tab ${n} · ${count}"},detail)
+                    if !b.draft.is_empty() {
+                        v.row("draft-pill",ui.Box {w:.Hug,style:ob_card_style(mut v,OB_CARD_SURFACE,5.0),pad:ui.Insets.xy(5.5,1.5)}) {mut v =>
+                            v.text("draft","Draft",medium_style(mut v,10.5,BODY))
+                        }
+                    }
+                }
+                let card_inner = std.num.min(632.0, v.width() - 48.0)
+                let prev_w = std.num.max(120.0, card_inner - (if t.unread && !review && v.width() >= 680.0 { 296.0 } else { 216.0 }))
+                v.text("preview",saved_fit_words(mut v,preview_line,prev_w,12.0,false),preview_st)
+            }
+            if t.unread && !review && v.width() >= 680.0 {
+                v.spacer("mark-slot",.Fixed(74.0),.Fixed(1.0))
+            }
+            v.row("badge",ui.Box {w:.Hug,align:.Center,gap:6.0,style:badge}) {mut v =>
+                if active != .All {
+                    v.rect("dot",ui.Box {w:.Fixed(6.0),h:.Fixed(6.0),style:surface(mut v,dot,3.0)})
+                }
+                v.text("status",if review && t.memory.failed {"Unsaved · Review"} else if review {"Review request"} else {state.clone()},status)
+            }
+            v.row("direction",ui.Box {w:.Fixed(20.0),align:.Center}) {mut v =>
+                v.spacer("travel",.Fixed(3.0*lift),.Fixed(1.0))
+                v.system_symbol("next","chevron.right",16.0,13.0,2,.Color(motion_mix(if selected { OB_PROGRESS_FG } else { 0xa3a3a3 },INK,lift)))
+            }
+        }
+        if t.unread && !review && v.width() >= 680.0 {
+            v.row("mark-overlay",ui.Box {h:.Fill,align:.Center,justify:.End,pad:ui.Insets {right:126.0}}) {mut v =>
+                v.button_styled("mark-read","Mark read",mark_btn,.Inbox(s.service_token,.MarkReadSession(b.session)))
+                v.describe(0u8,"Mark ${name} as read")
+            }
+        }
+    }
+}
+
+fn inbox_display_count(s:State,f:InboxFilter) -> u64 {
+    inbox_count(s,f) + inbox_extra_count(s,f)
+}
+
+fn inbox_extra_count(s:State,f:InboxFilter) -> u64 {
+    let running = if !s.automations.running_job.is_empty() {1u64} else {0u64}
+    let wf = wf_inbox_count(s)
+    match f {
+        .All => restore_left(s) + auto_attention_total(s) + running + wf
+        .Attention => s.automations.attention.items.len() + auto_failed_unread_count(s.automations.runs) + wf
+        .Unread => auto_nonfailed_unread_count(s.automations.runs)
+        .Working => running
+    }
+}
+
+fn inbox_auto_visible(s:State,f:InboxFilter) -> bool {
+    match f {
+        .All => auto_attention_total(s) > 0 || !s.automations.running_job.is_empty()
+        .Attention => !s.automations.attention.items.is_empty() || auto_failed_unread_count(s.automations.runs) > 0
+        .Unread => auto_nonfailed_unread_count(s.automations.runs) > 0
+        .Working => !s.automations.running_job.is_empty()
+    }
+}
+
+fn inbox_view(s:State,mut v:ui.View<Msg>) {
+    let stamp = s.service_token
+    let back = Msg.Inbox(stamp,.Back)
+    // Preserve a 490pt row at the 550pt minimum window width.
+    let pad = std.num.max(std.num.clamp((v.width()-538.0)*0.5,6.0,18.0),(v.width()-680.0)*0.5)
+    let card = v.style(ui.Style {bg:.Some(rgb(PAPER)),border_w:1.0,border:.Some(rgb(LINE)),radius:12.0,shadow_dy:2.0,shadow_blur:8.0,shadow_alpha:0.05})
+    let title = label_style(mut v,18.0,INK,true)
+    let meta = label_style(mut v,13.0,MUTED,false)
+    let strong = label_style(mut v,15.0,INK,true)
+    let quiet = v.style(ui.Style {bg:.Some(rgb(PAPER)),hover_bg:.Some(rgb(WASH)),pressed_bg:.Some(rgb(ACTIVE)),
+        border_w:1.0,border:.Some(rgb(LINE)),color:.Some(rgb(BODY)),font:font(12.0,true),radius:7.0,pad:ui.Insets.xy(9.0,5.0)})
+    let solid = v.style(ui.Style {bg:.Some(rgb(0x171717)),hover_bg:.Some(rgb(0x303030)),pressed_bg:.Some(rgb(0x404040)),
+        color:.Some(rgb(0xfafafa)),font:font(12.5,true),radius:7.0,pad:ui.Insets.xy(12.0,5.0)})
+    let filter = s.inbox.filter
+    v.key(.Escape,ui.Mods {},back.clone())
+    v.key(.Char(119u32),ui.Mods {cmd:true},back.clone())
+    v.key(.Char(105u32),ui.Mods {cmd:true,shift:true},back.clone())
+    v.key(.Char(49u32),ui.Mods {cmd:true},.Inbox(stamp,.Filter(.All)))
+    v.key(.Char(50u32),ui.Mods {cmd:true},.Inbox(stamp,.Filter(.Attention)))
+    v.key(.Char(51u32),ui.Mods {cmd:true},.Inbox(stamp,.Filter(.Unread)))
+    v.key(.Char(52u32),ui.Mods {cmd:true},.Inbox(stamp,.Filter(.Working)))
+    v.key(.Up,ui.Mods {},.Inbox(stamp,.Step(-1)))
+    v.key(.Down,ui.Mods {},.Inbox(stamp,.Step(1)))
+    v.key(.Enter,ui.Mods {},.Inbox(stamp,.OpenSelected))
+    v.key(.Char(113u32),ui.Mods {cmd:true},.Quit)
+    let compact_shell = v.height() < 560.0
+    let shell = v.open_col("inbox-shell",ui.Box {h:.Fill,pad:ui.Insets {left:pad,right:pad,top:if compact_shell {8.0} else {52.0},bottom:if compact_shell {8.0} else {28.0}},style:surface(mut v,CHROME,0.0)})
+    defer v.end(move shell)
+    let shown_parked = inbox_visible_count(s,filter)
+    let extra_rows = inbox_extra_count(s,filter)
+    let visible_rows = std.num.max(1u64,shown_parked + extra_rows)
+    let card_height = std.num.min(v.height()-84.0,std.num.max(296.0,192.0+visible_rows.to_f32()*66.0))
+    v.col("inbox",ui.Box {h:if !compact_shell && extra_rows == 0 {.Fixed(card_height)} else {.Fill},
+        pad:if compact_shell {ui.Insets.xy(16.0,12.0)} else {ui.Insets.xy(24.0,20.0)},gap:if compact_shell {8.0} else {7.0},style:card}) {mut v =>
+        // The shell is layout only. Pin the card's focus scope before declaring its children.
+        let card_index = v.open[v.open.len()-1].to_u64()
+        v.decl.id[card_index] = ui.key("inbox")
+        v.row("heading",ui.Box {align:.Center,gap:8.0}) {mut v =>
+            v.text("title","Activity inbox",title)
+            let open_total = inbox_display_count(s,.All)
+            if open_total > 0 {
+                v.row("open-pill",ui.Box {w:.Hug,style:surface(mut v,CHROME,6.0),pad:ui.Insets.xy(7.0,2.5)}) {mut v =>
+                    v.text("n","${open_total} open",medium_style(mut v,11.5,MUTED))
+                }
+            }
+            v.space()
+            let unread_total = inbox_display_count(s,.Unread)
+            if unread_total > 0 {
+                let mark_all = v.style(ui.Style {
+                    bg:.Some(rgb(PAPER)),hover_bg:.Some(rgb(WASH)),pressed_bg:.Some(rgb(ACTIVE)),
+                    border_w:1.0,border:.Some(rgb(LINE)),color:.Some(rgb(BODY)),
+                    font:font(12.0,true),radius:7.0,pad:ui.Insets.xy(9.0,5.0)
+                })
+                v.button_styled("mark-all-read","Mark all read",mark_all,.Inbox(stamp,.MarkAllRead))
+                v.describe(0u8,"Mark all ${unread_total} unread replies as read")
+            }
+            if s.floating.open {
+                v.button_styled("move","Move here",quiet,.Float(.MoveHere))
+                v.describe(0u8,"Move activity to the upper right of the display under the pointer")
+            }
+            v.button_styled("float",if s.floating.open {"Hide panel"} else {"Float"},quiet,
+                if s.floating.open {Msg.Float(.Hide)} else {Msg.Float(.Show)})
+            v.describe(0u8,"Toggle the floating activity window")
+            v.button_styled("done",if s.inbox.origin.is_some() {"Back to chat"} else {"Done"},solid,move back)
+        }
+        if !s.floating.open && !s.floating.notice.is_empty() {v.text("panel-error",s.floating.notice,meta)}
+        v.text_box("hint",if s.recovery.failed {"Workspace unavailable. Changes and drafts won’t be saved."}
+            else if s.recovery.enabled {"Workspace saves unsent drafts as plain text on this Mac."}
+            else {"Open a chat to read a reply or review a request."},.Fill,.Hug,meta)
+        let tab_w = [56.0f32, 98.0, 76.0, 82.0]
+        let ink_w = [34.0f32, 78.0, 56.0, 62.0]
+        v.row("filters",ui.Box {h:.Fixed(30.0),gap:8.0,align:.Center}) {mut v =>
+            let filters = [InboxFilter.All,InboxFilter.Attention,InboxFilter.Unread,InboxFilter.Working]
+            for idx in 0..4u64 {
+                let f = filters[idx]
+                let label = match f {.All => "All",.Attention => "Needs you",.Unread => "Unread",.Working => "Working"}
+                let count = inbox_display_count(s,f)
+                let over = v.is_hovered(v.scope_id().child(label))
+                let warmth = v.spring("hover-${label}",if over {1.0} else {0.0},motion.SWIFT)
+                let chip = motion_mix(PAPER,WASH,std.num.clamp(warmth,0.0,1.0))
+                let style = v.style(ui.Style {bg:.Some(chip),radius:7.0,pressed_bg:.Some(rgb(ACTIVE)),
+                    color:.Some(rgb(if f == filter {INK} else {MUTED})),
+                    pad:ui.Insets {left:8.0,right:4.0,top:4.0,bottom:4.0},font:ui.Font.aligned(13.0,if f == filter {CHROME_SEMIBOLD} else {CHROME_REGULAR},.Left)})
+                v.button_box(label,"${label} ${count}",.Fixed(tab_w[idx]),.Fixed(28.0),style,.Inbox(stamp,.Filter(f)))
+                v.describe(if f == filter {ui.SELECTED} else {ui.SELECTABLE},"${label}, ${count}")
+            }
+            if !compact_shell && v.width() >= 680.0 && inbox_display_count(s,.All) > 0 {
+                v.space()
+                let filter_input = v.style(ui.Style {
+                    bg:.Some(rgb(OB_CARD_SURFACE)),border_w:1.0,border:.Some(rgb(LINE)),
+                    color:.Some(rgb(if s.inbox.query.is_empty() {0x7c828d} else {INK})),
+                    font:font(12.0,false),radius:7.0,pad:ui.Insets.xy(9.0,3.5),caret_ink:.Some(rgb(LINK))
+                })
+                v.field("inbox-search","Filter chats…",s.inbox.query,ui.FieldSpec {w:.Fixed(158.0),h:.Fixed(26.0),style:filter_input},{move q => Msg.Inbox(stamp,.Query(move q))})
+            }
+        }
+        let idx_u = match filter {.All => 0u64,.Attention => 1u64,.Unread => 2u64,.Working => 3u64}
+        let start = 8.0f32
+        for k in 0..idx_u { start += tab_w[k] + 8.0 }
+        let end = start + ink_w[idx_u]
+        let index = idx_u.to_f32()
+        // Selection changes on the same frame as content. Ease only the
+        // trailing edge inside the destination, even on rapid reversals.
+        let lag = v.spring("trail",index,motion.SWIFT)-index
+        let span = (end-start)*0.55
+        let a = start+span*std.num.clamp(lag,0.0,1.0)
+        let b = end-span*std.num.clamp(-lag,0.0,1.0)
+        v.stack("rule",ui.Box {h:.Fixed(3.0)}) {mut v =>
+            v.rect("line",ui.Box {h:.Fixed(1.0),style:surface(mut v,LINE,0.0)})
+            v.row("track",ui.Box {h:.Fill}) {mut v =>
+                v.decorative()
+                v.spacer("offset",.Fixed(a),.Fixed(1.0))
+                v.rect("ink",ui.Box {w:.Fixed(b-a),h:.Fixed(2.0),style:surface(mut v,INK,1.0)})
+            }
+        }
+        v.scroll("list",ui.Box {h:.Fill}) {mut v =>
+            let restored = filter == .All && restore_left(s) > 0
+            let has_auto = inbox_auto_visible(s,filter)
+            let has_wf = (filter == .All || filter == .Attention) && wf_inbox_count(s) > 0
+            if restored {restore_rows(s,mut v)}
+            if !restored && !has_auto && !has_wf && shown_parked == 0 {
+                let empty = match filter {
+                    .All => "No open chats"
+                    .Attention => "Nothing needs your attention"
+                    .Unread => "No unread replies"
+                    .Working => "No replies in progress"
+                }
+                v.col("empty",ui.Box {gap:10.0,pad:ui.Insets.xy(12.0,26.0)}) {mut v =>
+                    v.system_symbol("mark",if filter == .All {"tray"} else {"checkmark.circle"},26.0,22.0,1,.Color(rgb(if filter == .All {MUTED} else {OB_SUCCESS_FG})))
+                    v.text("title",empty,strong)
+                    if !s.parked.is_empty() || restore_left(s)>0 {
+                        v.button_styled("all",if restore_left(s)>0 {"Show chats and previous workspace"} else {"Show all chats"},action_style(mut v,WASH,LINK,13.0,true),.Inbox(stamp,.Filter(.All)))
+                    } else {
+                        v.text_box("detail","Start a chat from Bots or search saved chats.",.Fill,.Hug,meta)
+                        v.button_styled("bots","Back to bots",solid,.Inbox(stamp,.Back))
+                    }
+                }
+            }
+            let has_row = false
+            let ordered_ids = inbox_ordered_sessions(s)
+            let active_sid = if ordered_ids.is_empty() { 0u64 } else { ordered_ids[s.inbox.cursor % ordered_ids.len()] }
+            let q = std.text.ascii_lower_str(s.inbox.query.trim())
+            for rank in 0..5u64 {
+                for t in s.parked {
+                    if inbox_rank(t) == rank && inbox_row_visible_sticky(t,filter,s.orca_sidebar.inbox_sticky_session) {
+                        if !q.is_empty() {
+                            let label = std.text.ascii_lower_str("${session_label(s,t.bot)} ${tab_activity(t)}")
+                            if !label.contains(q) {continue}
+                        }
+                        if has_row {v.rect("divider-${t.bot.session}",ui.Box {h:.Fixed(1.0),style:surface(mut v,0xf0f0f0,0.0)})}
+                        inbox_row(s,mut v,t,t.bot.session == active_sid && !compact_shell)
+                        has_row = true
+                    }
+                }
+            }
+            if has_wf {
+                if restored || inbox_count(s,filter) > 0 {separator(mut v,"wf-rule",false)}
+                wf_inbox_view(s,mut v,stamp,filter)
+            }
+            if has_auto {
+                if restored || has_wf || inbox_count(s,filter) > 0 {separator(mut v,"auto-rule",false)}
+                v.row("auto-heading",ui.Box {align:.Center,gap:8.0,pad:ui.Insets {left:8.0,right:8.0,top:10.0,bottom:4.0}}) {mut v =>
+                    v.text("title","Automations & decisions",strong)
+                    v.space()
+                    v.button_styled("open-autos","Open Automations",action_style(mut v,WASH,LINK,12.5,true),.Automations(stamp,.Show))
+                }
+                if (filter == .All || filter == .Working) && !s.automations.running_job.is_empty() {
+                    let rname = s.automations.running_job.clone()
+                    for j in s.automations.registry.jobs {
+                        if j.id == s.automations.running_job { rname = j.name.clone(); break }
+                    }
+                    v.col("arun-running",ui.Box {w:.Fill,gap:3.0,pad:ui.Insets.xy(10.0,8.0),style:inbox_card_style(mut v)}) {mut v =>
+                        v.row("top",ui.Box {align:.Center,gap:6.0}) {mut v =>
+                            inbox_pill(mut v,"st","running",LINK,0xeef4ff)
+                            v.text("title",rname,label_style(mut v,13.5,INK,true))
+                        }
+                        v.text_box("sum","Running automation in background…",.Fill,.Hug,meta)
+                    }
+                }
+                if filter == .All || filter == .Attention {
+                    for item in s.automations.attention.items {
+                        v.col("att-${item.id}",ui.Box {w:.Fill,gap:3.0,pad:ui.Insets.xy(10.0,8.0),style:inbox_card_style(mut v)}) {mut v =>
+                            v.row("top",ui.Box {align:.Center,gap:6.0}) {mut v =>
+                                inbox_pill(mut v,"src",if item.source.is_empty() {"Decision"} else {item.source.clone()},0xca3500,0xf6ded4)
+                                v.text("title",item.title,label_style(mut v,13.5,INK,true))
+                            }
+                            if !item.summary.is_empty() {v.text_box("sum",item.summary,.Fill,.Hug,meta)}
+                            if !item.link.is_empty() {v.text_box("link",item.link,.Fill,.Hug,label_style(mut v,11.5,LINK,false))}
+                        }
+                    }
+                }
+                if filter != .Working {
+                    for r in s.automations.runs.runs {
+                        if !r.unread {continue}
+                        let is_err = r.status == "failed" || r.status == "timeout" || r.status == "uncertain"
+                        if filter == .Attention && !is_err {continue}
+                        if filter == .Unread && is_err {continue}
+                        let rcol = if is_err {0xca3500} else {0x11654c}
+                        let rbg = if is_err {0xf6ded4} else {0xe6f4ec}
+                        v.col("arun-${r.run_id}",ui.Box {w:.Fill,gap:3.0,pad:ui.Insets.xy(10.0,8.0),style:inbox_card_style(mut v)}) {mut v =>
+                            v.row("top",ui.Box {align:.Center,gap:6.0}) {mut v =>
+                                inbox_pill(mut v,"st",r.status,rcol,rbg)
+                                v.text("title",r.job_name,label_style(mut v,13.5,INK,true))
+                                v.space()
+                                let auto_mark_btn = v.style(ui.Style {
+                                    bg:.Some(rgb(PAPER)),hover_bg:.Some(rgb(WASH)),pressed_bg:.Some(rgb(ACTIVE)),
+                                    border_w:1.0,border:.Some(rgb(LINE)),color:.Some(rgb(BODY)),
+                                    font:font(11.0,true),radius:6.0,pad:ui.Insets.xy(7.5,3.5)
+                                })
+                                v.button_styled("read","Mark read",auto_mark_btn,.Automations(stamp,.MarkRead(r.job_id.clone())))
+                            }
+                            if !r.summary.is_empty() {v.text_box("sum",r.summary,.Fill,.Hug,meta)}
+                        }
+                    }
+                }
+            }
+        }
+        if !compact_shell {
+            separator(mut v,"foot-rule",false)
+            let cap_box = v.style(ui.Style {bg:.Some(rgb(OB_CARD_SURFACE)),border_w:1.0,border:.Some(rgb(LINE)),radius:5.0})
+            let cap_txt = v.style(ui.Style {color:.Some(rgb(BODY)),font:md_font(.Code,10.5,true)})
+            let hint_txt = label_style(mut v,11.5,MUTED,false)
+            v.row("foot",ui.Box {align:.Center,gap:12.0,pad:ui.Insets {top:2.0}}) {mut v =>
+                v.row("k-nav",ui.Box {w:.Hug,align:.Center,gap:4.0}) {mut v =>
+                    v.row("up",ui.Box {w:.Hug,pad:ui.Insets.xy(4.5,1.5),style:cap_box}) {mut v => v.text("t","↑",cap_txt)}
+                    v.row("dn",ui.Box {w:.Hug,pad:ui.Insets.xy(4.5,1.5),style:cap_box}) {mut v => v.text("t","↓",cap_txt)}
+                    v.text("l","Navigate",hint_txt)
+                }
+                v.row("k-open",ui.Box {w:.Hug,align:.Center,gap:5.0}) {mut v =>
+                    v.row("cap",ui.Box {w:.Hug,pad:ui.Insets.xy(5.0,1.5),style:cap_box}) {mut v => v.text("t","↵",cap_txt)}
+                    v.text("l","Open",hint_txt)
+                }
+                v.row("k-tab",ui.Box {w:.Hug,align:.Center,gap:5.0}) {mut v =>
+                    v.row("cap",ui.Box {w:.Hug,pad:ui.Insets.xy(5.5,1.5),style:cap_box}) {mut v => v.text("t","⌘1–4",cap_txt)}
+                    v.text("l","Switch tab",hint_txt)
+                }
+                v.space()
+                v.row("k-esc",ui.Box {w:.Hug,align:.Center,gap:5.0}) {mut v =>
+                    v.row("cap",ui.Box {w:.Hug,pad:ui.Insets.xy(5.5,1.5),style:cap_box}) {mut v => v.text("t","Esc",cap_txt)}
+                    v.text("l","Close",hint_txt)
+                }
+            }
+        }
+    }
+}

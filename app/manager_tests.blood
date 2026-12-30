@@ -1,0 +1,53 @@
+namespace substrate
+
+test "a newly created local bot can join a group without losing its existing chats" {
+    let d = new_desk()
+    let none: Vec<str> = []
+    assert add_space(mut d, .Bot, "  Finch  ", none).is_empty()
+    let finch = d.spaces[d.active].entry.key.clone()
+    assert d.spaces[d.active].entry.name == "Finch"
+    new_chat(mut d)
+    draft(mut d, "Saved on Finch")
+    let group = [finch.clone(), "local/bobbin"]
+    assert add_space(mut d, .Group, "Launch", group).is_empty()
+    let group_key = d.spaces[d.active].entry.key.clone()
+    assert belongs(d, group_key, finch)
+    open_space(mut d, finch)
+    assert d.expanded.contains(group_key)
+    assert d.spaces[d.active].chats[1].draft == "Saved on Finch"
+    assert valid_desk(d)
+}
+
+test "editing members is staged, rejects an empty group and preserves existing chats" {
+    let s = State { desk: new_desk() }
+    let cmds = ui.Cmds.new<Msg>()
+    open_space(mut s.desk, "local/client")
+    draft(mut s.desk, "Keep me")
+    on(mut s, .Edit, mut cmds)
+    on(mut s, .Member("local/bobbin"), mut cmds)
+    on(mut s, .Member("local/folio"), mut cmds)
+    on(mut s, .SaveForm, mut cmds)
+    assert !s.notice.is_empty() && s.form.visible
+    assert s.desk.spaces[s.desk.active].members.len() == 2
+    on(mut s, .Member("local/kata"), mut cmds)
+    on(mut s, .Name("Customer care"), mut cmds)
+    on(mut s, .SaveForm, mut cmds)
+    assert !s.form.visible
+    let space = s.desk.spaces[s.desk.active]
+    assert space.entry.key == "local/client" && space.entry.name == "Customer care"
+    assert space.members.len() == 1 && space.members[0] == "local/kata"
+    assert space.chats[0].draft == "Keep me"
+}
+
+test "names use UTF-16 units and local groups reject duplicate, remote, and group members" {
+    let d = new_desk()
+    let unit = "0123456789012345678901234567890"
+    assert valid_name("${unit}${unit}😀")
+    assert !valid_name("${unit}${unit}😀x")
+    assert !valid_name("two\nlines")
+    assert !valid_name("bad\tname")
+    assert !valid_members(d, .Group, ["local/kata", "local/kata"])
+    assert !valid_members(d, .Group, ["runtime:lab/bobbin"])
+    assert !valid_members(d, .Group, ["local/client"])
+    assert !add_space(mut d, .Bot, "kAtA", []).is_empty()
+}

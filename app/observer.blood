@@ -1,0 +1,157 @@
+namespace substrate
+
+// Never project arbitrary shell input, connector responses or CTX excerpts.
+fn terminal_record(cmd:str,out:str) -> str {
+    if !harness_command(cmd) || !harness_shareable(out) || !detail_text_valid(out) {return ""}
+    let n=out.floor_char_boundary(std.num.min(500u64,out.len()))
+    "$ ${cmd}\n${out[0..n]}"
+}
+
+fn terminal_visible(b:BotChat) -> bool {
+    if b.leaving {return false}
+    if tool_pending(b) {return b.auto_working && b.host_kind=="mac_command" && harness_command(b.host_input)}
+    (b.stage==.Sending || b.stage==.Completed) && b.beat.turn==b.requests && !b.beat.terminal.is_empty()
+}
+
+fn terminal_observer(b:BotChat,mut v:ui.View<Msg>,ms:u64,still:bool) {
+    let live=tool_pending(b)
+    let raw=if live {if b.beat.turn==b.requests && !b.beat.terminal.is_empty() {b.beat.terminal.clone()} else {"$ ${b.host_input}"}} else {b.beat.terminal.clone()}
+    let text=raw.replace("\nExit 0\n","\n")
+    v.col("terminal",ui.Box {gap:6.0,pad:ui.Insets.xy(14.0,12.0),style:surface(mut v,0x1c2632,11.0)}) {mut v =>
+        v.row("title",ui.Box {align:.Center,gap:8.0}) {mut v =>
+            v.system_symbol("console","terminal",18.0,14.0,1,.Color(rgb(0xc1d3e6)))
+            v.text("label","Terminal",label_style(mut v,12.5,0xe6eef6,true))
+            v.space()
+            if live {
+                v.row("signal",ui.Box {w:.Fixed(34.0),h:.Fixed(16.0),align:.Center,gap:3.0}) {mut v =>
+                    for i in 0..5u64 {
+                        let phase=if still {0.0f32} else {tool_wave(ms,i)}
+                        v.rect("tick-${i}",ui.Box {w:.Fixed(3.0),h:.Fixed(4.0+10.0*phase),style:v.style(ui.Style {radius:1.5,bg:.Some(motion_mix(0x83a1c1,0xade5ff,phase))})})
+                    }
+                }
+            } else if raw.contains("\nExit 0\n") {workspace_icon(mut v,"check",18.0,0x86dec0)} else {workspace_icon(mut v,"blocked",18.0,0xffb991)}
+            v.text("state",if live {"Running"} else if raw.contains("\nExit 0\n") {"Exit 0"} else {"Check output"},label_style(mut v,12.0,0xd3e3ef,false))
+        }
+        v.scroll("lines",ui.Box {h:.Fixed(if !text.contains("\n") {22.0} else if v.height()<550.0 {38.0} else {54.0})}) {mut v =>
+            v.text_box("output",text,.Fill,.Hug,v.style(ui.Style {color:.Some(rgb(0xe3effb)),font:md_font(.Code,15.0,false)}))
+        }
+    }
+}
+
+struct BrowserWatch {
+    session:u64=0
+    turn:u64=0
+    url:str=""
+    shown:str=""
+    key:str=""
+    hidden:bool=false
+    started:u64=0
+    sent:bool=false
+    done:bool=false
+    status:str="Opening"
+}
+
+fn observer_url(url:str) -> bool {
+    if !url.starts_with("https://") || url.len()<12 || url.len()>512 {return false}
+    let b=std.bytes.of_str(url)
+    let end=8u64
+    for c in b {
+        if c<33 || c>126 || c==92 || c==64 || c==63 || c==35 {return false}
+    }
+    while end<b.len() && b[end]!=47 {
+        let c=b[end]
+        if !(c>=97 && c<=122 || c>=65 && c<=90 || c>=48 && c<=57 || c==45 || c==46) {return false}
+        end+=1
+    }
+    let host=std.text.ascii_lower_str(url[8..end].clone())
+    host.contains(".") && !host.starts_with(".") && !host.ends_with(".") && !host.contains("..") &&
+        !host.ends_with(".local") && !host.ends_with(".localhost") && b[end-1]>=65
+}
+
+fn browser_visible(s:State) -> bool {
+    let t=s.observer
+    !t.hidden && !t.url.is_empty() && s.fleet_session && s.bot.session==t.session && s.bot.requests==t.turn &&
+        !s.bot.leaving && !s.aside.shown && !s.inbox.open && (s.bot.stage==.Sending || s.bot.stage==.Completed)
+}
+
+fn browser_shell(s:State,mut sh:ui.app.Shell<DesktopWindow,Msg>) {
+    if !browser_visible(s) {return}
+    sh.window_with(.Web,"Substrate Browser",ui.app.WindowSpec {
+        kind:.Standard {initial_size:ui.Size.new(940.0,640.0),min:.Some(ui.Size.new(470.0,310.0))}
+        theme:.Light,motion:if s.instant_ink {.Reduced} else {.Full},capacity:512
+    })
+    sh.on_close(.HideBrowser)
+    if !s.observer.done {sh.every("navigation",std.time.millis(60),.Pulse)}
+}
+
+fn browser_view(s:State,mut v:ui.View<Msg>) {
+    let t=s.observer
+    let active= !t.done && !s.instant_ink
+    let width=v.width()
+    v.key(.Char(119u32),ui.Mods {cmd:true},.HideBrowser)
+    v.col("watch",ui.Box {h:.Fill,style:surface(mut v,CHROME,0.0)}) {mut v =>
+        v.row("header",ui.Box {h:.Fixed(44.0),align:.Center,pad:ui.Insets.xy(16.0,0.0),gap:9.0}) {mut v =>
+            v.rect("traffic",ui.Box {w:.Fixed(56.0)})
+            v.system_symbol("globe","globe",20.0,16.0,1,.Color(rgb(MUTED)))
+            v.text("bot",fit(mut v,s.bot.name,width-310.0,14.0,true),label_style(mut v,14.0,INK,true))
+            v.text("tool","Browser",label_style(mut v,13.0,MUTED,false))
+            v.space()
+            v.text("state",t.status,label_style(mut v,13.0,if t.done {MUTED} else {LINK},false))
+        }
+        v.row("address",ui.Box {h:.Fixed(47.0),pad:ui.Insets.xy(14.0,6.0)}) {mut v =>
+            v.text_box("location",fit(mut v,if t.shown.is_empty() {t.url.clone()} else {t.shown.clone()},width-64.0,14.0,false),.Fill,.Fill,
+                v.style(ui.Style {bg:.Some(rgb(PAPER)),color:.Some(rgb(INK)),radius:8.0,pad:ui.Insets.xy(12.0,8.0),font:font(14.0,false)}))
+        }
+        v.row("progress",ui.Box {h:.Fixed(3.0)}) {mut v =>
+            for i in 0..16u64 {
+                let value=if active {tool_wave(s.tool_ms,i*2/3)} else {0.0f32}
+                v.rect("bar-${i}",ui.Box {w:.Fixed(width/16.0),h:.Fill,style:v.style(ui.Style {bg:.Some(motion_mix(if t.done {LINE} else {0xc2dafa},LINK,value))})})
+            }
+        }
+        v.rect("page",ui.Box {h:.Fill,style:surface(mut v,PAPER,0.0)})
+    }
+}
+
+fn browser_tick(mut web:DeskWeb,mut s:State,mut pool:Vec<BotWorker>,mut r:ui.app.Runner<DesktopWindow,Msg>) needs {DeskWebNative,std.sys.Clock} {
+    provide {DeskWebNative} {
+        if !browser_visible(s) && !s.observer.url.is_empty() {web_close(mut web);s.observer.hidden=true}
+        if pool.is_empty() || !s.autonomous || !s.memory.host || !s.fleet_session || s.bot.host_kind!="browser_open" ||
+            s.bot.read_choice!=.Some(true) || !s.bot.host_output.is_empty() {return}
+        let now=std.sys.Clock.now()
+        if !host_decision_matches(pool[0],s.bot) || !harness_permits(s.bot,!s.aside.shown && !s.inbox.open) ||
+            !pool[0].jobs.is_empty() || bot_expired(s.bot,pool[0].since,pool[0].wall,now,std.sys.Clock.wall().ns) {
+            bot_failed(mut s.bot,.Unsupported);return
+        }
+        if s.observer.key!=s.bot.read_request {
+            web_close(mut web)
+            s.observer=BrowserWatch {session:s.bot.session,turn:s.bot.requests,url:s.bot.host_input.clone(),key:s.bot.read_request.clone(),started:now}
+            r.invalidate_all()
+            return
+        }
+        let t=s.observer.clone()
+        let result=""
+        if !browser_visible(s) {result="Browser closed. Navigation unconfirmed."}
+        else if now-t.started>15000000000 {result="Navigation timed out.";web_close(mut web);t.hidden=true}
+        else {
+            let address=web_step(mut web,if t.sent {""} else {"go"},t.url)
+            if web.view!=0 {
+                if !t.sent {t.sent=true;t.status="Loading"}
+                else if !web.loading && !address.is_empty() {
+                    t.status="Navigation ended"
+                    result="Browser navigation ended. Page contents were not shared."
+                }
+                if observer_url(address) {t.shown=address.clone()} else if !address.is_empty() {t.shown="Redirected page"}
+            }
+        }
+        if !result.is_empty() {
+            t.done=true
+            s.bot.host_output=result.clone()
+            s.bot.read_choice=.None
+            pool[0].wire.tool.output=result.clone()
+            s.bot.read_request=fleet_read_key(pool[0])
+            s.bot.host_phase=.Some(bot_begin())
+        }
+        s.observer=move t
+        r.invalidate(.Web)
+    }
+}

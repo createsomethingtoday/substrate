@@ -1,0 +1,105 @@
+namespace substrate
+
+fn held_fixture() -> State {
+    let s=fleet_picker_fixture()
+    s.autonomous=true
+    s.ctx_default=true
+    s.onboarding=Onboarding {enabled:true,open:true,step:2}
+    s.fleet[3].avatar="5c472db2023283b2"
+    let cmds=ui.Cmds.new<Msg>()
+    on(mut s,.Guide(.EditStarter(0)),mut cmds)
+    on(mut s,.StarterEdit(0,"Help me plan the next design review for Substrate."),mut cmds)
+    on(mut s,.Guide(.UseStarter(0)),mut cmds)
+    move s
+}
+
+test "Canon return restores an unsent starter only on its original profile" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for (w,h) in [(550u64,460u64),(1120u64,740u64)] {
+            let s=held_fixture()
+            let draft=s.memory.draft.clone()
+            assert s.memory.guide_draft && !draft.is_empty()
+            let cmds=ui.Cmds.new<Msg>()
+            let scene=ui.Scene.open<Msg>(4096,w.to_f32(),h.to_f32())
+            scene.prefer(.Instant)
+            let reader=ui.key("fleet").child("reader")
+            for i in [0u64,3u64] {
+                fleet_action(mut s,.Pick(i),mut cmds)
+                fleet_action(mut s,.Tab(4),mut cmds)
+                scene.invalidate()
+                frame(mut scene,s)
+                assert s.memory.draft.is_empty()
+                let card=reader.child("page-${i}-4-0").child("starter-return")
+                if i==0 {assert scene.rect_of(card).is_none()}
+                else {
+                    assert held_owner_active(s)
+                    assert starter_available(s)
+                    assert scene.rect_of(card).is_some()
+                    assert capture(s,"plan/guide-canon-return",w,h)
+                    assert click(mut scene,mut s,card.child("actions").child("restore"))
+                    assert s.memory.guide_draft && s.memory.draft==draft
+                    assert scene.focused()==reader.child("chat-actions").child("continue")
+                    assert !s.fleet_session && s.service.is_none() && s.bot.requests==0
+                }
+            }
+        }
+    }
+}
+
+test "Canon return guards owner, stale clicks, busy setup, remove and discard" {
+    let s=held_fixture()
+    let cmds=ui.Cmds.new<Msg>()
+    let key=s.desk.spaces[3].entry.key.clone()
+    let rev=s.onboarding.held_revision
+    let original=s.memory.draft.clone()
+    memory_action(mut s,key,.Browse)
+    assert s.fleet_tab==5 && s.memory.draft.is_empty() && !starter_available(s)
+    s.memory.load=false
+    fleet_action(mut s,.Tab(4),mut cmds)
+    assert starter_available(s)
+    let folder=s.fleet[3].folder.clone()
+    s.fleet[3].folder="different"
+    fleet_action(mut s,.RestoreStarter(rev),mut cmds)
+    assert s.memory.draft.is_empty() && !starter_available(s)
+    s.fleet[3].folder=folder.clone()
+    s.memory.draft="Keep this"
+    fleet_action(mut s,.RestoreStarter(rev),mut cmds)
+    assert s.memory.draft=="Keep this"
+    s.memory.draft=""
+    s.memory.share=true
+    assert !starter_available(s)
+    s.memory.share=false
+    fleet_action(mut s,.RestoreStarter(rev),mut cmds)
+    assert s.memory.draft==original && held_matches(s)
+    fleet_action(mut s,.Pick(3),mut cmds)
+    fleet_action(mut s,.Tab(4),mut cmds)
+    fleet_action(mut s,.DiscardStarter(rev),mut cmds)
+    assert starter_available(s)
+    let current_rev=s.onboarding.held_revision
+    fleet_action(mut s,.DiscardStarter(current_rev),mut cmds)
+    assert !starter_available(s) && s.onboarding.held.is_empty() && s.memory.draft.is_empty()
+    let other=held_fixture()
+    memory_action(mut other,key,.DropDraft)
+    assert other.onboarding.held.is_empty() && !starter_available(other)
+}
+
+test "Canon return releases only after the exact composer accepts the draft" {
+    let s=held_fixture()
+    let cmds=ui.Cmds.new<Msg>()
+    let text=s.memory.draft.clone()
+    let folder=s.fleet[3].folder.clone()
+    s.fleet[3].folder="different"
+    fleet_action(mut s,.Continue,mut cmds)
+    assert !s.fleet_session && s.service.is_none()
+    s.fleet[3].folder=folder.clone()
+    fleet_action(mut s,.Continue,mut cmds)
+    bot_test_event(mut s,.Connect)
+    s.bot.stage=.Ready
+    s.fleet[3].folder="other"
+    fleet_transfer_draft(mut s)
+    assert s.bot.draft.is_empty() && s.onboarding.held==text
+    s.fleet[3].folder=folder.clone()
+    fleet_transfer_draft(mut s)
+    assert s.bot.draft==text && s.bot.requests==0 && s.onboarding.held.is_empty()
+}

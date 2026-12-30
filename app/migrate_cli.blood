@@ -1,0 +1,337 @@
+namespace substrate
+
+// Desktop disk runner + native CLI entrypoints for Orca.dev & OpenBot migration.
+// Strictly read-only against source apps; atomic & reversible inside Substrate.
+
+fn migrate_expand_home(raw: str, home: str) -> str {
+    let p = raw.trim()
+    if p == "~" { return home.clone() }
+    if p.starts_with("~/") && !home.is_empty() {
+        return "${home}/${p[2..]}"
+    }
+    p.clone()
+}
+
+fn migrate_scan_for_source_at(src: MigrateSourceKind, home: str, ob_support: str = "", ob_workspace: str = "") -> MigratePlan needs { std.sys.Fs, std.sys.Process } {
+    match src {
+        .Orca => {
+            let support = "${home}/Library/Application Support/orca"
+            let bots = "${home}/.orca/bots"
+            migrate_scan_orca(support, bots)
+        }
+        .OpenBot => {
+            let support = if ob_support.trim().is_empty() { "${home}/Library/Application Support/OpenBot" } else { ob_support.trim().clone() }
+            let workspace = if ob_workspace.trim().is_empty() { "${home}/OpenBot" } else { ob_workspace.trim().clone() }
+            migrate_scan_openbot(support, workspace)
+        }
+        .OrcaArchive | .OpenBotBundle => MigratePlan { source: src, source_label: migrate_source_name(src) }
+    }
+}
+
+fn migrate_scan_for_source(src: MigrateSourceKind, home: str) -> MigratePlan needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let sup = match std.sys.Env.var("OPENBOT_ROOT_DIRECTORY") { .Some(v) => v, .None => "" }
+    let ws = match std.sys.Env.var("WORKSPACE_ROOT") { .Some(v) => v, .None => "" }
+    migrate_scan_for_source_at(src, home, sup, ws)
+}
+
+fn migrate_desktop_step(mut s: State, root: str, home: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !s.migration.open { return }
+    let now_s = std.sys.Clock.wall().ns / 1_000_000_000
+
+    if s.migration.pending_scan {
+        s.migration.pending_scan = false
+        s.migration.orca_summary = migrate_detect_orca(home)
+        s.migration.extra_orca_profiles = migrate_detect_extra_orca_profiles(home)
+        s.migration.openbot_summary = migrate_detect_openbot_at(home)
+        let store = migrate_receipts_load(root)
+        s.migration.history = store.receipts.clone()
+        if s.migration.receipt.is_none() && !store.receipts.is_empty() {
+            s.migration.receipt = .Some(store.receipts[store.receipts.len() - 1].clone())
+        }
+        if s.migration.stage == .Review {
+            let raw = if s.migration.active_source == .Orca {
+                let src_path = if !s.migration.active_source_path.trim().is_empty() {
+                    migrate_expand_home(s.migration.active_source_path, home)
+                } else {
+                    "${home}/Library/Application Support/orca"
+                }
+                s.migration.available_groups = migrate_orca_group_names(src_path)
+                migrate_scan_orca_filtered(src_path, "", s.migration.selected_group)
+            } else {
+                s.migration.available_groups = []
+                migrate_scan_for_source_at(s.migration.active_source, home)
+            }
+            let autos = auto_load_registry(root)
+            let mem = workspace_memory_load(root)
+            s.migration.plan = migrate_annotate_plan(raw, s.fleet, autos, mem, s.migration.policy)
+            s.migration.cursor = 0
+        }
+        s.migration.scanned = true
+        s.refresh = true
+    }
+
+    if s.migration.pending_custom {
+        s.migration.pending_custom = false
+        let path = s.migration.custom_path.trim().clone()
+        if path.is_empty() {
+            s.migration.custom_error = "Enter a path to an Orca folder, OpenBot folder, .orca archive, or OpenBot JSON export."
+            s.refresh = true
+            return
+        }
+        let .Some(raw) = migrate_scan_custom(path, home) else {
+            s.migration.custom_error = "No readable Orca.dev or OpenBot data found at that path. Verify the folder or file exists and is readable."
+            s.refresh = true
+            return
+        }
+        let autos = auto_load_registry(root)
+        let mem = workspace_memory_load(root)
+        s.migration.active_source = raw.source
+        s.migration.plan = migrate_annotate_plan(raw, s.fleet, autos, mem, s.migration.policy)
+        s.migration.filter = .All
+        s.migration.cursor = 0
+        s.migration.custom_error = ""
+        s.migration.stage = .Review
+        s.migration.notice = "Loaded read-only preview from ${s.migration.plan.source_label}."
+        s.migration.notice_error = false
+        s.refresh = true
+    }
+
+    if s.migration.pending_apply {
+        s.migration.pending_apply = false
+        if s.migration.target_new_space && s.migration.active_source == .Orca {
+            let src_path = if !s.migration.active_source_path.trim().is_empty() {
+                migrate_expand_home(s.migration.active_source_path, home)
+            } else {
+                "${home}/Library/Application Support/orca"
+            }
+            let raw_space_name = if !s.migration.target_space_name.trim().is_empty() {
+                s.migration.target_space_name.trim().clone()
+            } else if !s.migration.selected_group.trim().is_empty() {
+                s.migration.selected_group.trim().clone()
+            } else {
+                "Migrated Workspace"
+            }
+            let space_slug = migrate_slugify(raw_space_name, 48)
+            let .Some(receipt) = migrate_orca_to_space(
+                src_path,
+                "",
+                s.migration.selected_group,
+                space_slug,
+                raw_space_name,
+                home,
+                root,
+                now_s,
+                false
+            ) else {
+                s.migration.notice = "Could not create Space from Orca. Check the Space name, selected group, and local permissions."
+                s.migration.notice_error = true
+                s.refresh = true
+                return
+            }
+            space_catalog(mut s, home)
+            s.automations.registry = auto_load_registry(root)
+            let store = migrate_receipts_load(root)
+            s.migration.history = store.receipts.clone()
+            let created_name = receipt.space_name.clone()
+            s.migration.receipt = .Some(move receipt)
+            s.migration.rollback_confirm = false
+            s.migration.stage = .Receipt
+            s.migration.notice = "Created ${created_name} Space locally. Source apps were not modified."
+            s.migration.notice_error = false
+            s.refresh = true
+            return
+        }
+        let .Some(receipt) = migrate_apply_plan(s.migration.plan, s.migration.policy, root, s.fleet, now_s) else {
+            s.migration.notice = "Could not apply migration. Check local workspace permissions or bot capacity."
+            s.migration.notice_error = true
+            s.refresh = true
+            return
+        }
+        migrate_sync_state_after_apply(mut s, root)
+        let store = migrate_receipts_load(root)
+        s.migration.history = store.receipts.clone()
+        s.migration.receipt = .Some(move receipt)
+        s.migration.rollback_confirm = false
+        s.migration.stage = .Receipt
+        s.migration.notice = "Migration verified and saved locally. Source apps were not modified."
+        s.migration.notice_error = false
+        s.refresh = true
+    }
+
+    if !s.migration.pending_rollback.is_empty() {
+        let target_id = s.migration.pending_rollback.clone()
+        s.migration.pending_rollback = ""
+        let .Some(rolled) = migrate_rollback_receipt(root, target_id, now_s) else {
+            s.migration.notice = "Could not roll back receipt ${target_id}."
+            s.migration.notice_error = true
+            s.refresh = true
+            return
+        }
+        migrate_sync_state_after_rollback(mut s, rolled, root)
+        if !rolled.space_id.is_empty() {
+            let _ = migrate_space_rollback_dir(home, rolled.space_id)
+            space_catalog(mut s, home)
+        }
+        let store = migrate_receipts_load(root)
+        s.migration.history = store.receipts.clone()
+        s.migration.receipt = .Some(move rolled)
+        s.migration.rollback_confirm = false
+        s.migration.notice = "Rolled back migrated items. Pre-existing bots, rules, and automations were kept intact."
+        s.migration.notice_error = false
+        s.refresh = true
+    }
+}
+
+@derive(std.Json)
+struct MigrateCliScanOut {
+    orca: MigrateSourceSummary
+    openbot: MigrateSourceSummary
+    receipts: u64 = 0
+}
+
+fn migrate_cli_flag_value(args: Vec<str>, flag: str) -> str {
+    for i in 0..args.len() {
+        if args[i] == flag && i + 1 < args.len() {
+            return args[i + 1].clone()
+        }
+    }
+    ""
+}
+
+fn migrate_cli_has_flag(args: Vec<str>, flag: str) -> bool {
+    for a in args { if a == flag { return true } }
+    false
+}
+
+fn migrate_cli_resolve_plan(source_arg: str, home: str) -> Option<MigratePlan> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let lower = std.text.ascii_lower_str(source_arg.trim())
+    if lower == "orca" {
+        let p = migrate_scan_for_source(.Orca, home)
+        return if p.items.is_empty() && p.source_path.is_empty() { .None } else { .Some(move p) }
+    }
+    if lower == "openbot" {
+        let p = migrate_scan_for_source(.OpenBot, home)
+        return if p.items.is_empty() && p.source_path.is_empty() { .None } else { .Some(move p) }
+    }
+    if lower.is_empty() || lower == "auto" {
+        let orca = migrate_scan_for_source(.Orca, home)
+        if !orca.items.is_empty() { return .Some(move orca) }
+        let ob = migrate_scan_for_source(.OpenBot, home)
+        if !ob.items.is_empty() { return .Some(move ob) }
+        return .None
+    }
+    migrate_scan_custom(source_arg, home)
+}
+
+fn migrate_cli(args: Vec<str>, home: str, store_root: str = STORE_DIR) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Stdio } {
+    if args.is_empty() { return 2u8 }
+    let cmd = args[0]
+    let as_json = migrate_cli_has_flag(args, "--json")
+    let source_arg = migrate_cli_flag_value(args, "--source")
+    let group_arg = migrate_cli_flag_value(args, "--group")
+    let space_arg = migrate_cli_flag_value(args, "--space")
+    let space_name_arg = migrate_cli_flag_value(args, "--space-name")
+    let root_override = migrate_cli_flag_value(args, "--store")
+    let root = if root_override.is_empty() { store_root.clone() } else { root_override }
+    let policy = if migrate_cli_has_flag(args, "--rename") { MigrateCollisionPolicy.Rename } else { MigrateCollisionPolicy.Skip }
+
+    if (cmd == "--migrate-preview" || cmd == "--migrate-apply") && (!space_arg.is_empty() || !group_arg.is_empty()) {
+        let dry_run = cmd == "--migrate-preview" || migrate_cli_has_flag(args, "--dry-run")
+        let src_path = if source_arg.trim().is_empty() || std.text.ascii_lower_str(source_arg.trim()) == "orca" {
+            "${home}/Library/Application Support/orca"
+        } else {
+            migrate_expand_home(source_arg, home)
+        }
+        let now_s = std.sys.Clock.wall().ns / 1_000_000_000
+        let .Some(receipt) = migrate_orca_to_space(src_path, "", group_arg, space_arg, space_name_arg, home, root, now_s, dry_run) else {
+            std.sys.Stdio.eprintln("Could not migrate Orca group/space from ${src_path}. Check --group and --space.")
+            return 3u8
+        }
+        if as_json {
+            let _ = try up_print(std.json.encode(receipt))
+            return 0u8
+        }
+        let verb = if dry_run { "Space migration preview" } else { "Space migration complete" }
+        let _ = try up_print("${verb} (${receipt.space_name} [${receipt.space_id}], ${receipt.receipt_id}): +${receipt.bots_added} bots, +${receipt.automations_added} automations (paused), ${receipt.connectors_flagged} connector labels, ${receipt.redacted_secrets} secrets excluded. SHA-256 ${receipt.sha256}")
+        return 0u8
+    }
+
+    if cmd == "--migrate-scan" {
+        let orca = migrate_detect_orca(home)
+        let ob = migrate_detect_openbot(home)
+        let store = migrate_receipts_load(root)
+        let out = MigrateCliScanOut { orca: move orca, openbot: move ob, receipts: store.receipts.len() }
+        if as_json {
+            let _ = try up_print(std.json.encode(out))
+            return 0u8
+        }
+        let orca_state = if out.orca.detected { "detected (${out.orca.bots} bots, ${out.orca.automations} automations, ${out.orca.connectors} connectors, ${out.orca.redacted_secrets} secrets stripped)" } else { "not found" }
+        let ob_state = if out.openbot.detected { "detected (${out.openbot.bots} agents, ${out.openbot.automations} routines, ${out.openbot.connectors} MCP servers, ${out.openbot.redacted_secrets} secrets stripped)" } else { "not found" }
+        let _ = try up_print("Orca.dev: ${orca_state}\nOpenBot:  ${ob_state}\nReceipts: ${out.receipts}")
+        return 0u8
+    }
+
+    if cmd == "--migrate-preview" || cmd == "--migrate-apply" {
+        let .Some(raw) = migrate_cli_resolve_plan(source_arg, home) else {
+            std.sys.Stdio.eprintln("No readable Orca.dev or OpenBot source found. Pass --source orca|openbot|<path>.")
+            return 2u8
+        }
+        let base_fleet: Vec<FleetBot> = []
+        if custom_load(root) is .Some(cf) {
+            for b in cf.bots {
+                base_fleet.push(FleetBot { id: b.id.clone(), folder: "", name: b.name.clone(), agent: "codex", avatar: "", soul: b.role.clone(), skills: [], connectors: [], paused: b.paused })
+            }
+        }
+        let autos = auto_load_registry(root)
+        let mem = workspace_memory_load(root)
+        let annotated = migrate_annotate_plan(raw, base_fleet, autos, mem, policy)
+        let dry_run = cmd == "--migrate-preview" || migrate_cli_has_flag(args, "--dry-run")
+        if dry_run {
+            if as_json {
+                let _ = try up_print(std.json.encode(annotated))
+                return 0u8
+            }
+            let (bots, autos_n, mem_n, conns, skipped) = migrate_selected_counts(annotated.items, policy)
+            let _ = try up_print("Migration preview (${annotated.source_label}): ${bots} bots, ${autos_n} automations (paused), ${mem_n} rules, ${conns} reconnect notices, ${skipped} skipped, ${annotated.redacted_secrets} secrets stripped.")
+            return 0u8
+        }
+        let now_s = std.sys.Clock.wall().ns / 1_000_000_000
+        let .Some(receipt) = migrate_apply_plan(annotated, policy, root, base_fleet, now_s) else {
+            std.sys.Stdio.eprintln("Migration apply failed. Source files were not modified.")
+            return 3u8
+        }
+        if as_json {
+            let _ = try up_print(std.json.encode(receipt))
+            return 0u8
+        }
+        let _ = try up_print("Migration complete (${receipt.receipt_id}): +${receipt.bots_added} bots, +${receipt.automations_added} automations (paused), +${receipt.memory_added} rules, ${receipt.connectors_flagged} reconnect notices, ${receipt.redacted_secrets} secrets stripped. SHA-256 ${receipt.sha256}")
+        return 0u8
+    }
+
+    if cmd == "--migrate-rollback" {
+        let receipt_id = migrate_cli_flag_value(args, "--receipt")
+        if receipt_id.is_empty() && args.len() >= 2 && !args[1].starts_with("--") {
+            receipt_id = args[1].clone()
+        }
+        if receipt_id.is_empty() {
+            std.sys.Stdio.eprintln("Specify a receipt id: --migrate-rollback <receipt-id>")
+            return 2u8
+        }
+        let now_s = std.sys.Clock.wall().ns / 1_000_000_000
+        let .Some(rolled) = migrate_rollback_receipt(root, receipt_id, now_s) else {
+            std.sys.Stdio.eprintln("Rollback failed or receipt already rolled back: ${receipt_id}")
+            return 3u8
+        }
+        if !rolled.space_id.is_empty() {
+            let _ = migrate_space_rollback_dir(home, rolled.space_id)
+        }
+        if as_json {
+            let _ = try up_print(std.json.encode(rolled))
+            return 0u8
+        }
+        let _ = try up_print("Rolled back migration ${rolled.receipt_id} (${rolled.bots_added} bots, ${rolled.automations_added} automations, ${rolled.memory_added} rules removed).")
+        return 0u8
+    }
+
+    2u8
+}

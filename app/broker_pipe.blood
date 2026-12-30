@@ -1,0 +1,122 @@
+namespace substrate
+
+const BROKER_PIPE_LIMIT:u64 = 180000000000
+const BROKER_PIPE_BYTES:u64 = 16384
+
+@derive(std.Json)
+struct BrokerHostCommand {session:str,owner:str,provider:str,slot:u64,action:str,decision:str=""}
+
+fn broker_pipe_atom(value:str,limit:u64) -> bool {
+    if value.is_empty() || value.len() > limit {return false}
+    for c in value.chars() {if c <= 32 || c == 127 {return false}}
+    true
+}
+
+fn broker_input(owner:str,provider:str,slot:u64,action:str,session:str,decision:str) -> Option<str> {
+    if !broker_pipe_atom(owner,96) || !broker_pipe_atom(session,8192) || slot < 1 || slot > 12 ||
+        (provider != "slack" && provider != "notion") {return .None}
+    if action != "connect" && action != "recover" && action != "renew" && action != "verify" &&
+        action != "approve" && action != "cancel" && action != "list" && action != "detail" && action != "status" {return .None}
+    if action == "list" || action == "detail" {
+        if decision.len() > 128 || !broker_pipe_atom(decision,128) {return .None}
+    } else if action == "approve" || action == "cancel" {
+        if decision.len() != 64 || !broker_pipe_atom(decision,64) {return .None}
+    } else if !decision.is_empty() {return .None}
+    let raw = std.json.encode(BrokerHostCommand {owner:owner.clone(),provider:provider.clone(),slot,
+        action:action.clone(),session:session.clone(),decision:decision.clone()})
+    if raw.len() > 12288 {return .None}
+    .Some("${raw}\n")
+}
+
+// The executable is a trusted local selection. The command has no shell and
+// receives the session and decision exclusively on its private stdin pipe.
+fn broker_command(exe:str) -> Option<std.sys.Command> {
+    if !exe.starts_with("/") || !broker_pipe_atom(exe.replace(" ","_"),4096) {return .None}
+    let cmd = std.sys.command(exe)
+    cmd.args = ["--host"]
+    cmd.cwd = "/"
+    cmd.env = .Some(["PATH=/usr/bin:/bin","HOME=/var/empty","LC_ALL=C"])
+    cmd.timeout_ns = BROKER_PIPE_LIMIT
+    .Some(move cmd)
+}
+
+fn broker_start(mut pool:Vec<SlackProbe>,exe:str,owner:str,provider:str,slot:u64,action:str,session:str,decision:str) -> bool
+    needs {std.sys.Process,std.sys.Clock} {
+    if !pool.is_empty() {return false}
+    let .Some(input) = broker_input(owner,provider,slot,action,session,decision) else {return false}
+    let .Some(cmd) = broker_command(exe) else {return false}
+    let child = try {std.sys.spawn_io(cmd,std.sys.SpawnOptions {
+        stdin:.Pipe,stdout:.Capture,stderr:.Null,own_group:true,reset_sigpipe:true
+    })?} catch {_ => return false}
+    try {child.write_all(std.bytes.of_str(input))?} catch {_ => {child.abort();return false}}
+    child.close_stdin()
+    pool.push(SlackProbe {provider:provider.clone(),owner:owner.clone(),account_slot:slot,listing:false,
+        child:move child,start:std.sys.Clock.now()})
+    true
+}
+
+fn broker_unavailable(mut p:SlackProbe) -> Option<BrokerResult> needs {std.sys.Process} {
+    p.data.clear()
+    .Some(BrokerResult {status:"unavailable"})
+}
+
+fn broker_newline(data:[u8]) -> Option<u64> {
+    for i in 0..data.len() {if data[i] == 10 {return .Some(i)}}
+    .None
+}
+
+fn broker_open_command(url:str) -> std.sys.Command {
+    let cmd = std.sys.command("/usr/bin/open")
+    cmd.args = [url.clone()]
+    cmd.cwd = "/"
+    cmd.env = .Some(["PATH=/usr/bin:/bin","HOME=/var/empty","LC_ALL=C"])
+    cmd.timeout_ns = 2000000000
+    move cmd
+}
+
+// A final record is accepted only after EOF and a successful child exit. An
+// authorize record is consumed immediately, leaving no URL in the probe. The
+// strict decoder is the sole source of URLs permitted to reach /usr/bin/open.
+fn broker_poll(mut p:SlackProbe,action:str) -> Option<BrokerResult> needs {std.sys.Process,std.sys.Clock} {
+    let now = std.sys.Clock.now()
+    if now < p.start || now-p.start >= BROKER_PIPE_LIMIT {return broker_unavailable(mut p)}
+    let bytes = std.bytes.Bytes.new()
+    let n = try {p.child.read_stdout_within(mut bytes,0)?} catch {
+        std.sys.IoError {kind:.TimedOut,..} => return .None
+        _ => return broker_unavailable(mut p)
+    }
+    if p.data.len() > BROKER_PIPE_BYTES || n > BROKER_PIPE_BYTES-p.data.len() {return broker_unavailable(mut p)}
+    for byte in bytes.view_of() {p.data.push(byte)}
+    if broker_newline(p.data) is .Some(end) {
+        let raw = try {std.text.from_utf8_slice(p.data.slice(0,end))?} catch {_ => return broker_unavailable(mut p)}
+        let .Some(result) = broker_decode(raw,p.provider,action) else {return broker_unavailable(mut p)}
+        if result.status == "authorize" {
+            if p.broker_opened || (action != "connect" && action != "recover") {return broker_unavailable(mut p)}
+            // Set before launching: even a failed launch cannot be retried.
+            p.broker_opened = true
+            let tail = Vec.new<u8>()
+            for i in end+1..p.data.len() {tail.push(p.data[i])}
+            p.data = move tail
+            let opened = try {std.sys.Process.run_status(broker_open_command(result.url))?} catch {_ => return broker_unavailable(mut p)}
+            if opened.timed_out || opened.status != .Code(0u8) {return broker_unavailable(mut p)}
+            if n == 0 {return broker_unavailable(mut p)}
+        }
+    }
+    // At most one final line may remain. Reject extra lines or bytes as soon
+    // as they arrive; never let a valid prefix hide malformed trailing output.
+    if broker_newline(p.data) is .Some(end) {
+        if end+1 != p.data.len() {return broker_unavailable(mut p)}
+        let raw = try {std.text.from_utf8_slice(p.data.slice(0,end))?} catch {_ => return broker_unavailable(mut p)}
+        let .Some(result) = broker_decode(raw,p.provider,action) else {return broker_unavailable(mut p)}
+        if result.status == "authorize" {return broker_unavailable(mut p)}
+    }
+    if n > 0 {return .None}
+    let code = try {p.child.wait_within(0)?} catch {_ => return broker_unavailable(mut p)}
+    let .Some(status) = code else {return .None}
+    if status != .Code(0u8) {return broker_unavailable(mut p)}
+    let .Some(end) = broker_newline(p.data) else {return broker_unavailable(mut p)}
+    let raw = try {std.text.from_utf8_slice(p.data.slice(0,end))?} catch {_ => return broker_unavailable(mut p)}
+    let result = broker_decode(raw,p.provider,action)
+    p.data.clear()
+    result
+}

@@ -1,0 +1,47 @@
+namespace substrate
+
+test "workspace local name cannot inherit imported Flick studio reference" {
+    let b = FleetBot {id:"custom-fake",name:"Flick",folder:"",avatar:"",agent:"codex",soul:"Make a diagram.",paused:false,skills:[],connectors:[]}
+    let instructions = session_instructions(b,.None,FleetMemory {host:true})
+    assert instructions.contains("Make a diagram.") && instructions.contains("mac_command")
+    assert !instructions.contains("canon-felt/README")
+}
+
+test "workspace guide to new bot persists both through desktop services without starting a provider" {
+    provide {std.sys.Host,ui.WindowHost} {
+        let root = sub_scratch()?
+        defer {let _ = try std.sys.Fs.remove_tree(root)}
+        let s = fleet_picker_fixture()
+        fleet_enable(mut s,root)
+        s.autonomous = true
+        s.ctx_default = true
+        restore_start(mut s,root)
+        onboarding_start(mut s,root)
+        let workers = Vec.new<Worker>()
+        defer shutdown(move workers)
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let cmds = ui.Cmds.new<Msg>()
+        let first = s.service_token
+        on(mut s,.Fleet(.Custom(first,.New)),mut cmds)
+        assert s.onboarding.open && !s.custom.open
+        on(mut s,.Guide(.Skip),mut cmds)
+        desktop_services(mut workers,mut s,"",root,true)
+        on(mut s,.Fleet(.Custom(first,.New)),mut cmds)
+        on(mut s,.Guide(.Show),mut cmds)
+        assert s.custom.open && !s.onboarding.open
+        let token = s.service_token
+        on(mut s,.Fleet(.Custom(token,.Name("Fieldnotes"))),mut cmds)
+        on(mut s,.Fleet(.Custom(token,.Role("Summarize design notes."))),mut cmds)
+        on(mut s,.Fleet(.Custom(token,.Save)),mut cmds)
+        desktop_services(mut workers,mut s,"",root,true)
+        assert workers.is_empty() && !s.custom.open && s.bot.requests==0
+        let fresh = fleet_picker_fixture()
+        fleet_enable(mut fresh,root)
+        fresh.autonomous = true
+        restore_start(mut fresh,root)
+        onboarding_start(mut fresh,root)
+        assert !fresh.onboarding.open && fresh.onboarding.remembered && fresh.custom.file.bots.len()==1
+        assert fresh.custom.file.bots[0].name=="Fieldnotes" && fresh.fleet.len()==s.fleet.len()
+        assert capture(fresh,"plan/combined",550,460)
+    }
+}

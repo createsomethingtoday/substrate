@@ -1,0 +1,55 @@
+namespace substrate
+
+struct PickerSaved {
+    query:str=""
+    results:Vec<PickerSource>=[]
+    busy:bool=false
+    note:str=""
+    run:bool=false
+    cursor:u64=0
+    term:str=""
+}
+
+fn picker_saved_collect(mut p:PickerSaved,a:FleetArchive,name:str) {
+    let named=std.text.ascii_lower_str(name).contains(p.term)
+    for chat in a.chats {
+        if p.results.len()>=10 {return}
+        let lines:Vec<FleetResumeLine>=[]
+        let found=named
+        for l in chat.lines {
+            if std.text.ascii_lower_str(l.body).contains(p.term) {found=true}
+            lines.push(FleetResumeLine {author:l.author.clone(),body:l.body.clone()})
+        }
+        if found && fleet_resume_lines_valid(lines) {
+            p.results.push(PickerSource {session:0,name:name.clone(),title:"${name} · Saved · ${lines.len()/2} exchanges",lines})
+        }
+    }
+}
+
+// One local archive per event-loop tick. The draft and active chat stay put.
+fn picker_saved_tick(mut s:State,root:str) needs {std.sys.Fs} {
+    if !s.bot.picker.open {s.bot.picker.saved.busy=false;return}
+    if s.bot.picker.saved.run {
+        s.bot.picker.saved.run=false
+        s.bot.picker.saved.results.clear()
+        s.bot.picker.saved.term=std.text.ascii_lower_str(s.bot.picker.saved.query.trim())
+        s.bot.picker.saved.cursor=0
+        s.bot.picker.saved.note=""
+        s.bot.picker.saved.busy=!s.bot.picker.saved.term.is_empty() && s.bot.picker.saved.term.len()<=120
+        s.refresh=true
+        if !s.bot.picker.saved.busy {s.bot.picker.saved.note="Enter up to 120 bytes to search saved chats.";return}
+    }
+    if !s.bot.picker.saved.busy {return}
+    s.refresh=true
+    let i=s.bot.picker.saved.cursor
+    if i>=s.fleet.len() || i>=MAX_SPACES || s.bot.picker.saved.results.len()>=10 {s.bot.picker.saved.busy=false;return}
+    s.bot.picker.saved.cursor+=1
+    let key="fleet/${s.fleet[i].id}"
+    if saved_owner(s,i,key) {
+        if archive_load(root,key) is .Some(a) {picker_saved_collect(mut s.bot.picker.saved,a,s.fleet[i].name)}
+    }
+    if s.bot.picker.saved.cursor>=s.fleet.len() || s.bot.picker.saved.results.len()>=10 {
+        s.bot.picker.saved.busy=false
+        s.bot.picker.saved.note=if s.bot.picker.saved.results.is_empty() {"No saved chats matched."} else {"Saved snapshots · later replies are not included"}
+    }
+}

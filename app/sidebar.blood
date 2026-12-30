@@ -1,0 +1,286 @@
+namespace substrate
+
+fn panel_name(panel: Panel) -> str {
+    match panel { .Bots => "Bots", .Chats => "Chats", .Items => "Items", .Projects => "Workspaces" }
+}
+
+// Desktop wrapper is called below the shared 47 px navigation title.
+fn rail_desktop(s: State, mut v: ui.View<Msg>) { rail_content(s, mut v, true) }
+fn rail(s: State, mut v: ui.View<Msg>) { rail_content(s, mut v, false) }
+fn rail_content(s: State, mut v: ui.View<Msg>, desktop: bool) {
+    let size = if desktop { 36.0 } else { 34.0 }
+    v.col("rail", ui.Box { w: .Fixed(if desktop { 52.0 } else { 46.0 }), h: .Fill, pad: ui.Insets { top: if desktop { 11.0 } else { 46.0 }, bottom: 12.0 }, gap: if desktop { 18.0 } else { 9.0 }, align: .Center }) { mut v =>
+        icon_button(mut v, "bots", "Bots", "square.3.layers.3d", size, s.panel == .Bots, .Show(.Bots))
+        icon_button(mut v, "chats", "Chats", if desktop {"clock.arrow.circlepath"} else {"bubble.left.and.bubble.right"}, size, s.panel == .Chats, .Show(.Chats))
+        icon_button(mut v, "items", "Items", "checklist", size, s.panel == .Items, .Show(.Items))
+        icon_button(mut v, "projects", "Workspaces", "folder", size, s.panel == .Projects, .Show(.Projects))
+        if v.height() >= 640.0 {
+            icon_button(mut v,"new-chat","New chat","square.and.pencil",size,false,.New)
+            icon_button(mut v,"add-bot","New bot","square.grid.2x2",size,false,.Create(.Bot))
+            icon_button(mut v,"add-group","New group","person.2",size,false,.Create(.Group))
+            icon_button(mut v,"new-space","New workspace","folder.badge.plus",size,false,.Create(.Project))
+        }
+        v.space()
+        icon_button(mut v, "find", "Find", "magnifyingglass", size, false, .Find(desktop))
+    }
+    separator(mut v, "rail-rule", true)
+}
+
+fn sidebar_title(s: State, mut v: ui.View<Msg>, width: f32) {
+    let title = label_style(mut v, 16.0, INK, true)
+    v.row("title", ui.Box { w: .Fixed(width), h: .Fixed(47.0), align: .Center, gap: 14.0, pad: ui.Insets { left: 21.0, right: 17.0 } }) { mut v =>
+        v.text("name", "Substrate", title)
+        icon_button(mut v, "hide", "Hide sidebar", "sidebar.left", 26.0, false, .Sidebar)
+        v.space()
+        icon_button(mut v, "back", "Back", "arrow.left", 26.0, false, .Back,s.back.is_empty())
+        icon_button(mut v, "forward", "Forward", "arrow.right", 26.0, false, .Forward,s.forward.is_empty())
+    }
+}
+
+fn tiny_nav(s: State, mut v: ui.View<Msg>) {
+    v.row("tiny-nav", ui.Box { gap: 4.0, justify: .Center }) { mut v =>
+        icon_button(mut v, "bots", "Bots", "square.3.layers.3d", 30.0, s.panel == .Bots, .Show(.Bots))
+        icon_button(mut v, "chats", "Chats", "bubble.left.and.bubble.right", 30.0, s.panel == .Chats, .Show(.Chats))
+        icon_button(mut v, "items", "Items", "checklist", 30.0, s.panel == .Items, .Show(.Items))
+        icon_button(mut v, "projects", "Workspaces", "folder", 30.0, s.panel == .Projects, .Show(.Projects))
+    }
+}
+
+fn host_name(key: str) -> str {
+    if key.starts_with("runtime:lab/") { "Lab" } else { "Local Mac" }
+}
+
+fn row_text(s: State, row: Row) -> (str, str) {
+    let e = s.desk.spaces[row.index].entry
+    let workspace = s.desk.spaces[row.index]
+    if row.item is .Some(k) {
+        let item = s.desk.items[k]
+        if item.question {
+            let status = if item.done { "Answered" } else if !item.answer.is_empty() { "Draft" } else { "Needs you" }
+            return (item.body.clone(), "${status} · ${e.name}")
+        }
+        return (item.body.clone(), e.name.clone())
+    }
+    if row.chat is .Some(n) {
+        let c = workspace.chats[n]
+        let title = if n == 0 { "${e.name} · Home" } else { c.title.clone() }
+        let status = if session_status(c) is .Some(label) { move label }
+            else if !c.open { "Closed" } else if c.pending > 0 { "Running" } else { host_name(e.key) }
+        return (title, "${e.name} · ${status}")
+    }
+    if !s.query.trim().is_empty() { return (e.name.clone(), host_name(e.key)) }
+    let chat = workspace.chats[workspace.current]
+    if session_status(chat) is .Some(label) { return (e.name.clone(), move label) }
+    if chat.pending > 0 { return (e.name.clone(), "Running local command…") }
+    if !chat.draft.is_empty() { return (e.name.clone(), "Draft: ${chat.draft}") }
+    if workspace.current != 0 { return (e.name.clone(), chat.title.clone()) }
+    (e.name.clone(), e.summary.clone())
+}
+
+fn picked_occurrence(s:State,row:Row) -> bool {
+    if row.parent.is_empty() { return true }
+    let key = s.desk.spaces[row.index].entry.key
+    if s.desk.expanded.contains(s.picked_parent) && belongs(s.desk,s.picked_parent,key) {
+        return s.picked_parent == row.parent
+    }
+    for group in s.desk.spaces {
+        if group.members.contains(key) && s.desk.expanded.contains(group.entry.key) {
+            return group.entry.key == row.parent
+        }
+    }
+    false
+}
+
+fn sidebar_row(s: State, mut v: ui.View<Msg>, row: Row, pos: u64, width: f32) {
+    let entry = s.desk.spaces[row.index].entry
+    let active = s.desk.spaces[s.desk.active]
+    let searching = !s.query.trim().is_empty()
+    let chosen = if searching || s.browsing { pos == s.cursor }
+    else if row.item.is_some() { row.item == s.review } else {
+        entry.key == active.entry.key && picked_occurrence(s,row) && (row.chat.is_none() || row.chat == .Some(active.current)) && row.item.is_none()
+    }
+    let fold = entry.kind == .Group && s.panel == .Bots && !searching
+    let nested = !row.parent.is_empty()
+    let large = width >= 320.0
+    let indent = if nested { if large { 30.0 } else { 14.0 } } else { 0.0 }
+    let title_size = if large { 17.5 } else if width >= 230.0 {14.5} else {13.5}
+    let detail_size = if large { 16.0 } else if width >= 230.0 {13.0} else {12.0}
+    let avatar_size = if large { 42.0 } else if width < 230.0 {27.0} else {35.0}
+    let (name, preview) = row_text(s, row)
+    let rich = width >= 245.0 && s.panel == .Bots && !searching
+    let disclose = rich && nested && entry.kind == .Bot
+    let age = if rich {last_activity(s,entry.key)} else {""}
+    let count = if rich {open_items_for(s.desk,entry.key)} else {0u64}
+    let selected_leaf = chosen && rich && entry.kind == .Bot && (if nested {threads_visible(s,entry.key,row.parent)} else {active.chats.len() > 1}) &&
+        (active.current == 0 || active.current+1 == active.chats.len())
+    let bg = if chosen && !selected_leaf { WASH } else { CHROME }
+    let hit = v.style(ui.Style {
+        bg: .Some(rgb(bg)), hover_bg: .Some(rgb(WASH)), pressed_bg: .Some(rgb(0xd8e3ed)),
+        radius: 8.0, color: .Some(ui.Color.clear()), font: font(1.0, false), pad: ui.Insets.zero()
+    })
+    // Quiet groups share one regular weight and colour; chosen rows and rows with open items are bold INK.
+    let quiet = fold && !chosen && count == 0
+    let title_ink = if quiet { BODY } else { INK }
+    let strong = chosen || count > 0 || (nested && !quiet)
+    let title = label_style(mut v, title_size, title_ink, strong)
+    let subtitle = label_style(mut v, detail_size, if nested { INK } else { MUTED }, false)
+    let has_icon = row.item.is_none() && (width >= 230.0 || !s.portraits.is_empty())
+    let room = width - 18.0 - indent - (if fold || disclose || row.item.is_some() { 28.0 } else { 0.0 }) - (if has_icon { avatar_size + 10.0 } else { 0.0 })
+    let shown = fit(mut v, name, room - (if age.is_empty() {0.0} else {36.0}), title_size, strong)
+    let detail = fit(mut v, preview, room - (if count > 0 {44.0} else {0.0}), detail_size, false)
+    let id = "${entry.key}-${row.parent}-${pos}"
+    let row_style = surface(mut v,bg,if large {14.0} else {10.0})
+    let guide_style = surface(mut v,CHROME,0.0)
+    v.row(id, ui.Box { h: .Fixed(if large { 62.0 } else if width < 230.0 {47.0} else { 51.0 }), align: .Center,style:row_style }) { mut v =>
+        if nested {
+            v.row("indent", ui.Box { w: .Fixed(indent), h: .Fill, justify: .Center, style:guide_style }) { mut v =>
+                v.rect("guide", ui.Box { w: .Fixed(1.0), h: .Fill, style: surface(mut v, 0xdfdfdf, 0.0) })
+                v.decorative()
+            }
+        }
+        if row.item is .Some(k) {
+            if s.desk.items[k].question {
+                let mark = if s.desk.items[k].done { "checkmark.bubble" } else { "questionmark.bubble" }
+                icon_button(mut v, "review", "Review ${name}", mark, 28.0, false, .Pick(row.clone()))
+            } else {
+            let done = s.desk.items[k].done
+            let mark = if done { "checkmark.circle.fill" } else { "circle" }
+            let action = if done { "Reopen" } else { "Complete" }
+            icon_button(mut v, "check", "${action} ${name}", mark, 28.0, false, .Check(k))
+            }
+        }
+        v.stack("target", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            let accessible = if entry.key.starts_with("runtime:") { "${name} · Lab" } else { name.clone() }
+            v.button_box("open", accessible, .Fill, .Fill, hit, .Pick(row.clone()))
+            v.describe(if chosen { ui.SELECTED } else { ui.SELECTABLE }, preview)
+            v.row("content", ui.Box { h: .Fill, gap: 8.0, pad: ui.Insets.xy(8.0, 0.0), align: .Center }) { mut v =>
+                v.decorative()
+                if has_icon {
+                    if entry.kind == .Group { rail_group_avatar(s, mut v, entry, avatar_size) }
+                    else if !original_portrait(s,mut v,entry,avatar_size,false) {
+                        rail_bot_avatar(mut v, entry, avatar_size)
+                    }
+                }
+                v.col("text", ui.Box { gap: 3.0, justify: .Center }) { mut v =>
+                    if rich {
+                        let meta = label_style(mut v,13.0,MUTED,false)
+                        v.row("top",ui.Box {align:.Center}) {mut v =>
+                            v.text("title",shown,title)
+                            v.space()
+                            if !age.is_empty() {v.text("age",age,meta)}
+                        }
+                        v.row("bottom",ui.Box {align:.Center,gap:3.0}) {mut v =>
+                            v.text("subtitle",detail,subtitle)
+                            if count > 0 {
+                                v.space()
+                                v.system_symbol("pin","lightbulb",16.0,12.0,1,.Color(rgb(MUTED)))
+                                v.text("open-count","${count}",meta)
+                            }
+                        }
+                    } else {
+                        v.text("title", shown, title)
+                        v.text("subtitle", detail, subtitle)
+                    }
+                }
+            }
+        }
+        if disclose {
+            let opened = threads_visible(s,entry.key,row.parent)
+            icon_button(mut v,"threads",if opened {"Hide chats for ${name}"} else {"Show chats for ${name}"},
+                if opened {"chevron.down"} else {"chevron.right"},28.0,false,.Threads(entry.key.clone(),row.parent.clone()))
+        }
+        if fold {
+            let opened = s.desk.expanded.contains(entry.key)
+            let action = if opened { "Collapse" } else { "Expand" }
+            let symbol = if opened { "chevron.down" } else { "chevron.right" }
+            icon_button(mut v, "fold", "${action} ${name}", symbol, 28.0, false, .Toggle(entry.key.clone()))
+        }
+    }
+}
+
+fn sidebar(s: State, mut v: ui.View<Msg>, width: f32, compact: bool) {
+    let name = panel_name(s.panel)
+    let large = width >= 340.0
+    let caption = label_style(mut v, if large { 16.0 } else { 12.5 }, if large {0x78828d} else {MUTED}, true)
+    let title = label_style(mut v, 14.0, INK, true)
+    let roomy = width >= 250.0 && v.height() >= 620.0
+    let input = if large || roomy {
+        v.style(ui.Style { bg: .Some(rgb(0xebedef)), color: .Some(rgb(INK)), font: font(if large {17.0} else {14.0}, false), radius: 11.0, pad: ui.Insets.xy(2.0, 7.0), caret_ink: .Some(rgb(LINK)) })
+    } else { field_style(mut v, WASH, 14.0) }
+    v.col("sidebar", ui.Box { w: .Fixed(width), h: .Fill, gap: if large { 12.0 } else { 5.0 }, pad: ui.Insets { top: if large { 11.0 } else if roomy { 8.0 } else { 20.0 }, left: 8.0, right: 8.0, bottom: 9.0 } }) { mut v =>
+        if !large {
+        v.row("title", ui.Box { align: .Center, pad: ui.Insets { left: 6.0 } }) { mut v =>
+            v.text("name", "Substrate", title)
+            v.space()
+            if !s.back.is_empty() { icon_button(mut v, "back", "Back", "arrow.left", 26.0, false, .Back) }
+            if !s.forward.is_empty() { icon_button(mut v, "forward", "Forward", "arrow.right", 26.0, false, .Forward) }
+            icon_button(mut v, "hide", "Hide sidebar", "sidebar.left", 26.0, false, .Sidebar)
+        }
+        }
+        if compact { tiny_nav(s, mut v) }
+        v.row("search", ui.Box { align: .Center, gap: 2.0, h:if large {.Fixed(42.0)} else {.Hug},
+            style:if large || roomy {surface(mut v,0xebedef,11.0)} else {ui.StyleId.none()} }) { mut v =>
+            if large || roomy {
+                v.system_symbol("lens","magnifyingglass",33.0,17.0,1,.Color(rgb(0x969ca2)))
+                v.decorative()
+            }
+            v.field("query", if large || roomy { "Search" } else { "Search ${std.text.ascii_lower_str(name)}" }, s.query, ui.FieldSpec { style: input,h:if large {.Fixed(42.0)} else {.Fixed(34.0)} }, { move next => Msg.Search(move next) })
+            v.on_key(.Down, ui.Mods {}, .Move(1))
+            v.on_key(.Up, ui.Mods {}, .Move(-1))
+            v.on_key(.Enter, ui.Mods {}, .Accept)
+            v.on_key(.Escape, ui.Mods {}, .Escape)
+            if !s.query.is_empty() { icon_button(mut v, "clear", "Clear search", "xmark.circle.fill", 24.0, false, .Escape) }
+        }
+        let list = choices(s)
+        // A query or arrow-key navigation keeps the selected result visible.
+        // Ordinary browsing retains the full scrollable list up to 24 rows.
+        let available = std.num.max(64.0, v.height() - (if compact { 238.0 } else { 204.0 }))
+        let visible = std.num.max(1u64,std.num.min(24u64, (available / (if large { 64.0 } else { 53.0 })).to_u64()))
+        let paged = !s.query.trim().is_empty() || s.browsing || list.len() > 24
+        let size = if paged { visible } else { 24u64 }
+        let cursor = if s.cursor < list.len() { s.cursor } else { 0u64 }
+        let start = (cursor / size) * size
+        let stop = std.num.min(start + size, list.len())
+        v.row("caption", ui.Box { align: .Center, pad: ui.Insets.xy(if large {13.0} else {6.0}, 5.0) }) { mut v =>
+            v.text("label", name, caption)
+            v.space()
+            if !s.query.is_empty() && list.len() <= size { v.text("count", "${list.len()} found", caption) }
+            else if !s.query.is_empty() { v.text("count", "${list.len()} results", caption) }
+            else if s.panel == .Bots {
+                icon_button(mut v, "find", "Search bots", "magnifyingglass", 24.0, false, .Find(large))
+                icon_button(mut v, "create", "New bot or group", "plus", 24.0, false, .Create(.Bot))
+            } else if s.panel == .Projects {
+                icon_button(mut v, "create", "New workspace", "plus", 24.0, false, .Create(.Project))
+            }
+        }
+        v.scroll("entries-${name}", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
+            if list.is_empty() {
+                let hint = if s.query.is_empty() { "Use /task in a chat to add an item." } else { "No matches. Try another search." }
+                v.text("empty", hint, caption)
+            }
+            for i in start..stop {
+                sidebar_row(s, mut v, list[i], i, width - 16.0)
+                if (large || roomy) && !paged && s.panel == .Bots {chat_links(s,mut v,list[i],width - 16.0)}
+            }
+        }
+        if list.len() > size {
+            v.row("pages", ui.Box { align: .Center }) { mut v =>
+                if start > 0 { icon_button(mut v, "prev", "Previous results", "chevron.left", 24.0, false, .Jump(start - size)) }
+                v.space()
+                v.text("total", "${start + 1}–${stop} of ${list.len()}", caption)
+                v.space()
+                if stop < list.len() { icon_button(mut v, "next", "Next results", "chevron.right", 24.0, false, .Jump(stop)) }
+            }
+        }
+        separator(mut v, "foot-rule", false)
+        if (large || roomy) && v.height() >= 660.0 {desktop_footer(s,mut v)}
+        else { v.row("footer", ui.Box { align: .Center, pad: ui.Insets.xy(2.0, 1.0), style: surface(mut v, CHROME, 0.0) }) { mut v =>
+            let waiting = waiting_count(s.desk)
+            let count = task_count(s.desk)
+            let caption = if waiting > 0 { "Needs you · ${waiting}" } else if count == 1 { "1 open item" } else { "${count} open items" }
+            v.button_styled("items", caption, action_style(mut v, CHROME, MUTED, 12.0, false), .Show(.Items))
+            v.space()
+            icon_button(mut v, "projects", "Show workspaces", "folder", 28.0, false, .Show(.Projects))
+        } }
+    }
+}

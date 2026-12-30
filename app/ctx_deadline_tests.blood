@@ -1,0 +1,48 @@
+namespace substrate
+
+fn ctx_deadline_chat() -> BotChat {
+    let s = fleet_live_fixture()
+    s.fleet[0].connectors = []
+    s.memory = FleetMemory {}
+    s.ctx_default = true
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s,.Fleet(.Continue),mut cmds)
+    fleet_probe_action(mut s,.Connect)
+    s.bot.stage = .Sending
+    s.bot.requests = 2
+    s.bot.uncertain = true
+    s.bot.clone()
+}
+
+test "CTX deadline allows a second turn to reach review after sixty seconds" {
+    let b = ctx_deadline_chat()
+    assert b.fleet_context.is_some()
+    assert !bot_expired(b,0,0,61_000_000_000,61_000_000_000)
+    assert bot_expired(b,0,0,180_000_000_000,1)
+    assert bot_expired(b,0,0,1,180_000_000_000)
+}
+
+test "CTX deadline separates review from reply and enforces the absolute limit" {
+    let b = ctx_deadline_chat()
+    b.read_request = "review"
+    b.host_phase = .Some(BotBudget {mono:170_000_000_000,wall:170_000_000_000})
+    assert !bot_expired(b,0,0,469_000_000_000,469_000_000_000)
+    assert bot_expired(b,0,0,470_000_000_000,469_000_000_000)
+    assert bot_expired(b,0,0,469_000_000_000,470_000_000_000)
+    assert bot_expired(b,0,0,169_000_000_000,171_000_000_000)
+    assert bot_expired(b,0,0,171_000_000_000,169_000_000_000)
+    let expired = b.clone()
+    bot_failed(mut expired,.Deadline)
+    assert bot_issue(expired).contains("Review expired") && expired.read_request.is_empty()
+    assert expired.requests==2 && expired.uncertain && expired.stage==.Failed
+    b.read_request = ""
+    b.host_phase = .Some(BotBudget {mono:460_000_000_000,wall:460_000_000_000})
+    assert !bot_expired(b,0,0,639_000_000_000,639_000_000_000)
+    assert bot_expired(b,0,0,640_000_000_000,640_000_000_000)
+    b.host_phase = .Some(BotBudget {mono:890_000_000_000,wall:890_000_000_000})
+    assert !bot_expired(b,0,0,899_000_000_000,899_000_000_000)
+    assert bot_expired(b,0,0,900_000_000_000,899_000_000_000)
+    assert bot_expired(b,0,0,899_000_000_000,900_000_000_000)
+    b.stage = .Stopping
+    assert bot_expired(b,0,0,3_000_000_000,1)
+}

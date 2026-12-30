@@ -1,0 +1,57 @@
+namespace substrate
+
+test "native frames for history discovery paging conflicts and recovery" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let pool = Vec.new<Worker>()
+        defer shutdown(move pool)
+        let s = State { desk: new_desk() }
+        toggle_group(mut s.desk,"local/client")
+        toggle_group(mut s.desk,"local/ops")
+        open_space(mut s.desk,"local/bobbin")
+        new_chat(mut s.desk)
+        draft(mut s.desk,"/codex ")
+        assert capture(s,"history-examples",550,460)
+        assert open_history_sample(mut s.desk)
+        let at = current(s.desk)
+        assert capture(s,"history-sample",550,460)
+        assert capture(s,"history-sample",1120,740)
+        assert queue_history(mut s)
+        pump_once(mut pool,mut s,exe)
+        assert s.history.stage == .Reading && capture(s,"history-reading",880,540)
+        assert drain_processes(mut pool,mut s,exe) && s.history.stage == .Ready
+        let token = s.history.token
+        assert capture(s,"history-preview",1120,740)
+        assert capture(s,"history-preview",550,460)
+        history_action(mut s,at,token,.Later(3))
+        history_action(mut s,at,token,.Later(2))
+        assert capture(s,"history-middle",550,460)
+        s.query = "bobbin"
+        assert capture(s,"history-search",550,460)
+        reset_search(mut s)
+        assert capture(s,"history-middle",880,540)
+        history_action(mut s,at,token,.Later(3))
+        assert capture(s,"history-end",1120,740)
+        history_action(mut s,at,token,.Change)
+        assert drain_processes(mut pool,mut s,exe) && s.history.stage == .Failed
+        assert capture(s,"history-changed",550,460)
+        let retry = s.history.token
+        history_action(mut s,at,retry,.Retry)
+        assert drain_processes(mut pool,mut s,exe) && s.history.stage == .Ready
+        let fresh = s.history.token
+        history_action(mut s,at,fresh,.Restore)
+        pump_once(mut pool,mut s,exe)
+        assert s.history.stage == .Restored
+        assert capture(s,"history-restored",550,460)
+        close_history(mut s)
+        assert capture(s,"history-transcript",1120,740)
+        assert read_history(mut pool,mut s,exe) && s.history.missing == 0
+        assert capture(s,"history-repeat",880,540)
+        close_history(mut s)
+        new_chat(mut s.desk)
+        assert run_dialogue(mut pool,mut s,exe,.Codex,"Can we start at nine?")
+        assert capture(s,"history-linked",550,460)
+        assert read_history(mut pool,mut s,exe) && s.history.reader.entries.len() == 1
+        assert capture(s,"history-ordinary",550,460)
+    }
+}

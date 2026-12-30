@@ -1,0 +1,174 @@
+namespace substrate
+
+// A rehearsal identifies a reviewed build. It never activates the live path.
+// The creation of account-only/ durably consumes the separate owner action.
+const ACCOUNT_REHEARSAL: str = "account-rehearsal.json"
+const ACCOUNT_RECORD: str = "evidence/native/account-only"
+const ACCOUNT_FRESH_NS: i64 = 600_000_000_000
+
+@derive(std.Json)
+struct AccountBinding {
+    schema: u64 = 1
+    scope: str = "existing-sign-in-read-only"
+    version: str = SUB_CLI
+    source_sha256: str
+    samples_sha256: str
+    executable_sha256: str
+    folder_sha256: str
+    protocol_sha256: str
+    qualified: str
+    example: AccountTrace
+}
+
+@derive(std.Json)
+struct AccountReservation {
+    schema: u64 = 1
+    binding: str
+    reserved: str
+    maximum_reads: u64 = 1
+    maximum_threads: u64 = 0
+    maximum_turns: u64 = 0
+}
+
+fn account_protocol_digest() -> str {
+    output_digest("${PLAN_INIT}\n${CODEX_READY}\n${PLAN_ACCOUNT}\n")
+}
+
+fn account_in_window(before: str, after: str, span: i64) -> bool {
+    if account_time(before).is_empty() || account_time(after).is_empty() || span <= 0 { return false }
+    try {
+        let start = std.time.parse_rfc3339(before)?.ns
+        let end = std.time.parse_rfc3339(after)?.ns
+        start > 0 && start <= end && end - start < span
+    } catch { _ => false }
+}
+
+fn account_binding_ok(p: AccountBinding, raw: str, digest: str) -> bool {
+    raw.len() <= 4096 && raw == "${std.json.encode(p)}\n" && sub_digest(digest) && output_digest(raw) == digest &&
+        p.schema == 1 && p.scope == "existing-sign-in-read-only" && p.version == SUB_CLI &&
+        account_protocol_ok() && p.protocol_sha256 == account_protocol_digest() &&
+        sub_digest(p.source_sha256) && sub_digest(p.samples_sha256) && sub_digest(p.executable_sha256) && sub_digest(p.folder_sha256) &&
+        !account_time(p.qualified).is_empty() && account_confirmed(p.example) && p.example.warnings == 0
+}
+
+fn account_reserve_at(root: str, guard: str) -> bool needs { std.sys.Fs } {
+    let folder = "${root}/account-only"
+    try {
+        if !(std.sys.Fs.lstat(root)?.kind is .Dir) || guard.is_empty() || guard.len() > 4096 ||
+            std.sys.Fs.exists(folder)? { return false }
+        // Exclusive directory creation is the arbitration point for two
+        // callers. On any later failure the directory must remain in place.
+        std.sys.Fs.create_dir_mode(folder,448u32)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root))?
+        sub_write_once(folder,"reservation.json",guard)
+    } catch { _ => false }
+}
+
+// Only the caller that just won exclusive creation reaches this guard.
+// A linked, missing, replaced or already completed claim stops the check.
+fn account_pending_at(root: str, digest: str) -> bool needs { std.sys.Fs } {
+    try {
+        let folder = "${root}/account-only"
+        if !sub_digest(digest) || !(std.sys.Fs.lstat(root)?.kind is .Dir) ||
+            !(std.sys.Fs.lstat(folder)?.kind is .Dir) || std.sys.Fs.list(folder)?.len() != 1 { return false }
+        output_digest(sub_artifact("${folder}/reservation.json")?) == digest
+    } catch { _ => false }
+}
+
+fn account_trace_valid(t: AccountTrace) -> bool {
+    if t.outcome == .Pending || !account_no_chat(t) || t.warnings > ACCOUNT_FRAME_LIMIT ||
+        t.account_reads > 1 || (t.launched && !t.pressed) || (t.init_sent && !t.launched) ||
+        (t.ready_sent && !t.init_sent) || (t.account_reads == 1) != t.ready_sent ||
+        (t.read_written && t.account_reads != 1) || (t.chatgpt_reply && !t.read_written) ||
+        (t.eof && !t.init_sent) || (t.clean_exit && !t.eof) || (t.reaped && !t.launched) ||
+        (t.decision_visible && !t.pressed) || (t.closed && !t.decision_visible) || (t.visible && !t.closed) || (t.warnings > 0 && !t.init_sent) { return false }
+    if t.outcome == .Confirmed { return account_confirmed(t) }
+    if t.outcome != .Display && t.outcome != .Cleanup && t.outcome != .UncleanExit &&
+        (!t.pressed || !t.visible || !t.closed || !t.cleaned_up || (t.launched && !t.reaped)) { return false }
+    match t.outcome {
+        .SignedOut | .OtherAuth | .WorkspaceTimeout | .WorkspaceFailure | .WorkspaceDenied |
+        .WorkspaceMissing | .WorkspacePolicy | .AccountBusy => t.read_written && !t.chatgpt_reply
+        .AccountFailure | .Changed => t.read_written
+        .StartupBusy | .StartupFailure => t.init_sent && t.account_reads == 0
+        .ClientUnavailable | .NoLocalProfile | .Setup | .Launch => !t.launched
+        .Cleanup => !t.cleaned_up
+        .Display => !t.visible || !t.closed
+        .UncleanExit => t.launched && (!t.clean_exit || !t.reaped)
+        .Incomplete | .Truncated | .Blocked | .Network | .Capacity | .Retry |
+        .Authentication | .Transport | .Protocol => t.launched
+        .Timeout => true
+        _ => false
+    }
+}
+
+fn account_decode(p: AccountBinding, proof: str, guard: str, result: str) -> AccountHistory {
+    let invalid = AccountHistory {kind:.Invalid}
+    if guard.len() > 4096 || result.len() > 4096 || !account_binding_ok(p,proof,output_digest(proof)) { return invalid }
+    try {
+        let g = std.json.decode<AccountReservation>(guard)?
+        let r = std.json.decode<AccountReceipt>(result)?
+        if guard != "${std.json.encode(g)}\n" || g.schema != 1 || g.binding != output_digest(proof) ||
+            g.maximum_reads != 1 || g.maximum_threads != 0 || g.maximum_turns != 0 ||
+            !account_in_window(p.qualified,g.reserved,ACCOUNT_FRESH_NS) ||
+            result != "${std.json.encode(r)}\n" || r.schema != 1 || r.source != .ExistingSignIn ||
+            r.reservation != output_digest(guard) || !account_in_window(g.reserved,r.began,20_000_000_000) ||
+            !account_in_window(r.began,r.ended,90_000_000_000) || !account_trace_valid(r.trace) ||
+            r.verified != account_confirmed(r.trace) { return invalid }
+        AccountHistory {kind:.Saved,when:account_time(r.ended),outcome:r.trace.outcome}
+    } catch { _ => invalid }
+}
+
+fn account_store_at(root: str, sources: str, binary: str, location: str) -> AccountHistory needs { std.sys.Fs } {
+    let invalid = AccountHistory {kind:.Invalid}
+    try {
+        if !(std.sys.Fs.lstat(root)?.kind is .Dir) { return invalid }
+        let folder = "${root}/account-only"
+        let present = false
+        for entry in std.sys.Fs.list(root)? {
+            if entry.name == "account-only" { present = true }
+        }
+        if !present { return AccountHistory {} }
+        if !(std.sys.Fs.lstat(folder)?.kind is .Dir) || std.sys.Fs.list(folder)?.len() != 3 { return invalid }
+        let proof = sub_artifact("${root}/${ACCOUNT_REHEARSAL}")?
+        let p = std.json.decode<AccountBinding>(proof)?
+        if p.source_sha256 != sources || p.executable_sha256 != binary || p.folder_sha256 != location { return invalid }
+        let guard = sub_artifact("${folder}/reservation.json")?
+        let result = sub_artifact("${folder}/result.json")?
+        if sub_artifact("${folder}/result.sha256",65)? != "${output_digest(result)}\n" { return invalid }
+        account_decode(p,proof,guard,result)
+    } catch { _ => invalid }
+}
+
+fn account_native_digest() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let bytes = handoff_read(".","substrate",268435456)?
+    std.enc.hex_str_in(std.crypto.sha256(bytes.view_of()),.Lower)
+}
+
+fn account_roots() -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.lstat("evidence")?.kind is .Dir && std.sys.Fs.lstat(EVIDENCE_ROOT)?.kind is .Dir }
+    catch { _ => false }
+}
+
+// No Environment or Process capability. This path cannot launch a provider.
+fn account_saved() -> AccountHistory needs { std.sys.Fs } {
+    if !account_roots() { return AccountHistory {} }
+    try {
+        let present = false
+        for entry in std.sys.Fs.list(EVIDENCE_ROOT)? { if entry.name == "account-only" { present = true } }
+        if !present { return AccountHistory {} }
+        let manifest = sub_artifact("${EVIDENCE_ROOT}/sources.sha256",SUB_MANIFEST_MAX)?
+        if inv_manifest(inv_files(false)?)? != manifest { return AccountHistory {kind:.Invalid} }
+        account_store_at(EVIDENCE_ROOT,output_digest(manifest),account_native_digest()?,output_digest(std.sys.Fs.resolve(".")?))
+    } catch { _ => AccountHistory {kind:.Invalid} }
+}
+
+fn account_report() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let h = account_saved()
+    try {
+        if h.kind == .Missing { up_print("No account check is available. No new request.")?; return 2u8 }
+        if h.kind != .Saved { up_print("Account check incomplete or inconsistent. No retry.")?; return 2u8 }
+        up_print("Saved account check · ${h.when} · ${account_summary(h.outcome)}")?
+        up_print("No chat, role or message was sent. This history view cannot confirm a current connection.")?
+        if h.outcome == .Confirmed { 0u8 } else { 1u8 }
+    } catch { _ => 2u8 }
+}

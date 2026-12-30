@@ -1,0 +1,45 @@
+namespace substrate
+
+fn google_browser_fixture(query:str,host:str = "127.0.0.1:49152") -> str {
+    "GET /oauth2callback?${query} HTTP/1.1\r\nHost: ${host}\r\n\r\n"
+}
+
+test "Google browser PKCE S256 RFC7636 known answer and form encoding" {
+    assert google_browser_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk") == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+    assert google_browser_component("a+/=?&% #") == "a%2B%2F%3D%3F%26%25%20%23"
+    assert google_browser_decode("a%2B%2F%3D%3F%26%25+%23") == .Some("a+/=?&% #")
+    for value in ["%","%a","%GG","%00","%0D","%7F","%C3%A9"] {assert google_browser_decode(value) == .None}
+    let url = google_browser_url("synthetic.apps.googleusercontent.com","http://127.0.0.1:49152/oauth2callback","synthetic-state","synthetic-verifier")
+    assert url.starts_with("https://accounts.google.com/o/oauth2/v2/auth?")
+    assert url.contains("scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fdrive.metadata.readonly")
+    assert url.contains("&access_type=offline&prompt=consent&state=synthetic-state&code_challenge=")
+    assert url.ends_with("&code_challenge_method=S256")
+    assert !url.contains("synthetic-verifier")
+}
+
+test "Google browser callback accepts only exact host path and correlated code" {
+    let raw = google_browser_fixture("state=synthetic&code=4%2Fsynthetic%2Bcode&scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fdrive.metadata.readonly&authuser=0&prompt=consent")
+    let accepted = google_browser_callback(raw,"127.0.0.1:49152","synthetic")
+    assert accepted is .Code(code) && code == "4/synthetic+code"
+    assert google_browser_callback(google_browser_fixture("error=access_denied&state=synthetic"),"127.0.0.1:49152","synthetic") is .Denied
+    for query in ["code=4%2Ffixture", "state=wrong&code=fixture", "state=synthetic&code=", "state=synthetic&code=one&code=two", "state=synthetic&state=synthetic&code=fixture", "state=synthetic&%73tate=synthetic&code=fixture", "state=synthetic&code=fixture&error=access_denied", "state=synthetic&error=", "state=synthetic&code=&error=access_denied", "state=synthetic&code=bad%0Acode", "state=synthetic&code=bad+code", "state=synthetic&code=fixture#fragment", "state=synthetic&code=fixture&unknown=1", "state=synthetic&code=fixture&error_description=bad", "state=synthetic&code=fixture&scope=%GG"] {
+        assert google_browser_callback(google_browser_fixture(query),"127.0.0.1:49152","synthetic") is .Invalid
+    }
+    for raw in [google_browser_fixture("state=synthetic&code=fixture","localhost:49152"), google_browser_fixture("state=synthetic&code=fixture","127.0.0.1:49153"), "GET /oauth2callback?state=synthetic&code=fixture HTTP/1.1\r\n\r\n", "POST /oauth2callback?state=synthetic&code=fixture HTTP/1.1\r\nHost: 127.0.0.1:49152\r\n\r\n", "GET /other?state=synthetic&code=fixture HTTP/1.1\r\nHost: 127.0.0.1:49152\r\n\r\n", "GET http://127.0.0.1:49152/oauth2callback?state=synthetic&code=fixture HTTP/1.1\r\nHost: 127.0.0.1:49152\r\n\r\n", "GET /oauth2callback?state=synthetic&code=fixture HTTP/1.1\r\nHost: 127.0.0.1:49152\r\nHost: 127.0.0.1:49152\r\n\r\n", "GET /oauth2callback?state=synthetic&code=fixture HTTP/1.1\r\nHost: 127.0.0.1:49152\r\nContent-Length: 0\r\n\r\n", "GET /oauth2callback?state=synthetic&code=fixture HTTP/1.1\r\nHost: 127.0.0.1:49152\r\nTransfer-Encoding: chunked\r\n\r\n", "GET /oauth2callback?state=synthetic&code=fixture HTTP/1.1\r\nHost: 127.0.0.1:49152\r\n\r\nextra"] {
+        assert google_browser_callback(raw,"127.0.0.1:49152","synthetic") is .Invalid
+    }
+}
+
+test "Google browser redirect permits only numeric IPv4 loopback and bounded port" {
+    for port in ["1","49152","65535"] {assert google_browser_redirect_valid("http://127.0.0.1:${port}/oauth2callback")}
+    for value in ["http://127.0.0.1:0/oauth2callback", "http://127.0.0.1:01/oauth2callback", "http://127.0.0.1:65536/oauth2callback", "http://127.0.0.1:/oauth2callback", "http://127.0.0.1:-1/oauth2callback", "http://localhost:49152/oauth2callback", "http://0.0.0.0:49152/oauth2callback", "https://127.0.0.1:49152/oauth2callback", "http://127.0.0.1:49152/oauth2callback?x", "http://127.0.0.1:49152/other"] {assert !google_browser_redirect_valid(value)}
+}
+
+test "Google browser randomness reads exactly 256 bits from system entropy offline" {
+    provide {std.sys.Host} {
+        let .Some(a) = google_browser_random() else {assert false; return}
+        let .Some(b) = google_browser_random() else {assert false; return}
+        assert a.len() == 64 && b.len() == 64 && a != b
+        for c in a.chars() {assert (c >= 48 && c <= 57) || (c >= 97 && c <= 102)}
+    }
+}

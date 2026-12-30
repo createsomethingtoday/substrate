@@ -1,0 +1,213 @@
+namespace substrate
+
+// A deterministic projection of the desk. Only the public reducer and
+// ordinary chat data are used. This test has no process or transport access.
+fn cook_desk() -> State {
+    let s = State {desk:new_desk(),bot:BotChat {enabled:true},daily_enabled:true}
+    // Additional original faces belong only to this isolated review scene.
+    for name in ["Pennant","Nib"] {
+        let key = "local/${std.text.ascii_lower_str(name)}"
+        let bot = Entry {key:key.clone(),name:name.clone(),summary:"Weekly editorial review",color:0x477075}
+        s.desk.spaces.push(Space {entry:move bot,chats:[Chat {}]})
+    }
+    if space_index(s.desk,"local/studio") is .Some(group) {
+        s.desk.spaces[group].members = ["local/loupe","local/pennant","local/scout","local/bobbin","local/nib"]
+    }
+    open_space(mut s.desk,"local/bobbin")
+    for group in ["local/client","local/ops","local/studio"] {
+        if !s.desk.expanded.contains(group) { toggle_group(mut s.desk,group) }
+    }
+    s.picked_parent = "local/ops"
+    s.observed_at = 40u64*86400000000000
+    for sample in [("local/kata",96u64),("local/systems",13u64),("local/client",384u64),("local/ops",336u64),("local/studio",192u64),("local/bobbin",96u64),("local/folio",24u64),("local/canon",48u64),("local/loupe",192u64),("local/scout",96u64),("local/nib",48u64),("local/pennant",48u64)] {
+        let (key,hours) = sample
+        s.updates.push(DeskUpdate {key:key.clone(),at:s.observed_at-hours*3600000000000})
+    }
+    for owner in ["local/canon","local/loupe"] {
+        s.desk.items.push(Item {owner:owner.clone(),chat:0,body:"Review the handoff"})
+    }
+    let i = s.desk.active
+    let c = Chat {draft:"Can you verify whether the same review steps apply to the other teams and their scheduled handoffs?"}
+    exchange(mut c,"What is still missing from the handoff?","Bobbin",
+        "The brief is complete. The remaining question is who reviews the final version before it goes to the client. The design team has already checked the layout on both screens.\n\nI agree with keeping one person responsible for the handoff. That makes it easier to track revisions without creating another list of things to check.\n\nCan you share the notes from the last review? I’ll check them against the draft.")
+    exchange(mut c,"Can you also look at the review schedule and find out which teams are still waiting on a decision?","Bobbin",
+        "I’ll compare the dates in the review notes with the delivery schedule and keep the existing assignments in place. There’s no need to move a deadline while we check the remaining details.")
+    exchange(mut c,"We should have the handoff notes in the project folder.","Bobbin",
+        "I found the last revision. The design review is complete and the remaining items are with the delivery team.\n\n- [Review the project brief](blood_${i}_2) The opening section is ready for a final read. The new examples reflect the work from this week.\n- [Review team feedback](blood_${i}_3) The delivery checklist still needs one owner. I’d keep that decision with the person who will send the handoff so the client knows where to reply.\n\nI also checked the review calendar. There’s time for one last pass on Thursday morning before the team meets in the afternoon.\n\n## Revised handoff note\n\nHi Jules, here’s the updated brief and the checklist we discussed. Please review the examples before the meeting and flag anything that still needs a decision.\n\nI’d like to keep the current schedule while we confirm who will send the final version. I’ll share the remaining notes with the team once we have that name.")
+    s.desk.spaces[i].chats[0] = move c
+    for title in ["Can you share the draft","Review the project brief","Review team feedback","Private review checklist","Complete the handoff"] {
+        s.desk.spaces[i].chats.push(Chat {title:title.clone()})
+    }
+    move s
+}
+
+fn cook_measure() needs {std.sys.Fs} fails {std.sys.IoError,std.Malformed} {
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(".blood/plan/cook-desk-2000x1255.bgra",10040000)?
+    let raw = bytes.view_of()
+    assert raw.len() == 10040000
+    let stats = ""
+    for band in [("rail",0u64,53u64),("sidebar",53u64,409u64),("page",409u64,2000u64)] {
+        let (name,left,right) = band
+        let light = 0u64
+        let range = 0u64
+        let dark = 0u64
+        for y in 0..1255u64 {
+            for x in left..right {
+                let offset = 4 * (2000 * y + x)
+                let b = raw[offset].to_u64()
+                let g = raw[offset + 1].to_u64()
+                let r = raw[offset + 2].to_u64()
+                let hi = std.num.max(r,std.num.max(g,b))
+                let lo = std.num.min(r,std.num.min(g,b))
+                light += hi
+                if hi > 0 { range += (hi - lo) * 10000 / hi }
+                if hi < 180 { dark += 1 }
+            }
+        }
+        let count = (right - left) * 1255
+        stats = "${stats}${name} value ${light*10000/(255*count)} saturation ${range/count} ink ${dark*10000/count} (basis points)\n"
+    }
+    std.sys.Fs.write_atomic(".blood/plan/cook-colors.txt",std.bytes.of_str(stats))?
+}
+
+test "cook fixed native review scenes" {
+    provide {ui.WindowHost,std.sys.Host} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        assert std.sys.Fs.lstat(".blood")?.kind is .Dir
+        assert std.sys.Fs.lstat(".blood/plan")?.kind is .Dir
+        let s = cook_desk()
+        assert capture(s,"plan/cook-desk",2000,1255,true)
+        cook_measure()?
+        let nib = activation_state(activation_fixture())
+        let models = activation_state(activation_fixture())
+        daily_test_connect(mut models)
+        models.bot.stage = .Checked
+        models.bot.account_checked = true
+        daily_test_event(mut models,.Fetch)
+        daily_test_catalog(mut models)
+        daily_test_event(mut models,.Model(1))
+        models.notice = "Offline layout sample. No account connected."
+        for size in [(550u64,460u64),(1120u64,740u64)] {
+            let (w,h) = size
+            assert capture(s,"plan/cook-desk",w,h)
+            assert capture(nib,"plan/cook-welcome",w,h)
+            assert capture(models,"plan/cook-models",w,h)
+            assert capture(activation_review_fixture(),"plan/cook-activation",w,h)
+            for state in ["chooser","completed","signed-out","uncertain"] {
+                let sample = bot_view_fixture(state)
+                if state == "completed" {record_reply_time(mut sample.bot,1,99000000001);sample.observed_at = 219000000001}
+                assert capture(sample,"plan/cook-${state}",w,h)
+            }
+        }
+    }
+}
+
+test "cook full width retains command F and main chat navigation" {
+    let s = cook_desk()
+    let scene = ui.Scene.open<Msg>(1024,2000.0,1255.0)
+    frame(mut scene,s)
+    let root = ui.key("root")
+    let nav = root.child("nav")
+    let workspace = root.child("workspace")
+    let tabs = workspace.child("tabs")
+    let desk = nav.child("sides").child("sidebar")
+    event(mut scene,mut s,.Key {key:.Char(102u32),mods:ui.Mods {cmd:true}})
+    assert scene.focused() == desk.child("search").child("query")
+    assert click(mut scene,mut s,tabs.child("tab-3").child("select"))
+    assert s.desk.spaces[s.desk.active].current == 3
+    assert click(mut scene,mut s,tabs.child("home").child("select"))
+    assert s.desk.spaces[s.desk.active].current == 0
+    let send = workspace.child("page").child("composer").child("controls").child("send").child("action")
+    assert native_label(scene,send) == "Add note"
+    assert click(mut scene,mut s,nav.child("title").child("hide").child("action"))
+    assert !s.sidebar
+    event(mut scene,mut s,.Key {key:.Char(102u32),mods:ui.Mods {cmd:true}})
+    assert s.sidebar && scene.focused() == desk.child("search").child("query")
+}
+
+test "cook one selected membership follows the clicked row and falls back on collapse" {
+    let s = cook_desk()
+    let scene = ui.Scene.open<Msg>(1024,2000.0,1255.0)
+    frame(mut scene,s)
+    let list = ui.key("root").child("nav").child("sides").child("sidebar").child("entries-Bots")
+    let first = list.child("local/bobbin-local/client-3").child("target").child("open")
+    let second = list.child("local/bobbin-local/ops-6").child("target").child("open")
+    assert click(mut scene,mut s,second)
+    let .Some(a) = scene.a11y.node(first) else {assert false;return}
+    let .Some(b) = scene.a11y.node(second) else {assert false;return}
+    assert (a.flags & ui.SELECTED) == 0u8 && (b.flags & ui.SELECTED) != 0u8
+    assert click(mut scene,mut s,list.child("local/ops--5").child("fold").child("action"))
+    let .Some(c) = scene.a11y.node(first) else {assert false;return}
+    assert (c.flags & ui.SELECTED) != 0u8
+}
+
+test "cook session activity is absent until observed and context cannot send" {
+    let s = State {desk:new_desk(),observed_at:60000000000}
+    assert last_activity(s,"local/kata").is_empty()
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s,.Context,mut cmds)
+    assert s.context_shown && s.bot.requests == 0 && s.service.is_none()
+    on(mut s,.Draft("Design review"),mut cmds)
+    on(mut s,.Send,mut cmds)
+    assert last_activity(s,"local/kata") == "now"
+    s.observed_at += 1440*60000000000
+    assert last_activity(s,"local/kata") == "1d"
+    assert relative_age(20,21).is_empty()
+    on(mut s,.Threads("local/bobbin","local/kata"),mut cmds)
+    assert s.chat_tree.is_empty()
+    on(mut s,.New,mut cmds)
+    assert !s.context_shown
+}
+
+test "cook thread disclosure belongs to the clicked group only" {
+    let s = cook_desk()
+    let scene = ui.Scene.open<Msg>(1024,2000.0,1255.0)
+    frame(mut scene,s)
+    let list = ui.key("root").child("nav").child("sides").child("sidebar").child("entries-Bots")
+    let a = list.child("local/bobbin-local/client-3").child("threads").child("action")
+    let b = list.child("local/bobbin-local/ops-6").child("threads").child("action")
+    assert click(mut scene,mut s,b)
+    assert native_label(scene,b) == "Hide chats for Bobbin"
+    assert native_label(scene,a) == "Show chats for Bobbin"
+    assert click(mut scene,mut s,a)
+    assert native_label(scene,a) == "Hide chats for Bobbin"
+    assert native_label(scene,b) == "Show chats for Bobbin"
+    assert click(mut scene,mut s,a)
+    assert s.chat_tree.is_empty()
+}
+
+test "cook elapsed labels are per reply and only reflect confirmed work" {
+    let s = bot_view_fixture("completed")
+    assert reply_elapsed(s.bot,2).is_empty()
+    record_reply_time(mut s.bot,20,5)
+    assert reply_elapsed(s.bot,2).is_empty()
+    record_reply_time(mut s.bot,1,99000000001)
+    record_reply_time(mut s.bot,1,2)
+    assert reply_elapsed(s.bot,2) == "Worked for 1m 39s"
+    assert reply_elapsed(s.bot,1).is_empty()
+    for stage in ["replying","uncertain","cancelled"] {
+        let sample = bot_view_fixture(stage)
+        record_reply_time(mut sample.bot,1,99000000001)
+        assert sample.bot.elapsed_replies.is_empty()
+    }
+}
+
+test "cook laptop keeps the last paragraph and actions above the composer" {
+    let s = cook_desk()
+    let scene = ui.Scene.open<Msg>(1024,1120.0,740.0)
+    frame(mut scene,s)
+    let at = current(s.desk)
+    let log = bot_page().child("transcript-${at.space}-${at.chat}-6")
+    assert scene.rect_of(log).is_some()
+    assert inside_output(scene,log,log.child("reply-6").child("answer"))
+    assert inside_output(scene,log,log.child("actions-6").child("quote").child("action"))
+}
+
+test "cook compact verified links retain their label without exposing internal targets" {
+    let s = cook_desk()
+    let scene = ui.Scene.open<Msg>(1024,550.0,460.0)
+    frame(mut scene,s)
+    let at = current(s.desk)
+    let item = bot_page().child("transcript-${at.space}-${at.chat}-6").child("reply-6").child("answer").child("item-2")
+    assert native_label(scene,item.child("wrapped").child("lead").child("chat")) == "Review the project brief"
+}

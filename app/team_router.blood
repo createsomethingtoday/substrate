@@ -1,0 +1,335 @@
+namespace substrate
+
+// Native Blood automatic team routing service. Zero external daemon dependency.
+// Routing never grants capabilities beyond each child worker's isolated read-only CTX turn.
+
+fn team_word_hits(norm:str,words:Vec<str>) -> u64 {
+    let score=0u64
+    for w in words {
+        if norm.contains(" ${w} ") {score+=1}
+    }
+    score
+}
+
+fn team_named_in_text(s:State,text:str) -> Vec<u64> {
+    let out:Vec<u64> = []
+    let norm=teammate_words(text)
+    for tok in norm.split(" ") {
+        if tok.is_empty() {continue}
+        for i in 0..s.fleet.len() {
+            if out.contains(i) || !team_member_eligible(s,i) {continue}
+            let bot=s.fleet[i]
+            let name=std.text.ascii_lower_str(bot.name)
+            let id=std.text.ascii_lower_str(bot.id)
+            if (name.len()>=3 && tok==name) || tok==id {
+                out.push(i)
+            }
+        }
+    }
+    move out
+}
+
+fn team_role_hint(bot:FleetBot,topic:str) -> str {
+    let _=topic
+    match std.text.ascii_lower_str(bot.name) {
+        "flick" => "provide visual/motion direction for "
+        "nib" => "draft copy and messaging for "
+        "loupe" => "verify technical accuracy, claims, and readiness for "
+        "scout" => "provide research, evidence, and planning input for "
+        "bobbin" => "structure client handoff and operational steps for "
+        "pennant" => "sharpen positioning and audience framing for "
+        "splice" => "review connector and integration requirements for "
+        "folio" => "organize the brief and open questions for "
+        _ => ""
+    }
+}
+
+fn team_role_score(bot:FleetBot,lower_context:str) -> u64 {
+    let tokens=teammate_tokens(lower_context)
+    let norm=teammate_words(lower_context)
+    let score=teammate_overlap(tokens,bot.soul)
+    let best_skill=0u64
+    for sk in bot.skills {
+        if sk.path.len()>1024 || sk.body.len()>49152 || sk.body.trim().is_empty() {continue}
+        let s=teammate_overlap(tokens,"${sk.path} ${sk.body}")
+        if s>best_skill {best_skill=s}
+    }
+    score+=best_skill
+    let name=std.text.ascii_lower_str(bot.name)
+    if name=="flick" {
+        score+=team_word_hits(norm,["visual","video","motion","animation","demo","storyboard","design","3d","render","campaign","socials","social","launch","storytelling"])*2
+    } else if name=="nib" {
+        score+=team_word_hits(norm,["social","socials","copy","post","posts","thread","campaign","hook","storytelling","launch","announce","writing","messaging","newsletter"])*2
+        if norm.contains(" build in public ") {score+=2}
+    } else if name=="loupe" {
+        score+=team_word_hits(norm,["technical","verify","verified","claim","claims","code","blood","orca","substrate","build","test","review","audit","reliable","engineering","campaign","socials","demonstrations"])*2
+    } else if name=="scout" {
+        score+=team_word_hits(norm,["research","market","plan","planning","competitive","explore","strategy","options"])*2
+    } else if name=="bobbin" {
+        score+=team_word_hits(norm,["client","handoff","delivery","operations","workflow","schedule"])*2
+    } else if name=="pennant" {
+        score+=team_word_hits(norm,["brand","positioning","narrative","audience","messaging"])*2
+    } else if name=="splice" {
+        score+=team_word_hits(norm,["connector","mcp","slack","linear","notion","api","integration","webhook"])*2
+    } else if name=="folio" {
+        score+=team_word_hits(norm,["brief","editorial","outline","notes","document"])*2
+    }
+    score
+}
+
+fn team_coordination_signal(lower:str) -> bool {
+    let norm=teammate_words(lower)
+    for strong in [
+        "team dispatch","dispatch the team","routing service","unavailable routing",
+        "no assignments have been delivered","campaign direction","build in public",
+        "assignments","specialists","deliverables"
+    ] {
+        if norm.contains(" ${strong} ") {return true}
+    }
+    let hits=team_word_hits(norm,["team","dispatch","routing","specialist","assignment","campaign","socials","launch","handoff","deliverable","storytelling"])
+    hits>=2
+}
+
+fn team_delegation_cue(lower:str) -> bool {
+    let norm=teammate_words(lower)
+    for neg in ["isn t needed","not needed","don t need","do not need","without ","skip "] {
+        if norm.contains(" ${neg}") {return false}
+    }
+    for cue in ["recommend","suggest","assign","route","dispatch","should","audit","ask","bring in","handoff","hand off","consult"] {
+        if norm.contains(" ${cue} ") {return true}
+    }
+    false
+}
+
+fn team_auto_select(s:State,context:str) -> Vec<u64> {
+    if s.space_index!=0 {return []}
+    let lower=std.text.ascii_lower_str(context)
+    let scores:Vec<u64> = []
+    for i in 0..s.fleet.len() {
+        let sc=if team_member_eligible(s,i) {team_role_score(s.fleet[i],lower)} else {0u64}
+        scores.push(sc)
+    }
+    let chosen:Vec<u64> = []
+    for _ in 0..3u64 {
+        let best_idx=s.fleet.len()
+        let best_score=0u64
+        for i in 0..s.fleet.len() {
+            if chosen.contains(i) || scores[i]==0 {continue}
+            if scores[i]>best_score {best_score=scores[i];best_idx=i}
+        }
+        if best_idx>=s.fleet.len() {break}
+        chosen.push(best_idx)
+    }
+    if chosen.len()<2 && team_coordination_signal(lower) {
+        let fallback:Vec<u64> = []
+        for wanted in ["flick","nib","loupe"] {
+            for i in 0..s.fleet.len() {
+                if !team_member_eligible(s,i) || fallback.contains(i) {continue}
+                if std.text.ascii_lower_str(s.fleet[i].name)==wanted {
+                    fallback.push(i)
+                    break
+                }
+            }
+        }
+        if !fallback.is_empty() {return move fallback}
+    }
+    move chosen
+}
+
+fn team_question_opening(lower:str) -> bool {
+    for q in ["would you ","can you ","could you ","should we ","do you ","might you "] {
+        if lower.starts_with(q) {return true}
+    }
+    false
+}
+
+fn team_directive_rest(lower:str) -> Option<str> {
+    if team_question_opening(lower) {return .None}
+    for prefix in [
+        "route this to ","route to ","dispatch to ","dispatch ",
+        "deploy to ","deploy ",
+        "send this to ","send to ","hand off to ","handoff to ",
+        "bring in ","consult ","have ","work with "
+    ] {
+        if lower.starts_with(prefix) {
+            let rest=lower[prefix.len()..].trim().clone()
+            if rest.starts_with("the team") {return .None}
+            return .Some(move rest)
+        }
+    }
+    .None
+}
+
+fn team_directive_matched(text:str) -> bool {
+    team_directive_rest(std.text.ascii_lower_str(text.trim())).is_some()
+}
+
+fn team_explicit_directive(s:State,text:str,limit:u64 = TEAM_MAX_SPECIALISTS) -> Option<(Vec<u64>,str)> {
+    let trimmed=text.trim()
+    let lower=std.text.ascii_lower_str(trimmed)
+    let .Some(rest)=team_directive_rest(lower) else {return .None}
+    let start_at=lower.len()-rest.len()
+    let best_pos=rest.len()
+    let best_sep=""
+    for sep in [" to "," on "," for "," about ",":"] {
+        try {
+            let p=rest.find(sep)?
+            if p>0 && p<best_pos {best_pos=p;best_sep=sep.clone()}
+        } catch {_ => {}}
+    }
+    if best_sep.is_empty() || best_pos>=rest.len() {return .None}
+    let raw_names=rest[..best_pos].clone()
+    let clean=raw_names.replace(", and ",",").replace(" and ",",")
+    let indices:Vec<u64> = []
+    for part in clean.split(",") {
+        let needle=part.trim()
+        if needle.is_empty() {return .None}
+        let matched:Option<u64> = .None
+        for i in 0..s.fleet.len() {
+            let bot=s.fleet[i]
+            if std.text.ascii_lower_str(bot.name)==needle || std.text.ascii_lower_str(bot.id)==needle {
+                if matched.is_some() {return .None}
+                matched=.Some(i)
+            }
+        }
+        let .Some(idx)=matched else {return .None}
+        if !team_member_eligible(s,idx) || indices.contains(idx) || indices.len()>=limit {return .None}
+        indices.push(idx)
+    }
+    let topic_start=start_at+best_pos+best_sep.len()
+    if topic_start>=trimmed.len() {return .None}
+    let topic=trimmed[topic_start..].trim().clone()
+    if indices.is_empty() || topic.is_empty() {return .None}
+    .Some((move indices,move topic))
+}
+
+fn team_is_approval(text:str) -> bool {
+    let trimmed=text.trim()
+    if trimmed.is_empty() || trimmed.len()>600 || trimmed.contains("?") {return false}
+    let clean=trimmed.clone()
+    while !clean.is_empty() {
+        let last=clean.byte(clean.len()-1)
+        if last==46 || last==33 {clean=clean[..clean.len()-1].trim().clone()}
+        else {break}
+    }
+    let lower=std.text.ascii_lower_str(clean)
+    for exact in [
+        "approved","approve","go ahead","proceed","dispatch","dispatch it","dispatch now",
+        "dispatch the team","send to the team","route to the team","run the team","run it",
+        "do it","yes","yes proceed","yes go ahead","yes dispatch","yes, proceed",
+        "yes, go ahead","yes, dispatch","yes, run the team","looks good",
+        "looks good, go ahead","looks good, proceed","ship it","kick it off",
+        "let's go","let’s go","start the team"
+    ] {
+        if lower==exact {return true}
+    }
+    for prefix in [
+        "approved","approve","go ahead","proceed","dispatch the team",
+        "route to the team","send to the team","run the team"
+    ] {
+        if lower.starts_with(prefix) && lower.len()>prefix.len() {
+            let next=lower[prefix.len()..].clone()
+            if next.starts_with(" ") || next.starts_with(",") || next.starts_with(".") ||
+                next.starts_with(":") || next.starts_with("-") || next.starts_with("—") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn team_cap_indices(indices:Vec<u64>,limit:u64 = TEAM_MAX_SPECIALISTS) -> Vec<u64> {
+    let out:Vec<u64> = []
+    for idx in indices {
+        if out.len()>=limit {break}
+        if !out.contains(idx) {out.push(idx)}
+    }
+    move out
+}
+
+fn team_role_batch(s:State,indices:Vec<u64>,topic:str,request:str) -> Option<TeamBatch> {
+    let chosen=team_cap_indices(indices,TEAM_MAX_SPECIALISTS)
+    if chosen.is_empty() || topic.trim().is_empty() || request.is_empty() {return .None}
+    if !harness_shareable(topic) {return .None}
+    let batch=TeamBatch {local:true,request:request.clone()}
+    let labels:Vec<str> = []
+    for idx in chosen {
+        if !team_member_eligible(s,idx) {return .None}
+        let peer=s.fleet[idx]
+        let hint=team_role_hint(peer,topic)
+        let raw_brief="${peer.name}: ${hint}${topic.trim()}"
+        let brief=if raw_brief.len()<=MAX_INPUT-32 {raw_brief} else {shorten(raw_brief,MAX_INPUT-32)}
+        let .Some(job)=team_prepare_for(s,idx,brief,request) else {return .None}
+        if labels.contains(job.child.name) {return .None}
+        labels.push(job.child.name.clone())
+        batch.jobs.push(move job)
+    }
+    batch.name=std.text.join(labels,", ")
+    .Some(move batch)
+}
+
+fn team_approval_plan(s:State,text:str,request:str,limit:u64 = TEAM_MAX_SPECIALISTS) -> Option<TeamBatch> {
+    if s.space_index!=0 || s.bot.lines.is_empty() || !team_is_approval(text) {return .None}
+    // Never re-dispatch specialists when acknowledging a completed consultation turn.
+    // While consultation_step is actively planning this queued turn, waiting is true.
+    if !s.bot.consultation.notes.is_empty() || (s.bot.consultation.started && !s.bot.consultation.waiting) {return .None}
+    let last_reply=""
+    let last_user=""
+    let i=s.bot.lines.len()
+    while i>0 {
+        i-=1
+        let line=s.bot.lines[i]
+        if last_reply.is_empty() && !line.author.is_empty() {
+            last_reply=line.body.clone()
+        } else if last_user.is_empty() && line.author.is_empty() && !team_is_approval(line.body) {
+            last_user=line.body.clone()
+        }
+        if !last_reply.is_empty() && !last_user.is_empty() {break}
+    }
+    if last_reply.trim().is_empty() {return .None}
+    let combined=std.text.ascii_lower_str("${last_user}\n${last_reply}")
+    let coord=team_coordination_signal(combined)
+    let indices:Vec<u64> = []
+    let explicit=team_cap_indices(team_named_in_text(s,text),limit)
+    if !explicit.is_empty() {
+        indices=move explicit
+    } else {
+        if coord || team_delegation_cue(std.text.ascii_lower_str(last_reply)) {
+            indices=team_cap_indices(team_named_in_text(s,last_reply),limit)
+        }
+        if indices.is_empty() && !last_user.is_empty() && (coord || team_delegation_cue(std.text.ascii_lower_str(last_user))) {
+            indices=team_cap_indices(team_named_in_text(s,last_user),limit)
+        }
+        if indices.is_empty() {
+            if !coord {return .None}
+            indices=team_cap_indices(team_auto_select(s,"${last_user}\n${last_reply}"),std.num.min(limit,TEAM_WAVE_WIDTH))
+        }
+    }
+    if indices.is_empty() {return .None}
+    let reply_excerpt=shorten(last_reply.trim(),1000)
+    let user_excerpt=if last_user.is_empty() {""} else {"\nOriginal ask: ${shorten(last_user.trim(),400)}"}
+    let approval_note=if text.trim().len()<=24 {""} else {"\nOperator direction: ${shorten(text.trim(),400)}"}
+    let topic="Approved direction from ${s.bot.name}:\n${reply_excerpt}${user_excerpt}${approval_note}"
+    team_role_batch(s,indices,topic,request)
+}
+
+fn team_auto_phrase(lower:str) -> bool {
+    if team_question_opening(lower) {return false}
+    for phrase in [
+        "work with the team","bring in the team","dispatch the team",
+        "route to the team","route this to the team","send to the team",
+        "send this to the team","coordinate with the team","coordinate the team",
+        "have the team","consult the team"
+    ] {
+        if lower.contains(phrase) {return true}
+    }
+    false
+}
+
+fn team_auto_plan(s:State,text:str,request:str,limit:u64 = TEAM_MAX_SPECIALISTS) -> Option<TeamBatch> {
+    if s.space_index!=0 || !team_auto_phrase(std.text.ascii_lower_str(text)) {return .None}
+    let indices=team_cap_indices(team_named_in_text(s,text),limit)
+    if indices.is_empty() {indices=team_cap_indices(team_auto_select(s,text),std.num.min(limit,TEAM_WAVE_WIDTH))}
+    if indices.is_empty() {return .None}
+    team_role_batch(s,indices,text,request)
+}

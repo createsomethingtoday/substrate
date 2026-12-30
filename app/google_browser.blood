@@ -1,0 +1,218 @@
+namespace substrate
+
+// Desktop installed-app loopback + PKCE, per Google's native-app protocol:
+// https://developers.google.com/identity/protocols/oauth2/native-app
+// This function runs only in the dedicated OAuth worker. No token is returned
+// through a browser, process arguments, logs, or the callback HTML.
+struct GoogleCode { code:str, redirect:str, verifier:str }
+enum GoogleCallback { Invalid, Denied, Code(str) }
+
+fn google_browser_code_valid(value:str) -> bool {
+    if value.is_empty() || value.len() > 2048 {return false}
+    for c in value.chars() {if c < 33 || c > 126 {return false}}
+    true
+}
+
+fn google_browser_component(value:str) -> str {
+    let out = ""
+    let hex = "0123456789ABCDEF"
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 46 || b == 95 || b == 126 {
+            out.push(value[i..i+1])
+        } else {
+            let hi = (b / 16).to_u64()
+            let lo = (b % 16).to_u64()
+            out.push("%${hex[hi..hi+1]}${hex[lo..lo+1]}")
+        }
+    }
+    move out
+}
+
+fn google_browser_hex(b:u8) -> Option<u8> {
+    if b >= 48 && b <= 57 {return .Some(b-48)}
+    if b >= 65 && b <= 70 {return .Some(b-55)}
+    if b >= 97 && b <= 102 {return .Some(b-87)}
+    .None
+}
+
+// Reject controls, invalid escapes, non-ASCII and oversized query components.
+fn google_browser_decode(value:str) -> Option<str> {
+    if value.len() > 6144 {return .None}
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < value.len() {
+        let b = value.byte(i)
+        if b == 37 {
+            if i+2 >= value.len() {return .None}
+            let .Some(hi) = google_browser_hex(value.byte(i+1)) else {return .None}
+            let .Some(lo) = google_browser_hex(value.byte(i+2)) else {return .None}
+            b = hi*16+lo
+            i = i+2
+        } else if b == 43 {b = 32}
+        if b < 32 || b > 126 {return .None}
+        out.push_byte(b)
+        i = i+1
+    }
+    try {.Some(out.to_str()?)} catch {_ => .None}
+}
+
+fn google_browser_redirect_valid(value:str) -> bool {
+    let prefix = "http://127.0.0.1:"
+    let suffix = "/oauth2callback"
+    if !value.starts_with(prefix) || !value.ends_with(suffix) || value.len() <= prefix.len()+suffix.len() {return false}
+    let digits = value[prefix.len()..value.len()-suffix.len()]
+    if digits.len() > 5 || digits.starts_with("0") {return false}
+    let port = 0u64
+    for c in digits.chars() {
+        if c < 48 || c > 57 {return false}
+        port = port*10+(c-48).to_u64()
+    }
+    port > 0 && port <= 65535
+}
+
+fn google_browser_header_name(a:str,b:str) -> bool {
+    if a.len() != b.len() {return false}
+    for i in 0..a.len() {
+        let c = a.byte(i)
+        if (if c >= 65 && c <= 90 {c+32} else {c}) != b.byte(i) {return false}
+    }
+    true
+}
+
+// Exact origin-form path, single Host, no body/framing ambiguity; duplicate
+// query keys (including encoded aliases) fail closed. Scope is not authority.
+fn google_browser_callback(raw:str,host:str,state:str) -> GoogleCallback {
+    if raw.len() > 16384 || !raw.ends_with("\r\n\r\n") {return .Invalid}
+    let lines = raw.split("\r\n")
+    if lines.len() < 4 || !lines[0].starts_with("GET /oauth2callback?") || !lines[0].ends_with(" HTTP/1.1") {return .Invalid}
+    let has_host = false
+    for i in 1..lines.len()-2 {
+        let line = lines[i]
+        if line.is_empty() {return .Invalid}
+        let pair = try {line.split_once(":")?} catch {_ => {return .Invalid}}
+        if google_browser_header_name(pair.before,"host") {
+            if has_host || pair.after.trim() != host {return .Invalid}
+            has_host = true
+        }
+        if google_browser_header_name(pair.before,"transfer-encoding") || google_browser_header_name(pair.before,"content-length") {return .Invalid}
+        for c in line.chars() {if c < 32 || c > 126 {return .Invalid}}
+    }
+    if !has_host {return .Invalid}
+    let prefix = "GET /oauth2callback?"
+    let target = lines[0][prefix.len()..lines[0].len()-9].clone()
+    if target.is_empty() || target.contains("#") {return .Invalid}
+    let seen:Vec<str> = []
+    let got_state = ""
+    let code = ""
+    let error = ""
+    for item in target.split("&") {
+        let pair = try {item.split_once("=")?} catch {_ => {return .Invalid}}
+        let .Some(key) = google_browser_decode(pair.before) else {return .Invalid}
+        let .Some(value) = google_browser_decode(pair.after) else {return .Invalid}
+        if seen.contains(key) {return .Invalid}
+        seen.push(key.clone())
+        if key == "state" {got_state = value.clone()}
+        else if key == "code" {code = value.clone()}
+        else if key == "error" {error = value.clone()}
+        else if key != "scope" && key != "authuser" && key != "prompt" && key != "error_description" && key != "error_uri" {return .Invalid}
+    }
+    if state.is_empty() || got_state != state {return .Invalid}
+    if seen.contains("error") {
+        if seen.contains("code") || error.is_empty() {return .Invalid}
+        return .Denied
+    }
+    if seen.contains("error_description") || seen.contains("error_uri") || !google_browser_code_valid(code) {return .Invalid}
+    .Code(move code)
+}
+
+fn google_browser_random() -> Option<str> needs {std.sys.Fs} {
+    try {
+        let fd = std.sys.Fs.open("/dev/urandom",.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let bytes = std.bytes.Bytes.new()
+        while bytes.len() < 32 {
+            if std.sys.Fs.read_some_max(fd,mut bytes,32-bytes.len())? == 0 {return .None}
+        }
+        .Some(std.enc.hex_str_in(bytes.view_of(),.Lower))
+    } catch {_ => .None}
+}
+
+fn google_browser_challenge(verifier:str) -> str {
+    std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(verifier)),.UrlNoPad)
+}
+
+fn google_browser_url(client_id:str,redirect:str,state:str,verifier:str) -> str {
+    "https://accounts.google.com/o/oauth2/v2/auth?client_id=${google_browser_component(client_id)}&redirect_uri=${google_browser_component(redirect)}&response_type=code&scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fdrive.metadata.readonly&access_type=offline&prompt=consent&state=${state}&code_challenge=${google_browser_challenge(verifier)}&code_challenge_method=S256"
+}
+
+fn google_browser_receive(socket:std.os.Fd,deadline:u64) -> Option<str> needs {std.sys.Net,std.sys.Clock} {
+    try {
+        std.sys.Net.set_nonblocking(socket,true)?
+        let bytes = std.bytes.Bytes.new()
+        while bytes.len() < 16384 && std.sys.Clock.now() < deadline {
+            let count = try {std.sys.Net.recv_upto(socket,mut bytes,1)?} catch {
+                error => {
+                    if error.kind != .WouldBlock {return .None}
+                    std.sys.Clock.sleep(std.time.millis(10))
+                    continue
+                },
+            }
+            if count == 0 {return .None}
+            let n = bytes.len()
+            if n >= 4 && bytes.byte(n-4) == 13 && bytes.byte(n-3) == 10 && bytes.byte(n-2) == 13 && bytes.byte(n-1) == 10 {return .Some(bytes.to_str()?)}
+        }
+        .None
+    } catch {_ => .None}
+}
+
+fn linear_browser_url(client_id:str,redirect:str,state:str,verifier:str) -> str {
+    "https://linear.app/oauth/authorize?client_id=${google_browser_component(client_id)}&redirect_uri=${google_browser_component(redirect)}&response_type=code&scope=read&state=${state}&code_challenge=${google_browser_challenge(verifier)}&code_challenge_method=S256"
+}
+
+fn desktop_authorize(client_id:str,linear:bool) -> Option<GoogleCode> needs {std.sys.Net,std.sys.Clock,std.sys.Process,std.sys.Fs,std.os.Libc,std.Unsafe} {
+    let client = GoogleClient {id:client_id.clone(),secret:""}
+    if !(if linear {linear_client_valid(client)} else {google_client_valid(client)}) {return .None}
+    let .Some(state) = google_browser_random() else {return .None}
+    let .Some(verifier) = google_browser_random() else {return .None}
+    try {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(2130706433),if linear {45873u16} else {0u16}),std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let host = "127.0.0.1:${port}"
+        let redirect = "http://${host}/oauth2callback"
+        if !google_browser_redirect_valid(redirect) {return .None}
+        std.sys.Net.set_nonblocking(listener,true)?
+        let deadline = std.sys.Clock.now().saturating_add(115000000000)
+        let cmd = std.sys.command("/usr/bin/open")
+        cmd.args = [if linear {linear_browser_url(client_id,redirect,state,verifier)} else {google_browser_url(client_id,redirect,state,verifier)}]
+        cmd.cwd = "/"
+        cmd.env = .Some(["HOME=/var/empty","PATH=/usr/bin:/bin","LC_ALL=C"])
+        cmd.timeout_ns = 5000000000
+        let opened = std.sys.Process.run_status(cmd)?
+        if opened.timed_out || opened.status != .Code(0u8) {return .None}
+        while std.sys.Clock.now() < deadline {
+            let socket = try {std.sys.Net.accept_nonblocking(listener)?} catch {
+                error => {
+                    if error.kind != .WouldBlock {return .None}
+                    std.sys.Clock.sleep(std.time.millis(10))
+                    continue
+                },
+            }
+            defer std.sys.Net.close_quiet(move socket)
+            let request_deadline = std.sys.Clock.now().saturating_add(2000000000)
+            let limit = if request_deadline < deadline {request_deadline} else {deadline}
+            let .Some(raw) = google_browser_receive(socket,limit) else {continue}
+            let callback = google_browser_callback(raw,host,state)
+            // Fixed text only; never echo callback parameters. A failed write
+            // cannot invalidate a successfully authenticated callback.
+            let _ = try std.sys.Net.send(socket,b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 44\r\nCache-Control: no-store\r\nConnection: close\r\n\r\nReturn to Substrate to check account status.")
+            match callback {
+                .Invalid => {continue},
+                .Denied => {return .None},
+                .Code(code) => {return .Some(GoogleCode {code:move code,redirect:move redirect,verifier:move verifier})},
+            }
+        }
+        .None
+    } catch {_ => .None}
+}

@@ -1,0 +1,109 @@
+namespace substrate
+
+fn reason_fixture(message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32603,\"message\":${std.json.encode(message)}}}"
+}
+
+test "live reasons recognize only exact pinned requirement error shapes" {
+    for operation in ["load","reload"] {
+        for entry in [("request timed out",LiveReason.CloudTimeout),
+            ("authentication failed",.CloudAuthentication),("request failed",.CloudRequestFailed),
+            ("invalid bundle",.CloudConfig),("internal error",.CloudConfig)] {
+            let (reason,expected) = entry
+            let base = "failed to ${operation} workspace requirements: cloud config: ${reason}"
+            assert live_reason(.Account,reason_fixture(base)) == expected
+            for status in [200u64,400,401,403,408,429,500,503,504] {
+                let detail = if reason == "request failed" && (status == 401 || status == 403) { LiveReason.CloudDenied } else { expected }
+                assert live_reason(.Account,reason_fixture("${base} (HTTP ${status})")) == detail
+            }
+            for suffix in [" (HTTP 099)"," (HTTP 600)"," (HTTP 999)"," (HTTP 499)"," (HTTP 599)",
+                " (HTTP 401.0)"," (HTTP 0401)"," (HTTP 401) secret"," (HTTP secret)"," private@example.test"] {
+                assert live_reason(.Account,reason_fixture("${base}${suffix}")) == .None
+            }
+        }
+        for reason in ["Operation not permitted (os error 1)","Permission denied (os error 13)","permission denied"] {
+            assert live_reason(.Account,reason_fixture("failed to ${operation} workspace requirements: ${reason}")) == .LocalDenied
+        }
+    }
+}
+
+test "live reasons recognize exact fixed routing and URL messages" {
+    for entry in [("workspace routing requires a ChatGPT account id",LiveReason.AccountIdMissing),
+        ("workspace routing discovery cancelled",.DiscoveryCancelled),
+        ("workspace routing discovery cancelled during shutdown",.DiscoveryShutdown),
+        ("workspace routing discovery missing backend origin",.BackendOriginMissing),
+        ("workspace routing discovery has invalid account routing override",.RoutingOverrideInvalid),
+        ("workspace routing discovery must return an origin",.RoutingOriginMissing),
+        ("required ChatGPT backend conflicts with workspace routing",.BackendConflict),
+        ("invalid model provider URL",.ModelProviderUrlInvalid),
+        ("invalid ChatGPT backend URL",.ChatGptBackendUrlInvalid),
+        ("invalid session ChatGPT backend URL",.SessionBackendUrlInvalid),
+        ("invalid workspace backend URL",.WorkspaceBackendUrlInvalid),
+        ("workspace backend must use an HTTPS origin without credentials",.WorkspaceBackendOriginInvalid)] {
+        let (message,expected) = entry
+        let raw = reason_fixture(message)
+        assert live_reason(.Account,raw) == expected
+        assert live_reason(.Initialize,raw) == .None
+        assert live_reason(.Opening,raw) == .None
+        assert live_reason(.Streaming,raw) == .None
+        assert live_reason(.Account,reason_fixture("prefix ${message}")) == .None
+        assert live_reason(.Account,reason_fixture("${message} /Users/private token=secret")) == .None
+        let nullable = "{\"id\":2,\"error\":{\"code\":-32603,\"message\":${std.json.encode(message)},\"data\":null}}"
+        assert live_reason(.Account,nullable) == expected
+    }
+}
+
+test "live reasons reject conflicting malformed and uncorrelated envelopes" {
+    for raw in ["", "{", "[]", "null",
+        r#"{"id":2,"id":2,"error":{"code":-32603,"message":"invalid workspace backend URL"}}"#,
+        r#"{"id":2,"error":{"code":-32603,"message":"invalid workspace backend URL","message":"invalid workspace backend URL"}}"#,
+        r#"{"id":2,"error":{"code":-32603,"message":"invalid workspace backend URL","code":-32603}}"#,
+        r#"{"id":2,"error":{"code":-32603,"message":"invalid workspace backend URL","data":{"nested":{"x":1,"x":1}}}}"#,
+        r#"{"id":2,"error":{"code":-32603,"message":"invalid workspace backend URL","data":{}}}"#,
+        r#"{"id":2,"error":{"code":-32603,"message":"invalid workspace backend URL","data":false}}"#,
+        r#"{"id":2,"error":{"code":-32603,"message":"invalid workspace backend URL","extra":null}}"#,
+        r#"{"id":2,"error":{"code":-32603,"message":"invalid workspace backend URL"},"result":{}}"#,
+        r#"{"id":2,"error":{"code":-32603,"message":"invalid workspace backend URL"},"extra":null}"#,
+        r#"{"id":1,"error":{"code":-32603,"message":"invalid workspace backend URL"}}"#,
+        r#"{"id":"2","error":{"code":-32603,"message":"invalid workspace backend URL"}}"#,
+        r#"{"id":2,"error":{"code":-32603.5,"message":"invalid workspace backend URL"}}"#,
+        r#"{"id":2,"error":{"code":-32603.0,"message":"invalid workspace backend URL"}}"#,
+        r#"{"id":2,"error":{"code":-32600,"message":"invalid workspace backend URL"}}"#,
+        r#"{"id":2,"error":{"code":-32001,"message":"invalid workspace backend URL"}}"#,
+        r#"{"method":"warning","params":{"message":"invalid workspace backend URL"}}"#,
+        r#"{"method":"error","params":{"error":{"message":"invalid workspace backend URL"}}}"#,
+        r#"{"jsonrpc":"1.0","id":2,"error":{"code":-32603,"message":"invalid workspace backend URL"}}"#] {
+        assert live_reason(.Account,raw) == .None
+    }
+    for message in ["PRIVATE /Users/private secret@example.test token=secret",
+        "failed to load workspace requirements: cloud config: PRIVATE token=secret",
+        "failed to load workspace requirements: cloud config: permission denied",
+        "failed to load workspace requirements: Permission denied (os error 99)",
+        "failed to load workspace requirements: /Users/private: Permission denied (os error 13)",
+        "workspace routing discovery failed","workspace routing discovery timed out",
+        "workspace routing discovery unauthorized (401)","selected workspace missing from routing discovery",
+        "account changed during workspace routing discovery",
+        "configuration changed during workspace routing discovery; retry account/read",
+        "duplicate workspace in routing discovery"] {
+        assert live_reason(.Account,reason_fixture(message)) == .None
+    }
+    let huge = ""
+    for _ in 0..65537 { huge.push("x") }
+    assert live_reason(.Account,reason_fixture(huge)) == .None
+}
+
+test "live reason labels and serialized diagnostics remain closed public values" {
+    assert live_reason_label(.None).is_empty()
+    for reason in [LiveReason.CloudTimeout,.CloudAuthentication,.CloudDenied,.CloudRequestFailed,
+        .CloudConfig,.LocalDenied,.AccountIdMissing,.DiscoveryCancelled,.DiscoveryShutdown,
+        .BackendOriginMissing,.RoutingOverrideInvalid,.RoutingOriginMissing,.BackendConflict,
+        .ModelProviderUrlInvalid,.ChatGptBackendUrlInvalid,.SessionBackendUrlInvalid,
+        .WorkspaceBackendUrlInvalid,.WorkspaceBackendOriginInvalid] {
+        let label = live_reason_label(reason)
+        assert !label.is_empty() && label.len() < 100
+        assert !std.json.encode(reason).is_empty()
+        for forbidden in ["/Users/","token=","@","PRIVATE","sent","delivered","retry","Check "] {
+            assert !label.contains(forbidden)
+        }
+    }
+}

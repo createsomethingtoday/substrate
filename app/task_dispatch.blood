@@ -1,0 +1,328 @@
+namespace substrate
+
+@derive(Copy, Eq, std.Json)
+enum TaskProvider { GitHub, GitLab, Linear, Jira }
+
+@derive(Copy, Eq, std.Json)
+enum TaskKind { Issue, PullRequest, MergeRequest, Ticket }
+
+@derive(Eq, std.Json)
+struct TaskRef {
+    provider: TaskProvider
+    kind: TaskKind
+    key: str
+    url: str = ""
+    title: str = ""
+}
+
+enum TaskDispatchOp { Open, Close, SetReference(str), SetTitle(str), SetNote(str), PickBot(u64), Stage }
+
+struct TaskDispatchState {
+    open: bool = false
+    epoch: u64 = 0
+    raw_ref: str = ""
+    title: str = ""
+    note: str = ""
+    bot_index: u64 = 0
+    error: str = ""
+}
+
+fn task_provider_label(p: TaskProvider) -> str {
+    match p {
+        .GitHub => "GitHub"
+        .GitLab => "GitLab"
+        .Linear => "Linear"
+        .Jira => "Jira"
+    }
+}
+
+fn task_kind_label(k: TaskKind) -> str {
+    match k {
+        .Issue => "Issue"
+        .PullRequest => "PR"
+        .MergeRequest => "MR"
+        .Ticket => "Ticket"
+    }
+}
+
+fn task_ascii_alnum(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+fn task_text_controls(value: str, multiline: bool = false) -> bool {
+    for c in value.chars() {
+        if multiline && (c == 9 || c == 10) { continue }
+        if c < 32 || (c >= 127 && c <= 159) || (c >= 8232 && c <= 8238) ||
+            (c >= 8294 && c <= 8297) { return true }
+    }
+    false
+}
+
+fn task_url_params_clean(value: str) -> bool {
+    let lower = std.text.ascii_lower_str(value)
+    if value.contains("@") || value.contains("\\") { return false }
+    for marker in ["token=","key=","secret=","password=","pass=","auth=","cookie=","session=","sig=","bearer "] {
+        if lower.contains(marker) { return false }
+    }
+    true
+}
+
+fn task_percent_decode(value: str) -> Option<str> {
+    if value.len() > 6144 { return .None }
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < value.len() {
+        let b = value.byte(i)
+        if b == 37 {
+            if i + 2 >= value.len() { return .None }
+            let .Some(hi) = google_browser_hex(value.byte(i + 1)) else { return .None }
+            let .Some(lo) = google_browser_hex(value.byte(i + 2)) else { return .None }
+            b = hi * 16 + lo
+            i += 2
+        } else if b == 43 { b = 32 }
+        if b < 32 || b == 127 { return .None }
+        out.push_byte(b)
+        i += 1
+    }
+    try { .Some(out.to_str()?) } catch { _ => .None }
+}
+
+fn task_has_secret_prefix(value: str) -> bool {
+    if value.len() >= 3 {
+        for i in 0..value.len()-2 {
+            if (i == 0 || !task_ascii_alnum(value.byte(i-1))) &&
+                value.byte(i) == 115 && value.byte(i+1) == 107 && value.byte(i+2) == 45 { return true }
+        }
+    }
+    false
+}
+
+fn task_url_token_safe(token: str) -> bool {
+    if !task_url_params_clean(token) || task_has_secret_prefix(token) { return false }
+    if token.contains("%") {
+        let .Some(decoded) = task_percent_decode(token) else { return false }
+        if decoded.contains("%") || !task_url_params_clean(decoded) ||
+            !harness_shareable(decoded) || task_has_secret_prefix(decoded) { return false }
+    }
+    true
+}
+
+fn task_text_shareable(value: str) -> bool {
+    if value.is_empty() { return true }
+    if !harness_shareable(value) || task_has_secret_prefix(value) { return false }
+    // Screen embedded URLs in notes, titles, Quick Start, and closed-chat drafts for
+    // userinfo or raw/percent-encoded credential parameters. Keep parentheses inside URL tokens
+    // so URLs like https://example.test/a(b)?token=x are screened as one token.
+    if value.contains("://") {
+        let i = 0u64
+        while i < value.len() {
+            while i < value.len() {
+                let b = value.byte(i)
+                if b > 32 && b != 34 && b != 39 && b != 60 && b != 62 { break }
+                i += 1
+            }
+            let start = i
+            while i < value.len() {
+                let b = value.byte(i)
+                if b <= 32 || b == 34 || b == 39 || b == 60 || b == 62 { break }
+                i += 1
+            }
+            if i > start {
+                let tok = value[start..i].clone()
+                if tok.contains("://") && !task_url_token_safe(tok) { return false }
+            }
+        }
+    }
+    true
+}
+
+fn task_url_shareable(value: str) -> bool {
+    task_text_shareable(value) && task_url_token_safe(value)
+}
+
+fn task_digits(value: str, ceiling: u64) -> bool {
+    if value.is_empty() || value.len() > ceiling { return false }
+    for c in value.chars() {
+        if c < 48 || c > 57 { return false }
+    }
+    true
+}
+
+fn task_issue_key(value: str, bare_linear: bool = false) -> bool {
+    let parts = value.split("-")
+    if parts.len() != 2 || !task_digits(parts[1], 8) { return false }
+    let prefix = parts[0]
+    if prefix.len() < 2 || prefix.len() > (if bare_linear { 8u64 } else { 10u64 }) { return false }
+    for i in 0..prefix.len() {
+        let b = prefix.byte(i)
+        if b >= 65 && b <= 90 { continue }
+        if bare_linear || i == 0 || b < 48 || b > 57 { return false }
+    }
+    true
+}
+
+fn task_path_segment(value: str) -> bool {
+    if value.is_empty() || value == "." || value.contains("..") { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if !task_ascii_alnum(b) && b != 45 && b != 46 && b != 95 { return false }
+    }
+    true
+}
+
+fn task_jira_host(host: str) -> bool {
+    let suffix = ".atlassian.net"
+    if !host.ends_with(suffix) || host.len() <= suffix.len() || host.len() > 253 { return false }
+    let prefix = host[..host.len()-suffix.len()].clone()
+    for label in prefix.split(".") {
+        if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return false }
+        for i in 0..label.len() {
+            let b = label.byte(i)
+            if !task_ascii_alnum(b) && b != 45 { return false }
+        }
+    }
+    true
+}
+
+fn task_parse_url(value: str) -> Option<TaskRef> {
+    if !task_url_shareable(value) { return .None }
+    let end = value.len()
+    for i in 8..value.len() {
+        let b = value.byte(i)
+        if b < 33 || b > 126 { return .None }
+        if end == value.len() && (b == 63 || b == 35) { end = i }
+    }
+    // Review the discarded suffix too, including percent-encoded credentials.
+    if end < value.len() {
+        let .Some(decoded) = google_browser_decode(value[end..]) else { return .None }
+        if decoded.contains("%") || !task_url_shareable(decoded) { return .None }
+    }
+    let base = value[8..end]
+    if base.contains("//") { return .None }
+    let path = if base.ends_with("/") { base[..base.len()-1].clone() } else { base.clone() }
+    let parts = path.split("/")
+    let n = parts.len()
+    if n < 3 { return .None }
+    let host = std.text.ascii_lower_str(parts[0])
+    let url = "https://${host}${path[parts[0].len()..]}"
+    if host == "linear.app" {
+        if (n != 4 && n != 5) || !task_path_segment(parts[1]) || parts[2] != "issue" || !task_issue_key(parts[3]) { return .None }
+        if n == 5 {
+            if task_path_segment(parts[4]) {
+                return .Some(TaskRef { provider: .Linear, kind: .Issue, key: parts[3].clone(), url: move url })
+            }
+            if parts[4].is_empty() || parts[4] == "." || parts[4].contains("..") { return .None }
+            let .Some(decoded_slug) = task_percent_decode(parts[4]) else { return .None }
+            if decoded_slug.contains("%") || decoded_slug.contains("/") || decoded_slug.contains("..") ||
+                task_text_controls(decoded_slug) || !task_text_shareable(decoded_slug) { return .None }
+            let clean_url = "https://linear.app/${parts[1]}/issue/${parts[3]}"
+            return .Some(TaskRef { provider: .Linear, kind: .Issue, key: parts[3].clone(), url: move clean_url })
+        }
+        return .Some(TaskRef { provider: .Linear, kind: .Issue, key: parts[3].clone(), url: move url })
+    }
+    for i in 1..n {
+        if !task_path_segment(parts[i]) { return .None }
+    }
+    if host == "github.com" {
+        if n != 5 || !task_digits(parts[4], 12) { return .None }
+        let kind: TaskKind = match parts[3] {
+            "issues" => .Issue
+            "pull" => .PullRequest
+            _ => return .None
+        }
+        return .Some(TaskRef { provider: .GitHub, kind, key: "${parts[1]}/${parts[2]}#${parts[4]}", url: move url })
+    }
+    if host == "gitlab.com" {
+        if n < 6 || parts[n-3] != "-" || !task_digits(parts[n-1], 12) { return .None }
+        let kind: TaskKind = match parts[n-2] {
+            "issues" => .Issue
+            "merge_requests" => .MergeRequest
+            _ => return .None
+        }
+        let project = parts[1].clone()
+        for i in 2..n-3 { project.push("/${parts[i]}") }
+        let mark = if kind == .Issue { "#" } else { "!" }
+        return .Some(TaskRef { provider: .GitLab, kind, key: "${project}${mark}${parts[n-1]}", url: move url })
+    }
+    if task_jira_host(host) && n == 3 && parts[1] == "browse" && task_issue_key(parts[2]) {
+        return .Some(TaskRef { provider: .Jira, kind: .Ticket, key: parts[2].clone(), url: move url })
+    }
+    .None
+}
+
+fn task_parse_ref(raw: str) -> Option<TaskRef> {
+    if raw.len() > 512 || task_text_controls(raw) || !task_text_shareable(raw) { return .None }
+    let value = raw.trim()
+    if value.is_empty() { return .None }
+    if value.starts_with("https://") { return task_parse_url(value) }
+    if value.starts_with("jira:") {
+        let key = value[5..]
+        if !task_issue_key(key) { return .None }
+        return .Some(TaskRef { provider: .Jira, kind: .Ticket, key: key.clone() })
+    }
+    let explicit = value.starts_with("linear:")
+    let key = if explicit { value[7..].clone() } else { value.clone() }
+    if !task_issue_key(key, !explicit) { return .None }
+    .Some(TaskRef { provider: .Linear, kind: .Issue, key: key.clone() })
+}
+
+fn task_build_draft(task: TaskRef, title: str, note: str) -> Option<str> {
+    if title.len() > 200 || note.len() > 2000 || task.key.is_empty() || task.key.len() > MAX_INPUT ||
+        task.url.len() > MAX_INPUT || task_text_controls(task.key) || task_text_controls(task.url) ||
+        task_text_controls(title) || task_text_controls(note, true) ||
+        !task_url_shareable(task.url) || !task_text_shareable(title) || !task_text_shareable(note) { return .None }
+    let draft = "[${task_provider_label(task.provider)} ${task_kind_label(task.kind)}] ${task.key}"
+    let heading = title.trim()
+    if !heading.is_empty() { draft.push(" — ${heading}") }
+    if !task.url.is_empty() { draft.push("\nLink: ${task.url}") }
+    if !note.trim().is_empty() { draft.push("\n\n${note}") }
+    if draft.len() > MAX_INPUT || !task_text_shareable(draft) { return .None }
+    .Some(move draft)
+}
+
+// Validate and build the task draft without clearing the form. Callers commit
+// and clear the modal only after downstream navigation and staging succeed.
+fn task_dispatch_prepare(mut st: TaskDispatchState, fleet: Vec<FleetBot>) -> Option<(u64, str)> {
+    if !st.open { return .None }
+    st.error = ""
+    let .Some(task) = task_parse_ref(st.raw_ref) else {
+        st.error = "Enter a valid GitHub, GitLab, Linear, or Jira task reference without credentials."
+        return .None
+    }
+    let index = st.bot_index
+    if index >= fleet.len() || !fleet_role_available(fleet[index]) {
+        st.error = "Choose an available bot."
+        return .None
+    }
+    let .Some(draft) = task_build_draft(task, st.title, st.note) else {
+        st.error = "Use a title up to 200 bytes and a note up to 2,000 bytes without credentials or unsupported characters."
+        return .None
+    }
+    .Some((index, move draft))
+}
+
+fn task_dispatch_apply(mut st: TaskDispatchState, op: TaskDispatchOp, fleet: Vec<FleetBot>) -> Option<(u64, str)> {
+    if op is .Open {
+        if !st.open { st = TaskDispatchState { open: true, epoch: st.epoch+1 } }
+        return .None
+    }
+    if !st.open { return .None }
+    st.error = ""
+    match op {
+        .Open => {}
+        .Close => { st = TaskDispatchState { epoch: st.epoch+1 } }
+        .SetReference(value) => { st.raw_ref = value.clone() }
+        .SetTitle(value) => { st.title = value.clone() }
+        .SetNote(value) => { st.note = value.clone() }
+        .PickBot(index) => {
+            if index < fleet.len() { st.bot_index = index }
+            else { st.error = "Choose a bot from the current list." }
+        }
+        .Stage => {
+            let .Some(result) = task_dispatch_prepare(mut st, fleet) else { return .None }
+            st = TaskDispatchState { epoch: st.epoch+1 }
+            return .Some(move result)
+        }
+    }
+    .None
+}

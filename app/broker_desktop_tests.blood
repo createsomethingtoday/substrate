@@ -1,0 +1,71 @@
+namespace substrate
+
+test "broker desktop parser binds provider action callback and redacts unknown fields" {
+    let ticket = std.text.repeat("a",64)
+    let review = BrokerResult {status:"review",workspace:"T12345",bot:"U67890",revision:1,decision:ticket.clone()}
+    let raw = std.json.encode(review)
+    assert broker_decode(raw,"slack","status").is_some()
+    assert broker_decode(raw.replace("{",r#"{"secret":"fixture","#),"slack","status").is_none()
+    let url = "https://slack.com/oauth/v2/authorize?client_id=123.456&redirect_uri=https%3A%2F%2Fsubstrate-auth.createsomething.space%2Fcallback%2Fslack&state=${ticket}&response_type=code&scope=channels%3Aread%2Cchannels%3Ahistory"
+    let message = std.json.encode(BrokerResult {status:"authorize",url:url.clone()})
+    assert broker_decode(message,"slack","connect").is_some()
+    assert broker_decode(message,"notion","connect").is_none()
+    assert broker_decode(message,"slack","status").is_none()
+    for bad in [message.replace("creat","other"),message.replace("123.456","123&x=y"),message.replace("history","write"),message.replace("slack.com","slack.com.evil")] {
+        assert broker_decode(bad,"slack","connect").is_none()
+    }
+    assert broker_command(BROKER_PATH).is_some()
+}
+
+test "broker desktop bound action and native pipe review cannot change slots" {
+    provide {std.sys.Host,ui.WindowHost,FleetKeychain,ConnectorPrompt,std.Unsafe,std.os.Libc} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for key in ["slack","notion"] {
+            let s = access_fixture()
+            s.fleet[0].connectors = if key == "slack" {["Slack (2)"]} else {["Notion"]}
+            let scene = ui.Scene.open<Msg>(4096,1120.0,740.0)
+            scene.prefer(.Instant)
+            let card = ui.key("fleet").child("reader").child("page-0-2-0").child(key)
+            frame(mut scene,s)
+            assert click(mut scene,mut s,card.child("managed").child("status"))
+            assert grant_valid(s,key,"kata")
+            let pool = Vec.new<SlackProbe>()
+            defer {for p in move pool {slack_close(move p)}}
+            let ticket = std.text.repeat("b",64)
+            let result = BrokerResult {status:"review",decision:ticket.clone(),revision:1,workspace:if key=="slack" {"T12345"} else {"17ab3186-873d-418f-b899-c3f6a43f68de"},bot:if key=="slack" {"U67890"} else {"9188c6a5-7381-452f-b3dc-d4865aa89bdf"}}
+            let p = broker_test_pipe("${std.json.encode(result)}\n")?
+            p.owner = "kata";p.account_slot = 1;p.provider = key.clone()
+            pool.push(move p)
+            let deadline = std.sys.Clock.now()+3000000000
+            while !pool.is_empty() && std.sys.Clock.now() < deadline {
+                grant_step(mut pool,mut s)
+                std.sys.Clock.sleep(std.time.millis(5))
+            }
+            assert s.memory.access.hosted.status == "review" && s.memory.verified.is_empty() && !s.memory.share
+            assert capture(s,"plan/broker-${key}",550,460)
+            scene.invalidate();frame(mut scene,s)
+            let version = s.rotation_generation
+            assert click(mut scene,mut s,card.child("managed").child("approve"))
+            assert s.memory.access.hosted.decision == ticket
+            s.memory.access.pending = .None
+            if key == "slack" {grant_select_slot(mut s,key,2)}
+            grant_action(mut s,key,.Hosted(.Approve,version))
+            assert s.memory.access.pending.is_none()
+            s.memory.access.hosted = BrokerResult {status:"setup"}
+            assert capture(s,"plan/broker-setup-${key}",1120,740)
+        }
+    }
+}
+
+test "broker packaged protocol rejects invalid host request before identity or vault" {
+    provide {std.sys.Host,std.os.Libc} {
+        if std.sys.Env.var("SUBSTRATE_HOST_QA") != .Some("1") {return}
+        let exe = std.sys.Fs.resolve("../substrate-blood-auth/broker")?
+        assert broker_pinned(exe)
+        let pool = Vec.new<SlackProbe>()
+        defer {for p in move pool {slack_close(move p)}}
+        // Invalid operator syntax is rejected by host_command before host_run.
+        assert broker_start(mut pool,exe,"fixture!","slack",1,"status","synthetic","")
+        assert broker_test_result(mut pool[0],"status").status == "invalid_request"
+    }
+}

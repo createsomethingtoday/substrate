@@ -1,0 +1,113 @@
+namespace substrate
+
+fn connection_chat_files() -> Vec<str> {
+    ["bot-rehearsal.json","send-guard.json","result.json","sources.sha256","frames.sha256","views.sha256"]
+}
+
+fn connection_chat_pin(name: str) -> str {
+    match name {
+        "bot-rehearsal.json" => "9959281bb7df948c307fd5f3092f81809ac64c990b5e5d3a3fcd14372d1ca486"
+        "send-guard.json" => "6b5908d628ce9c587522f6e1f193d1872510d26ad30f56ece8d47c023a46a99b"
+        "result.json" => "3216700eaa4901ee5eebee673af83a5a36126f37359dc70c186b505c18057406"
+        "sources.sha256" => "a8d753d629512fa13d29f02acf0e776bc1d75a2741f4a45b04dbabada0da0466"
+        "frames.sha256" => "ebf18835394f96bf7868a8db69707c56696de1ed3818e934c3a3d73520474a0c"
+        "views.sha256" => "93f1c2487df3dbb058dbc74c052687bf4cdc44677690f42bdf4d7ed4990c73e0"
+        _ => ""
+    }
+}
+
+// A closed local historical record, never a current account assertion.
+fn connection_saved_at(root: str) -> BotEvidence needs { std.sys.Fs } {
+    try {
+        if !(std.sys.Fs.lstat(root)?.kind is .Dir) { return .Invalid }
+        let allowed = connection_chat_files()
+        let count = 0u64
+        for entry in std.sys.Fs.list(root)? {
+            if !allowed.contains(entry.name) { return .Invalid }
+            count += 1
+        }
+        if count != allowed.len() { return .Invalid }
+        for name in allowed {
+            let bound = if name.ends_with(".json") { 4096u64 } else { 1048576u64 }
+            let raw = handoff_read(root,name,bound)?.to_str()?
+            if output_digest(raw) != connection_chat_pin(name) { return .Invalid }
+        }
+        let rehearsal = handoff_read(root,"bot-rehearsal.json",4096)?.to_str()?
+        let guard = handoff_read(root,"send-guard.json",4096)?.to_str()?
+        let record = handoff_read(root,"result.json",4096)?.to_str()?
+        let digest = connection_chat_pin("sources.sha256")
+        if bot_decode_record(rehearsal,guard,"",record,digest) != .NotSent { return .Invalid }
+        // Exact-byte pins above preserve every boolean, Service, retry cause,
+        // and advisory count without interpreting an unavailable error payload.
+        .NotSent
+    } catch { _ => .Invalid }
+}
+
+fn connection_saved() -> BotEvidence needs { std.sys.Fs } {
+    try {
+        if !(std.sys.Fs.lstat("evidence")?.kind is .Dir) { return .Invalid }
+        connection_saved_at("evidence/chat")
+    } catch { _ => .Invalid }
+}
+
+// Shared sealed-manifest comparison. Production callers supply fixed roots and
+// reviewed pins; scratch callers can exercise refusal without a sibling tree.
+// This reader has no process, provider, or write capability.
+fn connection_manifest_at(root: str, local: str, name: str, pin: str, count: u64, compare_views: bool = false) -> u8 needs { std.sys.Fs } {
+    if name != "sources.sha256" && name != "frames.sha256" && name != "views.sha256" { return 2u8 }
+    if !sub_digest(pin) || count == 0 || count > 20000 { return 2u8 }
+    try {
+        let manifest = handoff_read(root,"evidence/native/${name}",1048576)?.to_str()?
+        if output_digest(manifest) != pin { return 1u8 }
+        if !manifest.ends_with("\n") { return 2u8 }
+        let lines = manifest.split("\n")
+        if lines.len() != count + 1 { return 2u8 }
+        let seen: Vec<str> = []
+        for line in lines {
+            if line.is_empty() {
+                if seen.len() != count { return 2u8 }
+                continue
+            }
+            let cols = line.split("  ")
+            if cols.len() != 2 || !sub_digest(cols[0]) || seen.contains(cols[1]) || seen.len() >= count { return 2u8 }
+            let path = cols[1]
+            if name == "frames.sha256" && (!path.starts_with(".blood/review/") || !inv_frame(path)) { return 2u8 }
+            if name == "views.sha256" && (!path.starts_with("evidence/native/views/") || !path.ends_with(".png")) { return 2u8 }
+            let raw = handoff_read(root,path,67108864)?
+            if std.enc.hex_str_in(std.crypto.sha256(raw.view_of()),.Lower) != cols[0] { return 1u8 }
+            if name == "frames.sha256" || (name == "views.sha256" && compare_views) ||
+                (name == "sources.sha256" && (path.starts_with("fixtures/") || path.starts_with("evidence/") ||
+                    path == "contracts.json" || path == "package.lock")) {
+                let ours = handoff_read(local,path,67108864)?
+                if std.enc.hex_str_in(std.crypto.sha256(ours.view_of()),.Lower) != cols[0] { return 1u8 }
+            }
+            seen.push(path.clone())
+        }
+        if seen.len() != count { return 2u8 }
+        0u8
+    } catch { _ => 2u8 }
+}
+
+fn connection_handoff() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let root = "../substrate-blood-chat"
+    try {
+        if !(std.sys.Fs.lstat("..")?.kind is .Dir) || connection_saved() != .NotSent { return 2u8 }
+        for row in [("sources.sha256",203u64),("frames.sha256",281u64),("views.sha256",93u64)] {
+            let (name,count) = row
+            let status = connection_manifest_at(root,".",name,connection_chat_pin(name),count)
+            if status != 0u8 { return status }
+            up_print("Matched ${count} sealed chat entries in ${name}.")?
+        }
+        for row in [("bot-rehearsal.json","evidence/native/bot-rehearsal.json"),
+            ("send-guard.json","evidence/native/bot-turn/send-guard.json"),
+            ("result.json","evidence/native/bot-turn/result.json")] {
+            let (name,path) = row
+            if output_digest(handoff_read(root,path,4096)?.to_str()?) != connection_chat_pin(name) { return 1u8 }
+        }
+        for entry in std.sys.Fs.list("${root}/evidence/native/bot-turn")? {
+            if entry.name != "send-guard.json" && entry.name != "result.json" { return 2u8 }
+        }
+        up_print("Previous Service observation preserved. No send or current-account claim.")?
+        0u8
+    } catch { _ => 2u8 }
+}

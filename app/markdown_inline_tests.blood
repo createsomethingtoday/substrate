@@ -1,0 +1,59 @@
+namespace substrate
+
+test "markdown inline styles preserve Unicode and merge prose" {
+    let spans = md_inline("Hello 世界 **bold** and _émphasis_ plus __strong__ and *light*.")
+    assert spans.len() == 9
+    assert spans[0].kind == .Plain && spans[0].text == "Hello 世界 "
+    assert spans[1].kind == .Strong && spans[1].text == "bold"
+    assert spans[3].kind == .Em && spans[3].text == "émphasis"
+    assert spans[5].kind == .Strong && spans[5].text == "strong"
+    assert spans[7].kind == .Em && spans[7].text == "light"
+    assert spans[8].text == "."
+    assert md_inline("").is_empty()
+}
+
+test "markdown inline code preserves literal markup and backslashes" {
+    let spans = md_inline("Use `**世界** \\_x\\_` now")
+    assert spans.len() == 3
+    assert spans[1].kind == .Code && spans[1].text == "**世界** \\_x\\_"
+    let unfinished = md_inline("before `**unfinished")
+    assert unfinished.len() == 1 && unfinished[0].text == "before `**unfinished"
+}
+
+test "markdown escapes and incomplete streaming markers remain readable" {
+    let spans = md_inline("\\*literal\\* \\_x\\_ \\`code\\` **unfinished 世界")
+    assert spans.len() == 1 && spans[0].kind == .Plain
+    assert spans[0].text == "*literal* _x_ `code` **unfinished 世界"
+    for raw in ["*","**","__","_","[label](https://","é**","** **","\\"] {
+        let result = md_inline(raw)
+        assert result.len() == 1 && result[0].kind == .Plain && result[0].text == raw
+    }
+}
+
+test "markdown links show destination and reject active schemes" {
+    let spans = md_inline("See [文書](https://example.org/é?q=1) today")
+    assert spans.len() == 3 && spans[1].kind == .Link
+    assert spans[1].text == "文書 (https://example.org/é?q=1)"
+    for raw in ["[run](javascript:alert(1))","[file](file:///tmp/a)","[bad](https://)","[bad](https://example.org/a b)","[open](https://example.org"] {
+        let result = md_inline(raw)
+        assert result.len() == 1 && result[0].kind == .Plain && result[0].text == raw
+    }
+}
+
+test "markdown fences and oversized input fall back literally" {
+    for raw in ["```\n**literal**\n```","~~~\n_literal_\n~~~"] {
+        let spans = md_inline(raw)
+        assert spans.len() == 1 && spans[0].kind == .Plain && spans[0].text == raw
+    }
+    let large = "**世界**"
+    for i in 0..12 {large.push(large.clone())}
+    assert large.len() > 8192
+    let spans = md_inline(large)
+    assert spans.len() == 1 && spans[0].kind == .Plain && spans[0].text == large
+}
+
+test "markdown identifiers and literal arithmetic survive emphasis parsing" {
+    let spans = md_inline("SUBSTRATE_BLOOD_OK and item_key_id plus 2 * 3 * 4")
+    assert spans.len() == 1
+    assert spans[0].text == "SUBSTRATE_BLOOD_OK and item_key_id plus 2 * 3 * 4"
+}

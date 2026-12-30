@@ -1,0 +1,315 @@
+namespace substrate
+
+fn wf_ego_browser_bin(home: str) -> Option<str> needs { std.sys.Fs } {
+    if !bundle_home_valid(home) { return .None }
+    let link = "${home}/.local/bin/ego-browser"
+    let resolved = try { std.sys.Fs.resolve(link)? } catch { _ => return .None }
+    let ok_app = resolved.starts_with("/Applications/ego lite.app/Contents/Frameworks/ego Framework.framework/Versions/") &&
+        resolved.ends_with("/Helpers/ego-browser")
+    let ok_home = resolved.starts_with("${home}/.local/share/ego/") && resolved.ends_with("/Helpers/ego-browser")
+    if !ok_app && !ok_home { return .None }
+    let is_file = try { std.sys.Fs.lstat(resolved)?.kind is .File } catch { _ => false }
+    if !is_file { return .None }
+    .Some(move resolved)
+}
+
+fn wf_ego_inspect_script(version_id: str, designer_url: str, preview_url: str, artifact_dir: str, space_name: str) -> str {
+    let report_path = "${artifact_dir}/designer-report.json"
+    let cfg = "{\"versionId\":${std.json.encode(version_id)},\"designerUrl\":${std.json.encode(designer_url)},\"previewUrl\":${std.json.encode(preview_url)},\"artifactDir\":${std.json.encode(artifact_dir)},\"reportPath\":${std.json.encode(report_path)},\"spaceName\":${std.json.encode(space_name)}}"
+    let s = "const cfg = JSON.parse(${std.json.encode(cfg)});\n"
+    s.push(r#"const fs = await import('node:fs/promises');
+const fsc = await import('node:fs');
+const path = await import('node:path');
+await fs.mkdir(cfg.artifactDir, { recursive: true, mode: 0o700 });
+const runDir = await fs.mkdtemp(path.join(cfg.artifactDir, '.run-'));
+await fs.chmod(runDir, 0o700);
+const safeShot = async (page, fileName) => {
+  const dest = path.join(cfg.artifactDir, fileName);
+  try {
+    const st = await fs.lstat(dest);
+    if (st.isSymbolicLink() || !st.isFile()) return null;
+  } catch (e) { if (e && e.code !== 'ENOENT') return null; }
+  const raw = path.join(runDir, 'raw-' + fileName);
+  const staged = path.join(runDir, 'staged-' + fileName);
+  let fh = null;
+  try {
+    await page.screenshot({ path: raw });
+    const bytes = await fs.readFile(raw);
+    fh = await fs.open(staged, fsc.constants.O_WRONLY | fsc.constants.O_CREAT | fsc.constants.O_EXCL | fsc.constants.O_NOFOLLOW, 0o600);
+    await fh.writeFile(bytes);
+    await fh.close();
+    fh = null;
+    await fs.rename(staged, dest);
+    return dest;
+  } catch {
+    if (fh) { try { await fh.close(); } catch {} }
+    return null;
+  }
+};
+const report = { status: 'ok', designer_loaded: false, read_only_confirmed: false, designer_title: '', pages_summary: '', style_manager_summary: '', published_audit: '', password_401_status: 'skipped', not_found_404_status: 'skipped', artifacts: [], summary: '' };
+let task = null;
+try {
+  task = await createTaskSpace(cfg.spaceName);
+  const page = task.page('p1');
+  if (cfg.previewUrl) {
+    const origin = new URL(cfg.previewUrl).origin;
+    try {
+      await page.goto(cfg.previewUrl, { timeout: 20000 });
+      const audit = await page.evaluate(() => {
+        const imgs = [...document.querySelectorAll('img')];
+        const missingAlt = imgs.filter(i => !i.hasAttribute('alt') || i.getAttribute('alt').trim() === '').length;
+        const headings = [...document.querySelectorAll('h1,h2,h3,h4,h5,h6')].map(h => Number(h.tagName[1]));
+        const h1Count = headings.filter(n => n === 1).length;
+        let skipped = 0;
+        for (let i = 1; i < headings.length; i++) {
+          if (headings[i] - headings[i - 1] > 1) skipped++;
+        }
+        const metaDesc = document.querySelector('meta[name="description"]')?.getAttribute('content') || '';
+        const ogImage = document.querySelector('meta[property="og:image"]')?.getAttribute('content') || '';
+        const overflow = document.documentElement.scrollWidth > window.innerWidth + 2;
+        const emptyLinks = [...document.querySelectorAll('a')].filter(a => {
+          const h = (a.getAttribute('href') || '').trim();
+          return h === '' || h === '#';
+        }).length;
+        return { title: document.title || '', h1Count, headingCount: headings.length, skippedHeadings: skipped, imgCount: imgs.length, missingAlt, hasMetaDesc: metaDesc.trim().length > 0, hasOgImage: ogImage.trim().length > 0, overflow, emptyLinks };
+      });
+      const homeShot = await safeShot(page, 'published-home.png');
+      if (homeShot) report.artifacts.push(homeShot);
+      report.published_audit = 'title="' + audit.title.slice(0, 70) + '" h1=' + audit.h1Count + ' skippedH=' + audit.skippedHeadings + ' imgs=' + audit.imgCount + ' missingAlt=' + audit.missingAlt + ' emptyLinks=' + audit.emptyLinks + ' metaDesc=' + audit.hasMetaDesc + ' ogImg=' + audit.hasOgImage + ' overflow=' + audit.overflow;
+    } catch (e) { report.published_audit = 'error: ' + String(e).slice(0, 120); }
+    try {
+      await page.goto(origin + '/401', { timeout: 15000 });
+      const p401 = await page.evaluate(() => ({
+        title: String(document.title || ''),
+        hasPasswordInput: !!document.querySelector('input[type="password"]'),
+        text: String(document.body?.innerText || '').replace(/\s+/g, ' ').slice(0, 220)
+      }));
+      const s401 = await safeShot(page, 'password-401.png');
+      if (s401) report.artifacts.push(s401);
+      report.password_401_status = p401.hasPasswordInput ? ('password_form_present: ' + p401.text.slice(0, 140)) : ('no_password_form: ' + p401.title.slice(0, 80));
+    } catch (e) { report.password_401_status = 'error: ' + String(e).slice(0, 100); }
+    try {
+      await page.goto(origin + '/404-substrate-check', { timeout: 15000 });
+      const p404 = await page.evaluate(() => ({
+        title: String(document.title || ''),
+        text: String(document.body?.innerText || '').replace(/\s+/g, ' ').slice(0, 220)
+      }));
+      const s404 = await safeShot(page, 'not-found-404.png');
+      if (s404) report.artifacts.push(s404);
+      report.not_found_404_status = (p404.title || 'untitled').slice(0, 60) + ' | ' + p404.text.slice(0, 140);
+    } catch (e) { report.not_found_404_status = 'error: ' + String(e).slice(0, 100); }
+  }
+  // A title, an iframe or Designer chrome alone can appear behind a loader.
+  // Look for a site document in the visible canvas and panel evidence in the
+  // editor document only. Never search the submitted page for panel labels.
+  let missing = 'preview URL unavailable';
+  report.status = 'partial';
+  if (cfg.designerUrl) {
+    try {
+      missing = 'preview unavailable';
+      // workflow=preview hides Style selectors. Preserve the signed preview
+      // path and all other query bytes, and never use a design/edit URL.
+      const routed = new URL(cfg.designerUrl);
+      if (routed.origin !== 'https://preview.webflow.com' || !routed.pathname.startsWith('/preview/') ||
+          routed.username || routed.password || !routed.searchParams.get('preview')) throw new Error('invalid preview');
+      routed.search = routed.search.slice(1).split('&').filter(part => part !== 'workflow=preview').join('&');
+      await page.goto(routed.href, { timeout: 25000 });
+      const inspect = async () => page.evaluate(() => {
+        const visible = node => {
+          if (!node) return false;
+          const r = node.getBoundingClientRect(), doc = node.ownerDocument;
+          const hit = doc === document ? document.elementFromPoint(r.x + r.width/2, r.y + r.height/2)
+            : doc.elementFromPoint(r.x + r.width/2, r.y + r.height/2);
+          return r.width > 0 && r.height > 0 && hit && node.contains(hit);
+        };
+        const state = { url: location.href, title: document.title, readOnly: false, canvas: false, pages: '', styles: '', typing: false };
+        const editors = [document];
+        for (const frame of document.querySelectorAll('iframe')) {
+          if (visible(frame) && frame.contentDocument?.body && frame.contentDocument.URL === 'about:blank') editors.push(frame.contentDocument);
+        }
+        for (const editor of editors) {
+          const labels = editor.body?.innerText || '';
+          if (!/\bDesign\b/.test(labels) || !/\bCMS\b/.test(labels)) continue;
+          // Only use the editor's visible notice. Template text belongs to
+          // the child site document and cannot opt the editor into shortcuts.
+          if (!labels.includes('Changes will not be saved') || !labels.includes('Read-only mode')) continue;
+          if (![...editor.querySelectorAll('body *')].some(node =>
+              node.childElementCount < 2 && node.textContent.trim() === 'Read-only mode' && visible(node))) continue;
+          state.readOnly = true;
+          for (const frame of editor.querySelectorAll('iframe')) {
+            const rect = frame.getBoundingClientRect();
+            if (rect.width < 280 || rect.height < 200 || !visible(frame)) continue;
+            const site = frame.contentDocument;
+            if (!site?.body || site.readyState === 'loading') continue;
+            if (!site.body.querySelector('h1, main, nav, section, [data-w-id]') || site.body.children.length < 1) continue;
+            if (!site.body.innerText.trim()) continue;
+            state.canvas = true;
+            state.typing = !!(editor.activeElement?.matches('input,textarea,select,[role=textbox]') || editor.activeElement?.isContentEditable);
+            const lines = labels.split(/\n+/).map(s => s.trim()).filter(Boolean);
+            const pages = lines.filter(s => /^(?:Static pages|Utility pages|CMS Collection pages|Ecommerce pages|Collection pages)(?:\s*\(?\d+\)?)?$/i.test(s));
+            const styles = lines.filter(s => /^(?:Style selectors|Style manager|All selectors|All styles|Unused styles|Clean up(?: styles)?|Remove unused styles|Unused selectors)(?:\s*\(?\d+\)?)?$/i.test(s));
+            if (pages.length && lines.some(s => /^(?:Pages|Home|Password|404)$/i.test(s))) state.pages = 'Pages: ' + pages.slice(0,4).join(', ');
+            if (styles.some(s => /^Style (selectors|manager)/i.test(s)) &&
+                (styles.length > 1 || [...editor.querySelectorAll('input')].some(n => visible(n) && /styles|selectors|classes/i.test(n.placeholder)))) {
+              state.styles = 'Selectors: ' + styles.slice(0,4).join(', ');
+            }
+            return state;
+          }
+        }
+        return state;
+      });
+      const waitForDesigner = async (part, ms) => {
+        missing = part + ' unverified';
+        const deadline = Date.now() + ms;
+        let stable = 0;
+        while (Date.now() < deadline) {
+          const state = await inspect();
+          if (state.url !== routed.href) throw new Error('preview changed');
+          report.read_only_confirmed = state.readOnly;
+          missing = state.readOnly ? part + ' unverified' : 'read-only notice unverified';
+          report.designer_title = state.title.slice(0,140);
+          stable = state.canvas && state[part] ? stable + 1 : 0;
+          if (stable >= 3) return state;
+          await new Promise(resolve => setTimeout(resolve, 350));
+        }
+        throw new Error('preview not ready');
+      };
+      const requireView = async part => {
+        const state = await inspect();
+        if (state.url !== routed.href || !state.readOnly || !state.canvas || !state[part]) {
+          report.read_only_confirmed = false;
+          throw new Error('preview not confirmed');
+        }
+        return state;
+      };
+      const capture = async part => {
+        const shot = await safeShot(page, 'designer-' + part + '.png');
+        if (!shot) throw new Error('capture unavailable');
+        const state = await requireView(part);
+        report.artifacts.push(shot);
+        return state;
+      };
+      await waitForDesigner('canvas', 28000);
+      const canvas = await capture('canvas');
+      if (!canvas.pages && !canvas.typing) await page.keyboard.press('p');
+      await waitForDesigner('pages', 6500);
+      const pages = await capture('pages');
+      report.pages_summary = pages.pages;
+      missing = 'styles unverified';
+      if (pages.typing) await page.keyboard.press('Escape');
+      const current = await requireView('canvas');
+      if (!current.canvas || current.typing || current.url !== pages.url) throw new Error('focus unavailable');
+      if (!current.styles) await page.keyboard.press('g');
+      const styles = await waitForDesigner('styles', 6500);
+      await capture('styles');
+      report.style_manager_summary = styles.styles;
+      report.designer_loaded = true;
+      report.status = 'ok';
+    } catch { report.status = 'partial'; }
+  }
+  report.summary = 'Designer ' + (report.designer_loaded ? 'canvas and both panels captured' : missing + ', manual inspection required') + ' (read-only=' + report.read_only_confirmed + '); ' + report.published_audit + '; /401=' + report.password_401_status.slice(0, 60) + '; /404=' + report.not_found_404_status.slice(0, 60);
+} catch (err) {
+  report.status = 'error';
+  report.summary = String(err).slice(0, 240);
+} finally {
+  if (task) { try { await task.finish({ keep: [] }); } catch {} }
+}
+try {
+  const tmp = path.join(runDir, 'designer-report.json');
+  const fh = await fs.open(tmp, fsc.constants.O_WRONLY | fsc.constants.O_CREAT | fsc.constants.O_EXCL | fsc.constants.O_NOFOLLOW, 0o600);
+  try {
+    await fh.writeFile(JSON.stringify(report) + '\n', 'utf8');
+  } finally {
+    await fh.close();
+  }
+  let okDest = true;
+  try {
+    const st = await fs.lstat(cfg.reportPath);
+    if (st.isSymbolicLink() || !st.isFile()) okDest = false;
+  } catch (e) { if (e && e.code !== 'ENOENT') okDest = false; }
+  if (okDest) await fs.rename(tmp, cfg.reportPath);
+} finally {
+  try { await fs.rm(runDir, { recursive: true, force: true }); } catch {}
+}
+"#)
+    move s
+}
+
+fn wf_dir_safe(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let info = std.sys.Fs.lstat(path)?
+        info.kind is .Dir && std.sys.Fs.resolve(path)? == path
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => true
+        _ => false
+    }
+}
+
+fn wf_ego_designer_inspect(root: str, home: str, version_id: str, designer_url: str, preview_url: str) -> Option<WfDesignerReport>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !wf_record_id_valid(version_id) { return .None }
+    let d_url = if wf_designer_url_valid(designer_url) { designer_url.clone() } else { "" }
+    let p_url = if wf_preview_url_valid(preview_url) { preview_url.clone() } else { "" }
+    if d_url.is_empty() && p_url.is_empty() { return .None }
+    let .Some(ego_bin) = wf_ego_browser_bin(home) else { return .None }
+    let .Some(dir) = auto_resolve_dir(root, true) else { return .None }
+    let art_root = "${dir}/webflow-review-artifacts"
+    let art_dir = "${art_root}/${version_id}"
+    if !wf_dir_safe(art_root) || !wf_dir_safe(art_dir) { return .None }
+    let _ = try std.sys.Fs.make_dir_all(art_dir)
+    let report_path = "${art_dir}/designer-report.json"
+    if !auto_path_safe(report_path) { return .None }
+    let _ = try std.sys.Fs.remove(report_path)
+    let user = wf_claude_user(home)
+    let env: Vec<str> = [
+        "HOME=${home}",
+        "PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+        "LC_ALL=en_US.UTF-8",
+        "NO_COLOR=1"
+    ]
+    if !user.is_empty() { env.push("USER=${user}") }
+    let cmd = std.sys.command(ego_bin)
+    cmd.cwd = "/var/empty"
+    cmd.env = .Some(move env)
+    cmd.args = ["nodejs"]
+    let space_name = "wf-review-${version_id}-${auto_now_s()}"
+    let script = wf_ego_inspect_script(version_id, d_url, p_url, art_dir, space_name)
+    let (code, timed_out, _) = auto_exec_bounded(cmd, script, 140u64, 65536u64)
+    if timed_out || code != 0 { return .None }
+    if !auto_path_safe(report_path) { return .None }
+    let .Some(raw) = auto_read_bounded(art_dir, "designer-report.json") else { return .None }
+    let parsed = try { std.json.decode<WfDesignerReport>(raw)? } catch { _ => return .None }
+    let safe_arts: Vec<str> = []
+    let prefix = "${art_dir}/"
+    for ap in parsed.artifacts {
+        if wf_designer_artifact_path(ap,prefix) && auto_path_safe(ap) && (try {std.sys.Fs.lstat(ap)?.kind is .File} catch {_ => false}) {
+            safe_arts.push(ap.clone())
+        }
+    }
+    parsed.artifacts = move safe_arts
+    if !wf_designer_evidence(parsed,prefix) {
+        if parsed.designer_loaded || parsed.status=="ok" {
+            parsed.status="partial"
+            parsed.summary="Designer evidence incomplete. Manually verify the canvas, Pages and Style selectors."
+        }
+        parsed.designer_loaded=false
+    }
+    .Some(move parsed)
+}
+
+// Do not promote a legacy shell report or a missing capture to completed coverage.
+fn wf_designer_artifact_path(ap:str,prefix:str) -> bool {
+    for file in ["published-home.png","password-401.png","not-found-404.png","designer-canvas.png","designer-pages.png","designer-styles.png"] {
+        if ap=="${prefix}${file}" {return true}
+    }
+    false
+}
+
+fn wf_designer_evidence(r:WfDesignerReport,prefix:str) -> bool {
+    if r.status!="ok" || !r.designer_loaded || !r.read_only_confirmed {return false}
+    if !r.pages_summary.starts_with("Pages: ") || r.pages_summary.trim()=="Pages:" ||
+       !r.style_manager_summary.starts_with("Selectors: ") || r.style_manager_summary.trim()=="Selectors:" {return false}
+    r.artifacts.contains("${prefix}designer-canvas.png") &&
+        r.artifacts.contains("${prefix}designer-pages.png") &&
+        r.artifacts.contains("${prefix}designer-styles.png")
+}

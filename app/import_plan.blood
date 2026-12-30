@@ -1,0 +1,66 @@
+namespace substrate
+
+struct ImportFile { path:str, text:str }
+const IMPORT_HOME: str = ".substrate-imports"
+const IMPORT_BOT: str = "dev.orca.bot-sharing/bot.json"
+const IMPORT_INDEX: str = "dev.orca.bot-sharing/manifest.json"
+
+@derive(std.Json)
+struct ImportPreview {
+    sha256:str
+    bot:ImportDefinition
+    paths:Vec<str>
+    activated:bool = false
+}
+
+fn import_preview(data:[u8]) -> Option<ImportPreview> {
+    let .Some(entries) = import_archive(data) else { return .None }
+    if entries.is_empty() || entries[0].path != IMPORT_INDEX { return .None }
+    let files:Vec<ImportFile> = []
+    let paths:Vec<str> = []
+    let raw = ""
+    for i in 1..entries.len() {
+        let f = entries[i]
+        if f.path == IMPORT_BOT { raw = f.text.clone() }
+        paths.push(f.path.clone())
+        files.push(ImportFile {path:f.path.clone(),text:f.text.clone()})
+    }
+    let manifest = entries[0].text
+    if !import_transport(manifest,files) { return .None }
+    let inventory = try { std.json.decode<std.json.Value>(manifest)? } catch { _ => return .None }
+    let .List {items} = rpc_field(inventory,"files") else { return .None }
+    for i in 0..items.len() { if rpc_text(items[i],"path") != paths[i] { return .None } }
+    let .Some(bot) = import_definition(raw) else { return .None }
+    if bot.avatar || rpc_text(inventory,"displayName") != bot.name || rpc_text(inventory,"description") != bot.purpose { return .None }
+    for name in bot.skills { if !paths.contains("skills/${name}/SKILL.md") { return .None } }
+    for topic in bot.memory { if !paths.contains("memory/${topic}.md") { return .None } }
+    for path in paths {
+        let parts = path.split("/")
+        if path.starts_with("skills/") && !bot.skills.contains(parts[1]) { return .None }
+        if path.starts_with("memory/") && !bot.memory.contains(parts[1][0..parts[1].len()-3]) { return .None }
+        for part in parts { if part.starts_with(".") { return .None } }
+    }
+    .Some(ImportPreview {sha256:std.enc.hex_str_in(std.crypto.sha256(data),.Lower),bot:move bot,paths:move paths})
+}
+
+fn import_example(role:str = "Review the supplied draft. Do not publish.") -> Vec<u8> {
+    let files:Vec<ImportFile> = [
+        ImportFile {path:"SOUL.md",text:role.clone()},
+        ImportFile {path:IMPORT_BOT,text:r#"{"schemaVersion":1,"name":"Finch","purpose":"Review drafts.","agentHint":"codex","skills":[{"name":"copy-review"}],"tools":[],"connectors":[{"kind":"slack"}],"schedules":[{"id":"daily","name":"Morning review","prompt":"Review draft","rrule":"FREQ=DAILY","results":"chat"}],"eventSuggestions":[],"memory":[{"topic":"voice"}]}"#},
+        ImportFile {path:"memory/voice.md",text:"Prefer plain language."},
+        ImportFile {path:"skills/copy-review/SKILL.md",text:"Check clarity."}
+    ]
+    import_pack(files)
+}
+
+fn import_pack(files:Vec<ImportFile>) -> Vec<u8> {
+    import_pack_manifest(files,import_sample_manifest(files))
+}
+
+fn import_pack_manifest(files:Vec<ImportFile>,manifest:str) -> Vec<u8> {
+    let tar:Vec<u8> = []
+    import_test_entry(mut tar,IMPORT_INDEX,manifest,48u8)
+    for f in files { import_test_entry(mut tar,f.path,f.text,48u8) }
+    for _ in 0u64..1024 { tar.push(0u8) }
+    import_test_gzip(tar)
+}

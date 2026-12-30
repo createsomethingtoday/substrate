@@ -1,0 +1,86 @@
+namespace substrate
+
+// Verified 2026-12-25: https://linear.app/developers/oauth-2-0-authentication
+// PKCE permits an omitted client secret. Refresh returns a new token pair.
+// Reuse the bounded stdin transport; never expose credentials in argv or env.
+fn linear_client_valid(client:GoogleClient) -> bool {
+    if client.id.is_empty() || client.id.len() > 256 {return false}
+    for c in client.id.chars() {
+        if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 95 || c == 46) {return false}
+    }
+    client.secret.is_empty()
+}
+
+fn linear_access_valid(token:str) -> bool {
+    if token.starts_with("lin_api_") || token.starts_with("ya29.") || token.starts_with("xoxb-") ||
+        token.starts_with("ntn_") || token.starts_with("secret_") {return false}
+    token.len() >= 20 && google_token_ascii(token,2048)
+}
+
+fn linear_refresh_valid(token:str) -> bool {!token.starts_with("lin_api_") && token.len() >= 20 && google_token_ascii(token,2048)}
+
+fn linear_token_command() -> std.sys.Command {
+    let cmd = google_token_command()
+    cmd.args[cmd.args.len()-1] = "https://api.linear.app/oauth/token"
+    move cmd
+}
+
+fn linear_exchange_input(client:GoogleClient,code:GoogleCode) -> str {
+    if !linear_client_valid(client) || !google_browser_code_valid(code.code) ||
+        code.redirect != "http://127.0.0.1:45873/oauth2callback" || code.verifier.len() != 64 {return ""}
+    for c in code.verifier.chars() {if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) {return ""}}
+    let id = google_browser_component(client.id)
+    let value = google_browser_component(code.code)
+    let redirect = google_browser_component(code.redirect)
+    "data = \"grant_type=authorization_code&client_id=${id}&code=${value}&redirect_uri=${redirect}&code_verifier=${code.verifier}\"\n"
+}
+
+fn linear_renew_input(client:GoogleClient,refresh:str) -> str {
+    if !linear_client_valid(client) || !linear_refresh_valid(refresh) {return ""}
+    let id = google_browser_component(client.id)
+    let token = google_browser_component(refresh)
+    "data = \"grant_type=refresh_token&client_id=${id}&refresh_token=${token}\"\n"
+}
+
+// Require explicit proof of only read scope on both exchange and renewal.
+// Legacy array scopes fail closed. Missing or unchanged refresh tokens never
+// preserve the old credential: Linear rotates the pair on successful refresh.
+fn linear_token_response(raw:str,previous:str,now:i64) -> Option<GoogleGrant> {
+    if raw.len() > 16384 || !raw.ends_with("\n200") || now <= 0 || now > 9223285636854775807 {return .None}
+    if !previous.is_empty() && !linear_refresh_valid(previous) {return .None}
+    try {
+        let data = std.json.decode<std.json.Value>(raw[0..raw.len()-4])?
+        if !unique_object_tree(data) || !(data is .Object {..}) || rpc_has(data,"error") || rpc_has(data,"errors") ||
+            rpc_text(data,"scope") != "read" || rpc_text(data,"token_type") != "Bearer" {return .None}
+        let access = rpc_text(data,"access_token")
+        let refresh = rpc_text(data,"refresh_token")
+        if !linear_access_valid(access) || !linear_refresh_valid(refresh) || refresh == previous {return .None}
+        let .Some(seconds) = rpc_field(data,"expires_in").as_i64() else {return .None}
+        if seconds <= 0 || seconds > 86400 {return .None}
+        .Some(GoogleGrant {access:access.clone(),refresh:refresh.clone(),expires:now+seconds*1000000000})
+    } catch {_ => .None}
+}
+
+fn linear_exchange(client:GoogleClient,code:GoogleCode) -> Option<GoogleGrant> needs {std.sys.Process,std.sys.Clock} {
+    let input = linear_exchange_input(client,code)
+    if input.is_empty() {return .None}
+    let now = std.sys.Clock.wall().ns
+    let .Some(raw) = google_transport(linear_token_command(),input) else {return .None}
+    linear_token_response(raw,"",now)
+}
+
+fn linear_renew(client:GoogleClient,refresh:str) -> Option<GoogleGrant> needs {std.sys.Process,std.sys.Clock} {
+    let input = linear_renew_input(client,refresh)
+    if input.is_empty() {return .None}
+    let now = std.sys.Clock.wall().ns
+    let .Some(raw) = google_transport(linear_token_command(),input) else {return .None}
+    linear_token_response(raw,refresh,now)
+}
+
+fn linear_identity(access:str) -> Option<str> needs {std.sys.Process,std.sys.Clock} {
+    if !linear_access_valid(access) {return .None}
+    let input = profile_header("linear",access)
+    if input.is_empty() {return .None}
+    let .Some(raw) = google_transport(profile_command("linear"),input) else {return .None}
+    profile_response("linear",raw)
+}

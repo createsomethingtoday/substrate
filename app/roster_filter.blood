@@ -1,0 +1,49 @@
+namespace substrate
+
+@derive(Copy,Eq)
+enum RosterFilter {All,Local,Paused}
+
+fn roster_filters(s:State,mut v:ui.View<Msg>) {
+    v.row("filters",ui.Box {w:.Fill,gap:3.0,align:.Center}) {mut v =>
+        for choice in [RosterFilter.All,.Local,.Paused] {
+            let label = if choice==.All {"All"} else if choice==.Local {"Local"} else {"Paused"}
+            let active = s.roster_filter==choice
+            let style = v.style(ui.Style {bg:.Some(rgb(if active {0xdfe9f6} else {CHROME})),
+                hover_bg:.Some(rgb(ACTIVE)),pressed_bg:.Some(rgb(LINE)),radius:6.0,
+                color:.Some(rgb(if active {LINK} else {BODY})),font:font(12.5,active),pad:ui.Insets.xy(5.0,4.0)})
+            v.button_box(label,label,.Fill,.Fixed(26.0),style,.Fleet(.Scope(choice)))
+            v.describe(if active {ui.SELECTED} else {ui.SELECTABLE},if choice==.All {"All bots"} else if choice==.Local {"Bots created on this Mac"} else {"Paused local and imported bots"})
+        }
+    }
+}
+
+// Return the original desk indices. Changing the list never changes the active chat.
+fn roster_matches(s:State) -> Vec<u64> {
+    let found=Vec.new<u64>()
+    let query=std.text.ascii_lower_str(s.fleet_query.trim())
+    let size=std.num.min(s.fleet.len(),s.desk.spaces.len())
+    for j in 0..size {
+        let i=if s.roster_filter==.Local {size-1-j} else {j}
+        let b=s.fleet[i]
+        if s.roster_filter==.Paused && !b.paused {continue}
+        if s.roster_filter==.Local && !custom_owned(s,i) {continue}
+        if query.is_empty() || std.text.ascii_lower_str(b.name).contains(query) ||
+            (custom_owned(s,i) && std.text.ascii_lower_str(b.soul).contains(query)) {found.push(i)}
+    }
+    move found
+}
+
+// Fit whole hit targets at the end of the list so keyboard focus never lands
+// on a row peeking out under the filters after scrolling to the bottom.
+fn roster_row_height(height:f32,normal:f32) -> f32 {
+    // Match the exact sidebar chrome height: compact (<520) uses 24pt utility rows,
+    // 2pt gap, and 2+4 padding; desktop uses 30pt rows, 4pt gap, and 2+14 padding.
+    let chrome = if height < 520.0 {
+        6.0 + 60.0 + 50.0 + 1.0 + 72.0 + 8.0 * 2.0
+    } else {
+        16.0 + 60.0 + 50.0 + 1.0 + 180.0 + 11.0 * 4.0
+    }
+    let stride=std.num.max(normal+2.0,height-chrome+2.0)
+    let rows=std.num.max(1u64,(stride/(normal+2.0)).to_u64())
+    stride/rows.to_f32()-2.0
+}

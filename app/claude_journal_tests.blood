@@ -1,0 +1,72 @@
+namespace substrate
+
+test "Claude journal permits only pending append settlement or dismissal" {
+    let fresh=ClaudeJournal {owner:"synthetic-bot",model:"claude-synthetic"}
+    let pending=fresh.clone()
+    pending.turns.push(ClaudeExchange {prompt:"Synthetic question",reply:""})
+    assert claude_journal_transition(fresh,pending)
+    assert !claude_journal_transition(fresh,fresh)
+    let settled=pending.clone()
+    settled.turns[0].reply="Synthetic answer"
+    assert claude_journal_transition(pending,settled)
+    assert !claude_journal_transition(fresh,settled)
+    assert claude_journal_transition(pending,fresh)
+    assert !claude_journal_transition(settled,fresh)
+    let changed=settled.clone()
+    changed.turns[0].prompt="Changed question"
+    assert !claude_journal_transition(pending,changed)
+    let double=pending.clone()
+    double.turns.push(ClaudeExchange {prompt:"Another",reply:""})
+    assert !claude_journal_valid(double)
+    assert !claude_journal_transition(pending,double)
+    let full=fresh.clone()
+    for i in 0..CLAUDE_JOURNAL_TURNS {full.turns.push(ClaudeExchange {prompt:"Synthetic ${i}",reply:"Answer"})}
+    assert claude_journal_valid(full)
+    full.turns.push(ClaudeExchange {prompt:"Overflow",reply:""})
+    assert !claude_journal_valid(full)
+}
+
+test "Claude journal synthetic persistence checks revision identity corrupt links and locks" {
+    provide {std.sys.Host} {
+        let root=sub_scratch()?
+        defer {let _=try std.sys.Fs.remove_tree(root)}
+        let data="${root}/private"
+        std.sys.Fs.create_dir_mode(data,448u32)?
+        let .Some(j)=claude_load(data,"synthetic-bot","claude-synthetic") else {assert false;return}
+        assert j.revision==0 && j.turns.is_empty()
+        let stale=j.clone()
+        j.turns.push(ClaudeExchange {prompt:"Synthetic question",reply:""})
+        assert claude_save(data,mut j) && j.revision==1
+        stale.turns.push(ClaudeExchange {prompt:"Stale question",reply:""})
+        assert !claude_save(data,mut stale)
+        let .Some(saved)=claude_load(data,j.owner,j.model) else {assert false;return}
+        assert saved==j
+        assert claude_load(data,j.owner,"different-model").is_none()
+        let .Some(other)=claude_load(data,"other-bot",j.model) else {assert false;return}
+        assert other.turns.is_empty()
+        j.turns[0].reply="Synthetic answer"
+        assert claude_save(data,mut j) && j.revision==2
+        j.turns.push(ClaudeExchange {prompt:"Dismiss me",reply:""})
+        assert claude_save(data,mut j)
+        let lock="${data}/${claude_journal_leaf(j.owner)}.lock"
+        std.sys.Fs.create_dir_mode(lock,448u32)?
+        let _=try j.turns.remove(j.turns.len()-1)
+        assert !claude_save(data,mut j)
+        std.sys.Fs.remove_tree(lock)?
+        assert claude_save(data,mut j)
+        let path="${data}/${claude_journal_leaf(j.owner)}"
+        std.sys.write_text(path,"{}")?
+        assert claude_load(data,j.owner,j.model).is_none() && !claude_save(data,mut j)
+        std.sys.Fs.remove(path)?
+        let outside="${root}/untouched"
+        std.sys.write_text(outside,"synthetic marker")?
+        std.sys.Fs.symlink(outside,path)?
+        assert claude_load(data,j.owner,j.model).is_none() && !claude_save(data,mut j)
+        assert sub_artifact(outside)?=="synthetic marker"
+        let alias="${root}/alias"
+        std.sys.Fs.symlink(data,alias)?
+        assert claude_load(alias,j.owner,j.model).is_none() && !claude_save(alias,mut j)
+        assert claude_load("${root}/missing",j.owner,j.model).is_none()
+        assert claude_load(data,"../escape",j.model).is_none()
+    }
+}

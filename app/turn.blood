@@ -1,0 +1,407 @@
+namespace substrate
+
+const TURN_LIMIT: u64 = 4
+const TURN_AUTHOR: str = "Local script"
+const CODEX_AUTHOR: str = "Codex fixture"
+
+@derive(Copy, Eq, std.Json) enum Provider { Script, Codex }
+
+fn provider_name(provider: Provider) -> str {
+    if provider == .Codex { CODEX_AUTHOR } else { TURN_AUTHOR }
+}
+
+fn provider_command(provider: Provider) -> str {
+    if provider == .Codex { "/codex" } else { "/run" }
+}
+const TOOL_NAME: str = "items.add"
+const MAX_FRAMES: u64 = 38
+const MAX_OUTPUT: u64 = 3072
+const CODEX_PACKETS: u64 = 96
+const LIMIT_MESSAGE: str = "Context limit reached. Shorten the prompt or start a new chat."
+
+// A transcript retains the actual stream and the parent's decisions. End
+// records process termination separately from the child's final packet.
+@derive(Copy, Eq, std.Json)
+enum TurnEnd { Active, Complete, Cancelled, Interrupted, Failed, Invalid, TimedOut, Unconfirmed, Uncertain }
+
+@derive(std.Json)
+struct Turn {
+    root: u64
+    provider: Provider = .Script
+    events: Vec<Packet> = []
+    end: TurnEnd = .Active
+    item: Option<u64> = .None
+    link: Option<SessionLink> = .None
+}
+
+struct Playback {
+    text: str = ""
+    request: Option<Packet> = .None
+    decision: Option<Packet> = .None
+    last: u64 = 0
+    finished: bool = false
+    failed: bool = false
+    usage: Option<ContextUse> = .None
+    usage_unknown: bool = false
+    retries: u64 = 0
+    stopping: bool = false
+    accepted: bool = false
+    stopped: bool = false
+}
+
+fn run_id(at: Visit, root: u64) -> str { "run_${at.space}_${at.chat}_${root}" }
+
+fn running(chat: Chat) -> bool {
+    let count = chat.turns.len()
+    count > 0 && chat.turns[count - 1].end == .Active
+}
+
+fn live_count(d: Desk) -> u64 {
+    let n = 0u64
+    for space in d.spaces {
+        for c in space.chats { if active_chat(c) { n += 1 } }
+    }
+    n
+}
+
+fn waiting(p: Playback) -> bool {
+    p.request.is_some() && p.decision.is_none()
+}
+
+// No effect is performed here. The same projection drives live display,
+// history review and validation of disk input before any recovery.
+fn replay(t: Turn) -> Option<Playback> {
+    let codex = t.provider == .Codex
+    let ceiling = if codex { CODEX_PACKETS } else { MAX_FRAMES - 2 }
+    if t.events.is_empty() || t.events.len() > ceiling + 2 { return .None }
+    let start = t.events[0]
+    if !valid_start(start) || start.text != start.text.trim() { return .None }
+    let p = Playback {}
+    for i in 1..t.events.len() {
+        let e = t.events[i]
+        if e.run != start.run || p.finished || p.failed || p.stopped { return .None }
+        if e.kind != .Usage && e.context.is_some() { return .None }
+        if p.stopping && e.kind != .StopAccepted && e.kind != .Stopped { return .None }
+        if e.kind == .Allow || e.kind == .Deny {
+            let .Some(request) = p.request else { return .None }
+            if !waiting(p) || !bound_decision(request, e) { return .None }
+            p.decision = .Some(e.clone())
+            continue
+        }
+        if waiting(p) && !p.stopping && e.kind != .StopRequest { return .None }
+        if e.seq != p.last + 1 || e.seq > ceiling { return .None }
+        p.last = e.seq
+        if e.kind != .Tool && !e.tool.is_empty() { return .None }
+        match e.kind {
+            .Usage => {
+                let .Some(context) = e.context else { return .None }
+                if !codex || !e.text.is_empty() || context.used == 0 || context.window == 0 { return .None }
+                p.usage = .Some(context)
+                p.usage_unknown = false
+            }
+            .UsageUnknown => {
+                if !codex || !e.text.is_empty() { return .None }
+                p.usage = .None
+                p.usage_unknown = true
+            }
+            .Retry => {
+                if !codex || !e.text.is_empty() { return .None }
+                p.retries += 1
+            }
+            .ContextLimit => {
+                if !codex || !e.text.is_empty() { return .None }
+                if !p.text.is_empty() { p.text.push("\n") }
+                p.text.push(LIMIT_MESSAGE)
+                p.failed = true
+            }
+            .StopRequest => {
+                if !codex || !e.text.is_empty() || p.stopping { return .None }
+                p.stopping = true
+            }
+            .StopAccepted => {
+                if !p.stopping || p.accepted || !e.text.is_empty() { return .None }
+                p.accepted = true
+            }
+            .Stopped => {
+                if !p.accepted || !e.text.is_empty() { return .None }
+                p.stopped = true
+            }
+            .Delta => {
+                if e.text.is_empty() || p.text.len() + e.text.len() > MAX_OUTPUT { return .None }
+                p.text.push(e.text)
+            }
+            .Tool => {
+                if e.tool != TOOL_NAME || p.request.is_some() || !start.text.starts_with("task ") { return .None }
+                if e.text.len() > 512 || !single_line(e.text, 512) || e.text != start.text[5..start.text.len()].trim() { return .None }
+                p.request = .Some(e.clone())
+            }
+            .Done => {
+                if !e.text.is_empty() || p.text.trim().is_empty() { return .None }
+                if start.text.starts_with("task ") && p.decision.is_none() { return .None }
+                p.finished = true
+            }
+            .Fail => {
+                if e.text.len() > 256 || !single_line(e.text, 256) { return .None }
+                if !p.text.is_empty() { p.text.push("\n") }
+                p.text.push(e.text)
+                p.failed = true
+            }
+            _ => return .None
+        }
+    }
+    let authorized = if p.decision is .Some(d) { d.kind == .Allow } else { false }
+    if authorized != t.item.is_some() { return .None }
+    if t.end == .Complete && !p.finished { return .None }
+    if codex && t.end == .Cancelled && !p.stopped { return .None }
+    if t.end == .Unconfirmed && (!p.stopping || p.stopped) { return .None }
+    .Some(move p)
+}
+
+fn turn_status(t: Turn) -> str {
+    match t.end {
+        .Active => {
+            let last = t.events[t.events.len() - 1]
+            match last.kind {
+                .Start => "Starting"
+                .Usage | .UsageUnknown => "Waiting for text"
+                .Retry => "Retrying"
+                .ContextLimit => "Context limit"
+                .StopRequest | .StopAccepted => "Stopping…"
+                .Stopped => "Stop confirmed"
+                .Tool => "Needs approval"
+                .Allow => "Allowed once"
+                .Deny => "Denied"
+                .Done | .Fail => "Finishing"
+                _ => "Streaming"
+            }
+        }
+        .Complete => "Completed"
+        .Cancelled => if t.provider == .Codex { "Stop confirmed" } else { "Stopped" }
+        .Unconfirmed => "Stopped locally"
+        .Interrupted => "Interrupted"
+        .Uncertain => "Delivery uncertain"
+        .Failed => if t.events[t.events.len() - 1].kind == .ContextLimit { "Context limit" } else { "Provider failed" }
+        .Invalid => "Invalid stream"
+        .TimedOut => "Timed out"
+    }
+}
+
+fn projected_reply(t: Turn, p: Playback) -> str {
+    let body = p.text.trim().clone()
+    if t.end == .Failed && t.events[t.events.len() - 1].kind == .ContextLimit && t.item.is_none() { return move body }
+    if t.end == .Active && body.is_empty() && t.events[t.events.len() - 1].kind == .Retry { return "The fixture is retrying this turn…" }
+    if t.end == .Active && body.is_empty() { return if t.provider == .Codex { "Starting the Codex fixture…" } else { "Starting the local script…" } }
+    if t.end == .Active || t.end == .Complete { return move body }
+    if !body.is_empty() { body.push("\n") }
+    body.push(turn_status(t))
+    if t.end == .Unconfirmed { body.push(". The provider did not confirm the interruption") }
+    if t.item.is_some() { body.push(". The approved item is saved in this desk.") }
+    else if t.end == .Uncertain { body.push(". The connection closed before confirmation. This prompt will not be resent.") }
+    else if t.end == .Interrupted { body.push(". The previous turn will not resume.") }
+    else if t.end == .Invalid { body.push(". The provider sent an unexpected event.") }
+    else if t.end == .TimedOut && waiting(p) { body.push(". Approval expired. No item was created.") }
+    else if t.end == .TimedOut { body.push(". The provider stopped responding.") }
+    else { body.push(".") }
+    move body
+}
+
+fn run_title(prompt: str) -> str {
+    if prompt.starts_with("plan ") {
+        let steps = prompt[5..prompt.len()].clone().split(",")
+        if !steps.is_empty() && !steps[0].trim().is_empty() { return shorten(steps[0].trim(), 42) }
+    }
+    if prompt.starts_with("task ") || prompt.starts_with("slow ") {
+        return shorten(prompt[5..prompt.len()].trim(), 42)
+    }
+    shorten(prompt, 42)
+}
+
+fn start_turn(mut d: Desk, prompt: str, provider: Provider = .Script) -> Outcome {
+    if prompt.trim().is_empty() || prompt.len() > 1024 { return .BadPrompt }
+    if prompt.starts_with("task ") {
+        let body = prompt[5..prompt.len()].trim()
+        if body.len() > 512 || !single_line(body, 512) { return .BadTask }
+    }
+    if live_count(d) >= TURN_LIMIT { return .Limit }
+    let at = current(d)
+    let c = d.spaces[at.space].chats[at.chat]
+    if c.pending > 0 || active_chat(c) { return .Busy }
+    if c.lines.len() + 2 > MAX_LINES { return .Full }
+    if provider == .Codex && has_thread(c) {
+        return begin_resume(mut d.spaces[at.space].chats[at.chat], prompt)
+    }
+    append_turn(mut d, at, prompt, provider)
+    .Started
+}
+
+fn append_turn(mut d: Desk, at: Visit, prompt: str, provider: Provider) {
+    let root = d.spaces[at.space].chats[at.chat].lines.len() + 1
+    let t = Turn { root, provider }
+    t.events.push(Packet { kind: .Start, seq: 0, run: run_id(at, root), text: prompt.trim().clone() })
+    if at.chat > 0 && root == 1 && d.spaces[at.space].chats[at.chat].archive.is_none() { d.spaces[at.space].chats[at.chat].title = run_title(prompt.trim()) }
+    d.spaces[at.space].chats[at.chat].draft = ""
+    let first = projected_reply(t, Playback {})
+    d.spaces[at.space].chats[at.chat].lines.push(Line { id: root, body: "${provider_command(provider)} ${prompt.trim()}" })
+    d.spaces[at.space].chats[at.chat].lines.push(Line { id: root + 1, parent: root, author: provider_name(provider), body: first })
+    d.spaces[at.space].chats[at.chat].turns.push(move t)
+}
+
+fn live_turn(d: Desk, at: Visit, run: str) -> Option<u64> {
+    if at.space >= d.spaces.len() || at.chat >= d.spaces[at.space].chats.len() { return .None }
+    let c = d.spaces[at.space].chats[at.chat]
+    if !running(c) { return .None }
+    let k = c.turns.len() - 1
+    if c.turns[k].events[0].run != run { return .None }
+    .Some(k)
+}
+
+fn refresh_reply(mut c: Chat) {
+    let turn = c.turns[c.turns.len() - 1]
+    let .Some(view) = replay(turn) else { return }
+    let text = projected_reply(turn, view)
+    let root = turn.root
+    c.lines[root].body = move text
+}
+
+fn end_run(mut d: Desk, at: Visit, run: str, reason: TurnEnd) -> bool {
+    let .Some(k) = live_turn(d, at, run) else { return false }
+    if reason == .Active { return false }
+    let turn = d.spaces[at.space].chats[at.chat].turns[k]
+    let .Some(p) = replay(turn) else { return false }
+    if reason == .Complete && !p.finished { return false }
+    if reason == .Cancelled && turn.provider == .Codex && !p.stopped { return false }
+    if reason == .Unconfirmed && (!p.stopping || p.stopped) { return false }
+    d.spaces[at.space].chats[at.chat].turns[k].end = reason
+    refresh_reply(mut d.spaces[at.space].chats[at.chat])
+    true
+}
+
+fn cancel_turn(mut d: Desk, at: Visit) {
+    let c = d.spaces[at.space].chats[at.chat]
+    if !running(c) { return }
+    let t = c.turns[c.turns.len() - 1]
+    let run = t.events[0].run.clone()
+    if t.provider == .Codex {
+        let _ = append_codex(mut d, at, run, CodexEvent { kind: .StopRequest })
+        return
+    }
+    let _ = end_run(mut d, at, run, .Cancelled)
+}
+
+// A provider cannot emit the parent's vote. Invalid packets never enter the
+// persisted history. An old run never changes the currently active turn.
+fn apply_event(mut d: Desk, at: Visit, e: Packet) -> bool {
+    let .Some(k) = live_turn(d, at, e.run) else { return false }
+    if d.spaces[at.space].chats[at.chat].turns[k].provider != .Script { return false }
+    append_packet(mut d, at, k, e)
+}
+
+// Codex has per-item IDs but no local journal sequence. Assign the next one
+// only after the owning client has accepted a complete, correlated message.
+fn append_codex(mut d: Desk, at: Visit, run: str, event: CodexEvent) -> bool {
+    let .Some(k) = live_turn(d, at, run) else { return false }
+    let t = d.spaces[at.space].chats[at.chat].turns[k]
+    if t.provider != .Codex { return false }
+    let .Some(view) = replay(t) else { return false }
+    if view.last >= CODEX_PACKETS - 3 && !view.stopping && event.kind != .StopRequest { return false }
+    let packet = Packet { kind: event.kind, run: run.clone(), seq: view.last + 1, text: event.text.clone(),
+        context: event.context, tool: if event.kind == .Tool { TOOL_NAME } else { "" } }
+    append_packet(mut d, at, k, packet)
+}
+
+fn append_packet(mut d: Desk, at: Visit, k: u64, e: Packet) -> bool {
+    if e.kind == .Start || e.kind == .Allow || e.kind == .Deny { return false }
+    let next = d.spaces[at.space].chats[at.chat].turns[k].clone()
+    next.events.push(e.clone())
+    let .Some(view) = replay(next) else { return false }
+    let text = projected_reply(next, view)
+    let root = next.root
+    d.spaces[at.space].chats[at.chat].turns[k] = move next
+    d.spaces[at.space].chats[at.chat].lines[root].body = move text
+    true
+}
+
+// Input can arrive before the next timer tick after sleep. Stage a response
+// only; the owning pipe verifies liveness and expiry before it can take effect.
+fn decide_tool(mut s: State, request: Packet, allow: bool) {
+    let at = current(s.desk)
+    if s.form.visible || s.review.is_some() || s.log.is_some() || s.vote.is_some() || request.kind != .Tool { return }
+    let .Some(expected) = approval(s.desk.spaces[at.space].chats[at.chat]) else { return }
+    let vote = request.clone()
+    vote.kind = if allow { .Allow } else { .Deny }
+    if !bound_decision(expected, vote) { return }
+    if allow && s.desk.items.len() >= MAX_ITEMS { s.notice = "The item list is full. Deny or stop the run."; return }
+    if allow && s.save_failed { s.notice = "Restore saving before approving."; return }
+    s.vote = .Some(move vote)
+}
+
+// Commit the exact local effect and its receipt in the same atomic snapshot,
+// before reporting success back to the provider. A refused write leaves no item.
+fn commit_vote(mut s: State, at: Visit, vote: Packet, root: str) -> bool needs { std.sys.Fs } {
+    if current(s.desk) != at || s.form.visible || s.review.is_some() || s.log.is_some() { return false }
+    let .Some(k) = live_turn(s.desk, at, vote.run) else { return false }
+    let .Some(expected) = approval(s.desk.spaces[at.space].chats[at.chat]) else { return false }
+    if !bound_decision(expected, vote) { return false }
+    let next = s.desk.clone()
+    if vote.kind == .Allow {
+        if next.items.len() >= MAX_ITEMS || s.save_failed { return false }
+        next.spaces[at.space].chats[at.chat].turns[k].item = .Some(next.items.len())
+        let owner = next.spaces[at.space].entry.key.clone()
+        next.items.push(Item { owner, chat: at.chat, body: vote.text.clone(), origin: vote.run.clone() })
+    }
+    next.spaces[at.space].chats[at.chat].turns[k].events.push(vote.clone())
+    if !valid_desk(next) { return false }
+    if s.local && vote.kind == .Allow && !save_desk(next, root) {
+        s.save_failed = true
+        s.notice = "Approval could not be saved. No item was created."
+        return false
+    }
+    s.desk = move next
+    s.dirty = true
+    true
+}
+
+// A receipt is valid only if it points both ways, including after a restart.
+// Stored tool output is data. Validation and reconstruction have no effects.
+fn valid_history(d: Desk) -> bool {
+    let approvals = 0u64
+    let live = 0u64
+    for i in 0..d.spaces.len() {
+        let space = d.spaces[i]
+        for n in 0..space.chats.len() {
+            let c = space.chats[n]
+            if !valid_links(c, Visit { space: i, chat: n }) { return false }
+            if c.opening.is_some() { live += 1 }
+            let previous = 0u64
+            let sources = 0u64
+            for line in c.lines { if line.author == TURN_AUTHOR || line.author == CODEX_AUTHOR { sources += 1 } }
+            if sources != c.turns.len() { return false }
+            for k in 0..c.turns.len() {
+                let t = c.turns[k]
+                if t.root <= previous || t.root >= c.lines.len() { return false }
+                previous = t.root + 1
+                let .Some(view) = replay(t) else { return false }
+                let first = t.events[0]
+                if first.run != run_id(Visit { space: i, chat: n }, t.root) { return false }
+                let prompt = c.lines[t.root - 1]
+                let reply = c.lines[t.root]
+                if prompt.parent != 0 || !prompt.author.is_empty() || prompt.body != "${provider_command(t.provider)} ${first.text}" { return false }
+                if reply.parent != t.root || reply.author != provider_name(t.provider) || reply.body != projected_reply(t, view) { return false }
+                if t.end == .Active {
+                    if k + 1 != c.turns.len() || previous != c.lines.len() || c.pending != 0 { return false }
+                    live += 1
+                }
+                if t.item is .Some(index) {
+                    if index >= d.items.len() { return false }
+                    let .Some(approval) = view.decision else { return false }
+                    let item = d.items[index]
+                    if item.question || item.origin != first.run || item.body != approval.text || item.owner != space.entry.key || item.chat != n { return false }
+                    approvals += 1
+                }
+            }
+        }
+    }
+    let count = 0u64
+    for item in d.items { if !item.origin.is_empty() { count += 1 } }
+    count == approvals && live <= TURN_LIMIT
+}

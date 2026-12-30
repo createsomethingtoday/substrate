@@ -1,0 +1,184 @@
+namespace substrate
+
+fn history_initialized(mut reader: HistoryReader) -> bool {
+    let writes = history_receive(mut reader, "{\"id\":1,\"result\":{\"userAgent\":\"substrate synthetic Blood peer\",\"codexHome\":\"/fixture\",\"platformFamily\":\"unix\",\"platformOs\":\"macos\"}}")
+    writes.len() == 2 && writes[0] == CODEX_READY && reader.phase == .Summary && reader.id == 2
+}
+
+fn page_fixture(id: u64, numbers: [u64], next: str, full: bool = false) -> str {
+    let rows = ""
+    for n in numbers {
+        let view = if full { "full" } else { "summary" }
+        let items = if full {
+            "[{\"type\":\"userMessage\",\"id\":\"u_t_${n}\",\"content\":[{\"type\":\"text\",\"text\":\"Question ${n}\",\"text_elements\":[]}]},{\"type\":\"agentMessage\",\"id\":\"a_t_${n}\",\"text\":\"Answer ${n}\"}]"
+        } else { "[]" }
+        if !rows.is_empty() { rows.push(",") }
+        rows.push("{\"id\":\"t_${n}\",\"status\":\"completed\",\"startedAt\":${n},\"itemsView\":\"${view}\",\"items\":${items}}")
+    }
+    let cursor = if next.is_empty() { "null" } else { std.json.encode(next) }
+    "{\"id\":${id},\"result\":{\"data\":[${rows}],\"nextCursor\":${cursor}}}"
+}
+
+fn size_refusal(id: u64) -> str {
+    "{\"id\":${id},\"error\":{\"code\":-32001,\"message\":\"Fixture history page exceeds frame limit\"}}"
+}
+
+test "history validates all pages before exposing chronological text" {
+    let r = HistoryReader { thread: "thr_example" }
+    assert history_initialized(mut r)
+    assert history_receive(mut r, page_fixture(2, [6,5,4,3], "older")).len() == 1
+    assert history_receive(mut r, page_fixture(3, [2,1], "")).len() == 1
+    assert r.phase == .Full && r.cursor == "older" && r.entries.is_empty()
+    assert history_receive(mut r, page_fixture(4, [2,1], "", true)).len() == 1
+    assert r.phase == .Full && r.cursor.is_empty()
+    assert history_receive(mut r, page_fixture(5, [6,5,4,3], "older", true)).is_empty()
+    assert r.phase == .Done && r.entries.len() == 6
+    for i in 0..6u64 {
+        assert r.entries[i].prompt == "Question ${i+1}" && r.entries[i].answer == "Answer ${i+1}"
+    }
+}
+
+test "history splits a full oversized page using a verified summary cursor" {
+    let r = HistoryReader { thread: "thr_example" }
+    assert history_initialized(mut r)
+    assert history_receive(mut r, page_fixture(2,[4,3,2,1],"")).len() == 1
+    assert history_receive(mut r, size_refusal(3)).len() == 1
+    assert r.phase == .Split && r.limit == 2
+    assert history_receive(mut r, page_fixture(4, [4,3], "split")).len() == 1
+    assert r.phase == .Full && r.cursor == "split"
+    assert history_receive(mut r, page_fixture(5,[2,1],"",true)).len() == 1
+    assert history_receive(mut r, page_fixture(6,[4,3],"split",true)).is_empty()
+    assert r.phase == .Done && r.entries.len() == 4 && r.entries[0].id == "t_1"
+}
+
+test "history repeated cursors duplicate records and mixed views cannot produce a partial page" {
+    for bad in [page_fixture(3,[2,1],"loop"),page_fixture(3,[3,2],""),page_fixture(3,[1,2],""),
+                page_fixture(3,[2,1],"",true),page_fixture(3,[2,2],""),page_fixture(4,[2,1],""),
+                page_fixture(3,[],"next"), "{\"id\":3,\"id\":3,\"result\":{\"data\":[]}}"] {
+        let r = HistoryReader { thread: "thr_example" }
+        assert history_initialized(mut r)
+        assert history_receive(mut r, page_fixture(2,[5,4,3],"loop")).len() == 1
+        assert history_receive(mut r, bad).is_empty()
+        assert r.phase == .Failed && r.entries.is_empty()
+    }
+    for bad in [page_fixture(5,[4,3],"changed",true),page_fixture(5,[5,3],"older",true),
+                page_fixture(5,[4,3],"older"),page_fixture(5,[4],"older",true)] {
+        let r = HistoryReader { thread: "thr_example" }
+        assert history_initialized(mut r)
+        assert history_receive(mut r, page_fixture(2,[4,3],"older")).len() == 1
+        assert history_receive(mut r, page_fixture(3,[2,1],"")).len() == 1
+        assert history_receive(mut r, page_fixture(4,[2,1],"",true)).len() == 1
+        assert history_receive(mut r, bad).is_empty()
+        assert r.phase == .Failed && r.entries.is_empty()
+    }
+}
+
+test "history size retries are scoped to list errors and always bottom out" {
+    for bad in [size_refusal(3),changed_wire(size_refusal(2),"-32001","-32600"),changed_wire(size_refusal(2),"frame limit","deadline"),
+        "{\"method\":\"item/tool/call\",\"params\":{},\"id\":2}"] {
+        let r = HistoryReader { thread: "thr_example" }
+        assert history_initialized(mut r)
+        assert history_receive(mut r, bad).is_empty() && r.phase == .Failed
+    }
+    let r = HistoryReader { thread: "thr_example" }
+    assert history_initialized(mut r)
+    assert history_receive(mut r, size_refusal(2)).len() == 1 && r.limit == 2
+    assert history_receive(mut r, size_refusal(3)).len() == 1 && r.limit == 1
+    assert history_receive(mut r, size_refusal(4)).is_empty()
+    assert r.phase == .Failed
+}
+
+test "history recorded requests and responses match both sides of the independent wire" {
+    provide { std.sys.Host } {
+        for name in ["normal", "shrinking"] {
+            let trace = fixture_trace(name, "codex-history")?
+            assert trace.len() > 10 && trace[0].side == "fixture"
+            let r = HistoryReader { thread: rpc_text(trace[0].message, "thread") }
+            let writes = Vec.new<str>()
+            writes.push(CODEX_INIT.clone())
+            let i = 0u64
+            for n in 1..trace.len() {
+                let frame = trace[n]
+                if frame.side == "client" {
+                    assert i < writes.len()
+                    assert std.json.decode<std.json.Value>(writes[i])? == frame.message
+                    i += 1
+                } else {
+                    assert frame.side == "server" && i == writes.len()
+                    for wire in history_receive(mut r, frame.message.encode()) { writes.push(wire.clone()) }
+                }
+            }
+            assert i == writes.len() && r.phase == .Done && r.entries.len() == 9
+            assert r.reductions == (if name == "shrinking" { 1u64 } else { 0u64 })
+            for n in 0..9u64 {
+                assert std.json.encode(r.entries[n]) == std.json.encode(history_sample(r.thread, n+1))
+            }
+        }
+    }
+}
+
+test "history denies extra effects and forged content even after earlier pages passed" {
+    let row = page_fixture(5,[4,3],"older",true)
+    for bad in [changed_wire(row,"agentMessage","dynamicToolCall"),changed_wire(row,"u_t_4","u_t_3"),
+                changed_wire(row,"Answer 4",""),changed_wire(row,"Question 4"," "),
+                changed_wire(row, "completed","failed"),changed_wire(row,"\"startedAt\":4","\"startedAt\":5"),
+                changed_wire(row,"\"text_elements\":[]","\"text_elements\":[1]"),
+                changed_wire(row, "\"full\"","\"full\",\"tool\":\"ask\"")] {
+        let r = HistoryReader { thread: "thr_sample" }
+        assert history_initialized(mut r)
+        assert history_receive(mut r,page_fixture(2,[4,3],"older")).len() == 1
+        assert history_receive(mut r,page_fixture(3,[2,1],"")).len() == 1
+        assert history_receive(mut r,page_fixture(4,[2,1],"",true)).len() == 1
+        assert !r.entries.is_empty()
+        assert history_receive(mut r,bad).is_empty() && r.phase == .Failed && r.entries.is_empty()
+    }
+}
+
+test "history bounds the total call and turn count and refuses forged split boundaries" {
+    let r = HistoryReader { thread: "thr_sample" }
+    assert history_initialized(mut r)
+    r.id = HISTORY_CALLS
+    assert history_receive(mut r,page_fixture(HISTORY_CALLS,[2],"older")).is_empty()
+    assert r.issue == .Limit && r.phase == .Failed
+    let many = HistoryReader { thread: "thr_sample" }
+    assert history_initialized(mut many)
+    for i in 0..HISTORY_CAP { many.seen.push("prior_${i}") }
+    assert history_receive(mut many,page_fixture(2,[1],"")).is_empty() && many.issue == .Limit
+    for bad in [page_fixture(4,[4,2],"split"),page_fixture(4,[4,3],""),page_fixture(4,[4],"split"),
+                page_fixture(4,[4,3],"split",true),size_refusal(4)] {
+        let x = HistoryReader { thread: "thr_sample" }
+        assert history_initialized(mut x)
+        assert history_receive(mut x,page_fixture(2,[4,3,2,1],"")).len() == 1
+        assert history_receive(mut x,size_refusal(3)).len() == 1
+        assert history_receive(mut x,bad).is_empty() && x.phase == .Failed
+    }
+}
+
+test "history rejects incomplete or incorrect fixture handshakes before requesting any data" {
+    for init in ["{\"id\":1,\"result\":{\"userAgent\":\"offline\"}}",
+        "{\"id\":1,\"result\":{\"userAgent\":\"offline\",\"codexHome\":\"/other\",\"platformFamily\":\"unix\",\"platformOs\":\"macos\"}}",
+        "{\"id\":1,\"result\":{\"userAgent\":\"offline\",\"codexHome\":\"/fixture\",\"platformFamily\":0,\"platformOs\":\"macos\"}}"] {
+        let r = HistoryReader { thread: "thr_sample" }
+        assert history_receive(mut r,init).is_empty() && r.phase == .Failed
+    }
+}
+
+test "history pipe rejects a second response before a request and preserves split UTF8" {
+    let r = HistoryReader { thread: "thr_sample" }
+    let buffer = Vec.new<u8>()
+    assert history_initialized(mut r)
+    let bytes = std.bytes.of_str("${page_fixture(2,[1],"")}\n${page_fixture(3,[1],"",true)}\n")
+    assert history_bytes(mut r,mut buffer,bytes).is_empty() && r.phase == .Failed
+    let second = HistoryReader { thread: "thr_sample" }
+    buffer.clear()
+    assert history_initialized(mut second)
+    assert history_receive(mut second,page_fixture(2,[1],"")).len() == 1
+    let full = changed_wire(page_fixture(3,[1],"",true),"Answer 1","A café 🍐")
+    let raw = std.bytes.of_str("${full}\n")
+    for i in 0..raw.len() {
+        assert history_bytes(mut second,mut buffer,[raw[i]]).is_empty()
+        if i+1 != raw.len() { assert second.phase == .Full && second.entries.is_empty() }
+    }
+    assert second.phase == .Done && second.entries[0].answer == "A café 🍐"
+    assert history_bytes(mut second,mut buffer,[32u8]).is_empty() && second.phase == .Failed && second.entries.is_empty()
+}

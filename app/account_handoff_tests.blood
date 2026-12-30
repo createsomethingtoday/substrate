@@ -1,0 +1,114 @@
+namespace substrate
+
+// Synthetic only: ordinary --reproduce tests never need a sibling package.
+fn account_handoff_scratch(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for side in ["prior","ours"] {
+        for dir in ["","/evidence","/evidence/native","/evidence/native/views","/fixtures","/.blood","/.blood/review"] {
+            std.sys.Fs.create_dir_mode("${root}/${side}${dir}",448u32)?
+        }
+    }
+}
+
+test "account handoff compares pinned inputs while allowing new application sources" {
+    provide { std.sys.Host } {
+        let root = sub_scratch()?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        account_handoff_scratch(root)?
+        let prior = "${root}/prior"
+        let ours = "${root}/ours"
+        let hash = output_digest("synthetic")
+        let manifest = "${hash}  fixtures/input.json\n${hash}  app.blood\n"
+        std.sys.write_text("${prior}/evidence/native/sources.sha256",manifest)?
+        std.sys.write_text("${prior}/fixtures/input.json","synthetic")?
+        std.sys.write_text("${prior}/app.blood","synthetic")?
+        std.sys.write_text("${ours}/fixtures/input.json","synthetic")?
+        std.sys.write_text("${ours}/app.blood","new application")?
+        assert connection_manifest_at(prior,ours,"sources.sha256",output_digest(manifest),2) == 0u8
+        assert connection_manifest_at(prior,ours,"sources.sha256",output_digest("wrong pin"),2) == 1u8
+        std.sys.write_text("${ours}/fixtures/input.json","changed input")?
+        assert connection_manifest_at(prior,ours,"sources.sha256",output_digest(manifest),2) == 1u8
+        std.sys.write_text("${ours}/fixtures/input.json","synthetic")?
+        std.sys.write_text("${prior}/app.blood","changed owner source")?
+        assert connection_manifest_at(prior,ours,"sources.sha256",output_digest(manifest),2) == 1u8
+    }
+}
+
+test "account handoff rejects malformed duplicate escaping and redirected manifest paths" {
+    provide { std.sys.Host } {
+        let root = sub_scratch()?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        account_handoff_scratch(root)?
+        let prior = "${root}/prior"
+        let ours = "${root}/ours"
+        let hash = output_digest("synthetic")
+        std.sys.write_text("${prior}/app.blood","synthetic")?
+        let path = "${prior}/evidence/native/sources.sha256"
+        for bad in ["","${hash}  app.blood","${hash} app.blood\n","bad  app.blood\n",
+            "${hash}  ../app.blood\n","${hash}  /app.blood\n","${hash}  fixtures/../app.blood\n",
+            "${hash}  app.blood\n\n","${hash}  app.blood\n${hash}  app.blood\n"] {
+            std.sys.write_text(path,bad)?
+            assert connection_manifest_at(prior,ours,"sources.sha256",output_digest(bad),1) == 2u8
+        }
+        let duplicate = "${hash}  app.blood\n${hash}  app.blood\n"
+        std.sys.write_text(path,duplicate)?
+        assert connection_manifest_at(prior,ours,"sources.sha256",output_digest(duplicate),2) == 2u8
+        let manifest = "${hash}  app.blood\n"
+        std.sys.write_text(path,manifest)?
+        assert connection_manifest_at(prior,ours,"sources.sha256",output_digest(manifest),1) == 0u8
+        std.sys.Fs.rename("${prior}/app.blood","${prior}/moved")?
+        std.sys.Fs.symlink("${prior}/moved","${prior}/app.blood")?
+        assert connection_manifest_at(prior,ours,"sources.sha256",output_digest(manifest),1) == 2u8
+        std.sys.Fs.rename("${prior}/evidence/native","${prior}/evidence/moved")?
+        std.sys.Fs.symlink("${prior}/evidence/moved","${prior}/evidence/native")?
+        assert connection_manifest_at(prior,ours,"sources.sha256",output_digest(manifest),1) == 2u8
+        std.sys.Fs.symlink(prior,"${root}/alias")?
+        assert connection_manifest_at("${root}/alias",ours,"sources.sha256",output_digest(manifest),1) == 2u8
+        assert connection_manifest_at(prior,ours,"../sources.sha256",output_digest(manifest),1) == 2u8
+    }
+}
+
+test "account handoff preserves all frame and archived view bytes separately from new account views" {
+    provide { std.sys.Host } {
+        let root = sub_scratch()?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        account_handoff_scratch(root)?
+        let prior = "${root}/prior"
+        let ours = "${root}/ours"
+        let hash = output_digest("synthetic pixels")
+        for row in [("frames.sha256",".blood/review/frame.bgra"),("views.sha256","evidence/native/views/view.png")] {
+            let (name,path) = row
+            let manifest = "${hash}  ${path}\n"
+            std.sys.write_text("${prior}/evidence/native/${name}",manifest)?
+            std.sys.write_text("${prior}/${path}","synthetic pixels")?
+            std.sys.write_text("${ours}/${path}","synthetic pixels")?
+            assert connection_manifest_at(prior,ours,name,output_digest(manifest),1,true) == 0u8
+            std.sys.write_text("${ours}/${path}","changed pixels")?
+            assert connection_manifest_at(prior,ours,name,output_digest(manifest),1,true) == 1u8
+            if name == "views.sha256" {
+                // Earlier --compare-chat intentionally permits later UI views.
+                assert connection_manifest_at(prior,ours,name,output_digest(manifest),1) == 0u8
+            }
+            std.sys.Fs.remove("${ours}/${path}")?
+            assert connection_manifest_at(prior,ours,name,output_digest(manifest),1,true) == 2u8
+            std.sys.Fs.symlink("${prior}/${path}","${ours}/${path}")?
+            assert connection_manifest_at(prior,ours,name,output_digest(manifest),1,true) == 2u8
+        }
+    }
+}
+
+test "account handoff verifies the prior executable as inert bytes and rejects substitutions" {
+    provide { std.sys.Host } {
+        let root = sub_scratch()?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let pin = output_digest("synthetic executable bytes")
+        assert account_executable_at(root,pin) == 2u8
+        std.sys.write_text("${root}/substrate","synthetic executable bytes")?
+        assert account_executable_at(root,pin) == 0u8
+        assert account_executable_at(root,"bad pin") == 2u8
+        std.sys.write_text("${root}/substrate","substituted")?
+        assert account_executable_at(root,pin) == 1u8
+        std.sys.Fs.rename("${root}/substrate","${root}/moved")?
+        std.sys.Fs.symlink("${root}/moved","${root}/substrate")?
+        assert account_executable_at(root,pin) == 2u8
+    }
+}

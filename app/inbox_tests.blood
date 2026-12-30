@@ -1,0 +1,140 @@
+namespace substrate
+
+test "activity inbox opens from roster and returns keyboard focus" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let s = fleet_picker_fixture()
+        let scene = ui.Scene.open<Msg>(4096,550.0,460.0)
+        scene.prefer(.Instant)
+        frame(mut scene,s)
+        let button = ui.key("fleet").child("roster").child("row-inbox").child("inbox")
+        assert click(mut scene,mut s,button)
+        assert scene.focused() == ui.key("inbox").child("heading").child("done")
+        assert capture(s,"plan/cook-inbox-empty",550,460)
+        event(mut scene,mut s,.Key {key:.Escape})
+        assert scene.focused() == button
+    }
+}
+
+fn inbox_fixture() -> State {
+    let s = compact_fixture()
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s,.Tabs(s.service_token,.Home),mut cmds)
+    for i in [3u64,4u64,0u64] {
+        on(mut s,.Fleet(.Pick(i)),mut cmds)
+        s.fleet_tab = 4
+        history_meter_session(mut s)
+        history_meter_turn(mut s,0)
+        s.bot.lines[1].author = s.bot.name.clone()
+        on(mut s,.Tabs(s.service_token,.Home),mut cmds)
+    }
+    s.parked[0].unread = true
+    s.parked[1].bot.stage = .Sending
+    s.parked[1].bot.requests += 1
+    s.parked[1].bot.uncertain = true
+    s.parked[2].memory.failed = true
+    s.parked[3].bot.stage = .Sending
+    s.parked[3].bot.read_request = "pending"
+    move s
+}
+
+test "activity inbox filters preserve unread flags and exact same bot session routing" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let s = inbox_fixture()
+        let first = s.parked[0].bot.session
+        let last = s.parked[3].bot.session
+        let scene = ui.Scene.open<Msg>(4096,550.0,460.0)
+        scene.prefer(.Instant)
+        frame(mut scene,s)
+        assert capture(s,"plan/cook-inbox-home",550,460)
+        event(mut scene,mut s,.Key {key:.Char(105u32),mods:ui.Mods {cmd:true,shift:true}})
+        assert s.inbox.open && inbox_count(s,.Attention) == 2 && inbox_count(s,.Unread) == 1
+        assert inbox_count(s,.Working) == 1 && inbox_count(s,.All) == 4
+        let token = s.service_token
+        let root = ui.key("inbox")
+        let list = root.child("list")
+        let top = list.child("row-${last}").child("open")
+        let first_button = list.child("row-${first}").child("open")
+        let .Some(a) = scene.rect_of(top) else {assert false;return}
+        let .Some(b) = scene.rect_of(first_button) else {assert false;return}
+        assert a.y < b.y
+        assert native_label(scene,first_button)=="Open Kata 1"
+        assert native_label(scene,top)=="Review Kata 2"
+        assert capture(s,"plan/cook-inbox-all",550,460)
+        assert capture(s,"plan/cook-inbox-all",1120,740)
+        let filters = root.child("filters")
+        assert click(mut scene,mut s,filters.child("Needs you"))
+        assert s.inbox.filter == .Attention && s.parked[0].unread
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s,.Inbox(token,.Open(first)),mut cmds)
+        on(mut s,.Tabs(token,.Switch(first)),mut cmds)
+        assert s.inbox.open && s.parked.len() == 4 && !s.fleet_session
+        assert click(mut scene,mut s,filters.child("Unread"))
+        assert capture(s,"plan/cook-inbox-unread",550,460)
+        assert click(mut scene,mut s,first_button)
+        assert !s.inbox.open && s.bot.session == first && s.bot.draft == "Show me the next step."
+        assert inbox_count(s,.Unread) == 0 && inbox_count(s,.Attention) == 2
+        assert scene.focused() == bot_field()
+        assert capture(s,"plan/cook-inbox-chat",550,460)
+        let opener = ui.key("root").child("tabs").child("inbox")
+        assert click(mut scene,mut s,opener)
+        assert s.inbox.open && s.inbox.origin == .Some(first)
+        on(mut s,.Inbox(token,.Open(last)),mut cmds)
+        assert s.inbox.open
+        event(mut scene,mut s,.Key {key:.Escape})
+        assert s.bot.session == first && !s.inbox.open && s.bot.draft == "Show me the next step."
+        assert click(mut scene,mut s,opener)
+        assert click(mut scene,mut s,top)
+        assert s.bot.session == last && s.bot.read_request == "pending" && s.bot.read_choice.is_none()
+    }
+}
+
+test "activity inbox reflects changes while open and rejects queued or blocked transitions" {
+    let s = compact_fixture()
+    let cmds = ui.Cmds.new<Msg>()
+    s.bot.stage = .Queued
+    on(mut s,.Inbox(s.service_token,.Show),mut cmds)
+    assert !s.inbox.open && s.parked.is_empty()
+    s = inbox_fixture()
+    on(mut s,.Inbox(s.service_token,.Show),mut cmds)
+    on(mut s,.Inbox(s.service_token,.Filter(.Working)),mut cmds)
+    let id = s.parked[1].bot.session
+    bot_failed(mut s.parked[1].bot,.Transport)
+    assert inbox_count(s,.Working) == 0 && inbox_count(s,.Attention) == 3
+    on(mut s,.Inbox(s.service_token,.Open(id)),mut cmds)
+    assert s.inbox.open && !s.fleet_session
+    on(mut s,.Inbox(s.service_token,.Back),mut cmds)
+    assert !s.inbox.open && s.parked[0].unread && !s.fleet_session
+}
+
+test "activity inbox collapsed roster preserves bot filters keyboard focus and access" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let s = inbox_fixture()
+        s.fleet_query = "Kata"
+        let i = s.desk.active
+        let scene = ui.Scene.open<Msg>(4096,550.0,460.0)
+        scene.prefer(.Instant)
+        frame(mut scene,s)
+        let fleet = ui.key("fleet")
+        let tools = fleet.child("reader").child("tools")
+        let search = fleet.child("roster").child("row-search").child("search")
+        let .Some(before) = scene.rect_of(fleet.child("reader")) else {assert false;return}
+        event(mut scene,mut s,.Key {key:.Char(98u32),mods:ui.Mods {cmd:true}})
+        assert !s.sidebar && s.desk.active == i && s.fleet_query == "Kata"
+        let .Some(after) = scene.rect_of(fleet.child("reader")) else {assert false;return}
+        assert after.w > before.w + 180.0 && scene.rect_of(search).is_none()
+        assert capture(s,"plan/cook-inbox-collapsed",550,460)
+        assert capture(s,"plan/cook-inbox-collapsed",1120,740)
+        assert click(mut scene,mut s,tools.child("inbox"))
+        assert s.inbox.open
+        event(mut scene,mut s,.Key {key:.Escape})
+        assert !s.sidebar && scene.focused() == tools.child("inbox")
+        event(mut scene,mut s,.Key {key:.Char(102u32),mods:ui.Mods {cmd:true}})
+        assert s.sidebar && scene.focused() == search && s.fleet_query == "Kata"
+        assert click(mut scene,mut s,fleet.child("roster").child("heading").child("hide").child("action"))
+        assert !s.sidebar && click(mut scene,mut s,tools.child("show").child("action"))
+        assert s.sidebar && s.desk.active == i && s.parked[0].unread
+    }
+}

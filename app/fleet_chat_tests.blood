@@ -1,0 +1,166 @@
+namespace substrate
+
+test "fleet chat local snapshot exact instructions for every bot and skill offline" {
+    provide {ui.WindowHost,std.sys.Host} {
+        if std.sys.Env.var("SUBSTRATE_FLEET_CHAT_QA") != .Some("1") {return}
+        let .Some(s) = fleet_open("../substrate-blood-roster/.cs-fleet") else {assert false;return}
+        let root = sub_scratch()?
+        defer {let _ = try std.sys.Fs.remove_tree(root)}
+        fleet_enable(mut s,root)
+        let cmds = ui.Cmds.new<Msg>()
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let count = 0u64
+        let large = 0u64
+        assert s.fleet.len() == 10
+        let assigned = 0u64
+        let linear = 0u64
+        let notion = 0u64
+        for profile in s.fleet {
+            if fleet_slack_eligible(profile) {assigned += 1}
+            if profile_eligible(profile,"linear") {linear += 1}
+            if profile_eligible(profile,"notion") {notion += 1}
+            assert archive_key("fleet/${profile.id}")
+        }
+        assert assigned == 8 && linear == 1 && notion == 2
+        up_print("Connector assignments verified offline · Slack ${assigned}, Linear ${linear}, Notion ${notion}")?
+        for i in 0..s.fleet.len() {
+            on(mut s,.Fleet(.Pick(i)),mut cmds)
+            let bot = s.fleet[i].clone()
+            if bot.name == "Canon" {
+                on(mut s,.Fleet(.Tab(2)),mut cmds)
+                assert capture(s,"plan/cook-fleet-access",1120,740)
+            }
+            for j in 0..(bot.skills.len()+1) {
+                if j == 0 {on(mut s,.Fleet(.Tab(4)),mut cmds)}
+                else {on(mut s,.Fleet(.UseSkill(j-1)),mut cmds)}
+                on(mut s,.Fleet(.Continue),mut cmds)
+                assert s.service == .Some(.Codex) && s.bot.at.is_none()
+                if count == 0 {assert capture(s,"plan/cook-fleet-portrait",1120,740)}
+                bot_test_event(mut s,.Connect)
+                assert bot_target(s) && s.bot.stage == .Connecting
+                s.bot.stage = .Checked
+                s.bot.account_checked = true
+                bot_test_event(mut s,.StartChat)
+                assert s.bot.stage == .Starting
+                let wire = ChatWire {phase:.Checked}
+                let .Some(line) = fleet_launch_open(mut wire,s.bot) else {assert false;return}
+                let raw = std.json.decode<std.json.Value>(line)?
+                let params = rpc_field(raw,"params")
+                let text = rpc_text(params,"developerInstructions")
+                let intact = text == fleet_instructions(bot,s.fleet_skill) && text.contains(bot.soul)
+                assert intact
+                if j > 0 {let included = text.contains(bot.skills[j-1].body);assert included}
+                assert rpc_field(params,"ephemeral").as_bool() == .Some(true) && !rpc_has(params,"tools")
+                assert fleet_launch_open(mut wire,s.bot).is_none()
+                if line.len() > 8192 {large += 1}
+                count += 1
+                bot_test_event(mut s,.Leave)
+                if s.bot.leaving {bot_test_event(mut s,.Discard)}
+                assert !s.fleet_session && s.bot.fleet_context.is_none()
+            }
+        }
+        assert count == 120 && large > 0
+        up_print("Verified ${count} instruction payloads including ${large} above 8192 bytes offline.")?
+    }
+}
+
+test "fleet chat signed fixture two turns and isolated model preferences" {
+    provide {std.sys.Host} {
+        let root = sub_scratch()?
+        defer {let _ = try std.sys.Fs.remove_tree(root)}
+        let pool = Vec.new<BotWorker>()
+        defer bot_shutdown(move pool)
+        let s = fleet_picker_fixture()
+        s.fleet[0].soul = std.text.repeat("Long fixture · review the brief.\n",600)
+        fleet_enable(mut s,root)
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s,.Fleet(.UseSkill(1)),mut cmds)
+        on(mut s,.Fleet(.Memory("fleet/kata",.Save)),mut cmds)
+        memory_disk(mut s,root)
+        assert s.memory.saving && s.memory.archive.chats.is_empty()
+        s.memory.draft = "Unsent text from a prior question"
+        on(mut s,.Fleet(.Continue),mut cmds)
+        let at = current(s.desk)
+        let stamp = s.service_token
+        on(mut s,.Bot(at,stamp-1,.Connect),mut cmds)
+        assert s.bot.at.is_none()
+        bot_test_event(mut s,.Connect)
+        assert bot_target(s)
+        assert fleet_instructions(s.fleet[0],s.fleet_skill).len() > 16384
+        s.fleet_skill = .None
+        assert !bot_target(s)
+        s.fleet_skill = .Some(1)
+        let cmd = bot_fixture_command(std.sys.Fs.resolve("substrate")?,"daily")
+        assert cmd.program == SUB_SANDBOX && cmd.args[1].contains("(deny network*)")
+        assert bot_child(mut pool,s.bot,cmd,"")
+        assert daily_wait(mut pool[0],mut s,.Checked)
+        daily_test_event(mut s,.Fetch)
+        assert daily_wait(mut pool[0],mut s,.Checked,true)
+        daily_test_event(mut s,.Model(0))
+        daily_test_event(mut s,.Effort)
+        daily_test_event(mut s,.Apply)
+        daily_commit(mut s,root)
+        assert daily_load(root,s.bot.key).model == "synthetic-chat-fixture"
+        assert daily_load(root,s.desk.spaces[1].entry.key) == DailyConfig {}
+        bot_test_event(mut s,.StartChat)
+        assert daily_wait(mut pool[0],mut s,.Ready)
+        assert s.bot.draft == "Unsent text from a prior question" && s.bot.requests == 0
+        assert s.memory.draft.is_empty()
+        for prompt in ["first fixture","second fixture"] {
+            bot_test_send(mut s,prompt)
+            memory_commit(mut s,root)
+            assert s.memory.committed == s.bot.completions
+            assert daily_wait(mut pool[0],mut s,.Completed)
+            memory_commit(mut s,root)
+            assert !s.memory.failed && s.memory.committed == s.bot.completions
+        }
+        assert s.bot.completions == 2 && s.bot.lines.len() == 4 && pool[0].account_reads == 1
+        bot_test_event(mut s,.Leave)
+        bot_test_event(mut s,.Discard)
+        assert !s.fleet_session && s.bot.lines.is_empty() && !s.memory.saving
+        let .Some(history) = archive_load(root,"fleet/kata") else {assert false;return}
+        assert history.chats.len() == 1 && history.chats[0].lines.len() == 4
+        assert history.chats[0].lines[2].body == "second fixture" && history.revision == 2
+        on(mut s,.Fleet(.Pick(1)),mut cmds)
+        on(mut s,.Bot(at,stamp,.Connect),mut cmds)
+        assert s.bot.at.is_none() && s.fleet_skill.is_none()
+    }
+}
+
+test "fleet chat scene sign in focus review and recover after opening failure" {
+    provide {ui.WindowHost,std.sys.Host} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for size in [(550u64,460u64),(1120u64,740u64)] {
+            let (w,h) = size
+            let s = fleet_picker_fixture()
+            let scene = ui.Scene.open<Msg>(4096,w.to_f32(),h.to_f32())
+            scene.prefer(.Instant)
+            let reader = ui.key("fleet").child("reader")
+            let next = reader.child("chat-actions").child("continue")
+            let page = bot_page()
+            let buttons = page.child("bot-input").child("buttons")
+            frame(mut scene,s)
+            assert click(mut scene,mut s,reader.child("tabs").child("tab-4"))
+            assert click(mut scene,mut s,next)
+            assert scene.focused() == page.child("check-signin")
+            assert capture(s,"plan/cook-fleet-signin",w,h)
+            assert click(mut scene,mut s,page.child("check-signin"))
+            assert scene.focused() == bot_control(s.bot)
+            s.bot.stage = .Checked
+            s.bot.account_checked = true
+            scene.invalidate()
+            frame(mut scene,s)
+            assert capture(s,"plan/cook-fleet-confirm",w,h)
+            assert scene.rect_of(buttons.child("start")).is_some()
+            assert inside_output(scene,page,buttons.child("start"))
+            assert click(mut scene,mut s,buttons.child("start"))
+            assert s.bot.stage == .Starting
+            s.bot.open_requested = true
+            s.bot.stage = .Failed
+            scene.invalidate()
+            frame(mut scene,s)
+            assert click(mut scene,mut s,buttons.child("providers"))
+            assert !s.fleet_session && scene.focused() == next
+        }
+    }
+}

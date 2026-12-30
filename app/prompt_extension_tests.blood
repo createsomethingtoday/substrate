@@ -1,0 +1,41 @@
+namespace substrate
+
+test "prompt shortcut preview install reload insert and undo stay local" {
+    provide {std.sys.Host,ui.WindowHost} {
+        let dir = sub_scratch()?
+        defer {let _ = try std.sys.Fs.remove_tree(dir)}
+        let s = extension_fixture()
+        s.bot.stage = .Completed
+        s.bot.requests = 1
+        s.bot.completions = 1
+        s.bot.lines = [Line {id:1,body:"Extend Substrate: add a reusable review prompt"},Line {id:2,author:s.bot.name.clone(),body:"```blood\nnamespace shortcut\nconst PROMPT:str = \"Review my changes\"\n```"}]
+        studio_step(mut s,dir)
+        let scene = ui.Scene.open<Msg>(4096,550.0,460.0)
+        scene.prefer(.Instant)
+        frame(mut scene,s)
+        let row = bot_page().child("prompt-tools")
+        assert capture(s,"plan/prompt-preview",550,460)
+        assert click(mut scene,mut s,row.child("install"))
+        studio_step(mut s,dir)
+        assert prompt_load(dir)=="Review my changes"
+        scene.invalidate()
+        frame(mut scene,s)
+        assert capture(s,"plan/prompt-installed",900,600)
+        assert click(mut scene,mut s,row.child("insert"))
+        assert s.bot.draft=="Review my changes" && s.bot.requests==1 && scene.focused()==bot_field()
+        s.bot.draft = "Unsent edits"
+        bot_test_event(mut s,.PromptEdit("insert"))
+        assert s.bot.draft=="Unsent edits"
+        assert click(mut scene,mut s,row.child("undo"))
+        studio_step(mut s,dir)
+        assert prompt_load(dir).is_empty() && s.studio.prompt.is_empty() && s.bot.requests==1
+    }
+}
+
+test "prompt shortcut rejects executable additions and interpolation" {
+    let code = "namespace shortcut\nconst PROMPT:str = \"Hello\"\n"
+    assert reusable_prompt(code)=="Hello"
+    assert reusable_prompt("${code}fn run() {}\n").is_empty()
+    assert reusable_prompt(code.replace("Hello","$$value")).is_empty()
+    assert reusable_prompt(code.replace("Hello","Hello\nworld")).is_empty()
+}

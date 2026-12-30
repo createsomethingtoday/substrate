@@ -1,0 +1,275 @@
+namespace substrate
+
+fn timeline_examples() -> Option<ResultComparison> {
+    let s = restored_sample()
+    let at = current(s.desk)
+    let .Some(a) = s.desk.spaces[at.space].chats[at.chat].archive else { return .None }
+    compare_archive(a,at,sparse_sample(a.thread))
+}
+
+test "timeline recordings bind to the complete archive and the three independently authored last observations" {
+    provide { std.sys.Host } {
+        let .Some(review) = timeline_examples() else { assert false; return }
+        let names = ["roster","scan-1","scan-2"]
+        let counts = [6u64,5u64,4u64]
+        for i in 0..review.rows.len() {
+            let row = review.rows[i]
+            let original = std.json.encode(row.pair.saved)
+            let raw = std.sys.Fs.read_text("fixtures/tool-timeline/${names[i]}.json")?
+            assert raw.trim() == timeline_sample(review.thread,row)
+            let .Some(log) = checked_timeline(review.thread,row,raw) else { assert false; return }
+            assert log.steps.len() == counts[i] && log.index == counts[i]-1
+            let opening = log.steps[0]
+            let last = log.steps[log.index]
+            assert opening.effect == .Started && opening.result.stage == .Running
+            assert opening.result.text.is_empty() && opening.result.settled_at.is_none()
+            assert opening.update.call.input_json == .Some(row.pair.saved.input_json.clone())
+            assert last.update.call.raw == row.pair.observed.raw
+            assert std.json.encode(last.result.text) == std.json.encode(row.pair.saved.text)
+            assert std.json.encode(row.pair.saved) == original
+            for j in 0..review.rows.len() {
+                if j != i { assert checked_timeline(review.thread,review.rows[j],raw).is_none() }
+            }
+        }
+    }
+}
+
+test "timeline a running roster settles once duplicates supply no new value and a later duration fills one gap" {
+    let .Some(review) = timeline_examples() else { assert false; return }
+    let row = review.rows[0]
+    let .Some(log) = checked_timeline(review.thread,row,timeline_sample(review.thread,row)) else { assert false; return }
+    let partial = log.steps[1]
+    assert partial.effect == .Progress && partial.result.stage == .Running
+    assert partial.result.text.len() == 1 && partial.result.text[0] == "Three replies so far."
+    let done = log.steps[2]
+    assert done.effect == .Settled && done.result.stage == .Completed
+    assert done.result.text.len() == 2 && done.result.text[1].contains("All six")
+    assert done.result.started == .Some(1000u64) && done.result.ended == .Some(1750u64)
+    assert done.result.duration_ms.is_none()
+    assert log.steps[3].effect == .Repeat && log.steps[3].update.call.raw == done.update.call.raw
+    assert log.steps[4].effect == .Added && log.steps[4].result.duration_ms == .Some(750u64)
+    assert log.steps[5].effect == .Repeat && log.steps[5].result.duration_ms == .Some(750u64)
+    for i in 2..6u64 {
+        let result = log.steps[i].result
+        assert result.stage == .Completed && result.settled_at == .Some(3u64)
+        assert result.started == done.result.started && result.ended == done.result.ended
+        assert std.json.encode(result.text) == std.json.encode(done.result.text)
+    }
+    assert row.pair.saved.duration_ms.is_none()
+}
+
+test "timeline explicit owner evidence retains an interrupted partial result through a failure echo and new timing" {
+    let .Some(review) = timeline_examples() else { assert false; return }
+    let row = review.rows[1]
+    let .Some(log) = checked_timeline(review.thread,row,timeline_sample(review.thread,row)) else { assert false; return }
+    assert log.steps[1].result.stage == .Running && log.steps[1].result.text[0].contains("footer")
+    assert log.steps[2].update.owner && log.steps[2].effect == .Settled
+    assert !log.steps[3].update.owner && log.steps[3].update.stage == .Some(ToolStage.Failed)
+    assert log.steps[3].effect == .Repeat && log.steps[4].effect == .Added
+    for i in 2..5u64 {
+        assert log.steps[i].result.stage == .Interrupted && log.steps[i].result.settled_at == .Some(3u64)
+        assert log.steps[i].result.text.len() == 1 && log.steps[i].result.text[0] == row.pair.saved.text[0]
+    }
+    assert log.steps[4].result.duration_ms == .Some(620u64)
+    assert row.pair.saved.kind == .Failed && row.pair.saved.duration_ms.is_none()
+}
+
+test "timeline a late running update and a contradictory completed scan preserve the original result" {
+    let .Some(review) = timeline_examples() else { assert false; return }
+    let row = review.rows[2]
+    let .Some(log) = checked_timeline(review.thread,row,timeline_sample(review.thread,row)) else { assert false; return }
+    assert log.steps[1].effect == .Settled && log.steps[2].effect == .StatusConflict
+    assert log.steps[3].effect == .OutputConflict && log.steps[3].update.call.text[0].contains("10 AM.")
+    for i in 1..4u64 {
+        let result = log.steps[i].result
+        assert result.stage == .Completed && result.settled_at == .Some(2u64)
+        assert result.text.len() == 1 && result.text[0].contains("blank.") && result.ended == .Some(3490u64)
+    }
+    assert row.pair.resolved.is_none()
+}
+
+// A compact journal independent of the three UI recordings. Each event is
+// already an object. The ID is scoped by both enclosing identities.
+fn notice(fields: str) -> str { "{\"type\":\"dynamicToolCall\",\"id\":\"call_1\",${fields}}" }
+fn owner_event(reason: str) -> str { "{\"id\":\"call_1\",\"ownerEnd\":\"${reason}\"}" }
+fn record_updates(tail: [str]) -> str {
+    let start = notice(r#""namespace":"demo","tool":"read","arguments":{"list":[1,2],"nested":{"b":2,"a":1}},"status":"inProgress","startedAtMs":40"#)
+    let raw = "{\"threadId\":\"th\",\"turnId\":\"turn\",\"callId\":\"call_1\",\"observations\":[${start}"
+    for e in tail { raw.push(","); raw.push(e) }
+    raw.push("]}")
+    move raw
+}
+fn sample_updates(tail: [str]) -> Option<ToolTimeline> {
+    read_timeline("th","turn",sparse_saved(),record_updates(tail))
+}
+fn tool_text(text: str) -> str {
+    notice("\"contentItems\":[{\"type\":\"inputText\",\"text\":${std.json.encode(text)}}]")
+}
+
+test "timeline ordinary failure and unverified ending never fabricate an interruption" {
+    let partial = tool_text("partial")
+    let failure = notice(r#""status":"failed","success":false"#)
+    let complete = notice(r#""status":"completed","success":true"#)
+    for pair in [
+        (failure.clone(),ToolStage.Failed),
+        (owner_event("completed"),ToolStage.Failed),
+        (owner_event("unverifiable"),ToolStage.Unverified),
+        (owner_event("interrupted"),ToolStage.Interrupted),
+        (notice(r#""status":"interrupted""#),ToolStage.Interrupted)
+    ] {
+        let (ending,expected) = pair
+        let .Some(log) = sample_updates([partial.clone(),ending.clone(),complete.clone(),notice(r#""durationMs":80"#)]) else { assert false; return }
+        assert log.steps[2].result.stage == expected && log.steps[2].effect == .Settled
+        assert log.steps[3].effect == .StatusConflict
+        assert log.steps[4].result.stage == expected && log.steps[4].result.text[0] == "partial"
+        assert log.steps[4].result.duration_ms == .Some(80u64)
+    }
+    let .Some(ended) = sample_updates([owner_event("completed")]) else { assert false; return }
+    assert ended.steps[1].update.owner && ended.steps[1].update.stage == .Some(ToolStage.Completed)
+    assert ended.steps[1].result.stage == .Failed
+    let .Some(log) = sample_updates([partial]) else { assert false; return }
+    assert log.steps[1].result.stage == .Running && log.steps[1].result.settled_at.is_none()
+    let .Some(late) = sample_updates([failure,owner_event("interrupted")]) else { assert false; return }
+    assert late.steps[2].effect == .StatusConflict && late.steps[2].result.stage == .Failed
+}
+
+test "timeline sparse enrichment is atomic and cannot rewrite a terminal status output duration or completion time" {
+    let complete = notice(r#""status":"completed","completedAtMs":100"#)
+    let timing = notice(r#""durationMs":60"#)
+    let .Some(log) = sample_updates([
+        tool_text("early"),tool_text("later"),complete.clone(),timing,
+        notice(r#""status":"failed","success":false"#),notice(r#""durationMs":61"#),
+        notice(r#""completedAtMs":105"#),notice(r#""contentItems":null,"durationMs":null"#),
+        tool_text("other"),tool_text("later")
+    ]) else { assert false; return }
+    assert log.steps[2].result.text[0] == "later" && log.steps[3].result.text[0] == "later"
+    assert log.steps[4].effect == .Added && log.steps[5].effect == .StatusConflict
+    assert log.steps[6].effect == .TimingConflict && log.steps[7].effect == .TimingConflict
+    assert log.steps[8].effect == .Repeat && log.steps[9].effect == .OutputConflict && log.steps[10].effect == .Repeat
+    for i in 4..log.steps.len() {
+        let r = log.steps[i].result
+        assert r.stage == .Completed && r.settled_at == .Some(4u64) && r.duration_ms == .Some(60u64)
+        assert r.text[0] == "later" && r.started == .Some(40u64) && r.ended == .Some(100u64)
+    }
+    let mixed = notice(r#""durationMs":60,"contentItems":[{"type":"inputText","text":"wrong"}]"#)
+    let .Some(other) = sample_updates([complete,tool_text("ok"),mixed]) else { assert false; return }
+    assert other.steps[2].effect == .Added && other.steps[3].effect == .OutputConflict
+    assert other.steps[3].result.duration_ms.is_none() && other.steps[3].result.text[0] == "ok"
+}
+
+test "timeline malformed identity invocation or timing discards the whole sequence even after accepted rows" {
+    let known = tool_text("ok")
+    let bad = "false"
+    for event in [
+        bad,"{}","[]","null",owner_event("failed"),owner_event("running"),owner_event("unknown"),r#"{"id":"other","ownerEnd":"interrupted"}"#,
+        r#"{"id":"call_1","ownerEnd":"interrupted","success":true}"#,
+        r#"{"type":"item/tool/call","id":"call_1","tool":"read"}"#,
+        r#"{"type":"dynamicToolCall","id":"other","status":"completed"}"#,
+        notice(r#""threadId":"th""#),notice(r#""turnId":"turn""#),notice(r#""execute":true"#),
+        notice(r#""attempt":2"#),notice(r#""agentId":"foreign""#),notice(r#""namespace":null"#),
+        notice(r#""tool":"ask_user_question""#),notice(r#""arguments":null"#),
+        notice(r#""arguments":{"nested":{"a":1,"b":2},"list":[2,1]}"#),
+        notice(r#""arguments":{"nested":{"a":1,"a":1}}"#),notice(r#""id":"call_1""#),
+        notice(r#""status":"inProgress","success":true"#),notice(r#""status":"completed","success":false"#),
+        notice(r#""status":"failed","success":true"#),notice(r#""success":false"#),
+        notice(r#""status":"unverifiable""#),notice(r#""status":null"#),notice(r#""status":"queued""#),
+        notice(r#""startedAtMs":41"#),notice(r#""startedAtMs":-1"#),notice(r#""completedAtMs":39"#),
+        notice(r#""startedAtMs":"40""#),notice(r#""completedAtMs":9223372036854775808"#),
+        notice(r#""contentItems":[{"type":"inputImage","imageUrl":"data:,"}]"#)
+    ] { assert sample_updates([known.clone(),event.clone()]).is_none() }
+    let raw = record_updates([known.clone()])
+    let saved = sparse_saved()
+    for wrong in [
+        changed_wire(raw,"\"th\"","\"other\""), changed_wire(raw,"\"turn\"","\"other\""),
+        changed_wire(raw,"\"callId\":\"call_1\"","\"callId\":\"other\""),
+        changed_wire(raw,"\"observations\":","\"permission\":true,\"observations\":"),
+        changed_wire(raw,"\"observations\":","\"observations\":[],\"observations\":"),
+        changed_wire(raw,"\"inProgress\"","\"completed\""),changed_wire(raw,"\"tool\":\"read\",",""),
+        changed_wire(raw,"\"namespace\":\"demo\",",""),"${raw}{}"
+    ] {
+        assert raw != wrong && read_timeline("th","turn",saved,wrong).is_none()
+    }
+    let wide = ""
+    for _ in 0..WIRE_LIMIT { wide.push(" ") }
+    assert read_timeline("th","turn",saved,"${raw}${wide}").is_none()
+    let repeated = Vec.new<str>()
+    for _ in 0..(MAX_OBSERVATIONS-1) { repeated.push(known.clone()) }
+    assert sample_updates(repeated).is_some()
+    repeated.push(known.clone())
+    assert sample_updates(repeated).is_none()
+}
+
+test "timeline a clock can seal output without inventing an outcome and a later compatible report fills it once" {
+    let pending = notice(r#""status":"inProgress","success":null,"completedAtMs":0"#)
+    let clock = notice(r#""completedAtMs":90"#)
+    let mixed = notice(r#""status":"completed","contentItems":[{"type":"inputText","text":"changed"}]"#)
+    let finish = notice(r#""status":"completed","success":true,"completedAtMs":90"#)
+    let .Some(log) = sample_updates([pending,tool_text("known"),clock,mixed,finish.clone(),finish.clone()]) else { assert false; return }
+    assert log.steps[1].result.stage == .Running && log.steps[1].result.ended.is_none()
+    let sealed = log.steps[3].result
+    assert sealed.stage == .Unverified && sealed.awaiting_outcome && sealed.ended == .Some(90u64)
+    assert log.steps[4].effect == .OutputConflict && log.steps[4].result.awaiting_outcome
+    assert log.steps[5].effect == .Added && log.steps[6].effect == .Repeat
+    for i in 5..7u64 {
+        let r = log.steps[i].result
+        assert r.stage == .Completed && !r.awaiting_outcome && r.settled_at == .Some(4u64)
+        assert r.text[0] == "known" && r.ended == .Some(90u64)
+    }
+    let timed = notice(r#""status":"inProgress","completedAtMs":90"#)
+    let .Some(again) = sample_updates([timed.clone(),timed,finish.clone()]) else { assert false; return }
+    assert again.steps[2].effect == .Repeat && again.steps[2].result.stage == .Unverified
+    assert again.steps[3].result.stage == .Completed && again.steps[3].result.settled_at == .Some(2u64)
+    let .Some(empty) = sample_updates([finish,tool_text("report"),notice(r#""contentItems":[],"durationMs":50"#)]) else { assert false; return }
+    assert empty.steps[3].effect == .OutputConflict && empty.steps[3].result.duration_ms.is_none()
+    let .Some(raw) = sample_updates([notice(r#""status":"interrupted""#),notice(r#""status":"failed""#)]) else { assert false; return }
+    assert raw.steps[2].effect == .StatusConflict && raw.steps[2].result.stage == .Interrupted
+}
+
+test "timeline exact final comparison and an independently settled prior result are both required" {
+    let .Some(review) = timeline_examples() else { assert false; return }
+    let row = review.rows[2]
+    let raw = timeline_sample(review.thread,row)
+    let wrong = changed_wire(raw,"10 AM.","11 AM.")
+    let lost = changed_wire(raw,"The time is blank.","The time is missing.")
+    for source in [wrong,lost] {
+        assert source != raw && read_timeline(review.thread,row.turn,row.pair.saved,source).is_some()
+        assert checked_timeline(review.thread,row,source).is_none()
+    }
+    let only_last = changed_wire(raw,"\"status\":\"completed\",\"success\":true,\"contentItems\":[{\"type\":\"inputText\",\"text\":\"Friday is printed. The time is blank.\"}],\"completedAtMs\":3490","\"status\":\"inProgress\"")
+    assert only_last != raw && checked_timeline(review.thread,row,only_last).is_none()
+    let changed = row.clone()
+    changed.pair.saved.duration_ms = .Some(99u64)
+    assert checked_timeline(review.thread,changed,raw).is_none()
+    let swapped = changed_wire(raw,"\"status\":\"inProgress\",\"startedAtMs\":3000","\"status\":\"failed\"")
+    assert swapped != raw && read_timeline(review.thread,row.turn,row.pair.saved,swapped).is_none()
+}
+
+test "timeline invocation progress and owner ends cannot cross into the complete history reader" {
+    let saved = sparse_saved()
+    let pending = notice(r#""namespace":"demo","tool":"read","arguments":{"nested":{"a":1,"b":2},"list":[1,2]},"status":"inProgress","success":null,"contentItems":null,"durationMs":null"#)
+    let owner = owner_event("interrupted")
+    let complete = notice(r#""namespace":"demo","tool":"read","arguments":{"list":[1,2],"nested":{"a":1,"b":2}},"status":"completed","success":true,"contentItems":[{"type":"inputText","text":"report"}]"#)
+    for item in [pending.clone(),owner,changed_wire(complete,"completed","interrupted"),changed_wire(complete,"completed","inProgress")] {
+        let value = try { std.json.decode<std.json.Value>(item)? } catch { _ => { assert false; return } }
+        assert history_part(value,saved.id).is_none() && sparse_call(value).is_none()
+    }
+    let checked = try { std.json.decode<std.json.Value>(complete)? } catch { _ => { assert false; return } }
+    assert history_part(checked,saved.id).is_some() && sparse_call(checked).is_some()
+    let .Some(log) = sample_updates([pending,complete]) else { assert false; return }
+    assert log.steps[1].effect == .Repeat && log.steps[2].result.stage == .Completed
+}
+
+test "timeline empty lists carry no readable text and can be filled after a terminal empty report" {
+    let empty = notice(r#""status":"inProgress","contentItems":[]"#)
+    let partial = tool_text("partial")
+    let .Some(log) = sample_updates([partial,empty.clone(),owner_event("interrupted")]) else { assert false; return }
+    assert log.steps[2].update.explicit_empty && log.steps[2].update.call.text.is_empty()
+    assert log.steps[2].result.text[0] == "partial" && log.steps[2].effect == .Repeat
+    assert log.steps[3].result.stage == .Interrupted && log.steps[3].result.text[0] == "partial"
+    let ended = notice(r#""status":"completed","contentItems":[]"#)
+    let .Some(later) = sample_updates([ended,tool_text("late"),empty]) else { assert false; return }
+    assert later.steps[1].update.explicit_empty && later.steps[1].result.text.is_empty()
+    assert later.steps[2].effect == .Added && later.steps[2].result.text[0] == "late"
+    assert later.steps[2].result.stage == .Completed && later.steps[2].result.settled_at == .Some(2u64)
+    assert later.steps[3].effect == .StatusConflict && later.steps[3].result.text[0] == "late"
+}

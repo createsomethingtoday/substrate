@@ -1,0 +1,57 @@
+namespace substrate
+
+// Keep the original worker until a new, empty provider thread is ready.
+// This pool is never used to send a user turn or to write an archive.
+fn compact_step(mut primary:Vec<BotWorker>,mut next:Vec<BotWorker>,mut s:State,exe:str,launch:bool)
+    needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock} {
+    let before = s.compact.chat.stage
+    if !s.compact.open || before == .Failed || before == .Closed {
+        if !bot_reap(mut next) {s.notice = "Temporary chat cleanup failed."}
+        return
+    }
+    let source_ok=if s.compact.reconnect {primary.is_empty()} else {primary.len()==1 && primary[0].session==s.bot.session}
+    if !compact_bound(s) || !source_ok || s.compact.chat.profile!=s.bot.profile ||
+        !fleet_route(s.compact.chat) || s.compact.chat.at != s.bot.at || s.compact.chat.requests != 0 ||
+        s.compact.chat.config != s.bot.config || s.compact.chat.key != s.bot.key ||
+        (before != .Connecting && before != .Checked && before != .Starting && before != .Opening) {
+        bot_failed(mut s.compact.chat,.Unsupported)
+    } else if next.is_empty() {
+        if before == .Connecting && launch {
+            let issue = bot_launch(mut next,s.compact.chat,exe,BotAccess {desktop:true})
+            if issue != .None {bot_failed(mut s.compact.chat,issue)}
+        } else {bot_failed(mut s.compact.chat,.Transport)}
+    } else if next[0].session != s.compact.chat.session || next[0].wire.requests != 0 || next[0].fixed {
+        bot_failed(mut s.compact.chat,.Unsupported)
+    } else {
+        bot_poll(mut next[0],mut s.compact.chat,BotAccess {desktop:true})
+    }
+    if before != s.compact.chat.stage {s.refresh = true}
+    if before != .Checked && s.compact.chat.stage == .Checked {s.compact.focus = true}
+    if s.compact.chat.stage == .Ready {
+        if s.compact.chat.fleet_context is .Some(c) && c.channels.is_empty() && !c.quick &&
+            c.instructions == fleet_instructions(s.fleet[s.desk.active],.None) &&
+            compact_history(s.compact) == .Some(c.history.clone()) {
+            let worker = try {next.swap_remove(0)?} catch {_ => {bot_failed(mut s.compact.chat,.Transport);return}}
+            if !bot_reap(mut primary) {s.notice = "Previous chat cleanup failed."}
+            primary.push(move worker)
+            let lines = compact_lines(s.compact)
+            let b = s.compact.chat.clone()
+            b.lines = lines.clone()
+            b.draft = s.bot.draft.clone()
+            b.focus_draft = true
+            s.memory = FleetMemory {owner:b.key.clone(),archive:s.memory.archive.clone(),saving:s.memory.saving,
+                prior:move lines,resume:c.history.clone()}
+            s.fleet_skill = .None
+            s.service_token += 1
+            s.bot = move b
+            if s.aside.exists {s.aside.owner = s.bot.session}
+            s.page = 0
+            s.ink = StreamInk {}
+            s.copy_target = .None
+            compact_reset(mut s)
+            return
+        }
+        bot_failed(mut s.compact.chat,.Unsupported)
+    }
+    if s.compact.chat.stage == .Failed && !bot_reap(mut next) {s.notice = "Temporary chat cleanup failed."}
+}

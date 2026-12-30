@@ -1,0 +1,250 @@
+namespace substrate
+
+test "session continuity recalls only this chat's completed Codex prompt across a restart" {
+    provide { std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let workers = Vec.new<Worker>()
+        defer shutdown(move workers)
+        let (pid, seed) = std.sys.Fs.temp_seed("session")
+        let root = ".blood/session-${pid}-${seed}"
+        std.sys.Fs.create_dir_mode(root, 448u32)?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let s = State { desk: new_desk() }
+        open_space(mut s.desk, "local/bobbin")
+        new_chat(mut s.desk)
+        let here = current(s.desk)
+        assert run_dialogue(mut workers, mut s, exe, .Codex, "Check the April brief ☕")
+        draft(mut s.desk, "Private local note")
+        assert submit(mut s.desk) == .Note
+        assert run_dialogue(mut workers, mut s, exe, .Script, "Another process")
+        open_space(mut s.desk, "runtime:lab/bobbin")
+        assert run_dialogue(mut workers, mut s, exe, .Codex, "A different host")
+        open_space(mut s.desk, "local/bobbin")
+        assert current(s.desk) == here && save_desk(s.desk, root)
+        let .Some(reopened) = load_desk(root) else { assert false; return }
+        s.desk = move reopened
+        pump_once(mut workers, mut s, exe)
+        assert workers.is_empty()
+        assert run_dialogue(mut workers, mut s, exe, .Codex, "recall")
+        let c = s.desk.spaces[here.space].chats[here.chat]
+        assert c.lines[c.lines.len()-1].body == "Previous prompt\nCheck the April brief ☕"
+        assert run_dialogue(mut workers, mut s, exe, .Codex, "recall")
+        let again = s.desk.spaces[here.space].chats[here.chat]
+        assert again.lines[again.lines.len()-1].body == "Previous prompt\nCheck the April brief ☕"
+        assert valid_desk(s.desk)
+    }
+}
+
+test "session recall before a completed exchange never emits an empty delta" {
+    provide { std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let workers = Vec.new<Worker>()
+        defer shutdown(move workers)
+        let s = State { desk: new_desk() }
+        new_chat(mut s.desk)
+        let here = current(s.desk)
+        assert run_dialogue(mut workers, mut s, exe, .Codex, "recall")
+        let c = s.desk.spaces[here.space].chats[here.chat]
+        assert c.turns[0].end == .Complete
+        assert c.lines[1].body == "No earlier completed prompt."
+    }
+}
+
+test "session dispatcher never launches an orphaned reserved or acknowledged turn" {
+    provide { std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let workers = Vec.new<Worker>()
+        defer shutdown(move workers)
+        for ack in [false, true] {
+            let s = State { desk: new_desk() }
+            new_chat(mut s.desk)
+            let at = current(s.desk)
+            assert start_turn(mut s.desk, "task Never repeat", .Codex) == .Started
+            let run = run_id(at, 1)
+            let turn = if ack { "turn_${run}" } else { "" }
+            s.desk.spaces[at.space].chats[at.chat].turns[0].link =
+                .Some(SessionLink { number: 1, thread: "thr_${run}", turn: move turn })
+            assert valid_desk(s.desk)
+            pump_once(mut workers, mut s, exe)
+            assert workers.is_empty() && live_count(s.desk) == 0 && s.desk.items.is_empty()
+            let c = s.desk.spaces[at.space].chats[at.chat]
+            assert c.turns[0].end == (if ack { TurnEnd.Interrupted } else { TurnEnd.Uncertain })
+            assert recovery_target(c) == .Some(0u64) && valid_desk(s.desk)
+        }
+    }
+}
+
+fn start_trial(mut d: Desk, trial: Trial, prompt: str = "recall") -> bool {
+    let at = current(d)
+    draft(mut d, "/codex ${prompt}")
+    d.spaces[at.space].chats[at.chat].trial = trial
+    submit(mut d) == .Started
+}
+
+fn await_writer(mut pool: Vec<Worker>, mut s: State, exe: str) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let at = current(s.desk)
+    for _ in 0..120u64 {
+        pump_once(mut pool, mut s, exe)
+        let .Some(opening) = s.desk.spaces[at.space].chats[at.chat].opening else { return false }
+        if opening.refusals >= 2 { return true }
+    }
+    false
+}
+
+test "session release retries only the same thread and dispatches the draft once" {
+    provide { std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let pool = Vec.new<Worker>()
+        defer shutdown(move pool)
+        let s = State { desk: new_desk() }
+        new_chat(mut s.desk)
+        let at = current(s.desk)
+        assert run_dialogue(mut pool, mut s, exe, .Codex, "Review April")
+        assert start_trial(mut s.desk, .Wait)
+        assert await_writer(mut pool, mut s, exe)
+        let waiting = s.desk.spaces[at.space].chats[at.chat]
+        assert waiting.turns.len() == 1 && !running(waiting) && waiting.draft == "/codex recall"
+        assert valid_desk(s.desk) && live_count(s.desk) == 1 && pool.len() == 1
+        assert submit(mut s.desk) == .Busy
+        draft(mut s.desk, "edit while waiting")
+        assert s.desk.spaces[at.space].chats[at.chat].draft == "/codex recall"
+        let began = pool[0].began
+        let before = pool[0].activity
+        pump_workers(mut pool, mut s, exe, before + writer_delay(2) - 1)
+        assert pool[0].rpc.phase == .Backoff && pool[0].rpc.refusals == 2
+        // Test the actual delays against the worker's monotonic clock.
+        for _ in 0..100u64 {
+            let now = if pool[0].rpc.phase == .Backoff { pool[0].activity + writer_delay(pool[0].rpc.refusals) } else { pool[0].activity }
+            pump_workers(mut pool, mut s, exe, now)
+            if pool.is_empty() || pool[0].rpc.phase == .Turn { break }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        assert pool.len() == 1 && pool[0].rpc.phase == .Turn && pool[0].began == began
+        assert drain_processes(mut pool, mut s, exe)
+        let c = s.desk.spaces[at.space].chats[at.chat]
+        assert c.turns.len() == 2 && c.lines.len() == 4 && c.draft.is_empty()
+        let .Some(first) = c.turns[0].link else { assert false; return }
+        let .Some(next) = c.turns[1].link else { assert false; return }
+        assert next.number == 2 && next.refusals == 3 && first.thread == next.thread && first.turn != next.turn
+        assert c.turns[1].end == .Complete && c.lines[3].body == "Previous prompt\nReview April"
+        assert valid_desk(s.desk)
+    }
+}
+
+test "session cancellation retires the old wait without a late retry or stale stop" {
+    provide { std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let pool = Vec.new<Worker>()
+        defer shutdown(move pool)
+        let s = State { desk: new_desk() }
+        new_chat(mut s.desk)
+        let at = current(s.desk)
+        let cmds = ui.Cmds.new<Msg>()
+        assert run_dialogue(mut pool, mut s, exe, .Codex, "Original")
+        assert start_trial(mut s.desk, .Busy)
+        assert await_writer(mut pool, mut s, exe)
+        let token = stop_token(at, s.desk.spaces[at.space].chats[at.chat])
+        let until = pool[0].began + WRITER_BUDGET_NS
+        on(mut s, .Close, mut cmds)
+        assert next_run(s.desk) == .Some(at)
+        on(mut s, .Stop(at, token.clone()), mut cmds)
+        assert live_count(s.desk) == 1
+        on(mut s, .GoRun, mut cmds)
+        on(mut s, .Stop(at, token.clone()), mut cmds)
+        let c = s.desk.spaces[at.space].chats[at.chat]
+        assert c.unsent == .Cancelled && c.draft == "/codex recall" && c.turns.len() == 1
+        assert c.opening.is_none() && valid_desk(s.desk)
+        // Submit again before the old child is collected. Its monotonic
+        // deadline and its delayed Stop button cannot cancel the new epoch.
+        assert submit(mut s.desk) == .Started
+        on(mut s, .Stop(at, token.clone()), mut cmds)
+        assert live_count(s.desk) == 1
+        pump_workers(mut pool, mut s, exe, until)
+        assert pool.len() == 1 && pool[0].epoch == 2 && pool[0].rpc.refusals == 0
+        assert drain_processes(mut pool, mut s, exe)
+        pump_workers(mut pool, mut s, exe, until + WRITER_BUDGET_NS)
+        assert pool.is_empty() && live_count(s.desk) == 0 && valid_desk(s.desk)
+        let after = s.desk.spaces[at.space].chats[at.chat]
+        assert after.turns.len() == 2 && after.lines[3].body == "Previous prompt\nOriginal"
+    }
+}
+
+test "session deadline mismatch and failed dispatch save preserve the exact unsent draft" {
+    provide { std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let pool = Vec.new<Worker>()
+        defer shutdown(move pool)
+        let s = State { desk: new_desk() }
+        let (pid, seed) = std.sys.Fs.temp_seed("no-root")
+        let missing = ".blood/no-root-${pid}-${seed}"
+        new_chat(mut s.desk)
+        let at = current(s.desk)
+        assert run_dialogue(mut pool, mut s, exe, .Codex, "Earlier prompt")
+        assert writer_delay(1) == 0 && writer_delay(2) == 1_000_000_000 && writer_delay(3) == 2_000_000_000
+        assert writer_delay(4) == 4_000_000_000 && writer_delay(5) == 8_000_000_000
+        assert writer_delay(6) == 15_000_000_000 && writer_delay(36) == 15_000_000_000
+        assert elapsed(1, 2, 100 + WRITER_BUDGET_NS.to_i64(), 100, WRITER_BUDGET_NS)
+        for trial in [Trial.Busy, .Mismatch, .Normal] {
+            let exact = "  /codex  task Keep this ☕   "
+            draft(mut s.desk, exact)
+            s.desk.spaces[at.space].chats[at.chat].trial = trial
+            s.local = trial == .Normal
+            assert submit(mut s.desk) == .Started
+            if trial == .Busy {
+                assert await_writer(mut pool, mut s, exe)
+                let until = pool[0].began + WRITER_BUDGET_NS
+                pump_workers(mut pool, mut s, exe, until)
+                pump_workers(mut pool, mut s, exe, until + 1)
+            } else { assert drain_processes(mut pool, mut s, exe, missing) }
+            let c = s.desk.spaces[at.space].chats[at.chat]
+            assert c.unsent == (if trial == .Busy { Unsent.Busy } else if trial == .Normal { Unsent.Save } else { Unsent.Refused })
+            assert c.draft == exact && c.turns.len() == 1 && c.lines.len() == 2 && !active_chat(c)
+            assert pool.is_empty() && s.desk.items.is_empty() && valid_desk(s.desk)
+        }
+        assert s.save_failed && !std.sys.Fs.exists(missing)?
+    }
+}
+
+test "session writer waits stay separate from another host and its approval" {
+    provide { std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let pool = Vec.new<Worker>()
+        defer shutdown(move pool)
+        let s = State { desk: new_desk() }
+        open_space(mut s.desk, "local/bobbin")
+        let here = current(s.desk)
+        assert run_dialogue(mut pool, mut s, exe, .Codex, "First local note")
+        open_space(mut s.desk, "runtime:lab/bobbin")
+        let lab = current(s.desk)
+        assert run_dialogue(mut pool, mut s, exe, .Codex, "First lab note")
+        open_space(mut s.desk, "local/bobbin")
+        assert start_trial(mut s.desk, .Busy)
+        assert await_writer(mut pool, mut s, exe)
+        let held_pid = pool[0].child.pid()
+        let held_run = pool[0].run.clone()
+        open_space(mut s.desk, "runtime:lab/bobbin")
+        assert start_turn(mut s.desk, "task Recheck lab", .Codex) == .Started
+        let .Some(proposal) = await_request(mut pool, mut s, exe, lab) else { assert false; return }
+        assert pool.len() == 2 && pool[1].run == proposal.run && held_run != proposal.run
+        let lab_pid = pool[1].child.pid()
+        assert live_count(s.desk) == 2 && next_run(s.desk) == .Some(lab)
+        open_space(mut s.desk, "local/bobbin")
+        decide_tool(mut s, proposal, true)
+        assert s.vote.is_none()
+        stop_pending(mut s.desk)
+        pump_once(mut pool, mut s, exe)
+        assert reaped(held_pid) && pool.len() == 1 && pool[0].child.pid() == lab_pid
+        assert live_count(s.desk) == 1 && next_run(s.desk) == .Some(lab)
+        open_space(mut s.desk, "runtime:lab/bobbin")
+        decide_tool(mut s, proposal, true)
+        assert drain_processes(mut pool, mut s, exe) && reaped(lab_pid)
+        assert s.desk.items.len() == 1 && s.desk.items[0].owner == "runtime:lab/bobbin"
+        let held = s.desk.spaces[here.space].chats[here.chat]
+        assert held.unsent == .Cancelled && held.turns.len() == 1 && held.draft == "/codex recall"
+        open_space(mut s.desk, "local/bobbin")
+        assert submit(mut s.desk) == .Started && drain_processes(mut pool, mut s, exe)
+        let result = s.desk.spaces[here.space].chats[here.chat]
+        assert result.lines[result.lines.len()-1].body == "Previous prompt\nFirst local note"
+        assert s.desk.items.len() == 1 && valid_desk(s.desk)
+    }
+}

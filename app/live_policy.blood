@@ -1,0 +1,153 @@
+namespace substrate
+
+// An observer can describe the signed-in state. It cannot grant authority to
+// enter it. All protocol fields retained past shutdown have a closed vocabulary.
+@derive(Copy, Eq, std.Json)
+enum LiveEnd { Pending, Confirmed, Provider, Setup, Deadline, Incomplete, UnexpectedText, UncleanExit, Cleanup, Display, Reservation }
+
+@derive(std.Json)
+struct LiveTrace {
+    outcome: LiveEnd = .Pending
+    phase: ChatWirePhase = .Initialize
+    issue: BotIssue = .None
+    retry_cause: BotIssue = .None
+    signal: LiveSignal = .None
+    reason: LiveReason = .None
+    detail: StartupDetail = .None
+    signed_out: bool = false
+    catalog: LiveCatalog = .Unknown
+    warnings: u64 = 0
+    advisory: LiveAdvisory = .None
+    pressed: bool = false
+    launched: bool = false
+    init_sent: bool = false
+    ready_sent: bool = false
+    account_reads: u64 = 0
+    read_written: bool = false
+    account_checked: bool = false
+    check_visible: bool = false
+    start_pressed: bool = false
+    thread_requests: u64 = 0
+    role_written: bool = false
+    thread_opened: bool = false
+    composer_focused: bool = false
+    send_pressed: bool = false
+    send_reserved: bool = false
+    turn_requests: u64 = 0
+    turn_written: bool = false
+    turn_accepted: bool = false
+    turn_started: bool = false
+    message_done: bool = false
+    completed: bool = false
+    exact_text: bool = false
+    visible_in_chat: bool = false
+    eof: bool = false
+    clean_exit: bool = false
+    reaped: bool = false
+    cleaned_up: bool = false
+    desk_unchanged: bool = false
+    tool_replies: u64 = 0
+    refresh_requested: bool = false
+    automatic_retry: bool = false
+}
+
+@derive(std.Json)
+struct LiveReceipt {
+    schema: u64 = 1
+    source: AccountSource
+    reservation: str
+    began: str
+    ended: str
+    trace: LiveTrace
+    verified: bool
+}
+
+fn live_diagnostic(detail: StartupDetail, signal: LiveSignal, reason: LiveReason) -> str {
+    if detail == .AccountCheckFailed && reason != .None { return live_reason_label(reason) }
+    if detail == .AccountCheckFailed || detail == .StartupFailed || detail == .ChatOpeningFailed {
+        if signal == .Internal && detail == .AccountCheckFailed { return "Codex reported an internal error during the account check." }
+        if signal == .Internal || signal == .InvalidRequest || signal == .MissingMethod || signal == .Notification ||
+            signal == .Malformed || signal == .Busy { return live_signal_label(signal) }
+    }
+    startup_label(detail)
+}
+
+fn live_contract() -> bool {
+    account_protocol_ok() && BOT_CHECK_TEXT == "Reply with exactly SUBSTRATE_BLOOD_OK" && PLAN_MATCH == "SUBSTRATE_BLOOD_OK" &&
+        bot_opening("local/kata") == live_peer_expected(3) && bot_expected_wire(LIVE_PEER_THREAD) == live_peer_expected(4)
+}
+
+// Preserve the tool/refresh error taxonomy in the shared decoder. A reply
+// already present in the initialize chunk cannot confirm the account, even
+// when that reply spans multiple later reads.
+fn live_accept_line(phase: ChatWirePhase, raw: str, after_read: bool) -> bool {
+    if phase != .Initialize && phase != .Account && phase != .Checked { return true }
+    if plan_frame(raw) is .Some(frame) {
+        let method = rpc_text(frame,"method")
+        if method.starts_with("thread/") || method.starts_with("turn/") || method.starts_with("item/") { return false }
+        if phase == .Account && !after_read && rpc_has(frame,"id") { return false }
+    } else if phase == .Account && !after_read { return false }
+    true
+}
+
+fn live_fixed(w: BotWorker, b: BotChat, access: BotAccess) -> bool {
+    w.fixed && !access.desktop && access.budget.is_none() && access.scenario == "sample" &&
+        w.session != 0 && b.session == w.session && b.at == .Some(w.owner) && b.route == w.route &&
+        b.route == .Codex && b.key == "local/kata" && b.name == "Kata" && b.account_checked &&
+        w.ready_sent && w.account_reads == 1 && w.read_written && !b.leaving && b.action_stamp != 0 &&
+        !w.wire.closed && w.wire.fault == .None && w.wire.requests == 0 && w.wire.next_id == 4 &&
+        w.pending.is_empty() && b.requests == 0 && b.lines.is_empty() && !w.turn_written
+}
+fn live_may_open(w: BotWorker, b: BotChat, access: BotAccess) -> bool {
+    live_fixed(w,b,access) && w.allow_open && !w.allow_turn && !w.role_written &&
+        w.wire.phase == .Checked && !b.open_requested && !b.opened && b.draft.is_empty() && b.stage == .Starting
+}
+fn live_may_send(w: BotWorker, b: BotChat, access: BotAccess) -> bool {
+    live_fixed(w,b,access) && !w.allow_open && w.allow_turn && w.role_written &&
+        w.wire.phase == .Ready && !w.wire.thread.is_empty() && b.open_requested && b.opened &&
+        b.draft == BOT_CHECK_TEXT && b.stage == .Queued && !b.oversized
+}
+
+fn live_complete(t: LiveTrace) -> bool {
+    t.outcome == .Confirmed && t.phase == .Complete && t.catalog == .ChatGPT && t.issue == .None && t.retry_cause == .None &&
+        t.signal == .None && t.reason == .None && t.detail == .None && !t.signed_out &&
+        t.pressed && t.launched && t.init_sent && t.ready_sent && t.account_reads == 1 && t.read_written &&
+        t.account_checked && t.check_visible && t.start_pressed && t.thread_requests == 1 && t.role_written &&
+        t.thread_opened && t.composer_focused && t.send_pressed && t.send_reserved &&
+        t.turn_requests == 1 && t.turn_written && t.turn_accepted && t.turn_started && t.message_done &&
+        t.completed && t.exact_text && t.visible_in_chat && t.eof && t.clean_exit && t.reaped &&
+        t.cleaned_up && t.desk_unchanged && t.tool_replies == 0 && !t.refresh_requested && !t.automatic_retry
+}
+
+fn live_trace_valid(t: LiveTrace) -> bool {
+    if (t.warnings == 0 && t.advisory != .None) || (t.warnings == 1 && t.advisory == .Mixed) { return false }
+    if t.outcome == .Pending || t.warnings > 32768 || t.account_reads > 1 || t.thread_requests > 1 ||
+        t.turn_requests > 1 || t.tool_replies != 0 || t.refresh_requested || t.automatic_retry ||
+        t.phase == .Failed || t.phase == .Cancelled || t.phase == .Stopping { return false }
+    if t.outcome == .Confirmed { return live_complete(t) }
+    if (t.launched && !t.pressed) || (t.init_sent && !t.launched) || (t.ready_sent && !t.init_sent) || t.ready_sent != (t.account_reads == 1) ||
+        (t.read_written && !t.ready_sent) || (t.account_checked && !t.read_written) ||
+        (t.check_visible && !t.account_checked) || (t.start_pressed && !t.check_visible) ||
+        (t.thread_requests == 1 && !t.start_pressed) || (t.role_written && t.thread_requests == 0) ||
+        (t.thread_opened && !t.role_written) || (t.composer_focused && !t.thread_opened) ||
+        (t.send_pressed && !t.composer_focused) || (t.send_reserved && !t.send_pressed) ||
+        (t.turn_requests == 1 && !t.send_reserved) || (t.turn_written && t.turn_requests == 0) ||
+        ((t.turn_accepted || t.turn_started || t.message_done) && !t.turn_written) ||
+        (t.completed && (!t.turn_accepted || !t.turn_started || !t.message_done)) ||
+        (t.exact_text && !t.completed) || (t.visible_in_chat && !t.exact_text) ||
+        (t.eof && !t.launched) || (t.clean_exit && !t.eof) || (t.reaped && !t.launched) { return false }
+    if t.account_checked && t.catalog != .ChatGPT { return false }
+    if t.signed_out != (t.catalog == .SignedOut) { return false }
+    if t.signed_out && (t.phase != .Account || t.account_checked || t.issue != .SignIn) { return false }
+    if t.reason != .None && (t.phase != .Account || t.detail != .AccountCheckFailed ||
+        t.signal != .Internal || t.issue != .Service) { return false }
+    if t.outcome == .Provider && t.issue == .None { return false }
+    if t.outcome == .UnexpectedText && (!t.completed || t.exact_text) { return false }
+    if t.outcome == .Cleanup && t.cleaned_up { return false }
+    if t.outcome == .UncleanExit && t.clean_exit && t.reaped { return false }
+    if t.phase == .Account && (!t.init_sent || t.account_checked) { return false }
+    if t.phase == .Opening && (t.thread_requests != 1 || t.thread_opened) { return false }
+    if t.phase == .Ready && !t.thread_opened { return false }
+    if (t.phase == .Streaming || t.phase == .Complete) && !t.turn_written { return false }
+    true
+}

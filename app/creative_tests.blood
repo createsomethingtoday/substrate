@@ -1,0 +1,61 @@
+namespace substrate
+
+test "creative opt in enables native image tool only for linked image mode" {
+    let dir = "/private/tmp/fixture"
+    for linked in [false,true] {
+        for creative in [false,true] {
+            let args = bot_server_command("/fixture/client",dir,"/Users/fixture",linked,creative).args
+            assert args.contains("features.image_generation=true")==(linked && creative)
+            assert args.contains("features.image_generation=false")!= (linked && creative)
+            assert args.contains("features.shell_tool=false") && args.contains("features.plugins=false")
+        }
+    }
+}
+
+test "legacy image route stays isolated from context" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let s = fleet_picker_fixture()
+        s.ctx_default = true
+        s.fleet_tab = 4
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s,.Fleet(.Access(.Images)),mut cmds)
+        assert !ctx_default_for(s) && !s.memory.host && !quick_clean(s)
+        on(mut s,.Fleet(.Access(.Context)),mut cmds)
+        assert ctx_default_for(s)
+    }
+}
+
+test "creative bot pipe verifies image only turn persists PNG without trusting provider path" {
+    provide {std.sys.Host,ui.WindowHost} {
+        if std.sys.Env.var("SUBSTRATE_HOST_PEER")!=.Some("1") {return}
+        let s = fleet_picker_fixture()
+        s.ctx_default = true
+        s.fleet_tab = 4
+        let cmds = ui.Cmds.new<Msg>()
+        s.autonomous = true
+        on(mut s,.Fleet(.Continue),mut cmds)
+        bot_test_event(mut s,.Connect)
+        assert creative_chat(s.bot) && bot_target(s)
+        let peer = bot_fixture_command(std.sys.Fs.resolve(".blood/host-candidate")?,"create-image")
+        assert peer.program==SUB_SANDBOX && peer.args[1].contains("(deny network*)")
+        let pool = Vec.new<BotWorker>()
+        defer bot_shutdown(move pool)
+        assert bot_child(mut pool,s.bot,peer,"")
+        assert daily_wait(mut pool[0],mut s,.Checked)
+        bot_test_event(mut s,.StartChat)
+        assert daily_wait(mut pool[0],mut s,.Ready)
+        bot_test_send(mut s,"Create a test pixel")
+        assert daily_wait(mut pool[0],mut s,.Completed)
+        let root = sub_scratch()?
+        defer {let _ = try std.sys.Fs.remove_tree(root)}
+        creative_collect(mut pool[0],mut s.bot,root)
+        assert s.bot.image_path.starts_with("${root}/images/") && s.bot.image_path.ends_with(".png")
+        assert s.bot.lines[1].body=="PNG saved on this Mac." && pool[0].wire.image_result.is_empty()
+        let win = ui.Window.open(550.0,460.0,"Creative fixture",.Light,.Headless {scale:.Scale1x})
+        defer win.close()
+        let texture = creative_upload(mut win,s.bot.image_path)
+        assert !texture.handle.is_none() && texture.w==1.0 && texture.h==1.0
+        win.release_image(texture.handle)
+    }
+}

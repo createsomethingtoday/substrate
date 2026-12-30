@@ -1,0 +1,62 @@
+namespace substrate
+
+fn import_view(s:State,mut v:ui.View<Msg>) {
+    let .Some(p) = s.package_preview else { return }
+    let small = v.width() < 700.0
+    let pad:f32 = if small { 16.0 } else { 32.0 }
+    let title = label_style(mut v,24.0,INK,true)
+    let text = label_style(mut v,14.0,BODY,false)
+    let label = label_style(mut v,13.0,INK,true)
+    let quiet = label_style(mut v,12.0,MUTED,false)
+    let primary = bot_primary(mut v)
+    let cancel = action_style(mut v,CHROME,INK,13.0,true)
+    let paper = surface(mut v,PAPER,0.0)
+    let card = surface(mut v,CHROME,10.0)
+    v.key(.Escape,ui.Mods {},.Quit)
+    v.key(.Char(113u32),ui.Mods {cmd:true},.Quit)
+    v.col("package",ui.Box {w:.Fill,h:.Fill,style:paper,pad:ui.Insets.xy(pad,pad),gap:12.0}) { mut v =>
+        v.text("label",if s.package_saved { if p.activated { "Substrate   /   Activated locally" } else { "Substrate   /   Staged locally" } } else { "Substrate   /   Review bot package" },label)
+        v.col("identity",ui.Box {w:.Fill,pad:ui.Insets.xy(16.0,12.0),gap:5.0,style:card}) { mut v =>
+            v.text_box("name",p.bot.name,.Fill,.Hug,title)
+            v.text_box("purpose",p.bot.purpose,.Fill,.Hug,text)
+            v.text("hint","Suggested provider · ${p.bot.agent}     /     No account connected",quiet)
+        }
+        v.scroll("parts",ui.Box {h:.Fill,gap:6.0}) { mut v =>
+            v.text("role","Role excerpt   ·   Untrusted text",label)
+            v.text_box("excerpt",s.package_role,.Fill,.Hug,text)
+            v.text("include","Files in this copy   ·   ${p.paths.len()}",label)
+            for i in 0..p.paths.len() { v.text_box("path-${i}",p.paths[i],.Fill,.Hug,text) }
+            v.text("automation","Disabled   ·   No permissions granted",label)
+            let rows = ["Schedules","Events","Connectors","Tools"]
+            let values = [std.text.join(p.bot.schedules,", "),std.text.join(p.bot.events,", "),std.text.join(p.bot.connectors,", "),std.text.join(p.bot.tools,", ")]
+            for i in 0..rows.len() {
+                let detail = if values[i].is_empty() { "None" } else { values[i].clone() }
+                v.text_box("row-${i}","${rows[i]}  ·  ${detail}",.Fill,.Hug,text)
+            }
+            v.text_box("missing","Account access, chat history and credentials stay separate.",.Fill,.Hug,quiet)
+            v.text_box("hash","SHA-256  ${p.sha256}",.Fill,.Hug,quiet)
+        }
+        v.text_box("notice",if !s.notice.is_empty() { s.notice.clone() } else if p.activated { "Activation verified. Open a disconnected chat with this bot." } else if s.package_saved { "Local copy verified. The bot is inactive." } else { "Local copy only. Tools, schedules and connections stay off." },.Fill,.Hug,text)
+        v.row("controls",ui.Box {gap:10.0,align:.Center}) { mut v =>
+            if !s.package_saved { v.button_styled("stage","Stage local copy",primary,.StagePackage) }
+            if s.package_saved && p.bot.agent == "codex" {
+                v.button_styled("review",if p.activated { "Open bot" } else { "Review activation" },primary,.ReviewActivation)
+            }
+            v.button_styled("close",if s.package_saved { "Done" } else { "Cancel" },cancel,.Quit)
+        }
+    }
+}
+
+fn import_commit(mut s:State,source:str,root:str = IMPORT_HOME) needs {std.sys.Fs} {
+    if !s.package_pending || s.package_saved { return }
+    s.package_pending = false
+    let .Some(p) = s.package_preview else { return }
+    s.notice = ""
+    s.package_saved = import_stage(source,p.sha256,root)
+    if !s.package_saved { s.notice = "Copy not saved. Check for a duplicate, a changed file or a storage error." }
+}
+
+fn import_window(source:str,move info:ImportPreview,move role:str,saved:bool) -> u8 needs {DeviceNative,ConnectorPrompt,FleetKeychain,std.os.Libc,std.Unsafe,ui.WindowHost,std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Env} {
+    desktop_run(State {desk:new_desk(),package_preview:.Some(move info),package_role:move role,
+        package_saved:saved,package_source:source.clone()})
+}

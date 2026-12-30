@@ -1,0 +1,66 @@
+namespace substrate
+
+// Owner-authored role and launch preferences only. No account, permission or credential fields.
+@derive(Eq, std.Json)
+struct DailyConfig {
+    agent: ChatService = .Codex
+    model: str = ""
+    effort: str = ""
+    role: str = ""
+}
+
+fn daily_config_agent(config: DailyConfig, agent: ChatService) -> DailyConfig {
+    if config.agent == agent { config.clone() } else { DailyConfig {agent:agent,role:config.role.clone()} }
+}
+
+fn daily_config_valid(config: DailyConfig) -> bool {
+    if !daily_role_valid(config.role) { return false }
+    if config.model.is_empty() && !config.effort.is_empty() { return false }
+    if config.agent != .Codex && !config.model.is_empty() { return false }
+    if config.model.len() > 128 { return false }
+    for b in std.bytes.of_str(config.model) {
+        if !((b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) ||
+            b == 46 || b == 95 || b == 45 || b == 47 || b == 58) { return false }
+    }
+    match config.effort {
+        "" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" => true
+        _ => false
+    }
+}
+
+fn daily_config_leaf(key: str) -> str {
+    if key.starts_with("fleet/") && inv_leaf(key[6..]) {return "fleet-${output_digest(key)}.json"}
+    if activation_key(key) { return "model-${key[9..key.len()]}.json" }
+    if bot_role(key).is_empty() { return "" }
+    "bot-${key.replace("/","-")}.json"
+}
+
+// root is the caller's isolated .substrate-blood data directory. Missing,
+// malformed, redirected and oversized files all select native launch defaults.
+fn daily_load(root: str, key: str) -> DailyConfig needs { std.sys.Fs } {
+    let leaf = daily_config_leaf(key)
+    if leaf.is_empty() { return DailyConfig {} }
+    try {
+        if !(std.sys.Fs.lstat(root)?.kind is .Dir) { return DailyConfig {} }
+        let raw = sub_artifact("${root}/${leaf}",4096)?
+        let config = std.json.decode<DailyConfig>(raw)?
+        if !daily_config_valid(config) || raw != "${std.json.encode(config)}\n" { return DailyConfig {} }
+        config
+    } catch { _ => DailyConfig {} }
+}
+
+fn daily_save(root: str, key: str, config: DailyConfig) -> bool needs { std.sys.Fs } {
+    let leaf = daily_config_leaf(key)
+    if leaf.is_empty() || !daily_config_valid(config) { return false }
+    try {
+        if !std.sys.Fs.exists(root)? { std.sys.Fs.create_dir_mode(root,448u32)? }
+        if !(std.sys.Fs.lstat(root)?.kind is .Dir) { return false }
+        let path = "${root}/${leaf}"
+        // Inspect directory entries too: exists() can miss dangling symlinks.
+        for entry in std.sys.Fs.list(root)? {
+            if entry.name == leaf && !(std.sys.Fs.lstat(path)?.kind is .File) { return false }
+        }
+        std.sys.Fs.write_atomic(path,std.bytes.of_str("${std.json.encode(config)}\n"))?
+        true
+    } catch { _ => false }
+}

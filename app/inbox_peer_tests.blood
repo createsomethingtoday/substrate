@@ -1,0 +1,108 @@
+namespace substrate
+
+test "activity inbox keeps a dispatched sample turn running and restores its draft without sending" {
+    provide {std.sys.Host} {
+        if std.sys.Env.var("SUBSTRATE_TABS_PEER") != .Some("1") {return}
+        let exe = std.sys.Fs.resolve("substrate-inbox")?
+        let root = sub_scratch()?
+        defer {let _ = try std.sys.Fs.remove_tree(root)}
+        let primary = Vec.new<BotWorker>()
+        defer bot_shutdown(move primary)
+        let held = Vec.new<BotWorker>()
+        defer bot_shutdown(move held)
+        let s = fleet_picker_fixture()
+        let cmds = ui.Cmds.new<Msg>()
+        assert tab_peer_start(mut primary,mut s,exe,"FIRST")
+        let session = s.bot.session
+        let pid = primary[0].child.pid()
+        assert background_peer_send(mut primary,mut s,"FOLLOWUP")
+        bot_test_event(mut s,.Draft("Unsent draft"))
+        on(mut s,.Inbox(s.service_token,.Show),mut cmds)
+        tab_route(mut primary,mut held,mut s)
+        assert s.inbox.open && !s.fleet_session && primary.is_empty() && held.len() == 1
+        assert held[0].child.pid() == pid && s.parked.len() == 1 && !s.parked[0].unread
+        assert s.parked[0].bot.session == session && s.parked[0].bot.stage == .Sending
+        let token = s.service_token
+        let deadline = std.sys.Clock.now() + 5_000_000_000
+        while s.parked[0].bot.stage == .Sending && std.sys.Clock.now() < deadline {
+            background_step(mut held,mut s,root)
+            assert s.inbox.open && !s.fleet_session && s.service_token == token
+            std.sys.Clock.sleep(std.time.millis(8))
+        }
+        background_step(mut held,mut s,root)
+        assert s.parked[0].bot.stage == .Completed && s.parked[0].unread
+        assert s.parked[0].bot.draft == "Unsent draft" && held[0].wire.requests == 2
+
+        on(mut s,.Inbox(s.service_token,.Open(session)),mut cmds)
+        tab_route(mut primary,mut held,mut s)
+        assert !s.inbox.open && s.fleet_session && s.bot.session == session && s.parked.is_empty()
+        assert held.is_empty() && primary.len() == 1 && primary[0].child.pid() == pid
+        assert daily_wait(mut primary[0],mut s,.Completed)
+        assert s.bot.draft == "Unsent draft" && s.bot.lines.len() == 4
+        assert s.bot.lines[3].body == "Sample reply — you wrote: \"FOLLOWUP\""
+        assert s.bot.requests == 2 && primary[0].wire.requests == 2
+    }
+}
+
+test "activity inbox keeps connector requests pending until the original chat opens with Decline focused" {
+    provide {std.sys.Host,ui.WindowHost} {
+        if std.sys.Env.var("SUBSTRATE_TABS_PEER") != .Some("1") {return}
+        let root = sub_scratch()?
+        defer {let _ = try std.sys.Fs.remove_tree(root)}
+        let primary = Vec.new<BotWorker>()
+        defer bot_shutdown(move primary)
+        let held = Vec.new<BotWorker>()
+        defer bot_shutdown(move held)
+        let s = fleet_live_fixture()
+        let cmds = ui.Cmds.new<Msg>()
+        fleet_begin(mut s,mut cmds)
+        bot_test_event(mut s,.Connect)
+        assert bot_target(s)
+        let peer = bot_fixture_command(std.sys.Fs.resolve("substrate-inbox")?,"fleet-read-decline")
+        assert peer.program == SUB_SANDBOX && peer.args[1].contains("(deny network*)")
+        assert bot_child(mut primary,s.bot,peer,"")
+        assert daily_wait(mut primary[0],mut s,.Checked)
+        bot_test_event(mut s,.StartChat)
+        assert daily_wait(mut primary[0],mut s,.Ready)
+        let session = s.bot.session
+        let pid = primary[0].child.pid()
+        bot_test_send(mut s,"Review the excerpt")
+        assert daily_wait(mut primary[0],mut s,.Sending)
+        assert s.bot.read_request.is_empty() && primary[0].read_id.is_empty()
+        on(mut s,.Inbox(s.service_token,.Show),mut cmds)
+        tab_route(mut primary,mut held,mut s)
+        assert s.inbox.open && !s.fleet_session && primary.is_empty() && held.len() == 1 && s.parked.len() == 1
+        let token = s.service_token
+        let active = s.desk.active
+        let deadline = std.sys.Clock.now() + 3_000_000_000
+        while s.parked[0].bot.read_request.is_empty() && std.sys.Clock.now() < deadline {
+            background_step(mut held,mut s,root)
+            assert s.parked[0].bot.stage == .Sending
+            std.sys.Clock.sleep(std.time.millis(8))
+        }
+        let request = s.parked[0].bot.read_request.clone()
+        assert !request.is_empty()
+        for i in 0..4 {
+            background_step(mut held,mut s,root)
+            assert s.inbox.open && !s.fleet_session && s.service_token == token && s.desk.active == active
+            assert s.bot.read_request.is_empty() && !s.bot.focus_read && s.bot.read_choice.is_none()
+            assert s.parked[0].bot.read_request == request && s.parked[0].bot.read_choice.is_none()
+            assert s.parked[0].bot.stage == .Sending && !held[0].read_id.is_empty() && !held[0].wire.tool.done
+            std.sys.Clock.sleep(std.time.millis(12))
+        }
+        let scene = ui.Scene.open<Msg>(4096,550.0,460.0)
+        scene.prefer(.Instant)
+        frame(mut scene,s)
+        assert click(mut scene,mut s,ui.key("inbox").child("list").child("row-${session}").child("open"))
+        let deny = bot_page().child("read-actions").child("deny")
+        assert scene.focused() == deny
+        tab_route(mut primary,mut held,mut s)
+        assert held.is_empty() && primary.len() == 1 && primary[0].child.pid() == pid
+        assert !s.inbox.open && s.fleet_session && s.bot.session == session && s.bot.read_request == request
+        assert s.bot.read_choice.is_none() && !primary[0].wire.tool.done
+        assert click(mut scene,mut s,deny)
+        assert s.bot.read_choice == .Some(false)
+        assert daily_wait(mut primary[0],mut s,.Completed)
+        assert primary[0].wire.tool.declined && primary[0].wire.tool.done && s.bot.read_request.is_empty()
+    }
+}

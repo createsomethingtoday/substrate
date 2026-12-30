@@ -1,0 +1,42 @@
+namespace substrate
+
+// Selection prepares an editable draft; the wrapped preview keeps its exact text visible.
+fn starter_view(s:State,mut v:ui.View<Msg>) {
+    let small = v.height()<580.0 || v.width()<700.0
+    let selected = s.onboarding.starter
+    let value = starter_value(s)
+    let changed = value!=starter_text(selected) || starter_too_long(s)
+    v.col("starters",ui.Box {w:.Fill,gap:8.0}) {mut v =>
+        v.row("picks",ui.Box {w:.Fill,gap:6.0,align:.Center}) {mut v =>
+            for i in 0..3u64 {
+                let chosen = selected==i
+                let name = if i==0 {"Kickoff"} else if i==1 {"Find context"} else {"Meet the team"}
+                let style = v.style(ui.Style {
+                    bg:.Some(rgb(if chosen {0xeaf1ff} else {CHROME})),
+                    color:.Some(rgb(if chosen {LINK} else {INK})),
+                    border:.Some(rgb(if chosen {LINK} else {LINE})),border_w:1.0,
+                    hover_bg:.Some(rgb(if chosen {0xddeaff} else {WASH})),
+                    pressed_bg:.Some(rgb(0xd1dbe4)),pressed_color:.Some(rgb(INK)),
+                    font:font(13.0,chosen),radius:7.0,pad:ui.Insets.xy(8.0,8.0)
+                })
+                v.button_box("pick-${i}",name,.Fill,.Fixed(36.0),style,.Guide(.Starter(i)))
+                v.describe(if chosen {ui.SELECTED} else {0u8},"${name}. Choose this starter, then edit your message below.")
+            }
+        }
+        v.row("edit",ui.Box {w:.Fill,gap:6.0,align:.Center}) {mut v =>
+            if s.onboarding.editing {
+            let input = field_style(mut v,CHROME,if small {13.0} else {14.0})
+            v.field("prompt-${selected}","Edit your first message",value,ui.FieldSpec {style:input,h:.Fixed(34.0)},
+                {move text => Msg.StarterEdit(selected,move text)})
+            } else {v.text("label","Message preview",label_style(mut v,13.0,MUTED,true));v.space()}
+            v.button_box("toggle",if s.onboarding.editing {"Done"} else {"Edit"},.Fixed(60.0),.Fixed(34.0),action_style(mut v,0xeaf1ff,LINK,13.0,true),.Guide(.EditStarter(selected)))
+            if changed {
+                v.button_box("reset","Reset",.Fixed(60.0),.Fixed(34.0),action_style(mut v,CHROME,INK,13.0,true),.Guide(.ResetStarter(selected)))
+                v.describe(0u8,"Restore the selected starter message")
+            }
+        }
+        v.col("preview",ui.Box {w:.Fill,pad:ui.Insets.xy(12.0,10.0),style:surface(mut v,CHROME,9.0)}) {mut v =>
+            v.text_box("prompt",value,.Fill,.Hug,label_style(mut v,if small {14.0} else {15.0},BODY,false))
+        }
+    }
+}

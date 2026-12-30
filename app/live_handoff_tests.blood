@@ -1,0 +1,84 @@
+namespace substrate
+
+// This test requires only the portable evidence/account directory. It also
+// runs in the isolated clean reproduction without the old sibling or binary.
+test "live previous account history survives portable evidence only" {
+    provide { std.sys.Host } {
+        let original = live_previous_account()
+        assert original.kind == .Saved && original.outcome == .AccountFailure
+        assert original.when == "2026-12-24 13:11 UTC"
+        let root = sub_scratch()?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        assert live_previous_account_at(root).kind == .Invalid
+        for name in live_account_files() {
+            let _ = std.sys.Fs.copy_file("evidence/account/${name}","${root}/${name}")?
+        }
+        std.sys.Fs.create_dir_mode("${root}/account-only",448u32)?
+        for name in ["reservation.json","result.json","result.sha256"] {
+            let _ = std.sys.Fs.copy_file("evidence/account/account-only/${name}","${root}/account-only/${name}")?
+        }
+        let saved = live_previous_account_at(root)
+        assert saved.kind == .Saved && saved.outcome == original.outcome && saved.when == original.when
+        for rel in ["sources.sha256","frames.sha256","views.sha256","account-samples.sha256",
+            "check-decision.sha256","check-record.sha256","account-rehearsal.json",
+            "account-only/reservation.json","account-only/result.json","account-only/result.sha256"] {
+            let good = handoff_read(root,rel,1048576)?.to_str()?
+            for bad in ["",good.trim().clone(),"${good} "] {
+                std.sys.write_text("${root}/${rel}",bad)?
+                assert live_previous_account_at(root).kind == .Invalid
+            }
+            std.sys.write_text("${root}/${rel}",good)?
+            assert live_previous_account_at(root).kind == .Saved
+        }
+        let path = "${root}/account-only/result.json"
+        let result = handoff_read(root,"account-only/result.json",4096)?.to_str()?
+        for bad in [result.replace("AccountFailure","Confirmed"),result.replace("AccountFailure","WorkspaceFailure"),
+            result.replace("\"verified\":false","\"verified\":true"),
+            result.replace("\"thread_requests\":0","\"thread_requests\":1"),
+            result.replace("{","{\"account\":\"redacted-fixture\","),
+            result.replace("{","{\"verified\":false,")] {
+            assert bad != result
+            std.sys.write_text(path,bad)?
+            // Even replacing the result digest cannot reseal historical data.
+            std.sys.write_text("${root}/account-only/result.sha256","${output_digest(bad)}\n")?
+            assert live_previous_account_at(root).kind == .Invalid
+        }
+        std.sys.write_text(path,result)?
+        let _ = std.sys.Fs.copy_file("evidence/account/account-only/result.sha256","${root}/account-only/result.sha256")?
+        assert live_previous_account_at(root).kind == .Saved
+        for rel in ["foreign.json","account-only/attempt.json"] {
+            std.sys.write_text("${root}/${rel}","{}")?
+            assert live_previous_account_at(root).kind == .Invalid
+            std.sys.Fs.remove("${root}/${rel}")?
+        }
+        let outside = sub_scratch()?
+        defer { let _ = try std.sys.Fs.remove_tree(outside) }
+        std.sys.Fs.rename(path,"${outside}/moved")?
+        std.sys.Fs.symlink("${outside}/moved",path)?
+        assert live_previous_account_at(root).kind == .Invalid
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.rename("${outside}/moved",path)?
+        assert live_previous_account_at(root).kind == .Saved
+        std.sys.Fs.symlink(root,"${root}/alias")?
+        assert live_previous_account_at("${root}/alias").kind == .Invalid
+    }
+}
+
+test "live account manifest comparison refuses unrelated names counts and unsealed paths" {
+    provide { std.sys.Host } {
+        let root = sub_scratch()?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        assert live_account_pictures_at(root,root,"../sources.sha256",12) == 2u8
+        assert live_account_pictures_at(root,root,"account-samples.sha256",3) == 2u8
+        assert live_account_pictures_at(root,root,"check-record.sha256",12) == 2u8
+        assert live_account_pictures_at(root,root,"check-decision.sha256",3) == 2u8
+        std.sys.Fs.create_dir_mode("${root}/evidence",448u32)?
+        std.sys.Fs.create_dir_mode("${root}/evidence/native",448u32)?
+        let digest = output_digest("fixture")
+        for bad in ["","${digest}  ../outside.png\n",
+            "${digest}  /outside.png\n"] {
+            std.sys.write_text("${root}/evidence/native/check-decision.sha256",bad)?
+            assert live_account_pictures_at(root,root,"check-decision.sha256",3) == 1u8
+        }
+    }
+}

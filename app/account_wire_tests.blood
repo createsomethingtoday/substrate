@@ -1,0 +1,109 @@
+namespace substrate
+
+test "account wire only initialization and a nonrefreshing account read are legal" {
+    assert account_protocol_ok()
+    assert !account_can_write(0,PLAN_ACCOUNT) && !account_can_write(1,PLAN_INIT)
+    assert !account_can_write(2,PLAN_ACCOUNT.replace("false","true"))
+    assert !account_can_write(3,PLAN_ACCOUNT)
+    for index in 0..5u64 {
+        for payload in [bot_opening("local/kata"),bot_expected_wire("t"),"","{}",
+            r#"{"method":"account/login/start"}"#,r#"{"method":"account/logout"}"#,"${PLAN_ACCOUNT}\n"] {
+            assert !account_can_write(index,payload)
+        }
+    }
+}
+
+test "account wire signed out and other auth never count as confirmed" {
+    for sample in [("signed-out",AccountOutcome.SignedOut),("api-key",.OtherAuth),
+        ("startup-busy",.StartupBusy),("workspace-denied",.WorkspaceDenied),
+        ("workspace-timeout",.WorkspaceTimeout),("missing-workspace",.WorkspaceMissing),
+        ("workspace-failure",.WorkspaceFailure),("policy",.WorkspacePolicy),
+        ("account-changed",.Changed),("config-changed",.Retry),("duplicate-workspace",.WorkspaceFailure),
+        ("refresh",.Authentication),("after-error",.WorkspaceFailure),("delayed-start",.Protocol),
+        ("error",.AccountFailure),("recovery",.Authentication),("retry",.AccountBusy)] {
+        let (name,expected) = sample
+        provide { std.sys.Host } {
+            let exe = std.sys.Fs.resolve("substrate")?
+            let trace = AccountTrace {}
+            let _ = account_exchange(account_peer_command(exe,name),mut trace,bot_begin(),5_000_000_000)
+            assert trace.outcome == expected && !trace.chatgpt_reply
+            assert trace.launched && trace.eof && trace.clean_exit && trace.reaped
+            assert trace.account_reads == (if name == "startup-busy" { 0u64 } else { 1u64 })
+            assert account_no_chat(trace)
+            assert !account_confirmed(trace)
+            let raw = std.json.encode(trace)
+            for forbidden in ["example.invalid","/Users/","synthetic","token","thr_","-32603","workspace routing"] {
+                assert !raw.contains(forbidden)
+            }
+        }
+    }
+}
+
+test "account wire a matching response is provisional until clean EOF and reaping" {
+    provide { std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        for sample in [("ok",AccountOutcome.Confirmed),("warning-ok",.Confirmed),("wrong-id",.Protocol),
+            ("malformed",.Protocol),("tool",.Blocked),("trailing-tool",.Blocked),("duplicate",.Protocol),("changed",.Changed),
+            ("partial",.Truncated),("utf8",.Protocol),("split-late",.Changed),("early",.Incomplete),
+            ("unexpected-thread",.Protocol),("bad-exit",.UncleanExit)] {
+            let (name,expected) = sample
+            let t = AccountTrace {}
+            let final_wire = account_exchange(account_peer_command(exe,name),mut t,bot_begin(),5_000_000_000)
+            assert final_wire.closed && chat_wire_open(mut final_wire,"local/kata").is_none()
+            assert chat_wire_send(mut final_wire,"never sent").is_none()
+            assert t.outcome == expected
+            assert t.launched && t.reaped && t.account_reads == 1 && t.read_written
+            assert t.clean_exit == (name != "bad-exit")
+            assert t.warnings == (if name == "warning-ok" { 1u64 } else { 0u64 })
+            assert account_no_chat(t)
+            assert !account_confirmed(t)
+            if expected == .Confirmed { assert t.eof && t.chatgpt_reply && t.init_sent && t.ready_sent }
+            if name == "split-late" || name == "bad-exit" || name == "duplicate" { assert t.chatgpt_reply }
+            let raw = std.json.encode(t)
+            for secret in ["@","synthetic","Users/","plus","private","id\":2","example.invalid","token"] {
+                assert !raw.contains(secret)
+            }
+        }
+    }
+}
+
+test "account wire the total deadline includes waiting for process exit" {
+    provide { std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let t = AccountTrace {}
+        let budget = bot_begin()
+        let _ = account_exchange(account_peer_command(exe,"hang"),mut t,budget,750_000_000)
+        assert t.outcome == .Timeout && !t.clean_exit && t.reaped && !account_confirmed(t)
+        assert account_no_chat(t) && t.account_reads <= 1
+        let first = std.json.encode(t)
+        let _ = account_exchange(account_peer_command(exe,"ok"),mut t,bot_begin(),2_000_000_000)
+        assert std.json.encode(t) == first
+        let expired = AccountTrace {}
+        let _ = account_exchange(account_peer_command(exe,"ok"),mut expired,budget,1)
+        assert expired.outcome == .Timeout && !expired.launched && !expired.init_sent && expired.account_reads == 0
+    }
+}
+
+test "account wire a response that began before the read cannot confirm sign in" {
+    provide { std.sys.Host } {
+        // The fixture only consumes the initialization and both outgoing
+        // lines. Feed the decoder an artificial pre-written response.
+        for split in [false,true] {
+            let child = account_test_peer("early")?
+            defer child.abort()
+            account_test_begin(mut child)?
+            let pipe = AccountPipe {}
+            let t = AccountTrace {pressed:true,launched:true,init_sent:true}
+            let init = r#"{"id":1,"result":{"userAgent":"Blood synthetic"}}"#
+            if split {
+                account_chunk(mut pipe,mut t,mut child,std.bytes.of_str("${init}\n${ACCOUNT_PEER_OK[0..4]}"))
+                assert t.read_written && t.outcome == .Pending
+                account_chunk(mut pipe,mut t,mut child,std.bytes.of_str("${ACCOUNT_PEER_OK[4..]}\n"))
+            } else {
+                account_chunk(mut pipe,mut t,mut child,std.bytes.of_str("${init}\n${ACCOUNT_PEER_OK}\n"))
+            }
+            assert t.outcome == .Protocol && !t.chatgpt_reply && account_no_chat(t)
+            assert t.account_reads == 1 && pipe.closed
+        }
+    }
+}

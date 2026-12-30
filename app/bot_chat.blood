@@ -1,0 +1,713 @@
+namespace substrate
+
+// A single temporary account conversation lives beside the example desk.
+// It is never encoded in a Desk, a sample history, or a provider credential.
+@derive(Copy, Eq)
+enum BotRoute { Preview, Codex }
+@derive(Copy, Eq)
+enum BotStage { Closed, Connecting, Checked, Starting, Opening, Ready, Queued, Sending, Stopping, Completed, Cancelled, Failed }
+@derive(Copy, Eq, std.Json)
+enum BotIssue {
+    None, Unsupported, Launch, Version, SignIn, DifferentAccount, AccountChanged, CheckCancelled, Transport, Deadline,
+    BadReply, WrongThread, Tool, Retry, FailedTurn, Service, Capacity, StopUnknown, Offline, Cleanup
+}
+@derive(Copy, Eq)
+enum FindOp { Open, Close, Next, Prev }
+struct ChatFind {
+    open: bool = false
+    query: str = ""
+    cursor: u64 = 0
+}
+enum ChatFindAction { Op(FindOp), Query(str) }
+
+fn chat_find_matches(lines: Vec<Line>, query: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let term = std.text.ascii_lower_str(query.trim())
+    if term.is_empty() || term.len() > 120 { return move out }
+    for i in 0..lines.len() {
+        if saved_match_span(std.text.ascii_lower_str(lines[i].body), term).is_some() {
+            out.push(lines[i].id)
+        }
+    }
+    move out
+}
+
+enum ModelPickerOp { Toggle, Close, PickModel(str), PickEffort(str) }
+
+enum BotAction { EffortStep(i64), ModelPicker(ModelPickerOp), Mention(MentionOp), FindChat(ChatFindAction), Layout(DraftMotion), MoveDraft(ui.EditKey), FieldEdit(ui.FieldChange), InsertText(str), PasteText, Passage(str,u64,PassageOp), UndoReturn(u64), GraphReturn(str), GraphFollow(u64,str), ToggleGraph, GraphOlder, GraphNewer, Suggest(SuggestOp), Queue(QueueOp), SlashSkill(SlashSkillOp), ToggleWorkSteps, AllowConversation(str), RevokeAllowance(str), Team(TeamOp), ToggleTeam, PickContext(u64,PickOp), InspectThread, RemoveThread, PickImage, RemoveImage(str), UsePortrait(u64,u64,str), Profile(str), Console(str,str), PromptEdit(str), Shortcut, RecoverDraft, ConfirmDraft, Status, Usage, ReadDecision(str,bool), Connect, StartChat, Providers, Preview, Draft(str), Submit(u64), Stop, Leave, Discard, Keep, Return, Records, Earlier }
+struct BotChat {
+    find:ChatFind=ChatFind {}
+    model_picker_open:bool=false
+    mention_dismissed_rev:u64=0
+    trigger_cursor:u64=0
+    followup_queue:FollowupQueue=FollowupQueue {}
+    slash_dismissed_rev:u64=0
+    approval_receipts:Vec<ApprovalReceipt>=[]
+    conversation_allowances:Vec<str>=[]
+    work_steps:Vec<WorkStep>=[]
+    work_steps_open:bool=false
+    think:ThinkTimer=ThinkTimer {}
+    think_total_ms:u64=0
+    effort_feedback:str=""
+    search_limit_note:str=""
+    suggestions:BotSuggestionState=BotSuggestionState {}
+    pending_images:Vec<UploadedImage>=[]
+    image_upload_note:str=""
+    image_picking:bool=false
+    team_open:bool=false
+    team_picks:Vec<str>=[]
+    group_id:str=""
+    group_name:str=""
+    group_critic:str=""
+    group_rubric:str=""
+    graph_key:str=""
+    thread_graph:ThreadGraph=ThreadGraph {}
+    graph_loaded:bool=false
+    graph_saved:bool=false
+    graph_open:bool=false
+    follow_parent:u64=0
+    follow_returned:str=""
+    passage:str=""
+    passage_page:u64=0
+    returned:ReturnNote=ReturnNote {}
+    follow_excerpt:str=""
+    graph_page:u64=0
+    branch_origin:Option<BranchOrigin>=.None
+    reply_menu:u64=0
+    settled_line:u64=0
+    reveal:ReplyReveal=ReplyReveal {}
+    consultation:Consultation=Consultation {}
+    replaced_review_end:u64=0
+    dispatch_ns:u64=0
+    picker:ChatPicker=ChatPicker {}
+    picker_epoch:u64=0
+    missing_thread:bool=false
+    receipts:Vec<ContextReceipt>=[]
+    attachment:ThreadClip=ThreadClip {}
+    inspecting:bool=false
+    clip_note:str=""
+    art_pending:str=""
+    art_status:str=""
+    reply_epoch:u64=0
+    expression:ReplyExpression = .Wave
+    profile:str=""
+    prompt_offer:str = ""
+    studio_note:str = ""
+    studio_turn:u64 = 0
+    image_path:str = ""
+    generating:bool = false
+    image_line:u64 = 0
+    reasoning:bool = false
+    beat:ToolBeat = ToolBeat {}
+    device:DeviceReview = DeviceReview {}
+    submitted_task:Option<TaskBrief> = .None
+    usage:ChatUsage = ChatUsage {}
+    usage_turn:u64 = 0
+    status_open:bool = false
+    usage_open:bool = false
+    host_phase:Option<BotBudget> = .None
+    review_expired:bool = false
+    auto_working:bool = false
+    ctx_followup:bool = false
+    host_kind:str = ""
+    host_input:str = ""
+    host_output:str = ""
+    read_request:str = ""
+    read_choice:Option<bool> = .None
+    focus_read:bool = false
+    fleet_context:Option<FleetContext> = .None
+    imported:Option<ActivatedBot> = .None
+    enabled: bool = false
+    config: DailyConfig = DailyConfig {}
+    catalog: DailyCatalog = DailyCatalog {}
+    discover: bool = false
+    choosing: bool = false
+    at: Option<Visit> = .None
+    session: u64 = 0
+    route: BotRoute = .Preview
+    key: str = ""
+    name: str = ""
+    stage: BotStage = .Closed
+    issue: BotIssue = .None
+    mismatch:ChatMismatch = .Unknown
+    detail: StartupDetail = .None
+    signal: LiveSignal = .None
+    reason: LiveReason = .None
+    auth_unconfirmed: bool = false
+    verification_done: bool = false
+    sample_check: bool = false
+    action_stamp: u64 = 0
+    focus_draft: bool = false
+    retry_cause: BotIssue = .None
+    recovering_stream:bool = false
+    review_records: bool = false
+    review_earlier: bool = false
+    direct_open:bool=false
+    recovering_draft: bool = false
+    leaving: bool = false
+    revision: u64 = 0
+    draft: str = ""
+    oversized: bool = false
+    first_text_ms:Option<u64> = .None
+    elapsed_replies: Vec<ReplyTime> = []
+    lines: Vec<Line> = []
+    requests: u64 = 0
+    completions: u64 = 0
+    deltas: u64 = 0
+    warnings: u64 = 0
+    started: bool = false
+    acknowledged: bool = false
+    account_checked: bool = false
+    open_requested: bool = false
+    opened: bool = false
+    // A failed write may already have reached the server.
+    uncertain: bool = false
+}
+
+const BOT_CHECK_TEXT: str = "Reply with exactly SUBSTRATE_BLOOD_OK"
+const BOT_MAX_TURNS: u64 = 32
+
+// These roles are intentionally local. No name edited in the desk, bot file,
+// historical context or user-written system instruction is interpolated here.
+fn bot_role(key: str) -> str {
+    match key {
+        "local/kata" => "You are Kata, a design reviewer. Help examine product decisions and next steps."
+        "local/bobbin" => "You are Bobbin, a client handoff assistant. Help make responsibilities clear."
+        "local/folio" => "You are Folio, a brief editor. Help organize notes and surface open questions."
+        "local/canon" => "You are Canon, a product reviewer. Help evaluate clarity and consistency."
+        "local/loupe" => "You are Loupe, a reliability reviewer. Help reason about checks and failure cases."
+        "local/scout" => "You are Scout, a planning assistant. Help evaluate options and tradeoffs."
+        "local/mira" => "You are Mira, a layout reviewer. Help clarify information hierarchy."
+        "local/ash" => "You are Ash, an editor. Help revise wording and tone."
+        _ => ""
+    }
+}
+
+fn bot_opening(key: str) -> str {
+    let role = bot_role(key)
+    if role.is_empty() { return "" }
+    let instruction = "${role} This is a temporary, text-only conversation. Follow the user's requested reply format exactly. Never call tools, browse, read files or claim access to saved work, other chats or private bot context."
+    "{\"id\":3,\"method\":\"thread/start\",\"params\":{\"modelProvider\":\"openai\",\"ephemeral\":true,\"sandbox\":\"read-only\",\"approvalPolicy\":\"on-request\",\"developerInstructions\":${std.json.encode(instruction)}}}"
+}
+
+fn bot_eligible(entry: Entry) -> bool {
+    if entry.kind != .Bot || bot_role(entry.key).is_empty() { return false }
+    for base in DIRECTORY {
+        if base.key == entry.key { return base.name == entry.name && base.kind == .Bot }
+    }
+    false
+}
+
+fn bot_owner(s: State) -> bool { s.bot.enabled && !s.local && s.bot.at == .Some(current(s.desk)) }
+fn bot_visible(s: State) -> bool {
+    bot_owner(s) && !s.form.visible && s.service.is_none() && s.history.stage == .Closed && s.review.is_none() && s.log.is_none()
+}
+fn bot_busy(b: BotChat) -> bool { b.stage == .Queued || b.stage == .Sending || b.stage == .Stopping }
+fn bot_starting(b: BotChat) -> bool { b.stage == .Starting || b.stage == .Opening }
+fn bot_watching(b: BotChat) -> bool {
+    b.stage == .Connecting || b.stage == .Checked || bot_starting(b) || b.stage == .Ready || b.stage == .Completed || bot_busy(b)
+}
+fn bot_before_chat(b: BotChat) -> bool {
+    b.route == .Codex && !b.opened && b.requests == 0 && b.draft.is_empty() &&
+        (b.stage == .Connecting || b.stage == .Checked || bot_starting(b) || b.stage == .Failed)
+}
+
+fn bot_control(b: BotChat) -> ui.Id {
+    if bot_before_chat(b) { return bot_page().child("bot-title").child("end") }
+    bot_field()
+}
+fn bot_can_send(b: BotChat) -> bool {
+    !b.missing_thread && !b.picker.open && !b.verification_done && (b.stage == .Ready || b.stage == .Completed) && b.opened && !b.oversized && !b.leaving && b.requests < turn_limit(b) && b.lines.len() < FLEET_ARCHIVE_LINES &&
+        (!b.draft.trim().is_empty() || !b.pending_images.is_empty()) && b.draft.len() <= MAX_INPUT
+}
+fn bot_target(s: State) -> bool {
+    let .Some(at) = s.bot.at else { return false }
+    if s.local || !s.bot.enabled || at.space >= s.desk.spaces.len() { return false }
+    if !s.fleet.is_empty() || s.bot.fleet_context.is_some() {return fleet_bound(s,at)}
+    let space = s.desk.spaces[at.space]
+    if at.chat >= space.chats.len() || !space.chats[at.chat].open || !activation_eligible(s,space.entry) || !activation_bound(s) ||
+        space.entry.key != s.bot.key || space.entry.name != s.bot.name { return false }
+    let c = space.chats[at.chat]
+    c.lines.is_empty() && c.turns.is_empty() && c.archive.is_none() && !active_chat(c) && c.pending == 0
+}
+// An unsent follow-up takes priority. Never carry output, source grants or attachments.
+fn inline_recovery(s:State) -> bool {
+    s.bot.stage==.Failed && s.bot.issue==.WrongThread && s.bot.mismatch==.Unknown &&
+        !s.bot.leaving && !s.compact.open && !s.inbox.open &&
+        bot_visible(s) && !recovery_text(s).is_empty()
+}
+
+fn recovery_text(s:State) -> str {
+    let issue=s.bot.issue
+    let dropped=issue==.Transport || issue==.Offline || (issue==.Retry && s.bot.retry_cause==.Offline)
+    if s.bot.missing_thread || s.bot.picker.open || !s.fleet_session || !bot_target(s) || s.bot.route != .Codex || s.bot.verification_done ||
+        s.bot.stage != .Failed || (!dropped && issue != .Deadline && issue != .WrongThread) || !s.bot.uncertain || s.bot.requests == 0 ||
+        s.bot.oversized || !s.bot.attachment.data.is_empty() || !s.memory.draft.is_empty() || s.aside.exists ||
+        (s.memory.saving && (s.memory.failed || s.memory.committed < s.bot.completions)) {return ""}
+    if !s.bot.draft.is_empty() {
+        if s.bot.draft.trim().is_empty() || s.bot.draft.len()>MAX_INPUT {return ""}
+        return s.bot.draft.clone()
+    }
+    let n = s.bot.lines.len()
+    for offset in 0..n {
+        let line = s.bot.lines[n-1-offset]
+        if line.author.is_empty() {
+            if line.body.trim().is_empty() || line.body.len() > MAX_INPUT {return ""}
+            return line.body.clone()
+        }
+    }
+    ""
+}
+
+fn bot_field() -> ui.Id { ui.key("root").child("workspace").child("page").child("bot-input").child("editor").child("draft") }
+fn bot_page() -> ui.Id { ui.key("root").child("workspace").child("page") }
+fn bot_attach(mut s: State, at: Visit, route: BotRoute, mut cmds: ui.Cmds<Msg>) {
+    if s.service != .Some(.Codex) || s.bot.at.is_some() || s.bot.review_records || s.local || !s.bot.enabled ||
+       !can_show_services(s,s.desk.spaces[at.space].chats[at.chat]) { return }
+    let entry = s.desk.spaces[at.space].entry
+    if !activation_eligible(s,entry) { return }
+    let selected = roster_identity(s,entry.key)
+    if selected is .Some(a) {
+        if route != .Codex || a.role != s.daily.role { return }
+    }
+    if route == .Codex && (!daily_config_valid(s.daily) || s.daily.agent != .Codex) { return }
+    let config = if route == .Codex { s.daily.clone() } else { DailyConfig {} }
+    close_providers(mut s)
+    s.bot = BotChat {enabled:true,imported:selected,at:.Some(at),session:s.service_token,route,key:entry.key.clone(),
+        name:entry.name.clone(),stage:.Connecting,config}
+    s.page = 0
+    cmds.focus(bot_control(s.bot))
+}
+
+fn bot_leave(mut s: State, mut cmds: ui.Cmds<Msg>, preserve_draft: bool = false) {
+    if s.fleet_session && !quick_chat(s.bot) && s.bot.at is .Some(at) && at.space < s.fleet.len() {
+        let fb = s.fleet[at.space]
+        let kept_draft = if preserve_draft {s.bot.draft.clone()} else {""}
+        let kept_missing = preserve_draft && (!s.bot.attachment.data.is_empty() || s.bot.missing_thread)
+        closed_chat_record(mut s.closed_chats,fb.id,fb.name,at.space,kept_draft,s.memory.active,s.observed_at,kept_missing)
+    }
+    if s.bot.route == .Codex && s.bot.open_requested && !s.bot.opened {
+        s.notice = "Closed locally. Codex may have received the role."
+    }
+    s.service_token += 1
+    s.bot = BotChat {enabled:true}
+    s.page = 0
+    s.refresh = true
+    cmds.focus(provider_button())
+}
+
+fn bot_action(mut s: State, at: Visit, stamp: u64, action: BotAction, mut cmds: ui.Cmds<Msg>) {
+    if !s.bot.enabled || s.local || at != current(s.desk) || stamp != s.service_token || s.form.visible { return }
+    if action is .UsePortrait(session,line,path) {
+        if can_set_portrait(s) && s.bot.session==session && line==s.bot.image_line && path==s.bot.image_path && s.bot.art_status.is_empty() {s.bot.art_pending=path.clone()}
+        return
+    }
+    if action is .Return {
+        let .Some(target) = s.bot.at else { return }
+        if s.service.is_some() { close_providers(mut s) }
+        navigate(mut s,target)
+        remember(mut s,at)
+        cmds.focus(bot_control(s.bot))
+        return
+    }
+    if s.service == .Some(.Codex) {
+        if action is .Earlier && s.bot.review_records && !s.bot.review_earlier &&
+            s.live_history.kind != .Missing && s.account_record.kind != .Missing {
+            s.service_token += 1
+            s.bot.review_earlier = true
+            s.refresh = true
+            cmds.focus(bot_page().child("providers").child("records"))
+        } else if action is .Records {
+            s.service_token += 1
+            s.refresh = true
+            if s.bot.review_earlier {
+                s.bot.review_earlier = false
+                cmds.focus(bot_page().child("providers").child("history-actions").child("earlier"))
+            } else {
+                s.bot.review_records = !s.bot.review_records
+                let panel = bot_page().child("providers")
+                if s.daily_enabled && !s.bot.review_records && s.bot.at.is_none() && bot_eligible(s.desk.spaces[at.space].entry) {
+                    cmds.focus(panel.child("options").child("records"))
+                } else { cmds.focus(panel.child("records")) }
+            }
+        } else if action is .Connect { bot_attach(mut s,at,.Codex,mut cmds) }
+        else if action is .Preview { bot_attach(mut s,at,.Preview,mut cmds) }
+        return
+    }
+    if !bot_visible(s) { return }
+    if action is .FindChat(fop) {
+        if s.bot.leaving || !s.bot.opened { return }
+        match fop {
+            .Op(.Open) => {
+                s.bot.find.open = true
+                s.refresh = true
+                cmds.focus(bot_page().child("chat-find-bar").child("query"))
+            }
+            .Op(.Close) => {
+                s.bot.find = ChatFind {}
+                s.refresh = true
+                cmds.focus(bot_field())
+            }
+            .Op(.Next) => {
+                let hits = chat_find_matches(s.bot.lines, s.bot.find.query)
+                if !hits.is_empty() {
+                    s.bot.find.cursor = (s.bot.find.cursor + 1) % hits.len()
+                    s.refresh = true
+                }
+            }
+            .Op(.Prev) => {
+                let hits = chat_find_matches(s.bot.lines, s.bot.find.query)
+                if !hits.is_empty() {
+                    s.bot.find.cursor = if s.bot.find.cursor == 0 { hits.len() - 1 } else { s.bot.find.cursor - 1 }
+                    s.refresh = true
+                }
+            }
+            .Query(q) => {
+                s.bot.find.open = true
+                s.bot.find.query = q.clone()
+                s.bot.find.cursor = 0
+                s.refresh = true
+            }
+        }
+        return
+    }
+    if action is .ModelPicker(op) {
+        if bot_busy(s.bot) || bot_starting(s.bot) || s.bot.route != .Codex || s.bot.leaving { return }
+        match op {
+            .Toggle => {
+                s.bot.model_picker_open = !s.bot.model_picker_open
+                if s.bot.model_picker_open { s.bot.team_open = false }
+                s.refresh = true
+            }
+            .Close => {
+                s.bot.model_picker_open = false
+                s.refresh = true
+                cmds.focus(bot_field())
+            }
+            .PickModel(model_id) => {
+                let next_cfg = s.bot.config.clone()
+                next_cfg.model = model_id.clone()
+                if model_id.is_empty() {
+                    next_cfg.effort = ""
+                } else {
+                    for m in s.bot.catalog.models {
+                        if m.id == model_id {
+                            if !m.efforts.is_empty() && !m.efforts.contains(next_cfg.effort) {
+                                next_cfg.effort = if !m.default_effort.is_empty() { m.default_effort.clone() } else { m.efforts[0].clone() }
+                            }
+                            break
+                        }
+                    }
+                }
+                s.bot.config = next_cfg.clone()
+                s.daily = move next_cfg
+                s.bot.effort_feedback = "Next turn: ${daily_selection(s.bot.config)}"
+                s.bot.model_picker_open = false
+                s.refresh = true
+                cmds.focus(bot_field())
+            }
+            .PickEffort(eff) => {
+                let next_cfg = s.bot.config.clone()
+                next_cfg.effort = eff.clone()
+                s.bot.config = next_cfg.clone()
+                s.daily = move next_cfg
+                s.bot.effort_feedback = effort_step_label(eff)
+                s.refresh = true
+            }
+        }
+        return
+    }
+    if action is .Mention(op) {
+        ob_mention_action(mut s, op, mut cmds)
+        return
+    }
+    if action is .EffortStep(delta) {
+        if !bot_busy(s.bot) && !bot_starting(s.bot) && s.bot.route == .Codex && !s.bot.leaving {
+            let next_cfg = if delta == 0 { effort_cycle(s.bot) } else { effort_step(s.bot,delta) }
+            if next_cfg is .Some(cfg) {
+                s.bot.effort_feedback = effort_step_label(cfg.effort)
+                s.bot.config = cfg.clone()
+                s.daily = move cfg
+                s.refresh = true
+            } else if delta != 0 && !effort_supported_for_bot(s.bot).is_empty() {
+                s.bot.effort_feedback = if delta > 0 {"Reasoning at maximum"} else {"Reasoning at minimum"}
+                s.refresh = true
+            }
+        }
+        return
+    }
+    if action is .Layout(op) {draft_motion(mut s,op);return}
+    if action is .Suggest(op) {
+        suggest_action(mut s,op,mut cmds)
+        return
+    }
+    if action is .Queue(op) {
+        ob_queue_action(mut s,op,mut cmds)
+        return
+    }
+    if action is .SlashSkill(op) {
+        ob_slash_action(mut s,op,mut cmds)
+        return
+    }
+    if action is .ToggleWorkSteps {
+        if !s.bot.work_steps.is_empty() && !s.bot.leaving {
+            s.bot.work_steps_open = !s.bot.work_steps_open
+            s.refresh = true
+        }
+        return
+    }
+    if action is .RevokeAllowance(key) {
+        if !s.bot.leaving && s.bot.conversation_allowances.contains(key) {
+            ob_revoke_conversation_allowance(mut s.bot,key)
+            s.refresh = true
+        }
+        return
+    }
+    if action is .AllowConversation(request) {
+        if s.autonomous && s.bot.host_kind != "save_memory" {return}
+        if !s.fleet_session || (!s.memory.share && !s.memory.host) || !bot_target(s) || s.bot.leaving ||
+            s.bot.stage != .Sending || request.is_empty() || request != s.bot.read_request ||
+            s.bot.read_choice.is_some() {return}
+        let host = s.memory.host
+        let output = !s.bot.host_output.is_empty()
+        let prov = s.memory.snapshot_provider.clone()
+        if !ob_can_allow_conversation(host,s.bot.host_kind,output,prov) {return}
+        ob_grant_conversation_allowance(mut s.bot,ob_allowance_key(host,s.bot.host_kind,prov))
+        s.bot.read_choice = .Some(true)
+        s.bot.focus_read = false
+        s.service_token += 1
+        s.refresh = true
+        return
+    }
+    if action is .Passage(pin,page,op) {passage_action(mut s,pin,page,op,mut cmds);return}
+    if action is .UndoReturn(rev) {graph_undo_return(mut s,rev,mut cmds);return}
+    if action is .GraphReturn(pin) {graph_return(mut s,pin,mut cmds);return}
+    if action is .GraphFollow(index,pin) {graph_follow(mut s,index,pin,mut cmds);return}
+    if action is .ToggleGraph || action is .GraphOlder || action is .GraphNewer {
+        graph_history_action(mut s,action)
+        return
+    }
+    if action is .ToggleTeam {
+        if s.page==0 && !s.bot.leaving && !s.bot.picker.open && s.branch.mode==.Closed && !s.bot.consultation.notes.is_empty() {
+            s.bot.consultation.expanded = !s.bot.consultation.expanded
+            if !s.bot.consultation.expanded {s.bot.consultation.focus_note = -1}
+            s.refresh=true
+        }
+        return
+    }
+    if action is .Team(op) {
+        team_picker_action(mut s,op,mut cmds)
+        return
+    }
+    if action is .Status {
+        if !status_available(s) {return}
+        s.bot.team_open = false
+        s.bot.usage_open = false
+        s.bot.status_open = !s.bot.status_open
+        s.refresh = true
+        cmds.focus(status_button())
+        return
+    }
+    if action is .Usage {
+        s.bot.team_open = false
+        s.bot.status_open = false
+        if !usage_available(s.bot) {return}
+        s.bot.usage_open = !s.bot.usage_open
+        s.refresh = true
+        cmds.focus(usage_button())
+        return
+    }
+    if action is .ReadDecision(request,allow) {
+        if s.autonomous && s.bot.host_kind != "save_memory" {return}
+        if allow && !device_ready(s,s.bot) {return}
+        if !s.fleet_session || (!s.memory.share && !s.memory.host) || !bot_target(s) || s.bot.leaving ||
+            s.bot.stage != .Sending || request.is_empty() || request != s.bot.read_request ||
+            s.bot.read_choice.is_some() {return}
+        s.bot.read_choice = .Some(allow)
+        s.bot.focus_read = false
+        s.service_token += 1
+        s.refresh = true
+        return
+    }
+    if action is .Providers {
+        if !bot_before_chat(s.bot) || s.bot.leaving || !s.bot.lines.is_empty() { return }
+        bot_leave(mut s,mut cmds)
+        let token = s.service_token
+        service_action(mut s,at,token,.Open,mut cmds)
+        return
+    }
+    if action is .StartChat {
+        if !bot_before_chat(s.bot) || s.bot.stage != .Checked || !s.bot.account_checked ||
+            s.bot.leaving || !s.bot.lines.is_empty() || !bot_target(s) || !daily_can_start(s.bot) { return }
+        s.service_token += 1
+        s.bot.studio_note = ""
+        s.bot.action_stamp = s.service_token
+        s.bot.stage = .Starting
+        s.refresh = true
+        cmds.focus(bot_control(s.bot))
+        return
+    }
+    if action is .RecoverDraft {
+        if s.bot.leaving || recovery_text(s).is_empty() {return}
+        s.bot.leaving = true
+        s.bot.recovering_draft = true
+        s.service_token += 1
+        s.refresh = true
+        cmds.focus(bot_page().child("end-actions").child("keep"))
+        return
+    }
+    if action is .ConfirmDraft {
+        if !s.bot.leaving || !s.bot.recovering_draft {return}
+        let question = recovery_text(s)
+        if question.is_empty() {return}
+        fleet_exit(mut s,mut cmds)
+        s.fleet_skill = .None
+        s.fleet_tab = 4
+        s.memory.draft = question
+        s.memory.timeout_draft = true
+        return
+    }
+    if action is .Keep {
+        if s.bot.leaving { s.bot.leaving = false; s.bot.recovering_draft = false; s.service_token += 1; s.refresh = true; cmds.focus(if tab_uncertain(s.bot) {ui.key("root").child("tabs").child("inbox")} else {bot_field()}) }
+        return
+    }
+    if action is .Discard {
+        if s.bot.leaving { bot_leave(mut s,mut cmds) }
+        return
+    }
+    if s.bot.leaving { return }
+    if action is .Leave {
+        s.bot.team_open = false
+        if s.bot.lines.is_empty() && s.bot.draft.is_empty() && s.bot.pending_images.is_empty() && !s.bot.image_picking && !bot_busy(s.bot) && !s.aside.exists { bot_leave(mut s,mut cmds) }
+        else {
+            s.bot.leaving = true
+            s.service_token += 1
+            cmds.focus(bot_page().child("end-actions").child("keep"))
+        }
+        return
+    }
+    if s.bot.verification_done { return }
+    if action is .PickContext(epoch,op) {
+        if epoch==s.bot.picker_epoch {
+            if op is .Open {s.bot.team_open = false}
+            s.bot.reply_menu = 0
+            picker_action(mut s,op,mut cmds)
+        }
+        return
+    }
+    if s.bot.picker.open && !(action is .RemoveThread || action is .InspectThread || action is .Draft(_) || action is .MoveDraft(_) || action is .FieldEdit(_) || action is .InsertText(_) || action is .PasteText) {return}
+    if action is .InspectThread || action is .RemoveThread {
+        if !s.bot.attachment.data.is_empty() && !bot_busy(s.bot) {
+            if action is .RemoveThread {picker_close(mut s.bot);s.bot.attachment=ThreadClip {};s.bot.revision+=1;cmds.focus(bot_field())}
+            else {
+                s.bot.inspecting=!s.bot.inspecting
+                if s.bot.inspecting {picker_review(mut s.bot)}
+                else {picker_close(mut s.bot);cmds.focus(bot_field())}
+            }
+        }
+        return
+    }
+    if action is .PickImage {
+        if !bot_busy(s.bot) && !s.bot.picker.open && s.bot.route == .Codex && !s.bot.sample_check && s.bot.pending_images.len() < UPLOAD_MAX_IMAGES {
+            s.bot.team_open = false
+            s.bot.reply_menu = 0
+            s.bot.image_upload_note = ""
+            s.bot.image_picking = true
+            s.refresh = true
+        }
+        return
+    }
+    if action is .RemoveImage(path) {
+        if !bot_busy(s.bot) {
+            let kept: Vec<UploadedImage> = []
+            for img in s.bot.pending_images {
+                if img.path != path { kept.push(img.clone()) }
+            }
+            s.bot.pending_images = move kept
+            s.bot.image_upload_note = ""
+            s.bot.revision += 1
+            s.refresh = true
+            cmds.focus(bot_field())
+        }
+        return
+    }
+    if action is .Draft(_) || action is .MoveDraft(_) || action is .FieldEdit(_) || action is .InsertText(_) || action is .PasteText {
+        s.bot.effort_feedback = ""
+        composer_edit(mut s,action)
+        return
+    }
+    if action is .Console(op,value) {console_action(mut s,op,value,mut cmds);return}
+    if action is .PromptEdit(op) {prompt_action(mut s,op,mut cmds);return}
+    if action is .Shortcut {studio_open(mut s,s.studio.shortcut,mut cmds);return}
+    if action is .Submit(revision) {
+        if revision != s.bot.revision || !bot_can_send(s.bot) || !bot_target(s) { return }
+        if s.bot.draft.trim().is_empty() && !s.bot.pending_images.is_empty() {
+            s.bot.draft = UPLOAD_DEFAULT_PROMPT
+        }
+        s.bot.team_open = false
+        s.bot.reply_menu = 0
+        s.bot.image_picking = false
+        s.bot.image_upload_note = ""
+        s.bot.prompt_offer = ""
+        if s.bot.attachment.data.is_empty() && s.bot.pending_images.is_empty() && studio_command(mut s,mut cmds) {return}
+        s.bot.studio_note = ""
+        s.bot.effort_feedback = ""
+        s.bot.settled_line = 0
+        s.bot.reveal = ReplyReveal {}
+        s.bot.action_stamp = s.service_token
+        let key = s.bot.key.clone()
+        note_activity(mut s,key)
+        if s.bot.fleet_context is .Some(context) {
+            s.bot.submitted_task = .Some(thread_brief(s.bot,task_pin(context)))
+        }
+        s.bot.stage = .Queued
+        s.bot.revision += 1
+        s.bot.graph_open=false
+        s.bot.graph_page=0
+        consultation_queue(mut s)
+        if s.bot.stage==.Queued {s.page=0}
+        s.refresh = true
+        cmds.focus(bot_field())
+    } else if action is .Stop {
+        s.bot.team_open = false
+        if s.bot.stage == .Queued {
+            s.bot.submitted_task = .None
+            s.bot.action_stamp = 0
+            s.bot.stage = if s.bot.completions > 0 { .Completed } else { .Ready }
+            s.notice = if s.bot.consultation.started {"Stopped. Teammates may have received their briefs. Your draft is here."} else {"Stopped before sending. Your draft is here."}
+            s.bot.consultation=Consultation {}
+        } else if s.bot.stage == .Sending { s.bot.stage = .Stopping }
+        else if s.bot.stage == .Connecting || s.bot.stage == .Checked || bot_starting(s.bot) {
+            if !s.bot.draft.is_empty() || !s.bot.pending_images.is_empty() || s.bot.image_picking {
+                s.bot.leaving = true
+                s.service_token += 1
+                cmds.focus(bot_page().child("end-actions").child("keep"))
+            } else { bot_leave(mut s,mut cmds) }
+            return
+        }
+        else { return }
+        s.refresh = true
+        cmds.focus(bot_field())
+    }
+}
+
+fn bot_failed(mut b: BotChat, issue: BotIssue) {
+    b.device = DeviceReview {}
+    b.team_open = false
+    b.reasoning = false
+    if b.stage == .Failed || b.stage == .Closed || b.stage == .Cancelled { return }
+    b.review_expired = issue==.Deadline && !b.read_request.is_empty() && b.read_choice.is_none() && host_timed(b)
+    b.submitted_task = .None
+    b.consultation=Consultation {}
+    b.host_input = ""; b.host_output = ""; b.host_kind = ""; b.ctx_followup = false
+    b.read_request = ""
+    b.read_choice = .None
+    b.focus_read = false
+    b.issue = if b.stage == .Stopping { .StopUnknown } else { issue }
+    b.stage = .Failed
+}
+
+fn bot_source(b: BotChat) -> str {
+    if !b.profile.is_empty() && b.route==.Codex && !b.sample_check {return "Codex · ${b.profile}"}
+    if b.route == .Preview || b.sample_check { "Offline sample" } else if b.fleet_context is .Some(c) && c.provider == "host" {if c.channels == CTX_MARK {"Codex · CTX"} else {"Codex · Auto"}} else if creative_chat(b) {"Codex · Images"} else { "Codex · ChatGPT" }
+}

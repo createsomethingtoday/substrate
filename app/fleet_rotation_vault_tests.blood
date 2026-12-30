@@ -1,0 +1,31 @@
+namespace substrate
+
+// Synthetic bytes only. These tests never provide or invoke FleetKeychain.
+test "fleet rotation validates scope digest and replacement before native access" {
+    let expected = output_digest("synthetic-old-token")
+    assert vault_rotation_valid("fixture-bot","slack",1,expected,"synthetic-new-token")
+    assert vault_rotation_valid("fixture-bot","linear",999999,expected,"synthetic-new-token")
+    for slot in [0u64,1000000u64] {assert !vault_rotation_valid("fixture-bot","slack",slot,expected,"synthetic-new-token")}
+    for id in ["","../fixture","fixture:slack"] {assert !vault_rotation_valid(id,"slack",1,expected,"synthetic-new-token")}
+    for provider in ["","Slack","slack:slot-2"] {assert !vault_rotation_valid("fixture-bot",provider,1,expected,"synthetic-new-token")}
+    for digest in ["","synthetic-old-token",expected.upper(),"${expected}0"] {
+        assert !vault_rotation_valid("fixture-bot","slack",1,digest,"synthetic-new-token")
+    }
+    for token in [""," token","token ","a\nb","a\u{7f}b"] {assert !vault_rotation_valid("fixture-bot","slack",1,expected,token)}
+}
+
+test "fleet rotation matches only the checked existing token bytes" {
+    let current = "synthetic-old-token"
+    let expected = output_digest(current)
+    assert vault_rotation_matches(std.bytes.of_str(current),expected)
+    assert !vault_rotation_matches(std.bytes.of_str("synthetic-changed-token"),expected)
+    assert !vault_rotation_matches(std.bytes.of_str(current),output_digest("synthetic-other-slot-token"))
+    assert !vault_rotation_matches(std.bytes.of_str(current),current)
+    assert !vault_rotation_matches(std.bytes.of_str(""),output_digest(""))
+    assert !vault_rotation_matches(std.bytes.of_str(" token"),output_digest(" token"))
+    let malformed:Vec<u8> = [255u8]
+    assert !vault_rotation_matches(malformed.slice(0,malformed.len()),expected)
+    let oversized = std.text.repeat("a",16385)
+    assert !vault_rotation_matches(std.bytes.of_str(oversized),output_digest(oversized))
+    assert !vault_rotation_valid("fixture-bot","slack",1,expected,oversized)
+}

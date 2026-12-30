@@ -1,0 +1,166 @@
+namespace substrate
+
+test "connector parity exposes approved reads only for supported assignments" {
+    for provider in ["google","role-context","repository-context"] {
+        assert !fleet_tool_name(provider).is_empty()
+        assert fleet_tool_name(provider,true).is_empty()
+        assert !fleet_tool_scope(provider).is_empty()
+        assert fleet_tool_spec(provider).contains("additionalProperties")
+    }
+    assert fleet_tool_spec("stripe").contains("fleet_reviewed_list_stripe_products")
+    assert fleet_tool_spec("scoped-input") == "[]"
+}
+
+test "connector parity local snapshots are bound to assignment bot and exact bytes" {
+    let s = fleet_picker_fixture()
+    s.fleet_tab = 2
+    s.fleet[0].connectors = ["MCP · role-context","MCP · repository-context","MCP · stripe"]
+    let key = "fleet/kata"
+    memory_action(mut s,key,.LocalRead("stripe"))
+    assert s.memory.lookup.pending.is_empty()
+    memory_action(mut s,"fleet/bobbin",.LocalRead("role-context"))
+    assert s.memory.lookup.pending.is_empty()
+    memory_action(mut s,key,.LocalRead("role-context"))
+    assert s.memory.lookup.pending == "role-context"
+    local_finish(mut s.memory,.Some("REVIEWED FIXTURE"))
+    assert local_bound(s.memory,s.fleet[0])
+    assert !local_bound(s.memory,s.fleet[1])
+    memory_action(mut s,key,.Share)
+    assert s.memory.share && s.fleet_tab == 4
+    let text = fleet_instructions(s.fleet[0],.None,true,"role-context")
+    assert text.contains("read_role_context") && !text.contains("REVIEWED FIXTURE")
+    s.memory.channels = "changed"
+    s.memory.status = "changed"
+    assert !snapshot_bound(s.memory,s.fleet[0])
+    assert connector_support(s.fleet[0],"MCP · stripe").contains("Verify")
+}
+
+test "connector parity local file reads reject wrong owner missing assignment and catalog drift" {
+    provide {std.sys.Host,std.os.Libc} {
+        let root = sub_scratch()?
+        defer {let _ = try std.sys.Fs.remove_tree(root)}
+        let bot = fleet_picker_fixture().fleet[0].clone()
+        bot.connectors = ["MCP · role-context"]
+        std.sys.Fs.make_dir_all("${root}/kata")?
+        std.sys.Fs.write("${root}/kata/bot.json",std.bytes.of_str(r#"{"id":"kata","name":"Kata"}"#))?
+        std.sys.Fs.write("${root}/kata/ROLE-CONTEXT.md",std.bytes.of_str("Guidance"))?
+        assert local_role(root,bot) == .Some("Guidance")
+        bot.id = "other"
+        assert local_role(root,bot).is_none()
+        bot.id = "kata"
+        bot.connectors = []
+        assert local_role(root,bot).is_none()
+        let rev = "0123456789012345678901234567890123456789"
+        let raw = std.json.encode(RepoCatalog {revision:rev.clone(),files:[RepoRow {path:"src/Review.blood",blob:"hidden",mode:"100644",kind:"text",bytes:10}]})
+        let digest = output_digest(raw)
+        assert catalog_paths(raw,digest,rev,"review") == .Some("Indexed revision ${rev}\nsrc/Review.blood")
+        assert catalog_paths(raw,"bad",rev,"review").is_none()
+        assert catalog_paths(raw,digest,rev,"").is_none()
+    }
+}
+
+test "connector parity native screens and local staging" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let s = fleet_picker_fixture()
+        s.fleet_tab = 2
+        s.fleet[0].connectors = ["MCP · role-context","MCP · repository-context","MCP · unsupported"]
+        let scene = ui.Scene.open<Msg>(4096,1120.0,740.0)
+        scene.prefer(.Instant)
+        frame(mut scene,s)
+        let page = ui.key("fleet").child("reader").child("page-0-2-0")
+        assert click(mut scene,mut s,page.child("role-context").child("read"))
+        assert s.memory.lookup.pending == "role-context"
+        scene.invalidate()
+        frame(mut scene,s)
+        assert capture(s,"plan/mcp-busy",550,460)
+        assert click(mut scene,mut s,page.child("role-context").child("cancel"))
+        assert s.memory.lookup.pending.is_empty() && !s.memory.share
+        scene.invalidate()
+        frame(mut scene,s)
+        assert click(mut scene,mut s,page.child("role-context").child("read"))
+        local_finish(mut s.memory,.Some("Synthetic guidance for the delivery review."))
+        scene.invalidate()
+        frame(mut scene,s)
+        assert capture(s,"plan/cook-workspace-connectors",1120,740)
+        assert capture(s,"plan/cook-workspace-connectors",550,460)
+        assert click(mut scene,mut s,page.child("role-context").child("share"))
+        assert s.fleet_tab == 4 && s.memory.share && s.service.is_none() && !s.fleet_session
+    }
+}
+
+test "connector parity approved catalog and role availability counts offline" {
+    provide {std.sys.Host,std.os.Libc} {
+        if std.sys.Env.var("SUBSTRATE_CHECK_CONNECTOR_FILES") != .Some("1") {return}
+        let .Some(home) = sub_user_home() else {assert false;return}
+        let .Some(s) = fleet_open("../substrate-blood-roster/.cs-fleet") else {assert false;return}
+        let role = 0u64
+        let repo = 0u64
+        for bot in s.fleet {
+            if local_assigned(bot,"role-context") {
+                assert local_role("${home}/Library/Application Support/orca-dev-business-suggestions/bots",bot).is_some()
+                role += 1
+            }
+            if local_assigned(bot,"repository-context") {repo += 1}
+        }
+        assert role == 7 && repo == 8
+        assert local_repository(home,"README.md").is_some()
+    }
+}
+
+test "connector parity environment check keeps unrelated accounts selected" {
+    let s = access_fixture()
+    memory_action(mut s,"fleet/kata",.Grant("linear",.Slot(2)))
+    memory_action(mut s,"fleet/kata",.Slack)
+    assert s.memory.slack && s.memory.access.linear_slot == 2
+}
+
+test "connector parity role read supports the full reviewed document and refuses excess" {
+    for size in [8192u64,8193u64,16384u64,16385u64] {
+        let w = fleet_tool_fixture()
+        w.tool.provider = "role-context"
+        w.tool.channels = std.text.repeat("a",size)
+        let writes:Vec<str> = []
+        let start = fleet_tool_started().replace("fleet_public_slack_channels","read_role_context")
+        let request = fleet_tool_request().replace("fleet_public_slack_channels","read_role_context")
+        assert fleet_tool_event(mut w,start,mut writes) == (size <= 16384)
+        if size <= 16384 {
+            assert fleet_tool_event(mut w,request,mut writes)
+            assert writes.len() == 1 && writes[0].contains(w.tool.channels)
+        }
+    }
+}
+
+test "connector parity Drive names work through the account panel without file access" {
+    provide {std.sys.Host,ui.WindowHost} {
+        let s = fleet_picker_fixture()
+        s.fleet_tab = 2
+        s.fleet[0].connectors = ["Google"]
+        let scene = ui.Scene.open<Msg>(4096,1120.0,740.0)
+        scene.prefer(.Instant)
+        frame(mut scene,s)
+        let panel = ui.key("fleet").child("reader").child("page-0-2-0").child("google")
+        assert click(mut scene,mut s,panel.child("actions").child("check"))
+        assert grant_valid(s,"google","kata")
+        let _ = grant_finish(mut s,.Check,"synthetic-user",false,"fake-binding")
+        s.memory.access.pending = .None
+        scene.invalidate()
+        frame(mut scene,s)
+        assert click(mut scene,mut s,panel.child("list"))
+        assert s.memory.access.pending == .Some(.List)
+        let raw = r#"{"files":[{"id":"fixture1","name":"Team brief","trashed":false}]}"#
+        let .Some(display) = titles_response("google","${raw}\n200") else {assert false;return}
+        let _ = grant_finish(mut s,.List,display,false,"")
+        s.memory.access.pending = .None
+        scene.invalidate()
+        frame(mut scene,s)
+        assert native_label(scene,panel.child("result")) == "Team brief"
+        assert scene.rect_of(panel.child("preview-0")).is_none()
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        assert capture(s,"plan/cook-workspace-drive",1120,740)
+        assert click(mut scene,mut s,panel.child("share"))
+        assert s.memory.share && s.fleet_tab == 4 && !s.fleet_session
+        assert snapshot_bound(s.memory,s.fleet[0])
+        assert !s.memory.channels.contains("fixture1")
+    }
+}

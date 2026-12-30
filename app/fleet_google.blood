@@ -1,0 +1,73 @@
+namespace substrate
+
+// Only the short-lived access token enters a Drive request. Browser sessions
+// and refresh tokens are handled separately in google_session.blood.
+fn fleet_google_token_valid(token:str) -> bool {
+    if token.len() < 20 || token.len() > 2048 || !token.starts_with("ya29.") {return false}
+    for c in token[5..].chars() {
+        if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 95 || c == 46) {return false}
+    }
+    true
+}
+
+// Fixed read-only Drive v3 endpoints. fields is required for about.get.
+// https://developers.google.com/workspace/drive/api/reference/rest/v3/about/get
+// https://developers.google.com/workspace/drive/api/reference/rest/v3/files/list
+// The supplied token needs Drive metadata read access. No pagination or details.
+fn fleet_google_command(listing:bool = false) -> std.sys.Command {
+    let cmd = profile_command("unknown")
+    cmd.args = ["-q","--config","-","--silent","--fail","--proto","=https","--proto-redir","=https",
+        "--tlsv1.2","--proxy","","--noproxy","*","--connect-timeout","3","--max-time","6",
+        "--max-filesize",if listing {"131072"} else {"16384"},"--max-redirs","0","--write-out","\n%{http_code}",
+        "--request","GET",if listing {"https://www.googleapis.com/drive/v3/files?pageSize=10&q=trashed%3Dfalse&fields=files(id,name,trashed)"}
+        else {"https://www.googleapis.com/drive/v3/about?fields=user(permissionId)"}]
+    move cmd
+}
+
+// Drive IDs are opaque. Keep only a bounded URL-safe identifier; never infer
+// identity from an email address, display name or another Google service.
+fn fleet_google_id(value:str) -> bool {
+    if value.is_empty() || value.len() > 128 {return false}
+    for c in value.chars() {
+        if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 95) {return false}
+    }
+    true
+}
+
+// https://developers.google.com/workspace/drive/api/reference/rest/v3/User
+fn fleet_google_response(raw:str) -> Option<str> {
+    if raw.len() > 16384 || !raw.ends_with("\n200") {return .None}
+    try {
+        let data = std.json.decode<std.json.Value>(raw[0..raw.len()-4])?
+        if !unique_object_tree(data) || !(data is .Object {..}) || rpc_has(data,"error") || rpc_has(data,"errors") {return .None}
+        let id = rpc_text(rpc_field(data,"user"),"permissionId")
+        if !fleet_google_id(id) {return .None}
+        .Some(id.clone())
+    } catch {_ => .None}
+}
+
+// Fail the entire page on malformed rows, duplicate IDs or unsafe text. Only
+// sanitized names leave this parser; IDs validate rows and are then discarded.
+fn fleet_google_titles(raw:str) -> Option<str> {
+    if raw.len() > 131072 || !raw.ends_with("\n200") {return .None}
+    try {
+        let data = std.json.decode<std.json.Value>(raw[0..raw.len()-4])?
+        if !unique_object_tree(data) || !(data is .Object {..}) || rpc_has(data,"error") || rpc_has(data,"errors") {return .None}
+        let .List {items} = rpc_field(data,"files") else {return .None}
+        if items.len() == 0 || items.len() > 10 {return .None}
+        let seen:Vec<str> = []
+        let output = ""
+        for i in 0..items.len() {
+            let row = items[i]
+            let id = rpc_text(row,"id")
+            if !fleet_google_id(id) || seen.contains(id) || rpc_field(row,"trashed").as_bool() != .Some(false) {return .None}
+            seen.push(id.clone())
+            let .Some(name) = titles_line(rpc_text(row,"name")) else {return .None}
+            let prefix = if output.is_empty() {""} else {"\n"}
+            if output.len()+prefix.len()+name.len() > 2000 {return .None}
+            output.push("${prefix}${name}")
+        }
+        .Some(move output)
+    } catch {_ => .None}
+}
+

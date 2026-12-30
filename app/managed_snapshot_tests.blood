@@ -1,0 +1,51 @@
+namespace substrate
+
+test "broker managed channel and page reviews stay local until shared and fail on changed account" {
+    provide {std.sys.Host,ui.WindowHost,ConnectorPrompt,FleetKeychain,std.Unsafe,std.os.Libc} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for key in ["slack","notion"] {
+            let s = access_fixture()
+            s.fleet[0].connectors = if key == "slack" {["Slack"]} else {["Notion"]}
+            let id = if key == "slack" {"C12345"} else {"01234567-89ab-4cde-8f01-23456789abcd"}
+            let account = BrokerResult {status:"connected",revision:2,workspace:"T12345",bot:"U67890"}
+            grant_action(mut s,key,.Hosted(.Status,0))
+            s.memory.access.pending = .None
+            s.memory.access.hosted = account.clone()
+            let scene = ui.Scene.open<Msg>(4096,1120.0,900.0)
+            scene.prefer(.Instant)
+            let card = ui.key("fleet").child("reader").child("page-0-2-0").child(key)
+            let pool = Vec.new<SlackProbe>()
+            defer {for p in move pool {slack_close(move p)}}
+            for detail in [false,true] {
+                scene.invalidate()
+                frame(mut scene,s)
+                assert click(mut scene,mut s,card.child(if detail {"preview-0"} else {"managed-list"}))
+                assert s.memory.access.pending.is_some() && s.memory.channels.is_empty() && !s.memory.share
+                let r = account.clone()
+                if detail {r.data.text = "Synthetic excerpt for review."}
+                else {r.data.ids = [id.clone()];r.data.labels = [if key=="slack" {"#design"} else {"Launch notes"}]}
+                let p = broker_test_pipe("${std.json.encode(r)}\n")?
+                p.owner = "kata";p.account_slot = 1;p.provider = key.clone();p.detail_id = s.memory.access.selected.clone()
+                pool.push(move p)
+                let until = std.sys.Clock.now()+3000000000
+                while !pool.is_empty() && std.sys.Clock.now() < until {
+                    grant_step(mut pool,mut s)
+                    std.sys.Clock.sleep(std.time.millis(4))
+                }
+                assert s.memory.detail == detail && !s.memory.share && fleet_snapshot_bound(s,s.fleet[0])
+                if !detail {
+                    assert capture(s,"plan/managed-${key}-list",1120,740)
+                    let stale = s.clone()
+                    r.revision = 3
+                    hosted_snapshot(mut stale,r,.List)
+                    assert !fleet_snapshot_bound(stale,stale.fleet[0])
+                    preview_select(mut s,key,"not-listed")
+                    assert s.memory.access.pending.is_none()
+                }
+            }
+            assert capture(s,"plan/managed-${key}-preview",550,460)
+            memory_action(mut s,"fleet/kata",.Share)
+            assert s.memory.share && s.fleet_tab == 4
+        }
+    }
+}

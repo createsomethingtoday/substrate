@@ -1,0 +1,90 @@
+namespace substrate
+
+test "historical diagnostics retain only the two observed stages and no inferred reason" {
+    provide { std.sys.Host } {
+        let .Some(records) = saved_diagnostics() else { assert false; return }
+        let first = records.first
+        let next = records.follow_up
+        assert first.source == .FirstAttempt && first.stage == .ThreadOpened
+        assert first.code == "unclassified_non_text_item" && first.advisory_count.is_none()
+        assert next.source == .FollowUp && next.stage == .TurnStarted
+        assert next.code == "unclassified_error" && next.advisory_count == .Some(1u64)
+        for row in [first,next] {
+            assert row.requests == 1 && !row.clean_exit_observed && !row.verified
+            assert !row.automatic_retry && row.tool_replies == 0
+            let json = std.json.encode(row)
+            for token in ["account-test","thread_id","turn_id","guard_sha256","prompt_sha256",
+                "authentication","input_tokens","SUBSTRATE_BLOOD_OK","stream_error","turn_failed"] {
+                assert !json.contains(token)
+            }
+        }
+        assert sub_saved(true) == .Some(.ThreadOnly) && sub_saved() == .Some(.TurnError)
+    }
+}
+
+test "diagnostics reject swapped partial retagged and redirected historical records" {
+    provide { std.sys.Host } {
+        let root = sub_scratch()?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        assert saved_diagnostics(root).is_none()
+        for name in ["prior","history"] {
+            std.sys.Fs.create_dir_mode("${root}/${name}",448u32)?
+            for file in ["send-guard.json","account-test.json","sources.sha256"] {
+                let _ = std.sys.Fs.copy_file("evidence/${name}/${file}","${root}/${name}/${file}")?
+            }
+        }
+        assert saved_diagnostics(root).is_some()
+        let first = "${root}/prior/account-test.json"
+        let second = "${root}/history/account-test.json"
+        let old = sub_artifact(first)?
+        let saved = sub_artifact(second)?
+        for bad in [old.clone(),saved.replace("Fatal","StreamError"),saved.replace("Fatal","TurnFailed"),
+            saved.replace("\"jsonl_warnings\":1","\"jsonl_warnings\":0"),saved.replace("matched\":false","matched\":true"),
+            "",saved.trim().clone(),std.text.repeat("x",4097)] {
+            assert bad != saved
+            std.sys.write_text(second,bad)?
+            assert saved_diagnostics(root).is_none()
+        }
+        std.sys.Fs.remove(second)?
+        assert saved_diagnostics(root).is_none()
+        let other = "${root}/other"
+        std.sys.write_text(other,saved)?
+        std.sys.Fs.symlink(other,second)?
+        assert saved_diagnostics(root).is_none()
+        std.sys.Fs.remove(second)?
+        std.sys.write_text(second,saved)?
+        assert saved_diagnostics(root).is_some()
+        std.sys.write_text(first,saved)?
+        assert saved_diagnostics(root).is_none()
+        std.sys.write_text(first,old)?
+        let bound = "${root}/history/sources.sha256"
+        let manifest = sub_artifact(bound,SUB_MANIFEST_MAX)?
+        std.sys.write_text(bound,"${manifest}\n")?
+        assert saved_diagnostics(root).is_none()
+        std.sys.write_text(bound,manifest)?
+        let guard = "${root}/history/send-guard.json"
+        let raw = sub_artifact(guard)?
+        std.sys.write_text(guard,raw.replace("retry\":false","retry\":true"))?
+        assert saved_diagnostics(root).is_none()
+        std.sys.write_text(guard,raw)?
+        assert saved_diagnostics(root).is_some()
+        std.sys.Fs.rename("${root}/history","${root}/moved")?
+        std.sys.Fs.symlink("${root}/moved","${root}/history")?
+        assert saved_diagnostics(root).is_none()
+    }
+}
+
+test "pinned reader refuses paths outside the fixed evidence tree and symlink ancestors" {
+    provide { std.sys.Host } {
+        let root = sub_scratch()?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        std.sys.Fs.create_dir_mode("${root}/internal",448u32)?
+        std.sys.write_text("${root}/internal/sample","synthetic")?
+        std.sys.Fs.symlink("${root}/internal","${root}/alias")?
+        assert handoff_read(root,"internal/sample",32)?.to_str()? == "synthetic"
+        for invalid in ["../internal/sample","/internal/sample","internal/../internal/sample","alias/sample"] {
+            let refused = try { let _ = handoff_read(root,invalid,32)?; false } catch { _ => true }
+            assert refused
+        }
+    }
+}

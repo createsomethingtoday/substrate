@@ -1,0 +1,188 @@
+namespace substrate
+
+test "bot controls default on and global toggles reach bots without overrides" {
+    let s = BotControlsState {}
+    assert bot_controls_resolve(s.file, "kata") == BotControlFlags {}
+    assert bot_uses_workers(s.file, "kata") && bot_tracks_tasks(s.file, "kata")
+    assert !bot_controls_has_override(s.file, "kata") && !s.dirty
+    bot_controls_apply(mut s, .ToggleGlobalWorkers)
+    assert s.dirty && !bot_uses_workers(s.file, "kata") && bot_tracks_tasks(s.file, "kata")
+    bot_controls_apply(mut s, .ToggleGlobalTracking)
+    assert !bot_uses_workers(s.file, "kata") && !bot_tracks_tasks(s.file, "kata")
+    bot_controls_apply(mut s, .ToggleGlobalWorkers)
+    bot_controls_apply(mut s, .ToggleGlobalTracking)
+    assert s.file.defaults == BotControlFlags {}
+    assert s.file.overrides.is_empty()
+}
+
+test "bot controls per bot override wins and an unset setting inherits" {
+    let s = BotControlsState {}
+    bot_controls_apply(mut s, .SetBotWorkers("kata", .Some(false)))
+    assert !bot_uses_workers(s.file, "kata") && bot_tracks_tasks(s.file, "kata")
+    assert bot_uses_workers(s.file, "finch") && bot_controls_has_override(s.file, "kata")
+    bot_controls_apply(mut s, .ToggleGlobalWorkers)
+    bot_controls_apply(mut s, .SetBotWorkers("kata", .Some(true)))
+    assert bot_uses_workers(s.file, "kata") && !bot_uses_workers(s.file, "finch")
+    bot_controls_apply(mut s, .SetBotTracking("kata", .Some(false)))
+    bot_controls_apply(mut s, .ToggleGlobalTracking)
+    bot_controls_apply(mut s, .ToggleGlobalTracking)
+    assert !bot_tracks_tasks(s.file, "kata") && bot_tracks_tasks(s.file, "finch")
+    assert s.file.overrides.len() == 1
+    bot_controls_apply(mut s, .SetBotWorkers("kata", .None))
+    assert !bot_uses_workers(s.file, "kata") && !bot_tracks_tasks(s.file, "kata")
+}
+
+test "bot controls prune empty override rows and ignore changes that change nothing" {
+    let s = BotControlsState {}
+    bot_controls_apply(mut s, .SetBotWorkers("kata", .None))
+    bot_controls_apply(mut s, .ResetBot("kata"))
+    assert !s.dirty && s.file.overrides.is_empty()
+    bot_controls_apply(mut s, .SetBotWorkers("kata", .Some(false)))
+    bot_controls_apply(mut s, .SetBotTracking("kata", .Some(false)))
+    s.dirty = false
+    bot_controls_apply(mut s, .SetBotWorkers("kata", .Some(false)))
+    assert !s.dirty
+    bot_controls_apply(mut s, .SetBotWorkers("kata", .None))
+    assert s.dirty && s.file.overrides.len() == 1
+    bot_controls_apply(mut s, .SetBotTracking("kata", .None))
+    assert s.file.overrides.is_empty() && !bot_controls_has_override(s.file, "kata")
+    bot_controls_apply(mut s, .SetBotWorkers("kata", .Some(false)))
+    bot_controls_apply(mut s, .SetBotTracking("finch", .Some(false)))
+    s.dirty = false
+    bot_controls_apply(mut s, .ResetBot("kata"))
+    assert s.dirty && s.file.overrides.len() == 1 && s.file.overrides[0].bot_id == "finch"
+}
+
+test "bot controls refuse invalid ids duplicates empty rows and more than the limit" {
+    let s = BotControlsState {}
+    for bad in ["", ".", "..", "../kata", "a/b", "two words"] {
+        bot_controls_apply(mut s, .SetBotWorkers(bad.clone(), .Some(false)))
+        bot_controls_apply(mut s, .SetBotTracking(bad.clone(), .Some(false)))
+        assert s.file.overrides.is_empty() && !s.dirty
+        let file = BotControlsFile {overrides:[BotControlOverride {bot_id:bad.clone(), use_worker_agents:.Some(false)}]}
+        assert !bot_controls_valid(file)
+    }
+    let row = BotControlOverride {bot_id:"kata", use_worker_agents:.Some(false)}
+    assert bot_controls_valid(BotControlsFile {overrides:[row.clone()]})
+    assert !bot_controls_valid(BotControlsFile {overrides:[row.clone(), row.clone()]})
+    assert !bot_controls_valid(BotControlsFile {overrides:[BotControlOverride {bot_id:"kata"}]})
+    for i in 0..128 { bot_controls_apply(mut s, .SetBotWorkers("bot-${i}", .Some(false))) }
+    assert s.file.overrides.len() == 128 && bot_controls_valid(s.file)
+    s.dirty = false
+    bot_controls_apply(mut s, .SetBotWorkers("one-more", .Some(false)))
+    assert s.file.overrides.len() == 128 && !s.dirty && bot_uses_workers(s.file, "one-more")
+    bot_controls_apply(mut s, .SetBotTracking("bot-0", .Some(false)))
+    assert s.dirty && !bot_tracks_tasks(s.file, "bot-0")
+    s.file.overrides.push(BotControlOverride {bot_id:"one-more", use_worker_agents:.Some(false)})
+    assert !bot_controls_valid(s.file)
+}
+
+test "bot controls prompt note and summary cover all four combinations" {
+    let both = BotControlFlags {}
+    let no_workers = BotControlFlags {use_worker_agents:false}
+    let no_tracking = BotControlFlags {track_tasks_and_questions:false}
+    let direct = BotControlFlags {use_worker_agents:false, track_tasks_and_questions:false}
+    assert bot_controls_prompt_note(both) == ""
+    assert bot_controls_prompt_note(direct).starts_with("Direct reply mode:")
+    assert bot_controls_prompt_note(no_workers).contains("worker agents")
+    assert !bot_controls_prompt_note(no_workers).contains("questions")
+    assert bot_controls_prompt_note(no_tracking).contains("tasks or questions")
+    assert !bot_controls_prompt_note(no_tracking).contains("worker")
+    let s = BotControlsState {}
+    assert bot_controls_summary(s.file, "kata") == "Default (workers + tasks)"
+    bot_controls_apply(mut s, .SetBotWorkers("kata", .Some(false)))
+    assert bot_controls_summary(s.file, "kata") == "Workers off"
+    bot_controls_apply(mut s, .SetBotTracking("kata", .Some(false)))
+    assert bot_controls_summary(s.file, "kata") == "Direct reply · No task tracking"
+    bot_controls_apply(mut s, .SetBotWorkers("kata", .None))
+    assert bot_controls_summary(s.file, "kata") == "Tracking off"
+}
+
+test "bot controls commit restore and refuse stale or locked writes" {
+    provide {std.sys.Host} {
+        let base = sub_scratch()?
+        defer {let _ = try std.sys.Fs.remove_tree(base)}
+        let root = "${base}/.substrate-blood"
+        assert bot_controls_load(root) == .Some(BotControlsFile {})
+        let s = BotControlsState {}
+        bot_controls_restore(mut s, root)
+        assert s.loaded && !s.dirty
+        bot_controls_commit(mut s, root)
+        assert !std.sys.Fs.exists(root)?
+        bot_controls_apply(mut s, .ToggleGlobalTracking)
+        bot_controls_apply(mut s, .SetBotWorkers("kata", .Some(false)))
+        bot_controls_commit(mut s, root)
+        assert !s.dirty && !s.save_failed && s.file.revision == 1
+        assert bot_controls_load(root) == .Some(s.file.clone())
+        let fresh = BotControlsState {}
+        bot_controls_restore(mut fresh, root)
+        assert fresh.loaded && fresh.file == s.file
+        assert !bot_uses_workers(fresh.file, "kata") && !bot_tracks_tasks(fresh.file, "kata")
+        bot_controls_apply(mut s, .ResetBot("kata"))
+        bot_controls_commit(mut s, root)
+        assert s.file.revision == 2 && s.file.overrides.is_empty()
+        bot_controls_apply(mut fresh, .ToggleGlobalWorkers)
+        bot_controls_commit(mut fresh, root)
+        assert fresh.dirty && fresh.save_failed && fresh.file.revision == 1
+        assert bot_controls_load(root) == .Some(s.file.clone())
+        assert !bot_controls_save(root, 2, s.file)
+        let lock = "${root}/${BOT_CONTROLS_LEAF}.lock"
+        std.sys.Fs.create_dir_mode(lock, 448u32)?
+        bot_controls_apply(mut s, .ToggleGlobalWorkers)
+        bot_controls_commit(mut s, root)
+        assert s.dirty && s.save_failed && s.file.revision == 2
+        bot_controls_apply(mut s, .SetBotTracking("finch", .Some(false)))
+        assert s.dirty && !s.save_failed
+        bot_controls_commit(mut s, root)
+        assert s.save_failed
+        std.sys.Fs.remove_tree(lock)?
+        bot_controls_commit(mut s, root)
+        assert !s.dirty && !s.save_failed && s.file.revision == 3
+        assert bot_controls_load(root) == .Some(s.file.clone())
+    }
+}
+
+test "bot controls corrupt and redirected files fail closed and stay untouched" {
+    provide {std.sys.Host} {
+        let root = sub_scratch()?
+        defer {let _ = try std.sys.Fs.remove_tree(root)}
+        let path = "${root}/${BOT_CONTROLS_LEAF}"
+        let next = BotControlsFile {revision:1, overrides:[BotControlOverride {bot_id:"kata", use_worker_agents:.Some(false)}]}
+        for raw in ["{broken", "{}", "{}\n"] {
+            std.sys.write_text(path, raw)?
+            assert bot_controls_load(root).is_none()
+            assert !bot_controls_save(root, 0, next)
+            assert sub_artifact(path)? == raw
+        }
+        let spaced = " ${std.json.encode(next)}\n"
+        std.sys.write_text(path, spaced)?
+        assert bot_controls_load(root).is_none()
+        let s = BotControlsState {}
+        bot_controls_restore(mut s, root)
+        assert !s.loaded
+        bot_controls_apply(mut s, .ToggleGlobalWorkers)
+        bot_controls_commit(mut s, root)
+        assert s.dirty && s.save_failed && sub_artifact(path)? == spaced
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.symlink("${root}/absent", path)?
+        assert bot_controls_load(root).is_none() && !bot_controls_save(root, 0, next)
+        std.sys.Fs.remove(path)?
+        assert bot_controls_save(root, 0, next)
+        let outside = "${root}/outside"
+        let raw = sub_artifact(path)?
+        std.sys.write_text(outside, raw)?
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.symlink(outside, path)?
+        assert bot_controls_load(root).is_none()
+        let after = next.clone()
+        after.revision = 2
+        assert !bot_controls_save(root, 1, after)
+        assert sub_artifact(outside)? == raw
+        std.sys.Fs.remove(path)?
+        assert bot_controls_save(root, 0, next)
+        let alias = "${root}/alias"
+        std.sys.Fs.symlink(root, alias)?
+        assert bot_controls_load(alias).is_none() && !bot_controls_save(alias, 1, after)
+        assert bot_controls_load(root) == .Some(next.clone())
+    }
+}

@@ -1,0 +1,54 @@
+namespace substrate
+
+// Keep the native button as the entire row, including the usage readout.
+// Hover and press change the fill immediately, with no motion dependency.
+fn profile_option(mut v:ui.View<Msg>,key:str,label:str,selected:bool,detail:str,move action:Msg) {
+    let style=v.style(ui.Style {
+        bg:.Some(rgb(if selected {0xdfe9f6} else {CHROME})),
+        hover_bg:.Some(rgb(if selected {0xd1dbe4} else {WASH})),
+        pressed_bg:.Some(rgb(if selected {0xcad6e1} else {ACTIVE})),
+        color:.Some(rgb(if selected {LINK} else {INK})),
+        radius:7.0,font:font(13.5,selected),pad:ui.Insets.xy(12.0,if v.height()<600.0 {6.0} else {9.0})
+    })
+    let height=if v.height()<600.0 {36.0f32} else {42.0f32}
+    v.button_box(key,if selected {"✓   ${label}"} else {label.clone()},.Fill,.Fixed(height),style,move action)
+    v.describe(if selected {ui.SELECTED} else {ui.SELECTABLE},detail)
+}
+
+fn profile_view(s:State,mut v:ui.View<Msg>) {
+    let at=current(s.desk)
+    let name=profile_for(s.profiles,"fleet/${s.fleet[at.space].id}")
+    let automatic=profile_auto_label(s)
+    let current_name=if name=="*" {automatic.clone()} else if name.is_empty() {"Default"} else {name.clone()}
+    let available=name.is_empty() || name=="*"
+    for alias in s.profiles.aliases {if alias==name {available=true}}
+    let link=action_style(mut v,WASH,LINK,13.0,true)
+    let text=label_style(mut v,13.0,MUTED,false)
+    v.row("profile",ui.Box {align:.Center,gap:8.0}) {mut v =>
+        v.text("title","Codex profile",label_style(mut v,13.0,MUTED,false))
+        v.text_box("name",if available {current_name.clone()} else {"${current_name} · Unavailable"},.Fill,.Hug,
+            label_style(mut v,14.0,if available {INK} else {ALERT},true))
+        v.button_styled("change",if s.profiles.choosing {"Cancel"} else if s.profiles.aliases.is_empty() {"Accounts"} else {"Switch profile"},link,.Bot(at,s.service_token,.Profile("?")))
+    }
+    if s.profiles.store_failed {v.text_box("save-error","Profile settings unavailable. Choose a profile for this session.",.Fill,.Hug,label_style(mut v,13.0,ALERT,true))}
+    if !s.profiles.choosing {
+        if !available {v.text_box("missing","Choose another profile or sign in again.",.Fill,.Hug,text)}
+        return
+    }
+    if s.profiles.adding {
+        v.text_box("signing","Finish signing in with OpenAI in your browser. Keep this panel open, or choose Cancel to stop.",.Fill,.Hug,text)
+        return
+    }
+    if !s.profiles.note.is_empty() {v.text_box("note",s.profiles.note,.Fill,.Hug,text)}
+    v.text_box("remember","Saved per bot. Open chats keep their account. Auto compares usage checked for this bot in the last 15 minutes. Pick a profile to override Auto.",.Fill,.Hug,text)
+    for n in 0..s.profiles.aliases.len()+1 {
+        let alias=if n==0 {""} else {s.profiles.aliases[n-1].clone()}
+        let label=if alias.is_empty() {"Default"} else {alias.clone()}
+        let usage=profile_usage_label(s,alias)
+        let shown=if usage.is_empty() {label.clone()} else {"${label}    ·    ${usage} used"}
+        profile_option(mut v,"slot-${n}",shown,alias==name,"Use ${label} for this bot",.Bot(at,s.service_token,.Profile(alias)))
+    }
+    profile_option(mut v,"auto",automatic,name=="*","Choose automatically using recent usage for this bot",.Bot(at,s.service_token,.Profile("*")))
+    v.button_styled("add","+ Add ChatGPT account",link,.Bot(at,s.service_token,.Profile("+")))
+    v.describe(0u8,"Sign in with OpenAI in your browser using a new local Codex profile")
+}

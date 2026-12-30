@@ -1,0 +1,175 @@
+namespace substrate
+
+// Pure, inert projection of Orca bot.json v1. Deliberately stricter than the
+// upstream stripping parser: unknown fields and duplicate keys are refused.
+@derive(std.Json)
+struct ImportDefinition {
+    name: str
+    purpose: str
+    agent: str
+    skills: Vec<str> = []
+    memory: Vec<str> = []
+    schedules: Vec<str> = []
+    connectors: Vec<str> = []
+    tools: Vec<str> = []
+    events: Vec<str> = []
+    avatar: bool = false
+}
+
+fn import_punctuation(value:u32) -> bool {
+    for code in "!#$%&'*+.^_`|~-".chars() { if value == code { return true } }
+    false
+}
+fn import_in(items:Vec<str>,value:str) -> bool { items.contains(value) }
+fn import_keys(v: std.json.Value, allowed: Vec<str>, required: Vec<str>) -> bool {
+    let .Object { keys, .. } = v else { return false }
+    for i in 0..keys.len() { if !allowed.contains(keys[i]) { return false } }
+    for i in 0..required.len() { if !rpc_has(v,required[i]) { return false } }
+    true
+}
+fn import_text(v: std.json.Value, key: str, min: u64, max: u64) -> bool {
+    let .Some(text) = rpc_field(v,key).as_str() else { return false }
+    text.len() >= min && text.len() <= max
+}
+fn import_slug(s: str, max: u64, initial: bool = false) -> bool {
+    if s.is_empty() || s.len() > max { return false }
+    for c in s.chars() { if !((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45) { return false } }
+    !initial || !s.starts_with("-")
+}
+fn import_part(s: str) -> bool {
+    if !import_slug(s,64,true) { return false }
+    if import_in(["con","prn","aux","nul"],s) { return false }
+    for n in ["1","2","3","4","5","6","7","8","9"] {
+        if s == "com${n}" || s == "lpt${n}" { return false }
+    }
+    true
+}
+fn import_result(s: str, event: bool = false) -> bool {
+    import_in(["chat","slack-channel","linear-issue","none"],s) || (event && s == "thread")
+}
+fn import_event(source: str, event: str) -> bool {
+    match source {
+        "slack" => import_in(["mentioned","message","reaction"],event)
+        "linear" => import_in(["assigned","mentioned","issue_created","issue_moved"],event)
+        "gmail" => event == "new_email"
+        "calendar" => event == "starting_soon"
+        "github" => import_in(["issue_opened","pr_opened","pr_pushed","pr_merged","comment","review_comment","review","mentioned","review_requested","assigned","ci_failed","ci_passed","ci_finished","pr_conflicted","pr_closed","pr_ready","labeled","issue_closed","deploy_finished","security_alert","workflow_finished"],event)
+        _ => false
+    }
+}
+// Conservative URL subset: absolute HTTP(S), a nonempty ASCII hostname and no
+// credentials, backslashes or whitespace. No resolution or request is performed.
+fn import_url(url: str) -> bool {
+    if url.len() > 2048 || !(url.starts_with("https://") || url.starts_with("http://")) { return false }
+    let tail = if url.starts_with("https://") { url[8..url.len()].clone() } else { url[7..url.len()].clone() }
+    let host = tail.split("/")[0].split("?")[0].split("#")[0]
+    if host.is_empty() || host.starts_with(":") || host.contains("@") { return false }
+    for c in url.chars() { if c <= 32 || c == 92 || c >= 127 { return false } }
+    let parts = host.split(":")
+    if parts.len() > 2 { return false }
+    let hostname = parts[0]
+    if hostname.is_empty() { return false }
+    for label in hostname.split(".") {
+        if label.is_empty() || label.starts_with("-") || label.ends_with("-") { return false }
+        for c in label.chars() {
+            if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45) { return false }
+        }
+    }
+    if parts.len() == 2 {
+        if parts[1].is_empty() || parts[1].len() > 5 { return false }
+        let port = 0u64
+        for c in parts[1].chars() {
+            if c < 48 || c > 57 { return false }
+            port = port * 10 + (c - 48).to_u64()
+        }
+        if port > 65535 { return false }
+    }
+    true
+}
+fn import_definition(raw: str) -> Option<ImportDefinition> {
+    if raw.len() > 262144 { return .None }
+    let v = try { std.json.decode<std.json.Value>(raw)? } catch { _ => return .None }
+    if !unique_object_tree(v) { return .None }
+    if !import_keys(v,["schemaVersion","name","purpose","agentHint","skills","tools","connectors","schedules","eventSuggestions","memory","avatar","setupNote"],["schemaVersion","name","purpose","agentHint","skills","tools","connectors","schedules","eventSuggestions","memory"]) { return .None }
+    let .Some(version) = rpc_field(v,"schemaVersion").as_u64() else { return .None }
+    if version != 1 || !import_text(v,"name",1,64) || !import_text(v,"purpose",0,200) { return .None }
+    let name = rpc_text(v,"name").trim()
+    if name.is_empty() { return .None }
+    for c in name.chars() { if c < 32 || (c >= 127 && c <= 159) { return .None } }
+    let agent = rpc_text(v,"agentHint")
+    if !import_in(["claude","codex","antigravity","grok","opencode","omp","pi","cursor","hermes","copilot","opencode2","kimi","kiro","aug","goose","kilo","mimo-code","gemini","droid","qwen-code","cline","devin","codebuddy","dsh","qoder-cn"],agent) { return .None }
+    if rpc_has(v,"setupNote") && !import_text(v,"setupNote",0,2000) { return .None }
+    let out = ImportDefinition {name:name.clone(),purpose:rpc_text(v,"purpose"),agent:move agent}
+    if rpc_has(v,"avatar") {
+        let a = rpc_field(v,"avatar")
+        if rpc_has(a,"image") {
+            if !import_keys(a,["image"],["image"]) || rpc_text(a,"image") != "avatar.png" { return .None }
+            out.avatar = true
+        } else {
+            if !import_keys(a,["mascot","color","outfit"],["mascot"]) || !import_in(["A1","B1","D1","E1","F1","G1","H1","H2","I1","J1","K2","L2","M1","N1","O1","P3","Q1","R3","S2","T1"],rpc_text(a,"mascot")) { return .None }
+            if rpc_has(a,"outfit") && !import_slug(rpc_text(a,"outfit"),40) { return .None }
+            if rpc_has(a,"color") {
+                let color = rpc_text(a,"color")
+                if color.len() != 7 || !color.starts_with("#") { return .None }
+                let chars = std.bytes.of_str(color)
+                for i in 1..chars.len() { let c = chars[i]; if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) { return .None } }
+            }
+        }
+    }
+    for kind in ["skills","memory","connectors","tools","schedules","eventSuggestions"] {
+        let .List { items } = rpc_field(v,kind) else { return .None }
+        let cap = if kind == "skills" || kind == "memory" { 64u64 } else { if kind == "connectors" { 8u64 } else { 32u64 } }
+        if items.len() > cap { return .None }
+        let seen: Vec<str> = []
+        for i in 0..items.len() {
+            let item = items[i]
+            if kind == "skills" || kind == "memory" {
+                let key = if kind == "skills" { "name" } else { "topic" }
+                let text = rpc_text(item,key)
+                if !import_keys(item,[key.clone()],[key]) || !import_part(text) || seen.contains(text) { return .None }
+                seen.push(text.clone())
+                if kind == "skills" { out.skills.push(move text) } else { out.memory.push(move text) }
+            } else if kind == "connectors" {
+                let text = rpc_text(item,"kind")
+                if !import_keys(item,["kind"],["kind"]) || !import_in(["github","slack","linear","google","composio"],text) || seen.contains(text) { return .None }
+                seen.push(text.clone())
+                out.connectors.push(move text)
+            } else {
+                let id = rpc_text(item,"id")
+                if !import_slug(id,32) || seen.contains(id) { return .None }
+                seen.push(move id)
+                if kind == "tools" {
+                    if !import_keys(item,["id","name","url","headerNames"],["id","name","url","headerNames"]) { return .None }
+                    let text = rpc_text(item,"name")
+                    if text.is_empty() || text.len() > 64 || text.starts_with("-") || text.starts_with("_") { return .None }
+                    for c in text.chars() { if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 95) { return .None } }
+                    if !import_url(rpc_text(item,"url")) { return .None }
+                    let .List { items: headers } = rpc_field(item,"headerNames") else { return .None }
+                    if headers.len() > 16 { return .None }
+                    for h in 0..headers.len() {
+                        let .Some(header) = headers[h].as_str() else { return .None }
+                        if header.is_empty() { return .None }
+                        for c in header.chars() { if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || import_punctuation(c)) { return .None } }
+                    }
+                    if out.tools.contains(text) { return .None }
+                    out.tools.push(move text)
+                } else {
+                    let event = kind == "eventSuggestions"
+                    if event {
+                        if !import_keys(item,["id","name","prompt","source","event","textContains","results"],["id","name","prompt","source","event","results"]) || !import_event(rpc_text(item,"source"),rpc_text(item,"event")) { return .None }
+                        if rpc_has(item,"textContains") && !import_text(item,"textContains",1,200) { return .None }
+                    } else {
+                        if !import_keys(item,["id","name","prompt","rrule","timezone","results"],["id","name","prompt","rrule","results"]) || !import_text(item,"rrule",1,512) { return .None }
+                        if rpc_has(item,"timezone") && !import_text(item,"timezone",1,64) { return .None }
+                    }
+                    if !import_text(item,"name",1,200) || !import_text(item,"prompt",1,20000) || !import_result(rpc_text(item,"results"),event) { return .None }
+                    let text = rpc_text(item,"name")
+                    if !import_transport_landing(text,200) { return .None }
+                    if event { if out.events.contains(text) { return .None }; out.events.push(move text) }
+                    else { if out.schedules.contains(text) { return .None }; out.schedules.push(move text) }
+                }
+            }
+        }
+    }
+    .Some(move out)
+}

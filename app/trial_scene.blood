@@ -1,0 +1,69 @@
+namespace substrate
+
+// Disconnected demonstration state. No worker, provider, workspace or account is opened.
+fn trial_composer_state() -> State {
+    let s=State {desk:new_desk(),sidebar:false,instant_ink:true}
+    open_space(mut s.desk,"local/kata")
+    new_chat(mut s.desk)
+    let at=current(s.desk)
+    let entry=s.desk.spaces[at.space].entry
+    s.bot=BotChat {enabled:true,at:.Some(at),key:entry.key.clone(),name:entry.name.clone(),route:.Codex,stage:.Ready,opened:true}
+    s.bot.lines=[Line {id:1,body:"Please inspect this private composer demonstration."},Line {id:2,parent:1,author:entry.name.clone(),body:"This is an illustrated offline conversation. Nothing has been sent to a provider."}]
+    move s
+}
+
+fn trial_scene_input(mut scene:ui.Scene<Msg>,mut s:State,mut win:ui.Window,input:ui.Input) needs {ui.WindowHost} {
+    scene.input_with(mut s,input,review_draw,dispatch)
+    let shown=scene.step_host_with(s,mut win,review_draw)
+    let _=win.flush_offscreen(scene.slab.v.decl.bytes.view_of(),shown,false)
+}
+
+fn trial_scene(w:u64,h:u64,fonts:str,out:str) -> bool needs {std.sys.Fs,ui.WindowHost} {
+    if w<550 || h<460 || w>4096 || h>4096 || !fonts.starts_with("/") || !out.starts_with("/") {return false}
+    let dirs=try {std.sys.Fs.lstat(fonts)?.kind is .Dir && std.sys.Fs.lstat(out)?.kind is .Dir && std.sys.Fs.resolve(fonts)?==fonts && std.sys.Fs.resolve(out)?==out} catch {_=>false}
+    if !dirs {return false}
+    let win=ui.Window.open(w.to_f32(),h.to_f32(),"Private composer demonstration",.Light,.Headless {scale:.Scale1x})
+    defer win.close()
+    if !win.is_open() || !desktop_fonts(mut win,fonts) {return false}
+    let s=trial_composer_state()
+    if !bot_target(s) || !bot_visible(s) {return false}
+    let history=std.json.encode(s.bot.lines)
+    let scene=ui.Scene.open<Msg>(4096,w.to_f32(),h.to_f32())
+    scene.prefer(.Instant)
+    let shown=scene.step_host_with(s,mut win,review_draw)
+    let _=win.flush_offscreen(scene.slab.v.decl.bytes.view_of(),shown,false)
+    let field=bot_field()
+    let .Some(short)=scene.rect_of(field) else {return false}
+    let x=short.x+short.w/2.0
+    let y=short.y+short.h/2.0
+    trial_scene_input(mut scene,mut s,mut win,.Down {x,y})
+    trial_scene_input(mut scene,mut s,mut win,.Up {x,y})
+    if scene.focused()!=field {return false}
+    let paragraph="Please review this composer directly in the conversation. Keep the editable message readable as it wraps over several lines, preserve the existing conversation, and leave Send reachable. The same field must retain focus, selection, and the exact draft while its height changes. This private demonstration exercises the native editor with a long message before any explicit submission."
+    trial_scene_input(mut scene,mut s,mut win,.Commit {text:paragraph.clone()})
+    trial_scene_input(mut scene,mut s,mut win,.Key {key:.Enter})
+    trial_scene_input(mut scene,mut s,mut win,.Key {key:.Enter})
+    trial_scene_input(mut scene,mut s,mut win,.Commit {text:paragraph.clone()})
+    trial_scene_input(mut scene,mut s,mut win,.Key {key:.Enter})
+    trial_scene_input(mut scene,mut s,mut win,.Key {key:.Enter})
+    trial_scene_input(mut scene,mut s,mut win,.Commit {text:paragraph.clone()})
+    let expected="${paragraph}\n\n${paragraph}\n\n${paragraph}"
+    let .Some(grown)=scene.rect_of(field) else {return false}
+    if s.bot.draft!=expected || scene.focused()!=field || grown.h<=short.h || grown.h<=60.0 || s.bot.stage!=.Ready {return false}
+    let panel=bot_page().child("bot-input")
+    let .Some(send)=scene.rect_of(panel.child("buttons").child("send")) else {return false}
+    if scene.rect_of(panel.child("draft-review")).is_some() || send.y<0.0 || send.y+send.h>h.to_f32() || grown.y<0.0 || grown.y+grown.h>h.to_f32() {return false}
+    trial_scene_input(mut scene,mut s,mut win,.Wheel {x:grown.x+25.0,y:grown.y+25.0,dy:-10000.0})
+    if s.viewport.top!=.Some(0u64) {return false}
+    trial_scene_input(mut scene,mut s,mut win,.Wheel {x:grown.x+25.0,y:grown.y+25.0,dy:10000.0})
+    let .Some(top)=s.viewport.top else {return false}
+    if top==0 || s.bot.draft!=expected || scene.focused()!=field {return false}
+    let size=win.pixel_size()
+    if size.w.to_u64()!=w || size.h.to_u64()!=h {return false}
+    let pixels=Vec.filled<u8>(w*h*4,0u8)
+    let wrote={let dst:[u8]=std.buf.slice_u8_mut(mut pixels.items,0u64,w*h*4);win.read_pixels(mut dst)}
+    if wrote!=w*h*4 || !save_frame_png("${out}/composer-${w}x${h}.png",w,h,pixels.view_of()) {return false}
+    // The sole submission gesture uses the focused native field. No execution loop follows.
+    trial_scene_input(mut scene,mut s,mut win,.Key {key:.Enter,mods:ui.Mods {cmd:true}})
+    s.bot.stage==.Queued && s.bot.draft==expected && s.bot.requests==0 && s.bot.completions==0 && std.json.encode(s.bot.lines)==history
+}

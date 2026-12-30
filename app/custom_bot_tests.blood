@@ -1,0 +1,127 @@
+namespace substrate
+
+test "custom bot rendered create edit pause restart resume and Auto chat setup offline" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for pair in [(550u64,460u64),(1120u64,740u64)] {
+            let (w,h) = pair
+            let root = sub_scratch()?
+            defer {let _ = try std.sys.Fs.remove_tree(root)}
+            let s = fleet_picker_fixture()
+            let count = s.fleet.len()
+            fleet_enable(mut s,root)
+            s.autonomous = true
+            s.ctx_default = true
+            let scene = ui.Scene.open<Msg>(4096,w.to_f32(),h.to_f32())
+            scene.prefer(.Instant)
+            let form = ui.key("custom")
+            let actions = form.child("actions")
+            let edit = ui.key("fleet").child("reader").child("identity").child("edit-bot")
+            scene.invalidate();frame(mut scene,s)
+            assert click(mut scene,mut s,ui.key("fleet").child("roster").child("group").child("new-bot"))
+            assert s.custom.open && scene.focused()==form.child("name")
+            event(mut scene,mut s,.Commit {text:"Finch"})
+            assert click(mut scene,mut s,form.child("role"))
+            event(mut scene,mut s,.Commit {text:"Summarize weekly notes."})
+            assert capture(s,"plan/custom-create",w,h)
+            assert click(mut scene,mut s,actions.child("save"))
+            assert s.custom.pending && s.fleet.len()==count
+            custom_commit(mut s,root)
+            assert !s.custom.open && s.desk.active==count && custom_owned(s,count)
+            let key = s.desk.spaces[count].entry.key.clone()
+            assert archive_key(key) && !daily_config_leaf(key).is_empty() && s.preferences[count].key==key
+            assert s.fleet[count].connectors.is_empty() && s.fleet[count].skills.is_empty()
+            scene.invalidate();frame(mut scene,s)
+            assert capture(s,"plan/custom-profile",w,h)
+            let roster = ui.key("fleet").child("roster").child("list")
+            assert inside_output(scene,roster,roster.child("bot-${count}").child("open"))
+            assert click(mut scene,mut s,edit)
+            assert click(mut scene,mut s,actions.child("pause"))
+            let cmds = ui.Cmds.new<Msg>()
+            let stamp = s.service_token
+            on(mut s,.Fleet(.Custom(stamp,.Name("Swift"))),mut cmds)
+            on(mut s,.Fleet(.Custom(stamp,.Role("Review daily notes."))),mut cmds)
+            scene.invalidate();frame(mut scene,s)
+            assert capture(s,"plan/custom-edit",w,h)
+            assert click(mut scene,mut s,actions.child("save"))
+            custom_commit(mut s,root)
+            assert s.fleet[count].paused && s.fleet[count].name=="Swift"
+            on(mut s,.Fleet(.Continue),mut cmds)
+            assert !s.fleet_session
+            let fresh = fleet_picker_fixture()
+            fleet_enable(mut fresh,root)
+            fresh.autonomous = true
+            fresh.ctx_default = true
+            assert fresh.fleet.len()==count+1 && fresh.fleet[count].paused && saved_owner(fresh,count,key)
+            on(mut fresh,.Fleet(.Pick(count)),mut cmds)
+            let token = fresh.service_token
+            on(mut fresh,.Fleet(.Custom(token,.Edit)),mut cmds)
+            let version = fresh.service_token
+            on(mut fresh,.Fleet(.Custom(version,.Pause)),mut cmds)
+            on(mut fresh,.Fleet(.Custom(version,.Save)),mut cmds)
+            custom_commit(mut fresh,root)
+            assert fleet_instructions(fresh.fleet[count],.None).contains("Review daily notes.")
+            on(mut fresh,.Fleet(.Tab(4)),mut cmds)
+            on(mut fresh,.Fleet(.Continue),mut cmds)
+            assert fresh.fleet_session && fresh.memory.host && !fresh.memory.ctx_only && fresh.bot.requests==0
+        }
+    }
+}
+
+test "custom bot refuses imported edits duplicate names stale revisions and recovered draft changes" {
+    provide {std.sys.Host} {
+        let root = sub_scratch()?
+        defer {let _ = try std.sys.Fs.remove_tree(root)}
+        let s = fleet_picker_fixture()
+        let before = std.json.encode(s.fleet)
+        fleet_enable(mut s,root)
+        let cmds = ui.Cmds.new<Msg>()
+        let stamp = s.service_token
+        on(mut s,.Fleet(.Custom(stamp,.Edit)),mut cmds)
+        assert !s.custom.open
+        on(mut s,.Fleet(.Custom(stamp,.New)),mut cmds)
+        let token = s.service_token
+        on(mut s,.Fleet(.Custom(token,.Name("kAta"))),mut cmds)
+        on(mut s,.Fleet(.Custom(token,.Role("Test role"))),mut cmds)
+        on(mut s,.Fleet(.Custom(token,.Save)),mut cmds)
+        assert !s.custom.pending && !s.custom.note.is_empty() && std.json.encode(s.fleet)==before
+        on(mut s,.Fleet(.Custom(token,.Name("Finch"))),mut cmds)
+        on(mut s,.Fleet(.Custom(token,.Save)),mut cmds)
+        custom_commit(mut s,root)
+        assert !custom_save(root,CustomFile {},s.custom.file)
+        s.memory.draft = "Keep this draft"
+        s.memory.recovered = .Some(0)
+        let current_stamp = s.service_token
+        on(mut s,.Fleet(.Custom(current_stamp,.Edit)),mut cmds)
+        let version = s.service_token
+        on(mut s,.Fleet(.Custom(version,.Pause)),mut cmds)
+        on(mut s,.Fleet(.Custom(version,.Save)),mut cmds)
+        assert s.custom.open && !s.custom.pending && !s.custom.note.is_empty()
+        assert s.memory.draft=="Keep this draft" && !s.fleet[s.desk.active].paused
+    }
+}
+
+test "custom bot malformed storage or a collision cannot replace imported profiles" {
+    provide {std.sys.Host} {
+        let root = sub_scratch()?
+        defer {let _ = try std.sys.Fs.remove_tree(root)}
+        let path = "${root}/${CUSTOM_LEAF}"
+        let suffix = output_digest("test")
+        let b = CustomBot {id:"custom-${suffix}",name:"Finch",role:"Review notes.",paused:false}
+        let file = CustomFile {revision:1,bots:[b.clone()]}
+        std.sys.write_text(path,"{")?
+        assert !custom_save(root,CustomFile {},file) && sub_artifact(path)?=="{"
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.symlink("${root}/missing",path)?
+        assert custom_load(root).is_none() && !custom_save(root,CustomFile {},file)
+        std.sys.Fs.remove(path)?
+        assert custom_save(root,CustomFile {},file)
+        let s = fleet_picker_fixture()
+        s.fleet[0].id = "CUSTOM-${suffix}"
+        s.desk.spaces[0].entry.key = "fleet/${s.fleet[0].id}"
+        let before = std.json.encode(s.fleet)
+        fleet_enable(mut s,root)
+        assert !s.custom.ready && std.json.encode(s.fleet)==before
+        assert custom_load(root)==.Some(file.clone())
+    }
+}

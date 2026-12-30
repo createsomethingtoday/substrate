@@ -1,0 +1,12 @@
+namespace substrate
+
+test "Jig reserves space for release gates and access in a short answer" {
+    let m=claude_fixture()
+    m.folder="jig-tooling-engineer"
+    let guidance=wf_guidance(m)
+    for term in ["five short lines","20 words","draft PR","owner approval to merge","separate owner approval to deploy","rollback","access"] {
+        assert guidance.contains(term)
+    }
+    let (_,scenario,_,_)=WF_EVAL_CASES[10]
+    assert scenario.contains("five short lines") && scenario.contains("20 words")
+}

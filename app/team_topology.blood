@@ -1,0 +1,350 @@
+namespace substrate
+
+// Pure native Blood GPU topology engine for parallel multi-wave team dispatch.
+// Hot-path canvas emitters run with zero heap allocations (@budget(max_heap_allocs: 0))
+// and drive smooth motion on Paint frames via ui.canvas.Drift without rebuilding draw().
+
+const TOPO_QUEUED:u8 = 0u8
+const TOPO_CONNECTING:u8 = 1u8
+const TOPO_WORKING:u8 = 2u8
+const TOPO_CTX:u8 = 3u8
+const TOPO_REPLIED:u8 = 4u8
+const TOPO_FAILED:u8 = 5u8
+
+const TOPO_COBALT:u32 = 0x1d5bd6u32
+const TOPO_COBALT_SOFT:u32 = 0x8bb2eau32
+const TOPO_OCHRE:u32 = 0xb4690eu32
+const TOPO_EMERALD:u32 = 0x11654cu32
+const TOPO_CRIMSON:u32 = 0xb42318u32
+const TOPO_RULE:u32 = 0xcad4e2u32
+const TOPO_TICK:u32 = 0xe3e8efu32
+const TOPO_QUIET:u32 = 0x8c9db3u32
+
+@budget(max_heap_allocs: 0)
+fn topology_status_code(status:str) -> u8 {
+    if status=="Replied" || status=="Verified" {return TOPO_REPLIED}
+    if status=="Searching CTX" {return TOPO_CTX}
+    if status=="Working" {return TOPO_WORKING}
+    if status=="Connecting" {return TOPO_CONNECTING}
+    if status=="Unavailable" || status=="Unverified" {return TOPO_FAILED}
+    TOPO_QUEUED
+}
+
+@budget(max_heap_allocs: 0)
+fn topo_hub_pos(h:f32) -> ui.canvas.Pt {
+    ui.canvas.Pt.new(26.0,h*0.5)
+}
+
+@budget(max_heap_allocs: 0)
+fn topo_bus_x(w:f32) -> f32 {
+    w*0.68
+}
+
+@budget(max_heap_allocs: 0)
+fn topo_node_pos(w:f32,h:f32,count:u64,idx:u64) -> ui.canvas.Pt {
+    let multi=count>TEAM_WAVE_WIDTH
+    let col_idx=if multi && idx>=TEAM_WAVE_WIDTH {1u64} else {0u64}
+    let slot=if multi && idx>=TEAM_WAVE_WIDTH {idx-TEAM_WAVE_WIDTH} else {idx}
+    let col_n=if !multi {count} else if col_idx==0u64 {TEAM_WAVE_WIDTH} else {count-TEAM_WAVE_WIDTH}
+    let x=if multi {
+        if col_idx==0u64 {w*0.44} else {w-26.0}
+    } else {w-26.0}
+    let margin=if h<=76.0 {12.0f32} else {20.0f32}
+    let usable=if h>margin*2.0 {h-margin*2.0} else {0.0f32}
+    let y=if col_n<=1u64 {h*0.5} else {margin+usable*slot.to_f32()/(col_n-1u64).to_f32()}
+    ui.canvas.Pt.new(x,y)
+}
+
+@budget(max_heap_allocs: 0)
+fn draw_team_topology(mut c:ui.canvas.Ctx,w:f32,h:f32,count:u64,wave:u64,waves:u64,statuses:[u8;6],still:bool) {
+    if count==0u64 || w<120.0 || h<48.0 {return}
+    let n=if count>TEAM_MAX_SPECIALISTS {TEAM_MAX_SPECIALISTS} else {count}
+    let compact=h<=76.0
+    let hub=topo_hub_pos(h)
+    let node_r=if compact {9.5f32} else {14.5f32}
+    let tick_st=ui.canvas.StrokeStyle {width:1.0,ink:ui.Color.from_rgb(TOPO_TICK,1.0)}
+    for t in 0..7u64 {
+        let tx=14.0+(w-28.0)*t.to_f32()/6.0
+        c.line(ui.canvas.Pt.new(tx,0.0),ui.canvas.Pt.new(tx,3.5),tick_st)
+        c.line(ui.canvas.Pt.new(tx,h-3.5),ui.canvas.Pt.new(tx,h),tick_st)
+    }
+    let multi=n>TEAM_WAVE_WIDTH || waves>1u64
+    let bus_x=topo_bus_x(w)
+    let bus_pt=ui.canvas.Pt.new(bus_x,h*0.5)
+    let w1_done=true
+    let w2_active=wave>0u64
+    for i in 0..n {
+        if i<TEAM_WAVE_WIDTH && statuses[i]!=TOPO_REPLIED && statuses[i]!=TOPO_FAILED {w1_done=false}
+        if i>=TEAM_WAVE_WIDTH && (statuses[i]==TOPO_WORKING || statuses[i]==TOPO_CTX || statuses[i]==TOPO_CONNECTING) {w2_active=true}
+    }
+    if multi {
+        let spine_ink=if w2_active {ui.Color.from_rgb(TOPO_COBALT,0.44)} else {ui.Color.from_rgb(TOPO_QUIET,0.72)}
+        c.line(ui.canvas.Pt.new(bus_x,7.0),ui.canvas.Pt.new(bus_x,h-7.0),ui.canvas.StrokeStyle {
+            width:1.2,
+            ink:spine_ink,
+            dash_period:5.5,
+            dash_duty:0.48,
+            caps:ui.CAP_DASH
+        })
+        let bridge_start=ui.canvas.Pt.new(w*0.44+node_r+5.0,h*0.5)
+        let bridge_ink=if w1_done && w2_active {TOPO_COBALT} else if w1_done {TOPO_EMERALD} else {TOPO_QUIET}
+        c.line(bridge_start,bus_pt,ui.canvas.StrokeStyle {
+            width:if w1_done {1.75} else {1.2},
+            ink:ui.Color.from_rgb(bridge_ink,if w1_done {0.74} else {0.58}),
+            dash_period:if w1_done {0.0} else {4.5},
+            dash_duty:if w1_done {1.0} else {0.5},
+            caps:if w1_done {ui.CAP_ROUND} else {ui.CAP_DASH}
+        })
+        // Clean cobalt pulse along Wave 1 -> Wave 2 relay bridge highlights the handoff unmistakably.
+        if w1_done && w2_active && !still {
+            c.pulse(bridge_start,ui.canvas.Pt.new((bridge_start.x+bus_pt.x)*0.5,h*0.5),bus_pt,0.0,0.42,16.0,ui.canvas.StrokeStyle {
+                width:3.4,
+                ink:ui.Color.from_rgb(TOPO_COBALT,0.96),
+                caps:ui.CAP_ROUND,
+                drift:ui.canvas.Drift.Slide {period_ns:950_000_000u64}
+            })
+        }
+        c.arc(bus_pt,if w1_done && w2_active {4.4} else {3.6},0.0,6.2831853,ui.canvas.StrokeStyle {
+            width:2.0,
+            ink:ui.Color.from_rgb(bridge_ink,0.95)
+        })
+    }
+    let replied=0u64
+    let any_active=false
+    for i in 0..n {
+        if statuses[i]==TOPO_REPLIED {replied+=1u64}
+        if statuses[i]==TOPO_WORKING || statuses[i]==TOPO_CTX || statuses[i]==TOPO_CONNECTING {any_active=true}
+    }
+    let fan_alpha=0.025+0.055*(replied.to_f32()/n.to_f32())
+    let fan_ink=ui.Color.from_rgb(if replied==n {TOPO_EMERALD} else {TOPO_COBALT},fan_alpha)
+    let clear_ink=ui.Color.from_rgb(TOPO_COBALT,0.0)
+    c.tri(hub,ui.canvas.Pt.new(hub.x+70.0,h*0.18),ui.canvas.Pt.new(hub.x+70.0,h*0.82),fan_ink,clear_ink,clear_ink,0u32)
+    for i in 0..n {
+        let node=topo_node_pos(w,h,n,i)
+        let st=statuses[i]
+        let is_w2=multi && i>=TEAM_WAVE_WIDTH
+        let anchor=if is_w2 {
+            ui.canvas.Pt.new(bus_x+4.5,h*0.5)
+        } else {
+            ui.canvas.Pt.new(hub.x+18.0,hub.y)
+        }
+        let target=ui.canvas.Pt.new(node.x-node_r-2.5,node.y)
+        let ctrl=ui.canvas.Pt.new((anchor.x+target.x)*0.5,anchor.y+(node.y-anchor.y)*0.22)
+        if st==TOPO_QUEUED {
+            c.quad_bezier(anchor,ctrl,target,ui.canvas.StrokeStyle {
+                width:1.3,
+                ink:ui.Color.from_rgb(TOPO_QUIET,0.78),
+                dash_period:5.5,
+                dash_duty:0.46,
+                caps:ui.CAP_DASH
+            })
+        } else if st==TOPO_FAILED {
+            c.quad_bezier(anchor,ctrl,target,ui.canvas.StrokeStyle {
+                width:1.6,
+                ink:ui.Color.from_rgb(TOPO_CRIMSON,0.78),
+                dash_period:5.0,
+                dash_duty:0.52,
+                caps:ui.CAP_DASH
+            })
+        } else if st==TOPO_REPLIED {
+            // Finished lines settle immediately to calm solid emerald so active conduits own all motion.
+            c.quad_bezier(anchor,ctrl,target,ui.canvas.StrokeStyle {
+                width:1.8,
+                ink:ui.Color.from_rgb(TOPO_EMERALD,if multi && !is_w2 && w2_active {0.58} else {0.78}),
+                caps:ui.CAP_ROUND
+            })
+        } else {
+            let accent=if st==TOPO_CTX {TOPO_OCHRE} else {TOPO_COBALT}
+            let base_alpha=if st==TOPO_CONNECTING {0.40f32} else {0.50f32}
+            let period=if st==TOPO_CTX {880_000_000u64} else if st==TOPO_WORKING {1_050_000_000u64} else {1_450_000_000u64}
+            c.quad_bezier(anchor,ctrl,target,ui.canvas.StrokeStyle {
+                width:1.7,
+                ink:ui.Color.from_rgb(accent,base_alpha),
+                caps:ui.CAP_ROUND
+            })
+            if !still {
+                c.pulse(anchor,ctrl,target,0.0,0.34,22.0,ui.canvas.StrokeStyle {
+                    width:3.4,
+                    ink:ui.Color.from_rgb(accent,0.94),
+                    caps:ui.CAP_ROUND,
+                    drift:ui.canvas.Drift.Slide {period_ns:period}
+                })
+                c.pulse(anchor,ctrl,target,0.28,0.36,4.0,ui.canvas.StrokeStyle {
+                    width:4.6,
+                    ink:ui.Color.from_rgb(accent,1.0),
+                    caps:ui.CAP_ROUND,
+                    drift:ui.canvas.Drift.Slide {period_ns:period}
+                })
+            }
+        }
+        c.arc(node,node_r,0.0,6.2831853,ui.canvas.StrokeStyle {
+            width:1.35,
+            ink:ui.Color.from_rgb(TOPO_RULE,1.0)
+        })
+        if st==TOPO_REPLIED {
+            c.ring(node,node_r,-1.5707964,4.7123890,1.0,ui.canvas.StrokeStyle {
+                width:2.1,
+                ink:ui.Color.from_rgb(TOPO_EMERALD,0.95),
+                caps:ui.CAP_ROUND
+            })
+        } else if st==TOPO_FAILED {
+            c.arc(node,node_r,-1.2,1.2,ui.canvas.StrokeStyle {width:1.9,ink:ui.Color.from_rgb(TOPO_CRIMSON,0.92),caps:ui.CAP_ROUND})
+            c.arc(node,node_r,2.0,4.2,ui.canvas.StrokeStyle {width:1.9,ink:ui.Color.from_rgb(TOPO_CRIMSON,0.92),caps:ui.CAP_ROUND})
+        } else if st==TOPO_WORKING || st==TOPO_CTX || st==TOPO_CONNECTING {
+            let n_ink=if st==TOPO_CTX {TOPO_OCHRE} else {TOPO_COBALT}
+            let speed=if st==TOPO_CTX {3.8f32} else if st==TOPO_WORKING {2.9f32} else {1.9f32}
+            let sweep=if st==TOPO_CONNECTING {1.6f32} else {2.25f32}
+            let drift=if still {ui.canvas.Drift.Still} else {ui.canvas.Drift.Spin {rad_per_s:speed}}
+            c.arc(node,node_r,-1.5707964,-1.5707964+sweep,ui.canvas.StrokeStyle {
+                width:2.25,
+                ink:ui.Color.from_rgb(n_ink,0.96),
+                caps:ui.CAP_ROUND,
+                drift
+            })
+        }
+    }
+    let hub_r=if compact {13.0f32} else {16.0f32}
+    c.arc(hub,hub_r,0.0,6.2831853,ui.canvas.StrokeStyle {width:1.5,ink:ui.Color.from_rgb(TOPO_RULE,1.0)})
+    let hub_drift=if still || !any_active {ui.canvas.Drift.Still} else {ui.canvas.Drift.Spin {rad_per_s:2.2}}
+    let hub_ink=if replied==n {TOPO_EMERALD} else if any_active {TOPO_COBALT} else {TOPO_QUIET}
+    c.arc(hub,hub_r,-1.5707964,0.85,ui.canvas.StrokeStyle {
+        width:2.2,
+        ink:ui.Color.from_rgb(hub_ink,0.96),
+        caps:ui.CAP_ROUND,
+        drift:hub_drift
+    })
+}
+
+@budget(max_heap_allocs: 0)
+fn draw_team_trace_bar(mut c:ui.canvas.Ctx,w:f32,h:f32,count:u64,statuses:[u8;6],synthesizing:bool,still:bool) {
+    if count==0u64 || w<40.0 || h<4.0 {return}
+    let n=if count>TEAM_MAX_SPECIALISTS {TEAM_MAX_SPECIALISTS} else {count}
+    let gap=4.0f32
+    let seg_w=(w-gap*(n-1u64).to_f32())/n.to_f32()
+    if seg_w<8.0 {return}
+    let y=h*0.5
+    for i in 0..n {
+        let x0=i.to_f32()*(seg_w+gap)+2.0
+        let x1=x0+seg_w-4.0
+        if x1<=x0 {continue}
+        let col=if statuses[i]==TOPO_REPLIED {TOPO_EMERALD} else if statuses[i]==TOPO_FAILED {TOPO_CRIMSON} else {TOPO_COBALT}
+        let alpha=if statuses[i]==TOPO_REPLIED {0.88f32} else if statuses[i]==TOPO_FAILED {0.72f32} else {0.65f32}
+        c.line(ui.canvas.Pt.new(x0,y),ui.canvas.Pt.new(x1,y),ui.canvas.StrokeStyle {
+            width:4.5,
+            ink:ui.Color.from_rgb(col,alpha),
+            caps:ui.CAP_ROUND
+        })
+    }
+    if synthesizing && !still {
+        c.line(ui.canvas.Pt.new(2.0,y),ui.canvas.Pt.new(w-2.0,y),ui.canvas.StrokeStyle {
+            width:4.5,
+            ink:ui.Color.from_rgb(TOPO_COBALT,0.92),
+            s0:0.0,
+            s1:0.24,
+            tail_feather_px:14.0,
+            caps:ui.CAP_ROUND,
+            drift:ui.canvas.Drift.Slide {period_ns:1_300_000_000u64}
+        })
+    }
+}
+
+@budget(max_heap_allocs: 0)
+fn draw_delegation_conduit(mut c:ui.canvas.Ctx,w:f32,h:f32,ctx_searching:bool,still:bool) {
+    let p0=ui.canvas.Pt.new(3.0,h*0.5)
+    let p1=ui.canvas.Pt.new(w-3.0,h*0.5)
+    let ctrl=ui.canvas.Pt.new(w*0.5,if ctx_searching {h*0.26} else {h*0.36})
+    let accent=if ctx_searching {TOPO_OCHRE} else {TOPO_COBALT}
+    c.quad_bezier(p0,ctrl,p1,ui.canvas.StrokeStyle {
+        width:1.6,
+        ink:ui.Color.from_rgb(accent,if still {0.85} else {0.38}),
+        caps:ui.CAP_ROUND
+    })
+    if still {
+        c.line(ui.canvas.Pt.new(p1.x-5.0,p1.y-3.5),p1,ui.canvas.StrokeStyle {width:1.6,ink:ui.Color.from_rgb(accent,0.9),caps:ui.CAP_ROUND})
+        c.line(ui.canvas.Pt.new(p1.x-5.0,p1.y+3.5),p1,ui.canvas.StrokeStyle {width:1.6,ink:ui.Color.from_rgb(accent,0.9),caps:ui.CAP_ROUND})
+    } else {
+        c.pulse(p0,ctrl,p1,0.0,0.38,10.0,ui.canvas.StrokeStyle {
+            width:2.8,
+            ink:ui.Color.from_rgb(accent,0.96),
+            caps:ui.CAP_ROUND,
+            drift:ui.canvas.Drift.Slide {period_ns:if ctx_searching {850_000_000u64} else {1_100_000_000u64}}
+        })
+    }
+}
+
+fn topo_legend_item(mut v:ui.View<Msg>,key:str,color:u32,label:str) {
+    let quiet=label_style(mut v,11.0,MUTED,false)
+    v.row(key,ui.Box {w:.Hug,align:.Center,gap:4.0}) {mut v =>
+        v.rect("dot",ui.Box {w:.Fixed(6.0),h:.Fixed(6.0),style:v.style(ui.Style {bg:.Some(rgb(color)),radius:3.0})})
+        v.decorative()
+        v.text("label",label,quiet)
+    }
+}
+
+fn team_topology_stage(s:State,mut v:ui.View<Msg>,small:bool,room:f32) {
+    let c=s.bot.consultation
+    let n=std.num.min(c.progress.len(),TEAM_MAX_SPECIALISTS)
+    if n==0 {return}
+    let statuses:[u8;6] = [TOPO_QUEUED;6]
+    let wave_names:[str;6] = ["","","","","",""]
+    for i in 0..n {
+        let (name,status)=team_progress_parts(c.progress[i])
+        statuses[i]=topology_status_code(status)
+        wave_names[i]=move name
+    }
+    let still=s.instant_ink || v.springs.pref != .Full
+    let compact=small || room<560.0
+    let inner_w=std.num.max(220.0,room-(if compact {40.0} else {48.0}))
+    let graph_h=if compact {72.0} else if n>TEAM_WAVE_WIDTH {118.0} else {94.0}
+    let face_sz=if compact {14.0} else {20.0}
+    let hub_sz=if compact {16.0} else {20.0}
+    let stage_bg=v.style(ui.Style {bg:.Some(rgb(PAPER)),radius:10.0,border_w:1.0,border:.Some(rgb(0xe4e4e7))})
+    let micro=label_style(mut v,11.0,MUTED,true)
+    let wave_count=if c.waves>1 {c.waves} else if n>TEAM_WAVE_WIDTH {2u64} else {1u64}
+    let cur_wave=c.wave
+    v.col("topology",ui.Box {w:.Fill,gap:if compact {2.0} else {4.0},pad:ui.Insets.xy(if compact {10.0} else {12.0},if compact {5.0} else {7.0}),style:stage_bg}) {mut v =>
+        if !compact {
+            v.row("legend",ui.Box {w:.Fill,align:.Center,gap:8.0}) {mut v =>
+                v.row("keys",ui.Box {w:.Hug,align:.Center,gap:12.0}) {mut v =>
+                    topo_legend_item(mut v,"l-work",TOPO_COBALT,"Working")
+                    topo_legend_item(mut v,"l-ctx",TOPO_OCHRE,"Searching CTX")
+                    topo_legend_item(mut v,"l-done",TOPO_EMERALD,"Replied")
+                }
+                v.space()
+                if wave_count>1 {
+                    v.row("waves",ui.Box {w:.Hug,align:.Center,gap:6.0}) {mut v =>
+                        v.text("col-w1","Wave 1",micro)
+                        v.text("col-sep","→",label_style(mut v,11.0,MUTED,false))
+                        v.text("col-w2","Wave 2",micro)
+                    }
+                }
+            }
+        }
+        v.stack("stage",ui.Box {w:.Fixed(inner_w),h:.Fixed(graph_h)}) {mut v =>
+            v.canvas("graph",ui.Size {w:inner_w,h:graph_h},|mut ctx,_| {
+                draw_team_topology(mut ctx,inner_w,graph_h,n,cur_wave,wave_count,statuses,still)
+            })
+            let hub=topo_hub_pos(graph_h)
+            v.row("lead-face",ui.Box {w:.Fixed(inner_w),h:.Fixed(graph_h),pad:ui.Insets {left:hub.x-hub_sz*0.5,top:hub.y-hub_sz*0.5}}) {mut v =>
+                v.decorative()
+                if s.fleet_session && s.bot.at is .Some(at) && saved_owner(s,at.space,s.bot.key) {
+                    fleet_face(s,mut v,at.space,hub_sz)
+                } else {
+                    chat_badge(mut v,hub_sz)
+                }
+            }
+            for i in 0..n {
+                let pt=topo_node_pos(inner_w,graph_h,n,i)
+                let peer_name=wave_names[i].clone()
+                v.row("node-${i}",ui.Box {w:.Fixed(inner_w),h:.Fixed(graph_h),pad:ui.Insets {left:pt.x-face_sz*0.5,top:pt.y-face_sz*0.5}}) {mut v =>
+                    v.decorative()
+                    if clip_origin_index(s,peer_name) is .Some(idx) {
+                        fleet_face(s,mut v,idx,face_sz)
+                    } else {
+                        chat_badge(mut v,face_sz)
+                    }
+                }
+            }
+        }
+    }
+}

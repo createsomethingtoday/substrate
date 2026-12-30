@@ -1,0 +1,181 @@
+namespace substrate
+
+test "native host inbox routes command T and a real accessibility action" {
+    provide { ui.WindowHost } {
+        let s = State { desk: new_desk() }
+        let runner = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
+        defer runner.close()
+        runner.set_idle_wait_ms(0)
+        assert runner.next(mut s, shell, draw, on)
+        assert runner.open_count() == 1
+        assert post(mut runner, ui.engine.EV_KEY, 1, 116, 17)
+        assert runner.next(mut s, shell, draw, on)
+        assert s.desk.spaces[0].current == 2
+        let home = ui.key("root").child("workspace").child("tabs").child("home")
+        let lo = (home.bits & 0xffffffffu64).to_u32().to_i32()
+        let hi = (home.bits >> 32).to_u32().to_i32()
+        assert post(mut runner, ui.engine.EV_A11Y_ACTION, ui.engine.A11Y_ACT_PRESS, lo, hi)
+        assert runner.next(mut s, shell, draw, on)
+        assert s.desk.spaces[0].current == 0
+        assert post(mut runner, ui.engine.EV_QUIT, 0, 0, 0)
+        let keep = runner.next(mut s, shell, draw, on)
+        if keep { assert !runner.next(mut s, shell, draw, on) }
+    }
+}
+
+test "the desktop timer finishes an item while the active tab has changed" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let s = State { desk: new_desk() }
+        let runner = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
+        defer runner.close()
+        runner.set_idle_wait_ms(0)
+        assert runner.next(mut s, shell, draw, on)
+        assert runner.send(mut s, ui.app.MAIN, .Draft("/task Review the handoff"), on)
+        assert runner.send(mut s, ui.app.MAIN, .Send, on)
+        assert runner.next(mut s, shell, draw, on)
+        assert pending_count(s.desk) == 1 && s.desk.items.is_empty()
+        assert runner.send(mut s, ui.app.MAIN, .New, on)
+        std.sys.Clock.sleep(std.time.millis(840))
+        assert runner.next(mut s, shell, draw, on)
+        assert runner.next(mut s, shell, draw, on)
+        assert pending_count(s.desk) == 0
+        assert s.desk.items.len() == 1 && s.desk.items[0].chat == 0
+        assert s.desk.spaces[0].current == 2
+    }
+}
+
+test "native desktop step accepts only the displayed approval action and saves the result" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let (pid, seed) = std.sys.Fs.temp_seed("run-host")
+        let root = ".blood/native-${pid}-${seed}"
+        std.sys.Fs.create_dir_mode(root, 448u32)?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let path = std.sys.Fs.resolve("substrate")?
+        let s = State { desk: new_desk(), local: true }
+        let runner = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
+        defer runner.close()
+        runner.set_idle_wait_ms(0)
+        let workers = Vec.new<Worker>()
+        defer shutdown(move workers)
+        assert desktop_step(mut runner, mut workers, mut s, path, root)
+        let page = ui.key("root").child("workspace").child("page")
+        let old = page.child("approval-actions-run_0_0_5").child("allow")
+        for allow in [false, true] {
+            assert runner.send(mut s, ui.app.MAIN, .Draft("/run task Check the board"), on)
+            assert runner.send(mut s, ui.app.MAIN, .Send, on)
+            for _ in 0..140u64 {
+                assert desktop_step(mut runner, mut workers, mut s, path, root)
+                if approval_count(s.desk) == 1 { break }
+                std.sys.Clock.sleep(std.time.millis(15))
+            }
+            assert workers.len() == 1 && !s.save_failed
+            let child = workers[0].child.pid()
+            let .Some(request) = approval(s.desk.spaces[0].chats[0]) else { assert false; return }
+            assert desktop_step(mut runner, mut workers, mut s, path, root)
+            if allow {
+                assert host_press(mut runner, old)
+                assert desktop_step(mut runner, mut workers, mut s, path, root)
+                assert s.desk.items.is_empty() && approval_count(s.desk) == 1
+            }
+            let actions = page.child("approval-actions-${request.run}")
+            assert host_press(mut runner, actions.child(if allow { "allow" } else { "deny" }))
+            for _ in 0..160u64 {
+                assert desktop_step(mut runner, mut workers, mut s, path, root)
+                if workers.is_empty() { break }
+                std.sys.Clock.sleep(std.time.millis(15))
+            }
+            assert workers.is_empty() && reaped(child)
+            assert !s.save_failed && s.desk.items.len() == (if allow { 1u64 } else { 0u64 })
+            let .Some(disk) = load_desk(root) else { assert false; return }
+            assert std.json.encode(disk) == std.json.encode(s.desk)
+        }
+        assert desktop_step(mut runner, mut workers, mut s, path, root)
+        assert host_press(mut runner, page.child("context").child("log"))
+        assert desktop_step(mut runner, mut workers, mut s, path, root)
+        assert s.log == .Some(LogCursor { turn: 1, frame: 5 })
+        assert s.desk.items.len() == 1 && workers.is_empty()
+    }
+}
+
+fn quit_during_stream(root: str, path: str) -> u32 needs { ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let s = State { desk: new_desk(), local: true }
+    let workers = Vec.new<Worker>()
+    defer shutdown(move workers)
+    let runner = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
+    defer runner.close()
+    runner.set_idle_wait_ms(0)
+    runner.set_quit_policy(.LastWindowClosed)
+    if !desktop_step(mut runner, mut workers, mut s, path, root) { return 0 }
+    if !runner.send(mut s, ui.app.MAIN, .Draft("/run slow Read my partial message"), on) { return 0 }
+    if !runner.send(mut s, ui.app.MAIN, .Send, on) { return 0 }
+    for _ in 0..100u64 {
+        if !desktop_step(mut runner, mut workers, mut s, path, root) { return 0 }
+        if s.desk.spaces[0].chats[0].turns[0].events.len() >= 3 { break }
+        std.sys.Clock.sleep(std.time.millis(15))
+    }
+    if workers.is_empty() || s.save_failed { return 0 }
+    let pid = workers[0].child.pid()
+    if !post(mut runner, ui.engine.EV_QUIT, 0, 0, 0) { return 0 }
+    for _ in 0..3u64 {
+        if !desktop_step(mut runner, mut workers, mut s, path, root) { return pid }
+    }
+    0
+}
+
+test "native desktop step quits mid-stream, reaps its child and reopens partial output" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let (pid, seed) = std.sys.Fs.temp_seed("run-quit")
+        let root = ".blood/quit-${pid}-${seed}"
+        std.sys.Fs.create_dir_mode(root, 448u32)?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let path = std.sys.Fs.resolve("substrate")?
+        let owned = quit_during_stream(root, path)
+        assert reaped(owned)
+        let .Some(d) = load_desk(root) else { assert false; return }
+        let t = d.spaces[0].chats[0].turns[0]
+        assert t.end == .Interrupted && t.events.len() >= 3
+        assert d.spaces[0].chats[0].lines[t.root].body.contains("Slow readback\nR")
+        assert d.items.is_empty() && live_count(d) == 0 && valid_desk(d)
+    }
+}
+
+test "native Codex example starts only on submit and Escape stops the child through the desktop loop" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let s = State { desk: new_desk() }
+        new_chat(mut s.desk)
+        let path = std.sys.Fs.resolve("substrate")?
+        let workers = Vec.new<Worker>()
+        defer shutdown(move workers)
+        let runner = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
+        defer runner.close()
+        runner.set_idle_wait_ms(0)
+        let composer = ui.key("root").child("workspace").child("page").child("composer")
+        assert desktop_step(mut runner, mut workers, mut s, path)
+        assert host_press(mut runner, composer.child("controls").child("codex"))
+        assert desktop_step(mut runner, mut workers, mut s, path)
+        assert desktop_step(mut runner, mut workers, mut s, path)
+        assert host_press(mut runner, composer.child("codex-examples").child("slow"))
+        assert desktop_step(mut runner, mut workers, mut s, path)
+        assert s.desk.spaces[0].chats[2].draft.starts_with("/codex slow ") && workers.is_empty()
+        assert desktop_step(mut runner, mut workers, mut s, path)
+        assert post(mut runner, ui.engine.EV_KEY, 0, 13, 36)
+        for _ in 0..160u64 {
+            assert desktop_step(mut runner, mut workers, mut s, path)
+            let c = s.desk.spaces[0].chats[2]
+            if running(c) && c.turns[0].events.len() >= 3 { break }
+            std.sys.Clock.sleep(std.time.millis(15))
+        }
+        assert workers.len() == 1 && workers[0].provider == .Codex
+        let pid = workers[0].child.pid()
+        assert post(mut runner, ui.engine.EV_KEY, 0, 27, 53)
+        for _ in 0..150u64 {
+            assert desktop_step(mut runner, mut workers, mut s, path)
+            if workers.is_empty() { break }
+            std.sys.Clock.sleep(std.time.millis(15))
+        }
+        assert workers.is_empty() && reaped(pid)
+        let t = s.desk.spaces[0].chats[2].turns[0]
+        let .Some(p) = replay(t) else { assert false; return }
+        assert p.stopped && p.accepted && t.end == .Cancelled && valid_desk(s.desk)
+    }
+}

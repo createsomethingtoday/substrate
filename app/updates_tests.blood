@@ -1,0 +1,109 @@
+namespace substrate
+
+test "native updates preserve focus, drafts and signed channel boundaries at both sizes" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for size in [(550u64,460u64),(1120u64,740u64)] {
+            let (w,h)=size
+            let root=sub_scratch()?
+            defer {let _=try std.sys.Fs.remove_tree(root)}
+            let s=starter_fleet()
+            fleet_enable(mut s,root)
+            s.autonomous=true
+            space_catalog(mut s,"")
+            s.onboarding.enabled=true
+            s.sidebar=true
+            s.software=update_start(root,root)
+            s.bot.draft="Unsent message"
+            let scene=ui.Scene.open<Msg>(4096,w.to_f32(),h.to_f32())
+            scene.prefer(.Instant)
+            frame(mut scene,s)
+            let entry=ui.key("fleet").child("roster").child("row-updates").child("updates")
+            let panel=ui.key("updates")
+            let actions=panel.child("actions")
+            let settings=panel.child("settings")
+            assert click(mut scene,mut s,entry) && s.software.open
+            assert capture(s,"plan/update-home",w,h)
+            assert click(mut scene,mut s,settings.child("daily").child("automatic")) && s.software.automatic
+            assert click(mut scene,mut s,settings.child("channel").child("beta"))
+            assert s.software.busy && s.software.request=="beta" && s.software.channel=="stable"
+            update_result(mut s,"beta",true,0)
+            scene.invalidate();frame(mut scene,s)
+            assert click(mut scene,mut s,actions.child("check")) && s.software.busy
+            update_result(mut s,"check",true,129)
+            scene.invalidate();frame(mut scene,s)
+            assert capture(s,"plan/update-ready",w,h)
+            assert click(mut scene,mut s,panel.child("heading").child("done"))
+            assert !s.software.open && s.bot.draft=="Unsent message"
+            assert capture(s,"plan/update-notice",w,h)
+            assert click(mut scene,mut s,entry)
+            assert click(mut scene,mut s,actions.child("queue")) && s.software.queued==129
+            assert capture(s,"plan/update-queued",w,h)
+            assert click(mut scene,mut s,actions.child("cancel")) && s.software.queued==0
+            assert click(mut scene,mut s,actions.child("later")) && s.software.muted && !s.software.open
+            assert s.bot.requests==0 && s.bot.draft=="Unsent message"
+        }
+    }
+}
+
+test "daily checks require opt in, respect the interval and cannot schedule installation" {
+    provide {std.sys.Host} {
+        let root=sub_scratch()?
+        defer {let _=try std.sys.Fs.remove_tree(root)}
+        let s=starter_fleet()
+        s.software=update_start(root,root)
+        update_schedule(mut s,UPDATE_DAY)
+        assert !s.software.busy
+        s.software.automatic=true
+        update_schedule(mut s,UPDATE_DAY)
+        assert s.software.request=="check" && !s.software.open
+        update_result(mut s,"check",true,129)
+        assert s.software.queued==0 && s.software.latest==129 && !s.software.open
+        update_save(mut s.software,root)
+        s.software=update_start(root,root)
+        assert s.software.automatic && s.software.latest==0 && s.software.queued==0
+        update_schedule(mut s,UPDATE_DAY*2-1)
+        assert !s.software.busy
+        update_schedule(mut s,UPDATE_DAY*2)
+        assert s.software.busy
+        update_result(mut s,"check",false,0)
+        assert !s.software.busy && !s.software.note.is_empty()
+        assert update_idle(s)
+        s.fleet_session=true
+        assert !update_idle(s)
+        s.fleet_session=false
+        s.recovery.failed=true
+        assert !update_idle(s)
+    }
+}
+
+test "a channel change invalidates the previous release and a failed check cannot be queued" {
+    let s=starter_fleet()
+    s.software=UpdateDesk {enabled:true,open:true}
+    let cmds=ui.Cmds.new<Msg>()
+    update_result(mut s,"check",true,129)
+    update_action(mut s,.Beta,mut cmds)
+    assert s.software.busy
+    update_action(mut s,.Queue,mut cmds)
+    assert s.software.queued==0
+    update_result(mut s,"beta",true,0)
+    assert s.software.latest==0 && s.software.channel=="beta"
+    update_result(mut s,"check",true,129)
+    update_result(mut s,"check",false,0)
+    update_action(mut s,.Queue,mut cmds)
+    assert s.software.queued==0 && s.software.latest==0
+}
+
+test "native quit handoff releases a real detached child" {
+    provide {std.sys.Host} {
+        let root=sub_scratch()?
+        defer {let _=try std.sys.Fs.remove_tree(root)}
+        let marker="${root}/done"
+        let cmd=update_command("/usr/bin/touch",root,[marker.clone()])
+        let child=std.sys.spawn_io(cmd,std.sys.SpawnOptions {stdin:.Null,stdout:.Null,stderr:.Null,own_group:false,detached:true,reset_sigpipe:true})?
+        assert update_release_child(move child)
+        let start=std.sys.Clock.now()
+        while !std.sys.Fs.exists(marker)? && std.sys.Clock.now()-start<5_000_000_000 {std.sys.Clock.sleep(std.time.millis(10))}
+        assert std.sys.Fs.exists(marker)?
+    }
+}

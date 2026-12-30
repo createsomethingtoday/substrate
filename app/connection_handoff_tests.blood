@@ -1,0 +1,43 @@
+namespace substrate
+
+test "connection history accepts only the exact previous unsent Service observation" {
+    provide { std.sys.Host } {
+        assert connection_saved() == .NotSent
+        let root = sub_scratch()?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        assert connection_saved_at(root) == .Invalid
+        for name in connection_chat_files() {
+            let _ = std.sys.Fs.copy_file("evidence/chat/${name}","${root}/${name}")?
+        }
+        assert connection_saved_at(root) == .NotSent
+        let path = "${root}/result.json"
+        let good = handoff_read(root,"result.json",4096)?.to_str()?
+        for bad in ["",good.trim().clone(),good.replace("Service","Transport"),
+            good.replace("\"account_checked\":false","\"account_checked\":true"),
+            good.replace("\"advisory_count\":1","\"advisory_count\":0"),
+            good.replace("{","{\"email\":\"private@example.invalid\","),
+            good.replace("{","{\"thread_id\":\"private\","),
+            good.replace("{","{\"response\":\"private conversation\","),
+            good.replace("\"verified\":false","\"verified\":true")] {
+            assert bad != good
+            std.sys.write_text(path,bad)?
+            assert connection_saved_at(root) == .Invalid
+        }
+        std.sys.write_text(path,good)?
+        assert connection_saved_at(root) == .NotSent
+        for name in ["attempt.json","foreign.json"] {
+            std.sys.write_text("${root}/${name}","{}")?
+            assert connection_saved_at(root) == .Invalid
+            std.sys.Fs.remove("${root}/${name}")?
+        }
+        std.sys.Fs.rename(path,"${root}/moved")?
+        std.sys.Fs.symlink("${root}/moved",path)?
+        assert connection_saved_at(root) == .Invalid
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.rename("${root}/moved",path)?
+        assert connection_saved_at(root) == .NotSent
+        let alias = "${root}/alias"
+        std.sys.Fs.symlink(root,alias)?
+        assert connection_saved_at(alias) == .Invalid
+    }
+}

@@ -1,0 +1,45 @@
+namespace substrate
+
+test "wf121 unavailable ticket returns only scoped metadata and never a fake thread" {
+    let raw=r##"{"structuredContent":{"ok":true,"data":{"context":{"assetId":"recAAA","versionId":"recBBB","asset":{"assetId":"recAAA"},"version":{"versionId":"recBBB","assetId":"recAAA","rawFields":{"🕸️Open Zendesk":{"url":null},"🧘ZD Status New":"hold","#️⃣🧘ZD Messages":0,"subject":"unrelated"}}}}}}"##
+    let projection=wf121_ticket_context(raw,"recBBB")
+    let why="template_review_get_ticket_thread [route] missing"
+    let args=std.json.decode<std.json.Value>(r#"{"version_id":"recBBB","include_internal_notes":false}"#)?
+    let result=wf121_ticket_result(why,args,projection)
+    assert result.contains("not_visible") && result.contains("hold") && !result.contains("unrelated")
+    let doc=std.json.decode<std.json.Value>(result)?
+    assert rpc_field(doc,"isError").as_bool()==.Some(true)
+    let data=rpc_field(rpc_field(doc,"structuredContent"),"data")
+    assert rpc_field(data,"thread_read").as_bool()==.Some(false)
+    assert rpc_field(data,"recorded_message_count").as_u64()==.Some(0u64)
+    assert wf121_ticket_context(raw,"recCCC").is_empty()
+    assert !wf121_ticket_result("template_review_get_ticket_thread [access]",args,projection).contains("stored_status")
+    for bad in [r#"{"version_id":"recCCC"}"#,r#"{"version_id":"recBBB","include_internal_notes":true}"#,r#"{"version_id":"recBBB","ticket_id":"secret"}"#] {
+        assert !wf121_ticket_result(why,std.json.decode<std.json.Value>(bad)?,projection).contains("stored_status")
+    }
+}
+
+test "wf121 bridge proof must be clean unique and bound to the reviewed case" {
+    provide {std.sys.Host} {
+        let dir=sub_scratch()?
+        defer {let _=try std.sys.Fs.remove_tree(dir)}
+        assert wf121_private(dir)
+        let page="https://demo.webflow.io/platform"
+        let diag=wf120_clean_fixture().encode()
+        let original=wf120_fixture().encode()
+        let enriched="${original[0..original.len()-1]},\"mobile_diagnostic\":{\"outcome\":\"clean_isolated\",\"isolated_run\":${diag}}}"
+        let result="{\"structuredContent\":{\"ok\":true,\"data\":{\"coverage_complete\":true,\"isolated_runs\":[${enriched}]}}}"
+        assert wf121_proven_page(page,result)==page
+        assert wf121_proven_page(page,result.replace("fresh-synthetic","original-synthetic")).is_empty()
+        assert wf121_proven_page(page,result.replace("clean_isolated","inconclusive")).is_empty()
+        let c=WfReviewCase {asset_id:"recAAA",version_id:"recBBB",preview_url:page.clone()}
+        assert wf121_page(dir,c).is_empty()
+        wf121_record(dir,r#"{"structuredContent":{"data":{"version_id":"recBBB","asset":{"assetId":"recAAA"}}}}"#,page,result)
+        assert wf121_page(dir,c)==page
+        c.version_id="recCCC"
+        assert wf121_page(dir,c).is_empty()
+        c.version_id="recBBB"
+        wf121_record(dir,"",page,"")
+        assert wf121_page(dir,c).is_empty()
+    }
+}

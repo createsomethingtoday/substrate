@@ -1,0 +1,86 @@
+namespace substrate
+
+fn session_status(c: Chat) -> Option<str> {
+    if c.opening is .Some(opening) {
+        return .Some(if opening.refusals > 1 { "Waiting for writer" } else { "Connecting…" })
+    }
+    if running(c) { return .Some(turn_status(c.turns[c.turns.len() - 1])) }
+    if recovery_target(c) is .Some(k) { return .Some(turn_status(c.turns[k])) }
+    if c.unsent != .None { return .Some("Unsent draft") }
+    .None
+}
+
+fn unsent_message(reason: Unsent) -> str {
+    match reason {
+        .None => ""
+        .Cancelled => "Wait cancelled. Your draft is unsent."
+        .Busy => "The five-minute wait ended. Your draft is unsent. Run it again when ready."
+        .Restart => "This draft was waiting when you quit. Nothing was sent."
+        .Refused => "Couldn’t verify this conversation. Nothing was sent."
+        .Save => "Couldn’t save this turn. Nothing was sent."
+    }
+}
+
+fn scenario_message(trial: Trial) -> str {
+    match trial {
+        .Normal => ""
+        .Wait => "Sample · The other writer releases this chat after a short wait."
+        .Busy => "Sample · The other writer stays busy. Press Escape to cancel."
+        .Lost => "Sample · The connection drops after submission."
+        .Mismatch => "Sample · The fixture returns a different conversation."
+    }
+}
+
+fn session_examples(mut v: ui.View<Msg>, at: Visit, button: ui.StyleId) {
+    v.row("continuity", ui.Box { align: .Center, gap: 5.0 }) { mut v =>
+        v.button_styled("recall", "Recall", button, .Scenario(at, .Normal))
+        v.describe(0u8, "Show the last completed Codex prompt, excluding earlier recalls")
+        v.button_styled("wait", "Wait", button, .Scenario(at, .Wait))
+        v.describe(0u8, "Simulate another writer releasing this chat after a short wait")
+        v.button_styled("busy", "Busy", button, .Scenario(at, .Busy))
+        v.describe(0u8, "Simulate another writer holding this chat until you cancel or time runs out")
+        v.button_styled("lost", "Lost reply", button, .Scenario(at, .Lost))
+        v.describe(0u8, "Simulate a connection drop before the fixture confirms delivery")
+    }
+}
+
+fn waiting_view(at: Visit, c: Chat, mut v: ui.View<Msg>, width: f32) {
+    let .Some(pending) = c.opening else { return }
+    let token = stop_token(at, c)
+    let blocked = pending.refusals > 1
+    let title = if blocked { "Waiting for writer" } else { "Connecting to chat…" }
+    let body = if !blocked { "Checking the conversation before sending." }
+        else if pending.trial == .Wait { "Another writer has this chat. The fixture will release it shortly." }
+        else { "Simulating a busy writer for up to five minutes. Cancel to keep your draft." }
+    let panel = v.style(ui.Style {
+        bg: .Some(rgb(CHROME)), radius: 13.0, border_w: 1.0, border: .Some(rgb(LINE))
+    })
+    let quiet = label_style(mut v, 13.0, MUTED, false)
+    v.col("waiting", ui.Box { style: panel, pad: ui.Insets.xy(13.0, 10.0), gap: 7.0 }) { mut v =>
+        v.row("heading", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+            v.system_symbol("clock", "clock", 17.0, 14.0, 1, .Color(rgb(LINK)))
+            v.decorative()
+            v.text("title", title, label_style(mut v, 14.0, INK, true))
+            v.space()
+            v.button_styled("cancel-${token}", "Cancel wait", action_style(mut v, ACTIVE, INK, 12.5, true), .Stop(at, token.clone()))
+            v.describe(0u8, "Cancel this wait and keep the draft unsent (Escape)")
+        }
+        v.text_box("detail", body, .Fill, .Hug, quiet)
+        let preview = fit(mut v, "Unsent · ${c.draft.trim().replace("\n", " ")}", width - 33.0, 13.0, false)
+        v.text("draft", preview, label_style(mut v, 13.0, BODY, false))
+    }
+}
+
+fn recovery_view(at: Visit, t: Turn, index: u64, mut v: ui.View<Msg>) {
+    let run = t.events[0].run
+    let warn = label_style(mut v, 12.5, ALERT, true)
+    let button = action_style(mut v, WASH, INK, 12.5, true)
+    v.row("recovery-${run}", ui.Box { align: .Center, gap: 5.0 }) { mut v =>
+        v.text("title", "Review turn", warn)
+        v.space()
+        v.button_styled("inspect", "Inspect", button, .Log(index))
+        v.describe(0u8, "Review the last Codex turn in read-only replay")
+        v.button_styled("continue", "Continue here", action_style(mut v, WASH, LINK, 12.5, true), .Recover(at, run.clone()))
+        v.describe(0u8, "Keep this conversation without resending the previous prompt or repeating any action")
+    }
+}

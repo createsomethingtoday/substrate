@@ -1,0 +1,154 @@
+namespace substrate
+
+test "quick ask clean selection rejects staged data and stale actions" {
+    let cmds = ui.Cmds.new<Msg>()
+    let s = fleet_picker_fixture()
+    on(mut s,.Fleet(.Tab(4)),mut cmds)
+    for i in 0..6 {
+        s.memory = FleetMemory {}
+        s.fleet_skill = .None
+        if i == 0 {s.memory.resume = "private fixture"}
+        if i == 1 {s.memory.draft = "draft"}
+        if i == 2 {s.memory.share = true}
+        if i == 3 {s.memory.saving = true}
+        if i == 4 {s.fleet_skill = .Some(0)}
+        if i == 5 {s.memory.channels = "fixture"}
+        on(mut s,.Fleet(.Quick),mut cmds)
+        assert !s.fleet_session && !s.memory.quick
+    }
+    s.memory = FleetMemory {}
+    on(mut s,.Fleet(.Quick),mut cmds)
+    assert s.memory.quick && s.fleet_session
+    let token = s.service_token
+    on(mut s,.Escape,mut cmds)
+    assert !s.memory.quick && !s.fleet_session
+    on(mut s,.Fleet(.Continue),mut cmds)
+    on(mut s,.Bot(current(s.desk),token,.Connect),mut cmds)
+    assert s.bot.at.is_none() && !s.memory.quick
+    bot_test_event(mut s,.Connect)
+    assert !quick_chat(s.bot) && turn_limit(s.bot) == 32
+}
+
+test "quick ask bounded isolated wire and one question" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let s = fleet_picker_fixture()
+        s.fleet[0].soul = std.text.repeat("PRIVATE ROLE ",2000)
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s,.Fleet(.Tab(4)),mut cmds)
+        assert capture(s,"plan/cook-quick-review",550,460)
+        let scene = ui.Scene.open<Msg>(4096,550.0,460.0)
+        frame(mut scene,s)
+        let button = ui.key("fleet").child("reader").child("page-0-4-0").child("quick").child("ask")
+        assert click(mut scene,mut s,button) && s.memory.quick
+        bot_test_event(mut s,.Connect)
+        assert bot_target(s) && quick_chat(s.bot)
+        s.memory.resume = "history"
+        assert !bot_target(s)
+        s.memory.resume = ""
+        s.bot.stage = .Checked
+        s.bot.account_checked = true
+        assert capture(s,"plan/cook-quick-check",550,460)
+        bot_test_event(mut s,.StartChat)
+        let wire = ChatWire {phase:.Checked}
+        let .Some(line) = fleet_launch_open(mut wire,s.bot) else {assert false;return}
+        assert line.len() < 1024 && !line.contains("PRIVATE ROLE") && !line.contains("Kata")
+        let p = rpc_field(std.json.decode<std.json.Value>(line)?,"params")
+        assert rpc_text(p,"developerInstructions") == QUICK_INSTRUCTIONS && rpc_text(p,"baseInstructions") == QUICK_BASE
+        assert rpc_field(p,"isolatedDynamicTools").as_bool() == .Some(true)
+        assert line.contains(r#""dynamicTools":[]"#) && line.contains(r#""environments":[]"#)
+        s.bot.opened = true
+        s.bot.stage = .Ready
+        bot_test_send(mut s,"1")
+        assert s.bot.stage == .Queued && s.bot.draft == "1"
+        s.bot.requests = 1
+        s.bot.stage = .Completed
+        s.bot.draft = ""
+        bot_test_send(mut s,"second")
+        assert !bot_can_send(s.bot) && s.bot.stage == .Completed && s.bot.draft.is_empty()
+    }
+}
+
+test "quick ask isolated native peer reads one literal message" {
+    provide {std.sys.Host,ui.WindowHost} {
+        if std.sys.Env.var("SUBSTRATE_QUICK_PEER") != .Some("1") {return}
+        let pool = Vec.new<BotWorker>()
+        defer bot_shutdown(move pool)
+        let s = fleet_picker_fixture()
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s,.Fleet(.Tab(4)),mut cmds)
+        on(mut s,.Fleet(.Quick),mut cmds)
+        bot_test_event(mut s,.Connect)
+        let cmd = bot_fixture_command(std.sys.Fs.resolve("substrate-quick")?,"quick")
+        assert cmd.program == SUB_SANDBOX && cmd.args[1].contains("(deny network*)")
+        assert bot_child(mut pool,s.bot,cmd,"")
+        assert daily_wait(mut pool[0],mut s,.Checked)
+        bot_test_event(mut s,.StartChat)
+        assert daily_wait(mut pool[0],mut s,.Ready)
+        assert capture(s,"plan/cook-quick-ready",910,600)
+        bot_test_send(mut s,"1")
+        assert daily_wait(mut pool[0],mut s,.Completed)
+        assert s.bot.requests == 1 && s.bot.completions == 1 && s.bot.lines[0].body == "1"
+        assert capture(s,"plan/cook-quick-complete",550,460)
+        bot_test_send(mut s,"again")
+        assert s.bot.requests == 1 && s.bot.stage == .Completed && !s.memory.saving
+    }
+}
+
+test "quick ask snapshot payload audit offline" {
+    provide {std.sys.Host} {
+        if std.sys.Env.var("SUBSTRATE_FLEET_CHAT_QA") != .Some("1") {return}
+        let .Some(s) = fleet_open("../substrate-blood-roster/.cs-fleet") else {assert false;return}
+        let roles = 0u64
+        let configurations = 0u64
+        let largest = 0u64
+        let low = FLEET_WIRE_MAX
+        let high = 0u64
+        let quick_size = 0u64
+        let large = 0u64
+        for bot in s.fleet {
+            let base = fleet_instructions(bot,.None)
+            if base.is_empty() {continue}
+            roles += 1
+            low = std.num.min(low,base.len())
+            high = std.num.max(high,base.len())
+            for i in 0..(bot.skills.len()+1) {
+                let text = fleet_instructions(bot,if i == 0 {.None} else {.Some(i-1)})
+                if text.is_empty() {continue}
+                configurations += 1
+                if text.len() > 8192 {large += 1}
+                largest = std.num.max(largest,text.len())
+            }
+            let key = "fleet/${bot.id}"
+            let c = FleetContext {quick:true,key:key.clone(),name:bot.name.clone(),instructions:QUICK_INSTRUCTIONS,checksum:output_digest(QUICK_INSTRUCTIONS)}
+            let b = BotChat {fleet_context:.Some(move c),route:.Codex,key,name:bot.name.clone(),stage:.Starting,account_checked:true}
+            let wire = ChatWire {phase:.Checked}
+            let .Some(line) = fleet_launch_open(mut wire,b) else {assert false;return}
+            if quick_size == 0 {quick_size = line.len()}
+            assert line.len() == quick_size && quick_size < 1024
+        }
+        assert roles > 0
+        up_print("Local snapshot · ${roles} eligible bots · role only ${low}–${high} bytes · ${configurations} role and optional skill combinations · ${large} over 8192 bytes · maximum ${largest} bytes · Quick ask default model thread/start ${quick_size} bytes including envelope · fixed instructions ${QUICK_BASE.len()+QUICK_INSTRUCTIONS.len()} bytes")?
+    }
+}
+
+test "quick ask no unusable quote action or automatic tool approval" {
+    let s = fleet_picker_fixture()
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s,.Fleet(.Tab(4)),mut cmds)
+    on(mut s,.Fleet(.Quick),mut cmds)
+    bot_test_event(mut s,.Connect)
+    s.bot.stage = .Completed
+    s.bot.opened = true
+    s.bot.requests = 1
+    s.bot.completions = 1
+    s.bot.lines = [Line {id:1,body:"1"},Line {id:2,author:"Codex",body:"1"}]
+    let scene = ui.Scene.open<Msg>(4096,550.0,460.0)
+    frame(mut scene,s)
+    let actions = bot_page().child("bot-lines-${s.bot.session}-2").child("actions-2")
+    assert scene.rect_of(actions.child("copy")).is_some()
+    assert scene.rect_of(actions.child("quote")).is_none()
+    let wire = ChatWire {phase:.Streaming,thread:"thread",turn:"turn",requests:1,accepted:true,started:true}
+    let writes = chat_wire_frame(mut wire,r#"{"id":8,"method":"item/tool/call","params":{"threadId":"thread","turnId":"turn","tool":"example","arguments":{}}}"#)
+    assert writes.is_empty() && wire.phase == .Failed && wire.fault == .Tool
+}

@@ -1,0 +1,17 @@
+namespace substrate
+
+struct DeviceStatus {checked:bool=false,capture:bool=false,pointer:bool=false,pending:bool=false}
+
+fn device_status_visible(s:State) -> bool {
+    s.fleet_chat_enabled && s.fleet_tab==4 && !s.fleet_session && s.memory.host &&
+        !s.memory.ctx_only && !s.memory.share && !s.memory.detail
+}
+
+fn device_status_step(mut s:State) needs {DeviceNative} {
+    if !s.device_status.pending {return}
+    s.device_status = DeviceStatus {}
+    if !device_status_visible(s) {return}
+    s.device_status = DeviceStatus {checked:true,capture:DeviceNative.can_capture()!=0,
+        pointer:DeviceNative.trusted()!=0 && DeviceNative.can_post()!=0}
+    s.refresh = true
+}

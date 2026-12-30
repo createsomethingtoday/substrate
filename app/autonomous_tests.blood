@@ -1,0 +1,143 @@
+namespace substrate
+
+test "autonomous desktop uses CTX without a decision and declines unrelated shell commands" {
+    provide {std.sys.Host} {
+        if std.sys.Env.var("SUBSTRATE_HOST_PEER")!=.Some("1") {return}
+        for scenario in ["auto-ctx","host-deny"] {
+            let s = fleet_picker_fixture()
+            s.ctx_default = true
+            s.autonomous = true
+            let cmds = ui.Cmds.new<Msg>()
+            on(mut s,.Fleet(.Tab(4)),mut cmds)
+            if scenario=="host-deny" {on(mut s,.Fleet(.Host),mut cmds)}
+            on(mut s,.Fleet(.Continue),mut cmds)
+            bot_test_event(mut s,.Connect)
+            let pool = Vec.new<BotWorker>()
+            defer bot_shutdown(move pool)
+            let cmd = bot_fixture_command(std.sys.Fs.resolve(".blood/host-candidate")?,scenario)
+            assert cmd.program==SUB_SANDBOX && cmd.args[1].contains("(deny network*)")
+            assert bot_child(mut pool,s.bot,cmd,"")
+            assert daily_wait(mut pool[0],mut s,.Checked)
+            bot_test_event(mut s,.StartChat)
+            assert daily_wait(mut pool[0],mut s,.Ready)
+            bot_test_send(mut s,"Find Substrate Blood context")
+            let until = std.sys.Clock.now()+8_000_000_000
+            while std.sys.Clock.now()<until && !pool.is_empty() && s.bot.stage!=.Completed && s.bot.stage!=.Failed {
+                bot_step(mut pool,mut s,"",BotAccess {desktop:true})
+                if scenario=="host-deny" && !pool.is_empty() {assert pool[0].jobs.is_empty() && !s.console.open}
+                assert !s.bot.focus_read
+                std.sys.Clock.sleep(std.time.millis(8))
+            }
+            assert s.bot.stage==.Completed && s.bot.requests==1 && s.bot.completions==1
+            assert pool[0].wire.tool.done && pool[0].wire.tool.declined==(scenario=="host-deny")
+            assert s.bot.read_request.is_empty() && s.bot.read_choice.is_none()
+        }
+    }
+}
+
+test "autonomous rules require exact device intent and block credential markers" {
+    let s = failed_question()
+    let b = s.bot.clone()
+    b.stage = .Sending
+    b.host_kind = "mac_command"
+    for input in ["pwd","date","uname -s","sw_vers"] {
+        b.host_input = input.clone()
+        assert harness_permits(b,true)
+    }
+    for input in ["pwd; date","date +%s","sudo pwd","uname -a","pwd\n","cat .env"] {
+        b.host_input = input.clone()
+        assert !harness_permits(b,true)
+    }
+    b.host_kind = "mac_pointer"
+    b.host_input = "click 10,20"
+    assert !harness_permits(b,true)
+    b.lines[2].body = "click 10,20"
+    assert harness_permits(b,true) && !harness_permits(b,false)
+    b.host_kind = "mac_screen"
+    b.host_input = "main"
+    assert !harness_permits(b,true)
+    b.lines[2].body = "Take a screenshot"
+    assert harness_permits(b,true) && !harness_permits(b,false)
+    let only = ctx_deadline_chat()
+    only.host_kind = "mac_command"
+    only.host_input = "pwd"
+    assert !harness_permits(only,true)
+    assert harness_shareable("Exit 0\nsynthetic context")
+    for value in ["Authorization: example","BEARER example","sk-proj-example","PASSWORD=example","-----BEGIN PRIVATE KEY-----"] {
+        assert !harness_shareable(value)
+    }
+}
+
+test "autonomous parked tab shares only its selected snapshot without foregrounding" {
+    provide {std.sys.Host} {
+        if std.sys.Env.var("SUBSTRATE_HOST_PEER")!=.Some("1") {return}
+        let s = fleet_live_fixture()
+        s.autonomous = true
+        s.memory.channels = "Reviewed excerpt"
+        s.memory.status = s.memory.channels.clone()
+        let primary = Vec.new<BotWorker>()
+        let held = Vec.new<BotWorker>()
+        defer bot_shutdown(move primary)
+        defer bot_shutdown(move held)
+        let cmds = ui.Cmds.new<Msg>()
+        fleet_begin(mut s,mut cmds)
+        bot_test_event(mut s,.Connect)
+        assert bot_target(s)
+        let peer = bot_fixture_command(std.sys.Fs.resolve(".blood/host-candidate")?,"fleet-linear-detail")
+        assert peer.program==SUB_SANDBOX && peer.args[1].contains("(deny network*)")
+        assert bot_child(mut primary,s.bot,peer,"")
+        assert daily_wait(mut primary[0],mut s,.Checked)
+        bot_test_event(mut s,.StartChat)
+        assert daily_wait(mut primary[0],mut s,.Ready)
+        bot_test_send(mut s,"Review the excerpt")
+        assert daily_wait(mut primary[0],mut s,.Sending)
+        on(mut s,.Tabs(s.service_token,.Home),mut cmds)
+        tab_route(mut primary,mut held,mut s)
+        assert !s.fleet_session && held.len()==1 && s.parked.len()==1
+        let deadline = std.sys.Clock.now()+5000000000
+        while s.parked[0].bot.stage==.Sending && std.sys.Clock.now()<deadline {
+            background_step(mut held,mut s,"")
+            assert !s.fleet_session && s.parked[0].bot.read_choice.is_none()
+            std.sys.Clock.sleep(std.time.millis(8))
+        }
+        assert s.parked[0].bot.stage==.Completed && s.parked[0].bot.requests==1
+        assert held[0].wire.tool.done && !held[0].wire.tool.declined
+    }
+}
+
+test "autonomous delegated CTX completes without opening a review" {
+    provide {std.sys.Host} {
+        if std.sys.Env.var("SUBSTRATE_HOST_PEER")!=.Some("1") {return}
+        let s = fleet_picker_fixture()
+        s.autonomous = true
+        s.ctx_default = true
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s,.Fleet(.Tab(4)),mut cmds)
+        on(mut s,.Fleet(.Continue),mut cmds)
+        bot_test_event(mut s,.Connect)
+        s.bot.opened = true
+        s.bot.account_checked = true
+        s.bot.stage = .Ready
+        s.bot.draft = "Use CTX for context"
+        parallel_act(mut s,.Show)
+        parallel_act(mut s,.Delegate)
+        assert worker_bound(s)
+        parallel_act(mut s,.Check)
+        let pool = Vec.new<BotWorker>()
+        defer bot_shutdown(move pool)
+        let cmd = bot_fixture_command(std.sys.Fs.resolve(".blood/host-candidate")?,"auto-ctx")
+        assert cmd.program==SUB_SANDBOX && cmd.args[1].contains("(deny network*)")
+        assert bot_child(mut pool,s.aside.chat,cmd,"")
+        let deadline = std.sys.Clock.now()+12000000000
+        while std.sys.Clock.now()<deadline && !pool.is_empty() {
+            aside_step(mut pool,mut s,"",false)
+            let b = s.aside.chat
+            if b.stage==.Checked {parallel_act(mut s,.Start)}
+            else if b.stage==.Ready {parallel_act(mut s,.Send(b.revision))}
+            assert !s.aside.chat.focus_read
+            std.sys.Clock.sleep(std.time.millis(8))
+        }
+        assert s.aside.chat.stage==.Completed && s.aside.chat.completions==1
+        assert s.bot.draft=="Use CTX for context" && s.bot.requests==0
+    }
+}

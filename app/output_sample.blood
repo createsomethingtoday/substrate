@@ -1,0 +1,65 @@
+namespace substrate
+
+// Extended synthetic examples of the three selected invocations. These are
+// deliberately separate from the small results in the saved chat.
+fn output_example_index(row: ComparedResult) -> Option<u64> {
+    let id = row.pair.saved.id
+    if row.exchange == 2 && id == "i_${row.turn}_2" { return .Some(0u64) }
+    if row.exchange == 5 && id == "i_${row.turn}_2" { return .Some(1u64) }
+    if row.exchange == 5 && id == "i_${row.turn}_4" { return .Some(2u64) }
+    .None
+}
+
+fn report_parts(index: u64, observed: bool) -> Vec<str> {
+    let roster = index == 0
+    let first = index == 1
+    let parts = Vec.new<str>()
+    let intro = if roster { "Spring workshop · 6 editors" } else if first { "First proof · Front page" } else { "Friday proof · Both sides" }
+    parts.push(move intro)
+    let entries = ["Six editors on the list.","The studio is available.","Invitations are ready.","All replies accounted for."]
+    let sheets = ["The date reads Friday.","The title fits the page.","The margins are even.","No overlap in the header."]
+    let prefix = if roster { "Entry" } else { "Sheet" }
+    let count = if first { 640u64 } else { 2240u64 }
+    let lines = ""
+    for i in 0..count {
+        if i > 0 { lines.push("\n") }
+        lines.push("${prefix} ${i+1} · ")
+        if i == count/2 && roster { lines.push("All six chose the Friday session.") }
+        else if i == count/2 && !first {
+            lines.push(if observed { "Time field reads 10:00." } else { "Time field reads --:--." })
+        } else if roster { lines.push(entries[i%4]) }
+        else { lines.push(sheets[i%4]) }
+    }
+    parts.push(move lines)
+    if roster { parts.push("All six asked to try the next session.") }
+    else if first { parts.push(if observed { "The first scan cuts off the footer." } else { "Waiting for the footer scan." }) }
+    else { parts.push("End of the second proof.") }
+    move parts
+}
+
+fn output_sample(thread: str, row: ComparedResult) -> Option<str> {
+    let .Some(index) = output_example_index(row) else { return .None }
+    let prior = row.pair.saved
+    let first = index == 1
+    let sample = std.text.join(report_parts(index,false),"\n")
+    let saved = cap_output(sample,first)
+    let state = if first { "running" } else { "completed" }
+    let status = if first { "failed" } else { "completed" }
+    let id = std.json.encode(prior.id)
+    let tool = std.json.encode(prior.tool)
+    let name = std.json.encode("dynamic/${prior.tool}")
+    let args = prior.input_json
+    let raw = "{\"threadId\":${std.json.encode(thread)},\"turnId\":${std.json.encode(row.turn)},"
+    raw.push("\"saved\":{\"kind\":\"tool-call\",\"name\":${name},\"callId\":${id},\"input\":${args},\"state\":\"${state}\",")
+    raw.push("\"output\":{\"head\":${std.json.encode(saved.head)},\"byteLength\":${saved.byte_length},")
+    raw.push("\"digest\":\"${saved.digest}\",\"truncated\":${std.json.encode(saved.truncated)}}},")
+    raw.push("\"item\":{\"type\":\"dynamicToolCall\",\"id\":${id},\"tool\":${tool},\"arguments\":${args},")
+    raw.push("\"status\":\"${status}\",\"success\":${std.json.encode(!first)},\"contentItems\":[")
+    let parts = report_parts(index,true)
+    for i in 0..parts.len() {
+        if i > 0 { raw.push(",") }
+        raw.push("{\"type\":\"inputText\",\"text\":${std.json.encode(parts[i])}}")
+    }
+    raw.push("]}}")
+    .Some(move raw)
+}

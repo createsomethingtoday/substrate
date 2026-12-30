@@ -1,0 +1,194 @@
+namespace substrate
+
+// The source-only activation rehearsal is disabled in distribution builds.
+const ACTIVATION_CWD: str = ""
+const ACTIVATION_REHEARSAL: str = "activation-rehearsal.json"
+const ACTIVATION_RESERVATION: str = "activation-owner-reservation.json"
+
+// Closed-vocabulary evidence only. Never serialize state, role, wire text,
+// account data, errors from the provider, or a transcript.
+@derive(std.Json)
+struct ActivationCheck {
+    schema: u64 = 1
+    live: bool
+    executable: str
+    location: str
+    inventory: str
+    bot: str
+    began: str
+    ended: str = ""
+    rehearsal: str = ""
+    connected: bool = false
+    account_reads: u64 = 0
+    signed_in: bool = false
+    start_pressed: bool = false
+    role_written: bool = false
+    composer_focused: bool = false
+    send_pressed: bool = false
+    turns: u64 = 0
+    completed: bool = false
+    exact: bool = false
+    visible: bool = false
+    clean_exit: bool = false
+    removed: bool = false
+    unchanged: bool = false
+    issue: BotIssue = .None
+    retry_cause: BotIssue = .None
+    verified: bool = false
+}
+
+fn activation_check_ok(r: ActivationCheck) -> bool {
+    r.schema == 1 && sub_digest(r.executable) && sub_digest(r.location) && sub_digest(r.inventory) &&
+        sub_digest(r.bot) && r.connected && r.account_reads == 1 && r.signed_in && r.start_pressed &&
+        r.role_written && r.composer_focused && r.send_pressed && r.turns == 1 && r.completed &&
+        r.exact && r.visible && r.clean_exit && r.removed && r.unchanged && r.issue == .None && r.retry_cause == .None
+}
+
+fn activation_rehearsal_ok(r: ActivationCheck, raw: str, binary: str, location: str, manifest: str, bot: str) -> bool {
+    raw == "${std.json.encode(r)}\n" && !r.live && r.rehearsal.is_empty() && r.verified && activation_check_ok(r) &&
+        r.executable == binary && r.location == location && r.inventory == manifest && r.bot == bot
+}
+
+fn activation_check_target(s: State, bot: ActivatedBot) -> bool {
+    s.daily_enabled && !s.dirty && s.bot.enabled && bot_visible(s) && bot_target(s) &&
+        s.bot.key == bot.key && s.bot.name == bot.name && s.bot.route == .Codex && !s.bot.sample_check &&
+        s.bot.config == DailyConfig {role:bot.role.clone()} && !s.bot.leaving &&
+        s.bot.requests <= 1 && s.bot.completions <= 1 && s.bot.retry_cause == .None
+}
+
+fn activation_reply_nodes(mut runner: ui.app.Runner<ui.app.Main,Msg>, s: State) -> bool {
+    let lease = runner.take_slot(0)
+    if move lease is .Some(slot) {
+        defer runner.restore_slot(0,move slot)
+        let list = bot_page().child("bot-lines-${s.bot.session}-2")
+        return native_label(slot.session.scene,list.child("post-1").child("bubble").child("note")) == BOT_CHECK_TEXT &&
+            native_label(slot.session.scene,list.child("reply-2").child("answer")) == PLAN_MATCH
+    }
+    false
+}
+
+fn activation_checked_nodes(mut runner: ui.app.Runner<ui.app.Main,Msg>, bot: ActivatedBot) -> bool {
+    let lease = runner.take_slot(0)
+    if move lease is .Some(slot) {
+        defer runner.restore_slot(0,move slot)
+        let card = bot_page().child("confirmation")
+        return native_label(slot.session.scene,card.child("heading")) == "ChatGPT sign-in confirmed" &&
+            native_label(slot.session.scene,card.child("preview")) == bot.role &&
+            slot.session.scene.rect_of(bot_field()).is_none()
+    }
+    false
+}
+
+// No launch, environment or filesystem capability in the action loop. The
+// only write UI action is live_compose's single fixed prompt and Send click.
+fn activation_check_actions(mut runner: ui.app.Runner<ui.app.Main,Msg>, mut s: State,
+    mut w: BotWorker, bot: ActivatedBot, mut t: LiveTrace, budget: BotBudget)
+    needs { ui.WindowHost, std.sys.Process, std.sys.Clock } {
+    while bot_left(budget) > 18_000_000_000 {
+        if !activation_check_target(s,bot) || w.fixed || w.observe_only || w.account_reads > 1 ||
+            s.bot.session != w.session || s.bot.at != .Some(w.owner) || w.route != .Codex { return }
+        if s.bot.stage == .Failed || s.bot.stage == .Completed { return }
+        if s.bot.stage == .Checked {
+            if t.start_pressed || !s.bot.account_checked || !w.read_written || w.account_reads != 1 ||
+                w.wire.catalog != .ChatGPT || w.wire.phase != .Checked || w.role_written ||
+                s.bot.open_requested || s.bot.opened || !s.bot.lines.is_empty() { return }
+            runner.invalidate(ui.app.MAIN)
+            if !runner.next(mut s,shell,draw,on) || !activation_checked_nodes(mut runner,bot) ||
+                !host_press(mut runner,bot_page().child("bot-input").child("buttons").child("start")) ||
+                !runner.next(mut s,shell,draw,on) || s.bot.stage != .Starting { return }
+            t.start_pressed = true
+        }
+        if s.bot.stage == .Ready {
+            if t.send_pressed || !w.role_written || w.wire.phase != .Ready ||
+                !live_compose(mut runner,mut s,mut t) { return }
+        }
+        if s.bot.stage == .Starting && (!t.start_pressed || w.role_written) { return }
+        if s.bot.stage == .Queued && (!t.send_pressed || w.turn_written || s.bot.requests != 0 ||
+            s.bot.draft != BOT_CHECK_TEXT || !t.composer_focused) { return }
+        bot_pump(mut w,mut s,BotAccess {desktop:true})
+        std.sys.Clock.sleep(std.time.millis(8))
+    }
+}
+
+fn activation_check(live: bool, digest: str) -> u8
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, ui.WindowHost } {
+    try {
+        let exe = std.sys.Fs.resolve(std.sys.Process.self_path()?)?
+        let cwd = std.sys.Fs.resolve(".")?
+        let binary = account_native_digest()?
+        if cwd != ACTIVATION_CWD || exe != std.sys.Fs.resolve("substrate")? || !account_roots() ||
+            !sub_digest(binary) || (live && binary != digest) || inventory("verify") != 0 { return 2u8 }
+        let manifest = output_digest(sub_artifact("${EVIDENCE_ROOT}/sources.sha256",SUB_MANIFEST_MAX)?)
+        let fixture = activation_fixture()
+        let result = ActivationCheck {live,executable:binary,location:output_digest(cwd),inventory:manifest,
+            bot:fixture.hash.clone(),began:bot_stamp()}
+        if live {
+            let raw = sub_artifact("${EVIDENCE_ROOT}/${ACTIVATION_REHEARSAL}")?
+            let proof = std.json.decode<ActivationCheck>(raw)?
+            if !activation_rehearsal_ok(proof,raw,result.executable,result.location,result.inventory,result.bot) { return 2u8 }
+            result.rehearsal = output_digest(raw)
+            // Exclusive durable consumption precedes staged-bot reads, native
+            // UI opening, account inspection and child creation. Never remove
+            // this marker on any failure or interruption; there is no retry.
+            if !sub_write_once(EVIDENCE_ROOT,ACTIVATION_RESERVATION,"${std.json.encode(result)}\n") { return 2u8 }
+        }
+        let bot = if live {
+            let .Some(found) = activation_nib() else { return 2u8 }
+            if found.hash != fixture.hash || found.key != fixture.key || found.name != fixture.name || found.role != fixture.role { return 2u8 }
+            found
+        } else { fixture }
+        let s = activation_state(bot)
+        let before = std.json.encode(s.desk)
+        let runner = ui.app.Runner.open_headless<ui.app.Main,Msg>(.Scale1x)
+        defer runner.close()
+        runner.set_idle_wait_ms(0)
+        result.connected = activation_connection(mut runner,mut s) && activation_check_target(s,bot) &&
+            s.bot.stage == .Connecting && s.bot.requests == 0 && s.bot.lines.is_empty() && s.bot.draft.is_empty()
+        let pool = Vec.new<BotWorker>()
+        defer bot_shutdown(move pool)
+        let t = LiveTrace {}
+        let budget = bot_begin()
+        if result.connected {
+            if live { result.issue = bot_launch(mut pool,s.bot,exe,BotAccess {desktop:true}) }
+            else if !bot_child(mut pool,s.bot,bot_fixture_command(exe,"verify"),"") { result.issue = .Launch }
+        }
+        if !pool.is_empty() {
+            let pid = pool[0].child.pid()
+            activation_check_actions(mut runner,mut s,mut pool[0],bot,mut t,budget)
+            live_drain(mut pool[0],mut s.bot,budget,mut t)
+            result.clean_exit = t.eof && t.clean_exit
+            result.account_reads = pool[0].account_reads
+            result.signed_in = s.bot.account_checked && pool[0].wire.catalog == .ChatGPT
+            result.role_written = pool[0].role_written
+            result.turns = s.bot.requests
+            result.completed = s.bot.stage == .Completed && s.bot.completions == 1 && pool[0].wire.phase == .Complete &&
+                pool[0].wire.requests == 1 && pool[0].wire.message_done && pool[0].turn_written &&
+                s.bot.acknowledged && s.bot.started && !s.bot.uncertain && pool[0].pending.is_empty() &&
+                pool[0].wire.fault == .None
+            result.exact = result.completed && s.bot.lines.len() == 2 && s.bot.lines[0].author.is_empty() &&
+                s.bot.lines[0].body == BOT_CHECK_TEXT && s.bot.lines[1].author == bot.name &&
+                s.bot.lines[1].body == PLAN_MATCH && pool[0].wire.text == PLAN_MATCH &&
+                pool[0].wire.sent_digest == output_digest(BOT_CHECK_TEXT)
+            result.issue = s.bot.issue
+            result.retry_cause = s.bot.retry_cause
+            result.removed = bot_reap(mut pool) && reaped(pid)
+        }
+        result.start_pressed = t.start_pressed
+        result.composer_focused = t.composer_focused
+        result.send_pressed = t.send_pressed
+        result.unchanged = !s.dirty && std.json.encode(s.desk) == before && runner.open_error_count() == 0
+        if result.exact && result.clean_exit && result.removed {
+            s.bot.verification_done = true
+            runner.invalidate(ui.app.MAIN)
+            result.visible = runner.next(mut s,shell,draw,on) && activation_reply_nodes(mut runner,s) && bot_reply_visible(s)
+        }
+        result.ended = bot_stamp()
+        result.verified = activation_check_ok(result)
+        let raw = "${std.json.encode(result)}\n"
+        if live {
+            if !sub_write_once(EVIDENCE_ROOT,"activation-owner-result.json",raw) { return 2u8 }
+        } else if result.verified && !sub_write_once(EVIDENCE_ROOT,ACTIVATION_REHEARSAL,raw) { return 2u8 }
+        up_print(std.json.encode(result))?
+        if result.verified { 0u8 } else { 1u8 }
+    } catch { _ => 2u8 }
+}

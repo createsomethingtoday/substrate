@@ -1,0 +1,124 @@
+namespace substrate
+
+// These expectations are recorded by an independent Python driver. Compare
+// every write, including retries. The bootstrap is deliberately outside RPC.
+test "session client reproduces the recorded starts and resumptions exactly" {
+    provide { std.sys.Host } {
+        for name in ["initial", "resume-wait", "busy", "lost", "mismatch", "recall-empty", "identifier-text"] {
+            let trace = fixture_trace(name, "codex-sessions")?
+            assert trace[0].side == "fixture"
+            let seed = std.json.decode<SessionSeed>(trace[0].message.encode())?
+            let prompt = "pending unsent draft"
+            for row in trace {
+                if rpc_text(row.message, "method") == "turn/start" {
+                    let input = rpc_field(rpc_field(row.message, "params"), "input")
+                    prompt = try { rpc_text(input.at(0)?, "text") } catch { _ => "" }
+                }
+            }
+            assert !prompt.is_empty()
+            let c = CodexClient { prompt: prompt.clone(), session: .Some(seed.clone()) }
+            let writes = Vec.new<str>()
+            writes.push(CODEX_INIT.clone())
+            let cursor = 0u64
+            let dispatches = 0u64
+            let text = ""
+            let done = false
+            let rejected = false
+            for index in 1..trace.len() {
+                let row = trace[index]
+                if row.side == "client" {
+                    if c.phase == .Backoff {
+                        let .Some(wire) = resume_retry(mut c) else { assert false; return }
+                        assert resume_retry(mut c).is_none()
+                        writes.push(move wire)
+                    } else if c.phase == .Ready {
+                        assert c.thread == seed.thread && cursor == writes.len()
+                        let .Some(wire) = dispatch_wire(mut c) else { assert false; return }
+                        assert dispatch_wire(mut c).is_none()
+                        writes.push(move wire)
+                        dispatches += 1
+                    }
+                    assert cursor < writes.len() && std.json.decode<std.json.Value>(writes[cursor])? == row.message
+                    cursor += 1
+                } else {
+                    assert row.side == "server" && cursor == writes.len()
+                    let .Some(effect) = codex_receive(mut c, row.message.encode()) else {
+                        assert name == "mismatch" && index + 1 == trace.len()
+                        rejected = true
+                        break
+                    }
+                    for write in effect.writes { writes.push(write.clone()) }
+                    for event in effect.events {
+                        if event.kind == .Delta { text.push(event.text) }
+                        if event.kind == .Done { done = true }
+                    }
+                }
+            }
+            assert cursor == writes.len() && rejected == (name == "mismatch")
+            if name == "busy" || rejected {
+                assert dispatches == 0 && !done && c.turn.is_empty() && dispatch_wire(mut c).is_none()
+                if !rejected { assert c.phase == .Backoff && c.refusals == 2 }
+            } else if name == "lost" {
+                assert c.phase == .Turn && dispatches == 1 && !done && c.turn.is_empty()
+                assert dispatch_wire(mut c).is_none() && resume_retry(mut c).is_none()
+            } else {
+                assert c.phase == .Finished && done && c.turn == seed.turn && dispatches == 1
+                if name == "resume-wait" { assert c.refusals == 3 && text == "Previous prompt\nFirst note" }
+                else if name == "recall-empty" { assert text == "No earlier completed prompt." }
+                else { assert text == "Offline readback\n${prompt}" }
+            }
+        }
+    }
+}
+
+test "session writer wait accepts only the correct refused resume before dispatch" {
+    provide { std.sys.Host } {
+        let trace = fixture_trace("resume-wait", "codex-sessions")?
+        let seed = std.json.decode<SessionSeed>(trace[0].message.encode())?
+        let denied = trace[5].message.encode()
+        for pair in [("-32600","-32601"), ("-32600","\"-32600\""), ("\"id\":2","\"id\":5"),
+                     ("thr_run_0_2_1","thr_run_0_2_10"), ("thr_run_0_2_1","THR_run_0_2_1"),
+                     ("active writer", "active writers"), ("active writer","timeout"),
+                     ("\"error\":", "\"result\":{},\"error\":")] {
+            let (a,b) = pair
+            let c = CodexClient { phase: .Thread, prompt: "private", session: .Some(seed.clone()) }
+            assert codex_receive(mut c, changed_wire(denied, a, b)).is_none()
+            assert c.phase == .Thread && c.refusals == 0 && resume_retry(mut c).is_none()
+        }
+        let first = seed.clone()
+        first.resume = false
+        let start = CodexClient { phase: .Thread, prompt: "draft", session: .Some(move first) }
+        assert codex_receive(mut start, denied).is_none()
+        let c = CodexClient { phase: .Thread, prompt: "private", session: .Some(seed.clone()) }
+        let mixed = changed_wire(denied, "thread thr_run_0_2_1 already has an active writer", "Thread  thr_run_0_2_1  already has an ACTIVE WRITER.")
+        assert codex_receive(mut c, mixed).is_some()
+        assert c.phase == .Backoff && codex_receive(mut c, denied).is_none()
+        assert resume_retry(mut c).is_some() && c.open_id == 5
+        assert codex_receive(mut c, denied).is_none()
+        let after = CodexClient { phase: .Turn, thread: seed.thread.clone(), prompt: "sent", session: .Some(seed.clone()) }
+        assert codex_receive(mut after, changed_wire(denied, "\"id\":2","\"id\":3")).is_none()
+        assert resume_retry(mut after).is_none() && dispatch_wire(mut after).is_none()
+    }
+}
+
+test "session identities and read only policy are rechecked on every resume" {
+    provide { std.sys.Host } {
+        let trace = fixture_trace("recall-empty", "codex-sessions")?
+        let seed = std.json.decode<SessionSeed>(trace[0].message.encode())?
+        let ready = trace[5].message.encode()
+        for pair in [("idle", "active"), ("\"turns\":[]", "\"turns\":[{}]"), ("\"ephemeral\":false", "\"ephemeral\":true"),
+                     ("readOnly", "workspaceWrite"), ("\"networkAccess\":false","\"networkAccess\":true"),
+                     ("on-request", "never"), ("\"user\"", "\"guardian_subagent\""), ("thr_run_0_2_1", "thr_another")] {
+            let (a,b) = pair
+            let c = CodexClient { phase: .Thread, prompt: "private", session: .Some(seed.clone()) }
+            assert codex_receive(mut c, changed_wire(ready, a, b)).is_none()
+            assert dispatch_wire(mut c).is_none()
+        }
+        let c = CodexClient { phase: .Thread, prompt: "private", session: .Some(seed.clone()) }
+        assert codex_receive(mut c, ready).is_some()
+        assert codex_receive(mut c, ready).is_none()
+        assert dispatch_wire(mut c).is_some()
+        assert codex_receive(mut c, changed_wire(trace[7].message.encode(), seed.turn, "turn_wrong")).is_none()
+        assert c.phase != .Streaming && dispatch_wire(mut c).is_none()
+    }
+}

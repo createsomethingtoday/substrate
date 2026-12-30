@@ -1,0 +1,105 @@
+namespace substrate
+
+// Keep release notices in the existing navigation. They never open a window
+// or move the keyboard focus when a background check finishes.
+fn updates_entry(s:State,mut v:ui.View<Msg>,rail:bool) {
+    let u=s.software
+    let notice=u.latest>u.current && !u.muted && u.queued==0
+    let label=if u.queued>0 {"Update queued"} else if notice {"Update available"} else {"Updates"}
+    let detail=if u.queued>0 {"Build ${u.queued} will install on quit. Review or cancel."} else if notice {"Build ${u.latest} is available. Review update."} else {"Check for updates and choose a release channel."}
+    if !rail {
+        v.row("update-entry",ui.Box {align:.Center}) {mut v =>
+            v.space()
+            v.button_styled("updates",label,action_style(mut v,if notice {0xeaf1ff} else {CHROME},if notice {LINK} else {INK},13.0,notice),.Updates(.Show))
+            v.describe(0u8,detail)
+        }
+        return
+    }
+    let ink=if notice {LINK} else {BODY}
+    let style=v.style(ui.Style {bg:.Some(rgb(if notice {0xeaf1ff} else {CHROME})),hover_bg:.Some(rgb(WASH)),pressed_bg:.Some(rgb(ACTIVE)),radius:6.0,
+        pad:ui.Insets {left:32.0,top:5.0,bottom:5.0},font:font(13.0,notice),color:.Some(rgb(ink))})
+    v.stack("row-updates",ui.Box {w:.Fill,h:.Fixed(30.0)}) {mut v =>
+        v.button_box("updates",label,.Fill,.Fill,style,.Updates(.Show))
+        v.describe(0u8,detail)
+        v.row("mark",ui.Box {h:.Fill,align:.Center,pad:ui.Insets {left:6.0}}) {mut v =>
+            v.decorative()
+            let pen=ui.canvas.StrokeStyle {width:1.5,ink:rgb(if notice {LINK} else {MUTED}),caps:ui.CAP_ROUND}
+            v.canvas_static("icon",ui.Size {w:18.0,h:18.0}) {mut c =>
+                c.arc(glyph_point(0.0,9.0,9.0),7.0,0.0,6.28318,pen)
+                glyph_line(mut c,pen,0.0,9.0,5.5,9.0,12.0)
+                glyph_line(mut c,pen,0.0,6.0,9.0,9.0,12.0)
+                glyph_line(mut c,pen,0.0,12.0,9.0,9.0,12.0)
+            }
+            v.decorative()
+        }
+    }
+}
+
+fn updates_view(s:State,mut v:ui.View<Msg>) {
+    let u=s.software
+    let queued=u.queued>0
+    let newer=u.latest>u.current
+    let stable=u.channel=="stable"
+    let locked=u.busy || queued
+    let small=v.height()<580.0 || v.width()<700.0
+    let pad=std.num.max(24.0,(v.width()-570.0)*0.5)
+    let top=if small {24.0} else {std.num.max(32.0,(v.height()-460.0)*0.5)}
+    let title=label_style(mut v,if small {23.0} else {29.0},INK,true)
+    let meta=label_style(mut v,13.0,MUTED,false)
+    let body=label_style(mut v,if small {14.0} else {15.0},BODY,false)
+    let strong=label_style(mut v,14.0,INK,true)
+    let quiet=v.style(ui.Style {bg:.Some(rgb(OB_CARD_SURFACE)),hover_bg:.Some(rgb(WASH)),pressed_bg:.Some(rgb(ACTIVE)),border_w:1.0,border:.Some(rgb(OB_NEUTRAL_BORDER)),color:.Some(rgb(INK)),font:font(13.0,true),radius:7.0,pad:ui.Insets.xy(11.0,5.5)})
+    let active=v.style(ui.Style {bg:.Some(rgb(OB_PROGRESS_BG)),hover_bg:.Some(rgb(0xdce8ff)),pressed_bg:.Some(rgb(OB_PROGRESS_BORDER)),border_w:1.0,border:.Some(rgb(OB_PROGRESS_BORDER)),color:.Some(rgb(OB_PROGRESS_FG)),font:font(13.0,true),radius:7.0,pad:ui.Insets.xy(11.0,5.5)})
+    let idle=action_style(mut v,CHROME,MUTED,13.0,false)
+    v.key(.Escape,ui.Mods {},.Updates(.Close))
+    v.key(.Char(113u32),ui.Mods {cmd:true},.Quit)
+    v.col("updates",ui.Box {w:.Fill,h:.Fill,pad:ui.Insets {left:pad,right:pad,top:top,bottom:top-8.0},gap:if small {12.0} else {18.0},style:surface(mut v,PAPER,0.0)}) {mut v =>
+        v.row("heading",ui.Box {align:.Center,gap:10.0}) {mut v =>
+            v.text("title","Software updates",title)
+            v.space()
+            v.button_styled("done","Done",quiet,.Updates(.Close))
+            v.describe(0u8,"Return to Substrate. Escape.")
+        }
+        v.scroll("settings",ui.Box {w:.Fill,h:.Fill,gap:if small {9.0} else {13.0}}) {mut v =>
+            v.col("status",ui.Box {w:.Fill,pad:ui.Insets.xy(15.0,13.0),gap:6.0,style:if newer && !queued {v.style(ui.Style {bg:.Some(rgb(OB_PROGRESS_BG)),border_w:1.0,border:.Some(rgb(0xc7dafc)),radius:11.0})} else {ob_card_style(mut v,OB_CARD_SURFACE,11.0)}}) {mut v =>
+                v.text("installed","Substrate Blood · Build ${u.current}",meta)
+                let headline=if queued {"Build ${u.queued} queued for quit"} else if u.busy {"Checking for updates…"} else if newer {"Build ${u.latest} is available"} else if u.latest>0 {"You’re up to date"} else {"Check for a new release"}
+                v.text_box("headline",headline,.Fill,.Hug,label_style(mut v,if small {17.0} else {19.0},INK,true))
+                if queued {v.text_box("quit","Quit when you’re ready. Active sessions prevent installation.",.Fill,.Hug,body)}
+                else if !u.note.is_empty() {v.text_box("result",u.note,.Fill,.Hug,body)}
+                else if newer {v.text_box("review","Install when you quit. Your current session stays open.",.Fill,.Hug,body)}
+            }
+            v.row("channel",ui.Box {align:.Center,gap:5.0}) {mut v =>
+                v.text("label","Release channel",strong)
+                v.space()
+                v.button_styled("stable","Stable",if stable {active} else {idle},if locked {.Locked} else {.Updates(.Stable)})
+                v.describe(if locked {ui.DISABLED} else if stable {ui.SELECTED} else {ui.SELECTABLE},"Stable releases")
+                v.button_styled("beta","Beta",if !stable {active} else {idle},if locked {.Locked} else {.Updates(.Beta)})
+                v.describe(if locked {ui.DISABLED} else if !stable {ui.SELECTED} else {ui.SELECTABLE},"Early releases that may have bugs")
+            }
+            v.text_box("channel-detail",if stable {"Stable releases are recommended for everyday use."} else {"Beta releases may have bugs. Switching back won’t downgrade this build."},.Fill,.Hug,meta)
+            separator(mut v,"rule",false)
+            v.row("daily",ui.Box {align:.Center,gap:8.0}) {mut v =>
+                v.text("label","Daily update checks",strong)
+                v.space()
+                v.button_styled("automatic",if u.automatic {"On"} else {"Off"},if u.automatic {active} else {quiet},if u.busy {.Locked} else {.Updates(.Automatic)})
+                v.describe(if u.busy {ui.DISABLED} else if u.automatic {ui.SELECTED} else {ui.SELECTABLE},if u.automatic {"Turn off daily checks"} else {"Turn on daily checks"})
+            }
+            v.text_box("daily-detail","Check while Substrate is open and show new releases in the sidebar. You choose when to install.",.Fill,.Hug,meta)
+        }
+        v.row("actions",ui.Box {align:.Center,gap:9.0}) {mut v =>
+            if !queued {
+                v.button_styled("check",if u.busy {"Checking…"} else {"Check now"},if u.busy {idle} else if newer {quiet} else {bot_primary(mut v)},if u.busy {.Locked} else {.Updates(.Check)})
+                v.describe(if u.busy {ui.DISABLED} else {0u8},"Check the selected channel for signed updates")
+            }
+            v.space()
+            if queued {
+                v.button_styled("cancel","Cancel update",quiet,.Updates(.Cancel))
+            } else if newer && !u.busy {
+                if !u.muted {v.button_styled("later","Later",quiet,.Updates(.Later))}
+                v.button_styled("queue","Install on quit",bot_primary(mut v),.Updates(.Queue))
+                v.describe(0u8,"Install build ${u.latest} the next time you quit with no active sessions.")
+            }
+        }
+    }
+}

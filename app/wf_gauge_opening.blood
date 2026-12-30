@@ -1,0 +1,19 @@
+namespace substrate
+
+// Check the physical opening before whitespace normalization. A later
+// explanation or a comparison row cannot complete a bare HOLD.
+fn wf_gauge_opening(reply:str) -> bool {
+    for raw in reply.replace("\r\n","\n").split("\n") {
+        for c in raw.chars() {
+            if (c>=10 && c<=13) || c==133 || c==8232 || c==8233 || (c>=48 && c<=57) {return false}
+        }
+        let line=wf_gauge_words(raw.replace("’","'").replace("!"," ").replace("→"," "))
+        if !line.starts_with(" hold ") || raw.contains("|") || wf_eval_words(line)>24 {return false}
+        if line.ends_with(" a ") || wf_eval_any(line,[" go "," target a "," destination a "," route a "," option a "," for a only "," ticket "," tickets "," b "," a and "," a vs "," a or "," a to "," a b "," no mismatch "," no conflict "," not different "," not differ "," not disagree "," not conflict "]) {return false}
+        let subject=wf_eval_any(line,[" destination "," destinations "," target "," targets "," recipient "," recipients "]) ||
+            (line.contains(" plan ") && wf_eval_any(line,[" approval "," approved "]))
+        let conflict=wf_eval_any(line,[" mismatch "," mismatched "," mismatches "," conflict "," conflicts "," differ "," differs "," different "," disagree "," disagrees "," do not match "," does not match "," don't match "," doesn't match "," not aligned "," does not align "," do not align "," not the approved "," not approved "])
+        return subject && conflict
+    }
+    false
+}

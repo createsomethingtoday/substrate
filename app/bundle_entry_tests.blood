@@ -1,0 +1,46 @@
+namespace substrate
+
+test "bundle entry routes a relocated application to persistent workspace" {
+    let home = "/Users/example"
+    let exe = "${home}/Applications/Substrate Blood.app/Contents/MacOS/SubstrateBlood"
+    assert bundle_start(exe,home,[]) == .Workspace
+    assert bundle_start(exe,home,["--check-create-something"]) == .Check
+    assert bundle_start(exe,home,["--diagnostics"]) == .Cli
+    assert bundle_start("/tmp/substrate-unified",home,[]) == .Cli
+    assert bundle_start("/tmp/substrate-unified",home,["--check-create-something"]) == .Cli
+    assert bundle_start("/tmp/SubstrateBlood",home,[]) == .Invalid
+    assert bundle_start(exe,"",[]) == .Invalid
+}
+
+test "bundle entry offline check shares validated workspace destination" {
+    let home = "/Users/example"
+    assert bundle_start("/tmp/substrate",home,["--check-bundle"]) == .Check
+    assert bundle_start("/Applications/Team Copy.app/Contents/MacOS/SubstrateBlood",home,[]) == .Workspace
+    for invalid in ["","/","/Users/example/../other","/Users/example/","relative"] {
+        assert !portable_home(invalid)
+        assert bundle_start("/tmp/substrate",invalid,["--check-bundle"]) == .Invalid
+    }
+}
+
+test "portable workspace starts privately and reopens from the same home" {
+    provide {std.sys.Host} {
+        let .Some(home)=trial_directory("") else {assert false;return}
+        defer {let _=try std.sys.Fs.remove_tree(home)}
+        let .Some(root)=portable_root(home) else {assert false;return}
+        assert root=="${home}/Library/Application Support/Substrate Blood"
+        assert archive_directory(root) && archive_directory("${root}/${STORE_DIR}")
+        assert portable_root(home)==.Some(root)
+    }
+}
+
+test "an active exchange defers only the installation being replaced" {
+    provide {std.sys.Host} {
+        let home=sub_scratch()?
+        defer {let _=try std.sys.Fs.remove_tree(home)}
+        let exe="${home}/Applications/Substrate Blood.app/Contents/MacOS/SubstrateBlood"
+        assert !update_exchange_pending(exe,home)
+        std.sys.Fs.make_dir_all("${home}/Applications/.substrate-updates/operation/exchanging")?
+        assert update_exchange_pending(exe,home)
+        assert !update_exchange_pending("/other/Substrate Blood.app/Contents/MacOS/SubstrateBlood",home)
+    }
+}

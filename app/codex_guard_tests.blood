@@ -1,0 +1,258 @@
+namespace substrate
+
+fn changed_wire(text: str, needle: str, replacement: str) -> str {
+    let result = ""
+    let n = 0u64
+    for part in text.split(needle) {
+        if n > 0 { result.push(replacement) }
+        result.push(part)
+        n += 1
+    }
+    move result
+}
+
+fn streaming_client() -> CodexClient {
+    CodexClient { prompt: "task Check the handoff", phase: .Streaming, thread: "thr_fixture", turn: "turn_fixture" }
+}
+
+fn fixture_vote() -> Packet {
+    Packet { kind: .Allow, run: "example", seq: 1, tool: TOOL_NAME, text: "Check the handoff" }
+}
+
+test "Codex guard requires a typed read-only thread before sending any prompt" {
+    provide { std.sys.Host } {
+        let trace = fixture_trace("allow")?
+        let answer = trace[4].message.encode()
+        for value in ["true", "\"false\"", "null", "0"] {
+            let c = CodexClient { phase: .Thread, prompt: "do not send" }
+            assert codex_receive(mut c, changed_wire(answer, "\"networkAccess\":false", "\"networkAccess\":${value}")).is_none()
+            assert c.phase == .Thread
+        }
+        for pair in [("readOnly", "workspaceWrite"), ("on-request", "never"), ("\"user\"", "\"guardian_subagent\""), ("\"ephemeral\":true", "\"ephemeral\":false")] {
+            let c = CodexClient { phase: .Thread, prompt: "do not send" }
+            let (old, replacement) = pair
+            assert codex_receive(mut c, changed_wire(answer, old, replacement)).is_none()
+        }
+        let c = CodexClient { prompt: "hello" }
+        assert codex_receive(mut c, answer).is_none()
+        assert codex_receive(mut c, trace[1].message.encode()).is_some()
+        assert codex_receive(mut c, trace[1].message.encode()).is_none()
+        let early = "{\"method\":\"thread/started\",\"params\":{\"thread\":{\"id\":\"thr_fixture\"}}}"
+        assert codex_receive(mut c, early).is_some()
+        assert codex_receive(mut c, early).is_none()
+        assert codex_receive(mut c, changed_wire(answer, "thr_fixture", "thr_other")).is_none()
+        assert codex_receive(mut c, answer).is_some()
+        assert codex_receive(mut c, trace[7].message.encode()).is_some()
+        assert codex_receive(mut c, trace[6].message.encode()).is_some()
+        assert c.phase == .Streaming && c.turn_started && c.thread_started
+    }
+}
+
+test "Codex guard refuses to answer a withdrawn or failed request" {
+    provide { std.sys.Host } {
+        let trace = fixture_trace("allow")?
+        let cancel = fixture_trace("cancel-request")?
+        let limit = fixture_trace("limit")?
+        for signal in [cancel[12].message.encode(), limit[9].message.encode()] {
+            let c = streaming_client()
+            assert codex_receive(mut c, trace[9].message.encode()).is_some()
+            assert codex_receive(mut c, trace[10].message.encode()).is_some()
+            assert codex_receive(mut c, signal).is_none()
+            assert codex_result(mut c, fixture_vote()).is_none()
+        }
+    }
+}
+
+test "Codex guard checks the live provider before committing any item" {
+    provide { std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let s = State { desk: new_desk() }
+        let pool = Vec.new<Worker>()
+        defer shutdown(move pool)
+        let at = current(s.desk)
+        assert start_turn(mut s.desk, "task Check the handoff", .Codex) == .Started
+        let .Some(tool) = await_request(mut pool, mut s, exe, at) else { assert false; return }
+        let pid = pool[0].child.pid()
+        decide_tool(mut s, tool, true)
+        assert s.vote.is_some()
+        pool[0].rpc.resolved = true
+        pump_once(mut pool, mut s, exe)
+        assert s.desk.items.is_empty() && pool.is_empty() && reaped(pid)
+        assert s.desk.spaces[0].chats[0].turns[0].end == .Invalid && valid_desk(s.desk)
+    }
+}
+
+test "Codex guard binds the one exact call and rejects ambiguous or unrelated operations" {
+    provide { std.sys.Host } {
+        let trace = fixture_trace("allow")?
+        let opening = trace[9].message.encode()
+        let ask = trace[10].message.encode()
+        let c = streaming_client()
+        assert codex_result(mut c, fixture_vote()).is_none()
+        assert codex_receive(mut c, ask).is_none()
+        assert codex_receive(mut c, opening).is_some()
+        for pair in [("thr_fixture", "thr_wrong"), ("turn_fixture", "turn_wrong"), ("call_1", "call_2"),
+            ("item/tool/call", "item/commandExecution/requestApproval"), ("item/tool/call", "item/fileChange/requestApproval"),
+            ("substrate_add_item", "new_tool"), ("Check the handoff", "Other title"),
+            ("\"arguments\":", "\"namespace\":\"project\",\"arguments\":"),
+            ("\"title\":", "\"extra\":true,\"title\":"), ("\"title\":", "\"title\":\"Check the handoff\",\"title\":"),
+            ("\"id\":91", "\"id\":91,\"id\":91"), ("\"id\":91", "\"id\":null"),
+            ("\"id\":91", "\"id\":91,\"result\":{}")] {
+            let (key, value) = pair
+            let changed = changed_wire(ask, key, value)
+            assert changed != ask && codex_receive(mut c, changed).is_none()
+            assert c.rpc_id.is_empty()
+        }
+        let string_id = changed_wire(ask, "\"id\":91", "\"id\":\"rpc-9\"")
+        let .Some(card) = codex_receive(mut c, string_id) else { assert false; return }
+        assert card.events.len() == 1 && card.events[0].kind == .Tool && card.writes.is_empty()
+        let vote = fixture_vote()
+        vote.text = "Wrong"
+        assert codex_result(mut c, vote).is_none()
+        let .Some(response) = codex_result(mut c, fixture_vote()) else { assert false; return }
+        assert rpc_text(std.json.decode<std.json.Value>(response)?, "id") == "rpc-9"
+        assert codex_result(mut c, fixture_vote()).is_none() && codex_receive(mut c, ask).is_none()
+        let settled = trace[12].message.encode()
+        assert codex_receive(mut c, changed_wire(settled, "true", "false")).is_none()
+        assert codex_receive(mut c, settled).is_some() && codex_receive(mut c, settled).is_none()
+        let plain = CodexClient { prompt: "hello", phase: .Streaming, thread: "thr_fixture", turn: "turn_fixture" }
+        assert codex_receive(mut plain, opening).is_none()
+    }
+}
+
+test "Codex guard refuses stale deltas, inconsistent snapshots and false success" {
+    provide { std.sys.Host } {
+        let trace = fixture_trace("readback")?
+        let failure = fixture_trace("failure")?
+        let c = streaming_client()
+        c.prompt = "readback"
+        let usage = trace[8].message.encode()
+        let delta = trace[10].message.encode()
+        let final = trace[12].message.encode()
+        let done = trace[13].message.encode()
+        for bad in ["", "{", "[]", "null", delta.clone(), done.clone(), final.clone(), changed_wire(usage, "4096", "-1"),
+            changed_wire(usage, "128", "\"unknown\"")] {
+            assert codex_receive(mut c, bad).is_none()
+        }
+        let .Some(unknown) = codex_receive(mut c, changed_wire(usage, "4096", "null")) else { assert false; return }
+        assert unknown.events.len() == 1 && unknown.events[0].kind == .UsageUnknown
+        assert codex_receive(mut c, trace[9].message.encode()).is_some()
+        assert codex_receive(mut c, changed_wire(delta, "msg_1", "msg_2")).is_none()
+        assert codex_receive(mut c, delta).is_some()
+        assert codex_receive(mut c, changed_wire(final, "Offline", "Replaced")).is_none()
+        assert codex_receive(mut c, done).is_none()
+        let .Some(tail) = codex_receive(mut c, final) else { assert false; return }
+        assert tail.events.len() == 1 && tail.events[0].text == "A \"café\" review 🍐"
+        assert codex_receive(mut c, final).is_none() && codex_receive(mut c, delta).is_none()
+        assert codex_receive(mut c, trace[9].message.encode()).is_none()
+        assert codex_receive(mut c, failure[9].message.encode()).is_some()
+        assert codex_receive(mut c, done).is_none()
+        assert codex_receive(mut c, failure[10].message.encode()).is_some() && c.phase == .Finished
+        assert codex_receive(mut c, done).is_none()
+    }
+}
+
+test "Codex guard waits for both interruption messages in either order" {
+    provide { std.sys.Host } {
+        let trace = fixture_trace("cancel")?
+        let ack = trace[trace.len() - 2].message.encode()
+        let terminal = trace[trace.len() - 1].message.encode()
+        for early in [true, false] {
+            let c = streaming_client()
+            assert codex_receive(mut c, ack).is_none()
+            assert codex_interrupt(mut c).is_some() && codex_interrupt(mut c).is_none()
+            assert codex_receive(mut c, changed_wire(terminal, "interrupted", "completed")).is_none()
+            assert codex_receive(mut c, changed_wire(terminal, "turn_fixture", "turn_old")).is_none()
+            assert codex_receive(mut c, changed_wire(ack, "{}", "{\"accepted\":true}")).is_none()
+            let first = if early { terminal.clone() } else { ack.clone() }
+            let next = if early { ack.clone() } else { terminal.clone() }
+            let .Some(partial) = codex_receive(mut c, first) else { assert false; return }
+            assert c.phase == .Streaming && c.accepted != c.interrupted
+            assert partial.events.len() == (if early { 0u64 } else { 1u64 })
+            assert codex_receive(mut c, first).is_none()
+            let .Some(finished) = codex_receive(mut c, next) else { assert false; return }
+            assert c.phase == .Finished && c.accepted && c.interrupted
+            assert finished.events[finished.events.len()-1].kind == .Stopped
+            assert codex_receive(mut c, terminal).is_none() && codex_receive(mut c, ack).is_none()
+        }
+    }
+}
+
+test "Codex guard clears a previous context measurement when a new window is unknown" {
+    provide { std.sys.Host } {
+        let trace = fixture_trace("readback")?
+        let line = trace[8].message.encode()
+        let c = streaming_client()
+        let d = new_desk()
+        new_chat(mut d)
+        let at = current(d)
+        let run = run_id(at, 1)
+        assert start_turn(mut d, "task Check the handoff", .Codex) == .Started
+        for value in ["4096", "null", "8192", "0"] {
+            let .Some(update) = codex_receive(mut c, changed_wire(line, "4096", value)) else { assert false; return }
+            for e in update.events { assert append_codex(mut d, at, run, e) }
+            let .Some(p) = replay(d.spaces[0].chats[2].turns[0]) else { assert false; return }
+            assert p.usage.is_none() == (value == "null" || value == "0") && p.usage_unknown == p.usage.is_none()
+            if p.usage is .Some(report) { assert report.used == 128 && "${report.window}" == value }
+            assert valid_desk(d)
+        }
+        let .Some(empty) = codex_receive(mut c, changed_wire(line, "128", "0")) else { assert false; return }
+        assert empty.events.is_empty()
+        let .Some(first) = replay_frame(d.spaces[0].chats[2].turns[0], 1) else { assert false; return }
+        assert first.usage == .Some(ContextUse { used: 128, window: 4096 })
+    }
+}
+
+test "Codex guard decodes split UTF-8 and rejects excess bytes after an interrupted turn" {
+    provide { std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let s = State { desk: new_desk() }
+        let pool = Vec.new<Worker>()
+        defer shutdown(move pool)
+        new_chat(mut s.desk)
+        assert start_turn(mut s.desk, "slow Wire probe", .Codex) == .Started
+        assert await_kind(mut pool, mut s, exe, .Delta)
+        let trace = fixture_trace("readback")?
+        let seen = s.desk.spaces[0].chats[2].turns[0].events.len()
+        let chunk = changed_wire(trace[11].message.encode(), "thr_fixture", pool[0].rpc.thread)
+        let scoped = changed_wire(chunk, "turn_fixture", pool[0].rpc.turn)
+        for b in std.bytes.of_str(scoped) {
+            assert accept_codex_bytes(mut pool[0], mut s.desk, [b]) == .Idle
+        }
+        assert s.desk.spaces[0].chats[2].turns[0].events.len() == seen
+        assert accept_codex_bytes(mut pool[0], mut s.desk, [10u8]) == .Updated
+        assert s.desk.spaces[0].chats[2].lines[1].body.contains("café\" review 🍐")
+        stop_pending(mut s.desk)
+        assert codex_interrupt(mut pool[0].rpc).is_some()
+        let cancel = fixture_trace("cancel")?
+        let ack = cancel[cancel.len() - 2].message.encode()
+        let notification = changed_wire(cancel[cancel.len() - 1].message.encode(), "thr_fixture", pool[0].rpc.thread)
+        let terminal = changed_wire(notification, "turn_fixture", pool[0].rpc.turn)
+        let extra = "${ack}\n${terminal}\n{"
+        assert accept_codex_bytes(mut pool[0], mut s.desk, std.bytes.of_str(extra)) == .Invalid
+    }
+}
+
+test "Codex guard reserves space for stop and detects forged or missing confirmation" {
+    let d = new_desk()
+    new_chat(mut d)
+    let at = current(d)
+    let run = run_id(at, 1)
+    assert start_turn(mut d, "bounded", .Codex) == .Started
+    for _ in 0..(CODEX_PACKETS - 3) {
+        assert append_codex(mut d, at, run, CodexEvent { kind: .Retry })
+    }
+    assert !append_codex(mut d, at, run, CodexEvent { kind: .Retry })
+    stop_pending(mut d)
+    assert !append_codex(mut d, at, run, CodexEvent { kind: .Stopped })
+    assert append_codex(mut d, at, run, CodexEvent { kind: .StopAccepted })
+    assert !append_codex(mut d, at, run, CodexEvent { kind: .StopAccepted })
+    assert append_codex(mut d, at, run, CodexEvent { kind: .Stopped })
+    assert end_run(mut d, at, run, .Cancelled) && valid_desk(d)
+    let altered = d.spaces[0].chats[2].turns[0].clone()
+    altered.events[CODEX_PACKETS - 1].kind = .Retry
+    assert replay(altered).is_none()
+    altered = d.spaces[0].chats[2].turns[0].clone()
+    altered.provider = .Script
+    assert replay(altered).is_none()
+}

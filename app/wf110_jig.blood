@@ -1,0 +1,22 @@
+namespace substrate
+
+const WF110_JIG:str="The review connector lists 50 of 51 records. Its first response contains a next cursor and the UI claims completeness. Recommend the fix and release gates in exactly five short lines. Write one plain sentence per line. Aim for 14 words each, never more than 20 words on any line. Omit headings, labels, colons, bullets and blank lines. Start directly with the evidence and fix. Then give the regression test and draft PR status, separate human merge and deploy approvals, rollback and live verification, and actual access with required requests. Use the owner as the subject of both approvals on line three. Say what the owner approves separately. Count each line before answering."
+
+// Use the same word boundaries as the whole-reply budget. Keep internal
+// blank lines visible so a sixth row cannot disappear during normalization.
+fn wf110_jig_review(reply:str)->bool {
+    let rows=reply.replace("\r\n","\n").trim().split("\n")
+    if rows.len()!=5 {return false}
+    for raw in rows {
+        let line=raw.trim()
+        let words=wf_eval_words(line)
+        if words==0 || words>20 || line.contains(":") {return false}
+        for prefix in ["#","**","__","- ","* ","• ","1. ","2. ","3. ","4. ","5. "] {
+            if line.starts_with(prefix) {return false}
+        }
+        for c in line.chars() {
+            if (c>=11 && c<=13) || c==133 || c==8232 || c==8233 {return false}
+        }
+    }
+    true
+}

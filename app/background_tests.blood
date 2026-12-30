@@ -1,0 +1,122 @@
+namespace substrate
+
+fn background_fixture() -> State {
+    let s = compact_fixture()
+    s.bot.requests += 1
+    s.bot.lines.push(Line {id:7,body:"When is the review?"})
+    s.bot.stage = .Sending
+    s.bot.uncertain = true
+    s.bot.action_stamp = 0
+    move s
+}
+
+test "background tabs allow dispatched work only and preserve the foreground" {
+    let s = background_fixture()
+    let token = s.service_token
+    let cmds = ui.Cmds.new<Msg>()
+    s.bot.stage = .Queued
+    on(mut s,.Tabs(token,.Home),mut cmds)
+    assert s.parked.is_empty()
+    s.bot.stage = .Sending
+    on(mut s,.Tabs(token,.Home),mut cmds)
+    assert s.parked.len() == 1 && !s.fleet_session
+    assert s.parked[0].bot.stage == .Sending && s.parked[0].bot.draft == "Show me the next step."
+}
+
+test "background tabs persist completed replies once and surface concurrent save conflicts" {
+    provide {std.sys.Host} {
+        if std.sys.Env.var("SUBSTRATE_TABS_PEER") != .Some("1") {return}
+        let exe = std.sys.Fs.resolve("substrate-background")?
+        for conflict in [false,true] {
+            let primary = Vec.new<BotWorker>()
+            let held = Vec.new<BotWorker>()
+            defer bot_shutdown(move primary)
+            defer bot_shutdown(move held)
+            let root = sub_scratch()?
+            defer {let _ = try std.sys.Fs.remove_tree(root)}
+            let s = fleet_picker_fixture()
+            let key = "fleet/kata"
+            s.memory = FleetMemory {owner:key.clone(),saving:true}
+            assert tab_peer_start(mut primary,mut s,exe,"First")
+            memory_commit(mut s,root)
+            assert s.memory.committed == 1 && !s.memory.failed
+            assert background_peer_send(mut primary,mut s,"Another")
+            let cmds = ui.Cmds.new<Msg>()
+            on(mut s,.Tabs(s.service_token,.Home),mut cmds)
+            tab_route(mut primary,mut held,mut s)
+            assert background_active(s)
+            if conflict {
+                let .Some(changed) = archive_load(root,key) else {assert false;return}
+                changed.chats[0].lines[0].body = "Changed elsewhere"
+                assert archive_save(root,key,mut changed)
+            }
+            let until = std.sys.Clock.now()+3000000000
+            while background_active(s) && std.sys.Clock.now() < until {
+                background_step(mut held,mut s,root)
+                std.sys.Clock.sleep(std.time.millis(8))
+            }
+            assert !background_active(s) && s.parked[0].unread && s.parked[0].bot.stage == .Completed
+            assert s.parked[0].memory.failed == conflict && s.memory.archive.chats.is_empty()
+            background_step(mut held,mut s,root)
+            let .Some(result) = archive_load(root,key) else {assert false;return}
+            assert result.revision == 2 && result.chats.len() == 1
+            if conflict {
+                assert result.chats[0].lines[0].body == "Changed elsewhere" && result.chats[0].lines.len() == 2
+                assert tab_activity(s.parked[0]) == "Not saved"
+            } else {
+                assert result.chats[0].lines.len() == 4 && result.chats[0].lines[3].body.contains("Another")
+                assert tab_activity(s.parked[0]) == "Replied"
+            }
+        }
+    }
+}
+
+test "background tabs native completion markers and failed worker keep keyboard focus" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let s = background_fixture()
+        let cmds = ui.Cmds.new<Msg>()
+        let original = s.bot.session
+        on(mut s,.Tabs(s.service_token,.Home),mut cmds)
+        let scene = ui.Scene.open<Msg>(4096,550.0,460.0)
+        scene.prefer(.Instant)
+        frame(mut scene,s)
+        event(mut scene,mut s,.Key {key:.Char(102u32),mods:ui.Mods {cmd:true}})
+        let search = ui.key("fleet").child("roster").child("row-search").child("search")
+        assert scene.focused() == search
+        let held = Vec.new<BotWorker>()
+        defer bot_shutdown(move held)
+        background_step(mut held,mut s,"")
+        scene.invalidate()
+        frame(mut scene,s)
+        assert scene.focused() == search && s.parked[0].bot.issue == .Transport && s.parked[0].unread
+        assert s.parked[0].bot.uncertain && tab_activity(s.parked[0]) == "Unconfirmed"
+        let definite=s.parked[0].clone()
+        definite.bot.uncertain=false
+        assert tab_activity(definite)=="Failed"
+        for i in 3..6u64 {
+            on(mut s,.Fleet(.Pick(i)),mut cmds)
+            s.fleet_tab = 4
+            history_meter_session(mut s)
+            history_meter_turn(mut s,0)
+            s.bot.lines[1].author = s.bot.name.clone()
+            s.bot.draft = "Review the next brief"
+            if i == 5 {break}
+            on(mut s,.Tabs(s.service_token,.Home),mut cmds)
+        }
+        s.parked[1].unread = true
+        s.parked[2].bot.stage = .Sending
+        s.parked[2].bot.uncertain = true
+        s.parked[2].bot.requests += 1
+        assert capture(s,"plan/cook-background-chat",550,460)
+        assert capture(s,"plan/cook-background-chat",1120,740)
+        on(mut s,.Tabs(s.service_token,.Home),mut cmds)
+        s.parked[2].bot.read_request = "awaiting"
+        assert capture(s,"plan/cook-background-roster",550,460)
+        assert capture(s,"plan/cook-background-roster",1120,740)
+        scene.invalidate()
+        frame(mut scene,s)
+        assert click(mut scene,mut s,ui.key("fleet").child("reader").child("tabs-live").child("tab-${original}"))
+        assert s.bot.stage == .Failed && s.bot.draft == "Show me the next step."
+    }
+}

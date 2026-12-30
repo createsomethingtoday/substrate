@@ -1,0 +1,37 @@
+namespace substrate
+
+test "fleet Canon issue keys accept only bounded strict CRE identifiers" {
+    for key in ["CRE-1","CRE-42","CRE-999999999999"] {assert canon_key_valid(key)}
+    for key in ["","CRE-","CRE-0","CRE-01","CRE-1234567890123","QA-1","cre-1"," CRE-1","CRE-1\n","CRE-1 title","CRE--1","CRE-١"] {
+        assert !canon_key_valid(key)
+    }
+}
+
+test "fleet Canon source projects first new CRE key and rejects unvalidated pages" {
+    let bot = fleet_slack_fixture()
+    bot.name = "Canon"
+    bot.connectors = ["Linear"]
+    bot.soul = "Already tracks CRE-1."
+    let raw = r#"{"data":{"viewer":{"assignedIssues":{"nodes":[{"id":"01234567-89ab-4cde-8f01-23456789abcd","identifier":"CRE-1","title":"Synthetic existing"},{"id":"11234567-89ab-4cde-8f01-23456789abcd","identifier":"QA-2","title":"Synthetic other team"},{"id":"21234567-89ab-4cde-8f01-23456789abcd","identifier":"CRE-3","title":"Synthetic new"}]}}}}"#
+    let response = "${raw}\n200"
+    let bytes = Vec.new<u8>()
+    for b in std.bytes.of_str(response) {bytes.push(b)}
+    let display = titles_response("linear",response) ?? ""
+    assert canon_issue_projection(bot,bytes,display) == .Some("CRE-3")
+    assert canon_issue_projection(bot,bytes,"stale").is_none()
+    bot.soul = "CRE-1 and CRE-3"
+    assert canon_issue_projection(bot,bytes,display).is_none()
+    bot.soul = "Synthetic"
+    assert canon_issue_projection(bot,bytes,display) == .Some("CRE-1")
+    bot.name = "Other"
+    assert canon_issue_projection(bot,bytes,display).is_none()
+    bot.name = "Canon"
+    bot.agent = "other"
+    assert canon_issue_projection(bot,bytes,display).is_none()
+    bot.agent = "codex"
+    bot.paused = true
+    assert canon_issue_projection(bot,bytes,display).is_none()
+    bot.paused = false
+    bot.connectors = []
+    assert canon_issue_projection(bot,bytes,display).is_none()
+}

@@ -1,0 +1,39 @@
+namespace substrate
+
+fn picker_fixture() -> State {
+    let s=conversation_sample()
+    let t=s.parked[0].clone()
+    t.bot=s.bot.clone()
+    t.bot.session+=1000
+    t.memory=s.memory.clone()
+    t.memory.failed=false
+    t.memory.load=false
+    t.memory.erase=false
+    t.memory.saving=false
+    t.side=SideChat {}
+    s.parked=[t]
+    move s
+}
+
+test "context picker searches parked complete snapshots without navigating" {
+    let s=picker_fixture()
+    let before=s.bot.draft.clone()
+    let list=picker_sources(s,"TEAM BRIEF")
+    assert list.len()==1 && picker_current(s,list[0])
+    assert picker_sources(s,"Canon").len()==1 && picker_sources(s,"not-present").is_empty()
+    assert s.bot.draft==before
+    s.parked[0].bot.lines[1].body="A newer answer"
+    assert !picker_current(s,list[0])
+    s.parked[0].bot.stage=.Sending
+    assert picker_sources(s,"").is_empty()
+}
+
+test "context picker allows large transcripts for later subset selection" {
+    let s=picker_fixture()
+    s.parked[0].bot.lines=fleet_resume_example().lines.clone()
+    s.parked[0].bot.lines[1].body=std.text.repeat("a",90000)
+    let list=picker_sources(s,"")
+    assert list.len()==1 && list[0].lines.len()==32
+    s.parked[0].bot.uncertain=true
+    assert picker_sources(s,"").is_empty()
+}

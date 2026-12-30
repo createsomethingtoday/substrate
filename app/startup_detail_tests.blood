@@ -1,0 +1,78 @@
+namespace substrate
+
+test "startup detail regression identifies exact pinned account workspace failures" {
+    for entry in [("workspace routing discovery failed",StartupDetail.WorkspaceRoutingFailed),
+        ("workspace routing discovery timed out",.WorkspaceRoutingTimedOut),
+        ("workspace routing discovery unauthorized (401)",.WorkspaceRoutingUnauthorized),
+        ("selected workspace missing from routing discovery",.SelectedWorkspaceMissing)] {
+        let (message,detail) = entry
+        let raw = "{\"id\":2,\"error\":{\"code\":-32603,\"message\":${std.json.encode(message)}}}"
+        assert startup_detail(.Account,raw) == detail
+        assert startup_detail(.Initialize,raw) == .StartupFailed
+        assert startup_detail(.Opening,raw) == .ChatOpeningFailed
+    }
+}
+
+test "startup detail keeps generic failures accurate to the pre failure phase" {
+    for raw in ["", "{", "[]", r#"{"id":2,"error":{"code":-32603,"message":"PRIVATE /Users/example secret@example.test token=secret"}}"#,
+        r#"{"method":"error","params":{"error":{"message":"unknown"},"willRetry":false}}"#] {
+        assert startup_detail(.Initialize,raw) == .StartupFailed
+        assert startup_detail(.Account,raw) == .AccountCheckFailed
+        assert startup_detail(.Opening,raw) == .ChatOpeningFailed
+        for phase in [ChatWirePhase.Ready,.Sending,.Streaming,.Complete,.Stopping,.Cancelled,.Failed] {
+            assert startup_detail(phase,raw) == .None
+        }
+    }
+}
+
+test "startup detail accepts only the bounded workspace policy and busy codes" {
+    let policy = r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32600,"message":"private","data":{"reason":"governmentWorkspaceRequired","action":"relogin"}}}"#
+    assert startup_detail(.Account,policy) == .WorkspacePolicy
+    assert startup_detail(.Opening,policy) == .ChatOpeningFailed
+    assert startup_detail(.Initialize,r#"{"id":1,"error":{"code":-32001,"message":"busy"}}"#) == .StartupBusy
+    assert startup_detail(.Account,r#"{"id":2,"error":{"code":-32001,"message":"busy"}}"#) == .AccountCheckBusy
+    assert startup_detail(.Opening,r#"{"id":3,"error":{"code":-32001,"message":"busy"}}"#) == .ChatOpeningBusy
+}
+
+test "startup detail refuses malformed duplicate conflicting uncorrelated and echo signals" {
+    for raw in [
+        r#"{"id":2,"id":2,"error":{"code":-32603,"message":"workspace routing discovery failed"}}"#,
+        r#"{"id":2,"error":{"code":-32603,"message":"workspace routing discovery failed","message":"x"}}"#,
+        r#"{"id":2,"result":{},"error":{"code":-32603,"message":"workspace routing discovery failed"}}"#,
+        r#"{"id":1,"error":{"code":-32603,"message":"workspace routing discovery failed"}}"#,
+        r#"{"id":"2","error":{"code":-32603,"message":"workspace routing discovery failed"}}"#,
+        r#"{"id":2,"error":{"code":"-32603","message":"workspace routing discovery failed"}}"#,
+        r#"{"id":2,"error":{"code":-32001,"message":false}}"#,
+        r#"{"id":2,"method":"error","error":{"code":-32603,"message":"workspace routing discovery failed"}}"#,
+        r#"{"jsonrpc":"1.0","id":2,"error":{"code":-32603,"message":"workspace routing discovery failed"}}"#,
+        r#"{"id":2,"error":{"code":-32603,"message":"prefix workspace routing discovery failed"}}"#,
+        r#"{"id":2,"error":{"code":-32603,"message":"workspace routing discovery failed /Users/private"}}"#,
+        r#"{"id":2,"error":{"code":-32603,"message":"workspace routing discovery failed","data":{"reason":"governmentWorkspaceRequired","action":"relogin"}}}"#,
+        r#"{"id":2,"error":{"code":-32600,"message":"x","data":{"reason":"governmentWorkspaceRequired","action":"retry"}}}"#,
+        r#"{"id":2,"error":{"code":-32600,"message":"x","data":{"reason":"governmentWorkspaceRequired","action":"relogin","action":"relogin"}}}"#,
+        r#"{"method":"error","params":{"error":{"message":"workspace routing discovery failed","code":-32603},"willRetry":false}}"#,
+        r#"{"id":2,"error":{"code":-32603,"message":"unknown","data":{"message":"workspace routing discovery failed"}}}"#] {
+        assert startup_detail(.Account,raw) == .AccountCheckFailed
+    }
+    let huge = ""
+    for _ in 0..65537 { huge.push("x") }
+    assert startup_detail(.Account,huge) == .AccountCheckFailed
+    let oversized_busy = "{\"id\":2,\"error\":{\"code\":-32001,\"message\":${std.json.encode(huge)}}}"
+    assert startup_detail(.Account,oversized_busy) == .AccountCheckFailed
+}
+
+test "startup labels are fixed bounded explanations without delivery assertions or raw input" {
+    assert startup_label(.None).is_empty()
+    assert startup_label(.StartupFailed) == "Codex couldn’t start. Check that the standalone client opens on this Mac."
+    assert startup_label(.AccountCheckFailed) == "Codex couldn’t confirm your account. Check your ChatGPT sign-in in Codex."
+    assert startup_label(.ChatOpeningFailed) == "Codex couldn’t confirm that the chat opened."
+    for detail in [StartupDetail.StartupFailed,.AccountCheckFailed,.ChatOpeningFailed,.StartupBusy,
+        .AccountCheckBusy,.ChatOpeningBusy,.WorkspaceRoutingFailed,.WorkspaceRoutingTimedOut,
+        .WorkspaceRoutingUnauthorized,.SelectedWorkspaceMissing,.WorkspacePolicy] {
+        let label = startup_label(detail)
+        assert !label.is_empty() && label.len() < 180
+        for forbidden in ["sent","PRIVATE","/Users/","@","token=","workspace routing discovery failed"] {
+            assert !label.contains(forbidden)
+        }
+    }
+}

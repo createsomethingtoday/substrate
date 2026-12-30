@@ -1,0 +1,841 @@
+namespace substrate
+
+@derive(Copy,Eq)
+enum ChatAccess { Text, Context, Mac, Images }
+enum FleetAction { RestoreStarter(u64), DiscardStarter(u64), Portrait(u64,str), ReviewResume(u64,str), Scope(RosterFilter), ResetRoster, Custom(u64,CustomOp), Access(ChatAccess), Sidebar, HistorySearch(SavedAction), Totals, ReloadTotals, UsageChats(u64), Memory(str,MemoryAction), Pick(u64), Tab(u64), Skill(u64), SkillQuery(str), SkillFilter(u64), Filter(str), Find, UseSkill(u64), ClearSkill, ToggleContext, Host, RefreshDevice, TextOnly, Quick, Continue, OpenChat(u64,u64) }
+
+fn fleet_action(mut s:State,move choice:FleetAction,mut cmds:ui.Cmds<Msg>) {
+    if s.custom.open && !(choice is .Custom(_,_)) {return}
+    if s.saved.open && !(choice is .HistorySearch(_)) {return}
+    if s.totals.open && !(choice is .HistorySearch(_) || choice is .Totals || choice is .ReloadTotals || choice is .UsageChats(_) ||
+        choice is .Scope(_) || choice is .ResetRoster || choice is .Pick(_) || choice is .Filter(_) || choice is .Sidebar || choice is .Find) {return}
+    match choice {
+        .RestoreStarter(rev) => {return_starter(mut s,rev,true,mut cmds)}
+        .DiscardStarter(rev) => {return_starter(mut s,rev,false,mut cmds)}
+        .Portrait(stamp,id) => {portrait_begin(mut s,stamp,id,mut cmds)}
+        .ReviewResume(stamp,id) => {
+            let i=s.desk.active
+            if stamp!=s.service_token || s.fleet_tab!=4 || !custom_owned(s,i) || s.fleet[i].id!=id || !s.fleet[i].paused {return}
+            custom_action(mut s,stamp,.Edit,mut cmds)
+            if s.custom.open && s.custom.id==id && s.custom.paused {
+                custom_action(mut s,s.service_token,.Pause,mut cmds)
+                cmds.focus(ui.key("custom").child("actions").child("save"))
+            }
+        }
+        .Custom(stamp,op) => {custom_action(mut s,stamp,op,mut cmds)}
+        .HistorySearch(op) => {saved_action(mut s,op,mut cmds)}
+        .Totals | .ReloadTotals => {
+            if !s.fleet_chat_enabled || s.fleet_session || s.memory.erase || s.memory.load || s.memory.access.pending.is_some() || s.memory.slack {return}
+            if s.totals.open && choice is .Totals {
+                s.totals = UsageHistory {}
+                cmds.focus(profile_control(s,"usage"))
+            } else {
+                s.totals = UsageHistory {open:true,loading:true}
+                cmds.focus(ui.key("fleet").child("reader").child("heading").child("done"))
+            }
+        }
+        .UsageChats(i) => {
+            if !s.totals.open || !s.fleet_chat_enabled || i >= s.fleet.len() || i >= s.desk.spaces.len() {return}
+            s.context_expanded = false
+            s.totals = UsageHistory {}
+            s.memory = FleetMemory {}
+            s.desk.active = i
+            s.fleet_skill = .None
+            s.fleet_doc = 0
+            s.fleet_tab = 4
+            let key = s.desk.spaces[i].entry.key.clone()
+            memory_action(mut s,key,.Browse)
+            cmds.focus(profile_control(s,"usage"))
+        }
+        .Memory(key,action) => {
+            memory_action(mut s,key,action)
+            if action is .Grant(provider,op) && s.fleet_tab == 2 && s.memory.access.provider == provider &&
+                key == "fleet/${s.memory.access.owner}" {
+                let card = ui.key("fleet").child("reader").child("page-${s.desk.active}-2-0").child(provider)
+                if op == .Forget && s.memory.access.removing {cmds.focus(card.child("confirm").child("keep"))}
+                if op is .Discard(_) && s.memory.access.pending.is_none() {cmds.focus(card.child("reconnect"))}
+                if op == .Keep && !s.memory.access.removing {cmds.focus(card.child("actions").child("forget"))}
+            }
+        }
+        .Pick(i) => {
+            s.recovery.note = ""
+            if i >= s.fleet.len() || i >= s.desk.spaces.len() {return}
+            s.context_expanded = false
+            s.totals = UsageHistory {}
+            s.memory = FleetMemory {}
+            s.desk.active = i
+            s.fleet_skill = .None
+            s.fleet_tab = 0
+            s.fleet_doc = 0
+            s.skill_query = ""
+            s.skill_filter = 0
+        }
+        .SkillQuery(q) => { s.skill_query = q.clone(); s.refresh = true }
+        .SkillFilter(f) => { s.skill_filter = f; s.refresh = true }
+        .Tab(t) => {
+            s.memory.access.removing = false
+            if s.fleet_tab == 3 && t == 1 {
+                let i = s.desk.active
+                let j = s.fleet_doc
+                cmds.focus(ui.key("fleet").child("reader").child("page-${i}-1-0").child("skill-${j}").child("read"))
+            }
+            if t < 3 || (t == 4 && s.fleet_chat_enabled) {
+                if t != s.fleet_tab {s.context_expanded = false; s.memory.results=.None}
+                s.fleet_tab = t; s.fleet_doc = 0
+            }
+        }
+        .Skill(i) => {
+            if s.desk.active >= s.fleet.len() || i >= s.fleet[s.desk.active].skills.len() {return}
+            s.context_expanded = false
+            s.fleet_doc = i
+            s.fleet_tab = 3
+            cmds.focus(ui.key("fleet").child("reader").child("back"))
+        }
+        .UseSkill(i) => {
+            if !s.fleet_chat_enabled || s.desk.active >= s.fleet.len() {return}
+            if i >= s.fleet[s.desk.active].skills.len() {return}
+            s.context_expanded = false
+            s.fleet_skill = .Some(i)
+            s.fleet_tab = 4
+            s.fleet_doc = 0
+        }
+        .ClearSkill => {s.fleet_skill = .None;s.context_expanded = false}
+        .ToggleContext => {
+            if !s.fleet_chat_enabled || s.fleet_session || s.fleet_tab != 4 || s.desk.active >= s.fleet.len() {return}
+            s.context_expanded = !s.context_expanded
+        }
+        .Access(mode) => {
+            if s.fleet_tab != 4 || !s.fleet_chat_enabled || s.memory.share || s.memory.detail || s.fleet_session {return}
+            if mode == .Context && !s.ctx_default {return}
+            if s.memory.host != (mode == .Mac) {s.device_status = DeviceStatus {pending:mode == .Mac}}
+            if mode==.Images || s.memory.snapshot_provider==CREATIVE {
+                grant_reset_snapshot(mut s.memory)
+                s.memory.snapshot_provider = if mode==.Images {CREATIVE} else {"slack"}
+            }
+            s.memory.host = mode == .Mac
+            s.memory.text_only = mode == .Text
+        }
+        .TextOnly => {
+            if !s.ctx_default || s.fleet_tab != 4 || !s.fleet_chat_enabled || s.memory.host || s.memory.share || s.memory.detail || s.fleet_session {return}
+            s.memory.text_only = !s.memory.text_only
+        }
+        .RefreshDevice => {
+            if device_status_visible(s) {s.device_status.pending = true}
+        }
+        .Host => {
+            if s.fleet_tab != 4 || !s.fleet_chat_enabled || s.memory.share || s.memory.detail || s.fleet_session {return}
+            s.memory.host = !s.memory.host
+            s.device_status = DeviceStatus {pending:s.memory.host}
+        }
+        .OpenChat(token,index) => {
+            if token!=s.service_token || index!=s.desk.active || !direct_eligible(s) {return}
+            fleet_action(mut s,.Continue,mut cmds)
+            if !s.fleet_session || s.service!=.Some(.Codex) {return}
+            fleet_session_action(mut s,.Bot(current(s.desk),s.service_token,.Connect),mut cmds)
+            if s.bot.stage==.Connecting && bot_target(s) {
+                s.bot.direct_open=true
+                s.bot.discover=true
+            }
+        }
+        .Quick | .Continue => {
+            if s.memory.host && (choice is .Quick || s.memory.share || s.memory.detail) {return}
+            if !s.fleet_chat_enabled || s.fleet_tab != 4 || s.desk.active >= s.fleet.len() || s.desk.active >= s.desk.spaces.len() {return}
+            if fleet_instructions(s.fleet[s.desk.active],s.fleet_skill).is_empty() {return}
+            if choice is .Quick && !quick_clean(s) {return}
+            fleet_begin(mut s,mut cmds)
+            if s.fleet_session {
+                s.memory.quick = choice is .Quick
+                if choice is .Continue && ctx_default_for(s) {
+                    s.memory.host = true
+                    s.memory.ctx_only = !s.autonomous
+                }
+            }
+        }
+        .Scope(scope) => {if s.custom.ready {s.roster_filter=scope}}
+        .ResetRoster => {s.fleet_query="";s.roster_filter=.All;cmds.focus(profile_control(s,"search"))}
+        .Filter(q) => {s.fleet_query = q.clone()}
+        .Sidebar => {
+            s.sidebar = !s.sidebar
+            if s.sidebar {cmds.focus(fleet_controls(s).child("heading").child("hide").child("action"))}
+            else {cmds.focus(fleet_controls(s).child("show").child("action"))}
+        }
+        .Find => {s.sidebar = true;cmds.focus(ui.key("fleet").child("roster").child("row-search").child("search"))}
+    }
+}
+
+fn fleet_face(s:State,mut v:ui.View<Msg>,i:u64,size:f32) {
+    let entry = s.desk.spaces[i].entry
+    if !original_portrait(s,mut v,entry,size,false) {rail_bot_avatar(mut v,entry,size)}
+}
+
+fn fleet_row(s:State,mut v:ui.View<Msg>,i:u64,width:f32,reveal:f32) {
+    let bot = s.fleet[i]
+    let chosen = !s.totals.open && s.desk.active == i && (!s.fleet_session || (!s.memory.quick && !quick_chat(s.bot)))
+    let size = if width < 220.0 {28.0} else {30.0}
+    let locked = s.fleet_session && !tab_navigable(s)
+    let over = !locked && v.is_hovered(v.scope_id().child("bot-${i}").child("open"))
+    let warm = v.spring("hover-${i}",if over {1.0} else {0.0},motion.SWIFT)
+    let selection = v.spring("chosen-${i}",if chosen {1.0} else {0.0},motion.SWIFT)
+    // Hover is a lighter wash than selection, which settles on top of it.
+    let fill = if selection <= 0.01 {motion_mix(CHROME,0xededf0,warm)} else {motion_mix(CHROME,0xe6e7eb,selection+0.6*warm)}
+    let hit = v.style(ui.Style {bg:.Some(fill),
+        pressed_bg:.Some(rgb(LINE)),radius:10.0,color:.Some(ui.Color.clear()),font:font(1.0,false),pad:ui.Insets.zero()})
+    let subdued = locked && !s.bot.opened && !chosen
+    let needs = bot_needs_you_count(s,i)
+    let loud = needs > 0 || sidebar_unread_count(s,i) > 0
+    let bold = loud || chosen
+    let title = label_style(mut v,14.0,if subdued {MUTED} else {INK},bold)
+    let meta = label_style(mut v,12.0,if bot.paused {0x87511c} else {MUTED},false)
+    let badge_room = if needs > 0 || sidebar_unread_count(s,i) > 0 {28.0} else {0.0}
+    let text_budget = std.num.max(24.0,width-size-44.0-badge_room)
+    let name_parts = bot.name.split(" · ")
+    let display_name = if name_parts.len() >= 2 && !name_parts[0].trim().is_empty() {name_parts[0].trim().clone()} else {bot.name.clone()}
+    let role_tag = if name_parts.len() >= 2 {name_parts[1].trim().clone()} else {""}
+    let name = fit(mut v,display_name,text_budget,14.0,bold)
+    let direct = 0u64
+    let total_sk = bot.skills.len()
+    let count = if custom_owned(s,i) {if s.roster_filter==.Local && !bot.paused && !s.fleet_session {fit(mut v,bot.soul,text_budget,12.5,false)} else {"Local bot"}} else if total_sk == 1 {"1 skill"} else {"${total_sk} skills"}
+    let (id,activity) = if s.fleet_session {rail_session(s,i)} else {(0u64,"")}
+    let status = if s.fleet_session && chosen {if tab_uncertain(s.bot) {"Unconfirmed"} else if s.bot.opened {"Current chat"} else {"Chat setup"}} else if id != 0 {activity.clone()} else if bot.paused {"Paused · ${count}"} else {count.clone()}
+    let status_shown = if !role_tag.is_empty() && !s.fleet_session && id == 0 && !bot.paused {role_tag.clone()} else {status.clone()}
+    let status_desc = if needs > 0 {"${status} · ${needs} needs you"} else {status.clone()}
+    // Keep the two text slots fixed. Let spare space pad whole focus targets
+    // so Tab never enters a partially visible row at the end of the roster.
+    let normal = 48.0f32
+    let extra=if s.software.enabled {34.0+(if s.spaces.is_empty() {0.0} else {34.0})+(if s.automations.registry.jobs.is_empty() && s.automations.attention.items.is_empty() {0.0} else {34.0})} else {0.0}
+    let row_h=if !s.fleet_session && s.custom.ready {roster_row_height(v.height()-extra-2.0,normal)} else {normal}
+    v.stack("bot-${i}",ui.Box {w:.Fill,h:.Fixed(row_h)}) {mut v =>
+        if locked {
+            if chosen {v.rect("selection",ui.Box {w:.Fill,h:.Fill,style:surface(mut v,0xe5e5e5,10.0)})}
+            v.text_box("open",bot.name,.Fill,.Fill,hit)
+        }
+        else if s.fleet_session {v.button_box("open",bot.name,.Fill,.Fill,hit,.Rail(s.service_token,.Pick(i)))}
+        else {v.button_box("open",bot.name,.Fill,.Fill,hit,.Fleet(.Pick(i)))}
+        v.describe(if locked {ui.DISABLED} else if chosen {ui.SELECTED} else {ui.SELECTABLE},status_desc)
+        // Slide only decorative content. The accessible target and text budget
+        // remain at their final geometry throughout a reveal or reversal.
+        let shift = 2.0*warm-6.0*(1.0-reveal)
+        v.row("content",ui.Box {h:.Fill,pad:ui.Insets {left:8.0+shift,right:8.0-shift},align:.Center,gap:8.0}) {mut v =>
+            v.decorative()
+            if subdued {
+                v.stack("dim",ui.Box {w:.Fixed(size),h:.Fixed(size)}) {mut v =>
+                    fleet_face(s,mut v,i,size)
+                    v.rect("veil",ui.Box {w:.Fill,h:.Fill,style:v.style(ui.Style {bg:.Some(ui.Color.from_rgb(CHROME,0.42))})})
+                }
+            } else {fleet_face(s,mut v,i,size)}
+            v.col("info",ui.Box {w:.Fill,h:.Fixed(36.0),gap:2.0}) {mut v =>
+                v.text_box("name",name,.Fill,.Fixed(18.0),title)
+                v.text_box("status",fit(mut v,status_shown,text_budget,12.0,false),.Fill,.Fixed(16.0),meta)
+            }
+            fleet_sidebar_needs_badge(s,mut v,i)
+        }
+    }
+}
+
+// Documents remain inert labels. Only the explicit Chat continuation stages
+// the exact reviewed instructions through fleet_begin; no document link executes.
+fn ctx_default_for(s:State) -> bool {
+    s.ctx_default && s.memory.snapshot_provider!=CREATIVE && !s.memory.host && !s.memory.share && !s.memory.detail && !s.memory.text_only
+}
+
+fn fleet_content(s:State,mut v:ui.View<Msg>,small:bool) {
+    let bot = s.fleet[s.desk.active]
+    let meta = v.style(ui.Style {font:ui.Font.sized(13.5,ui.FACE_USER),color:.Some(rgb(MUTED))})
+    let body = label_style(mut v,if small {14.0} else {15.0},BODY,false)
+    let link = action_style(mut v,CHROME,LINK,13.0,true)
+    let tab = s.fleet_tab
+    let owner = "fleet/${bot.id}"
+    if (tab == 5 || tab == 6) && s.fleet_chat_enabled {
+        memory_view(s,mut v,owner)
+    } else if tab == 4 && s.fleet_chat_enabled && bot.paused && custom_owned(s,s.desk.active) {
+        v.text_box("role",bot.soul,.Fill,.Hug,body)
+        v.text_box("paused","Review the role and save to resume ${bot.name}. Your saved chats stay available.",.Fill,.Hug,meta)
+    } else if tab == 4 && s.fleet_chat_enabled {
+        if starter_available(s) {starter_return_view(s,mut v)}
+        if custom_owned(s,s.desk.active) {v.text_box("role",bot.soul,.Fill,.Hug,body)}
+        if !s.art_note.is_empty() {v.text_box("portrait-error",s.art_note,.Fill,.Hug,label_style(mut v,13.0,ALERT,true))}
+        if art_offer(s) {
+            v.row("portrait",ui.Box {gap:10.0,align:.Center}) {mut v =>
+                v.button_styled("make","Create portrait",link,.Fleet(.Portrait(s.service_token,bot.id.clone())))
+                v.text_box("cost","OpenAI · Review the prompt before sending. Uses Codex on Send.",.Fill,.Hug,meta)
+            }
+        }
+        if restore_full(s) {v.text_box("limit","Review or forget a previous tab in the activity inbox to make room.",.Fill,.Hug,meta)}
+        else if s.parked.len() >= 4 {
+            v.text_box("full","All 4 chats are open",.Fill,.Hug,body)
+            v.text_box("help","Open a chat and choose End chat to make room. Check for unsent drafts first.",.Fill,.Hug,meta)
+            v.button_styled("manage","Review open chats",bot_primary(mut v),.Inbox(s.service_token,.Show))
+            v.describe(0u8,"Review four open chats in the activity inbox. Keeps all drafts open.")
+            return
+        } else if s.memory.saving && tab_saved_busy(s,owner) {
+            v.text_box("occupied","Return to the open saved chat for this bot before starting another saved chat.",.Fill,.Hug,meta)
+        } else if !s.autonomous && !s.memory.host && quick_clean(s) && fleet_role_available(bot) {
+            v.row("quick",ui.Box {gap:10.0,align:.Center}) {mut v =>
+                v.button_styled("ask","Quick ask",link,.Fleet(.Quick))
+                v.text_box("detail","One Codex question without the bot’s role, history or tools.",.Fill,.Hug,meta)
+            }
+            separator(mut v,"quick-rule",false)
+        }
+        if !s.memory.share && !s.memory.detail {
+            if s.autonomous {
+                if small && direct_eligible(s) {v.button_styled("setup","Chat setup",link,.Fleet(.Continue))}
+                if direct_eligible(s) {v.text_box("open-scope","Open chat checks your account and shares the bot’s instructions with OpenAI. Your first message waits for Send.",.Fill,.Hug,meta)}
+                v.text_box("hint","Tools run automatically and can change files on this Mac. CTX matches and allowed results go to OpenAI. Generated images save locally.",.Fill,.Hug,meta)
+                if ctx_default_for(s) && bot_controls_effective(s.bot_controls,bot.id).use_worker_agents {v.text_box("team-cost","Up to three teammates can work in parallel. Each uses a Codex turn and can search CTX for phrases in its brief.",.Fill,.Hug,meta)}
+            } else if ctx_default_for(s) {
+                v.text_box("hint",entry_scope(CTX_MARK),.Fill,.Hug,meta)
+            }
+            if device_status_visible(s) {device_status_view(s,mut v)}
+        }
+        if s.memory.failed {v.text_box("warning","Saved chats unavailable. Check the local archive before saving.",.Fill,.Hug,meta)}
+        if s.memory.saving {v.text_box("saving","Completed turns and reported token counts are saved as plain text on this Mac. Older previews cannot open archives with token counts.",.Fill,.Hug,meta)}
+        if s.memory.branch_origin is .Some(origin) {
+            let banner_w = profile_room(s,v.width())
+            branch_origin_banner(s,mut v,origin,banner_w)
+        }
+        if !s.memory.draft.is_empty() {
+            v.text_box("quote",if !s.memory.draft_origin.is_empty() {s.memory.draft_origin.clone()} else if s.memory.guide_draft {"Starter prompt · Edit after connecting"} else if s.memory.timeout_draft {"Draft recovered · Edit after connecting"} else if s.memory.recovered.is_some() {"Recovered draft · Edit after connecting"} else if s.memory.branch_origin is .Some(origin) {"Handoff from ${origin.bot_name} · Editable draft only"} else {"Last exchange excerpt · Editable draft only"},.Fill,.Hug,meta)
+            v.button_styled("clear","Remove draft",link,.Fleet(.Memory(owner.clone(),.DropDraft)))
+            v.text_box("draft",s.memory.draft,.Fill,.Hug,body)
+        }
+        if s.memory.share {
+            let live = s.memory.snapshot_provider == LIVE_LINEAR
+            v.text_box("capability",if live {"Live Linear access · Current assigned issue identifiers and titles are sent automatically to OpenAI, once per turn. No Linear writes."} else {"This chat automatically shares only the reviewed ${fleet_tool_scope(s.memory.snapshot_provider,s.memory.detail)} snapshot, once per turn."},.Fill,.Hug,meta)
+            if !live {v.text_box("names",s.memory.channels,.Fill,.Hug,body)}
+            v.button_styled("disable",if live {"Remove live Linear access"} else {"Remove ${grant_name(s.memory.snapshot_provider)} tool"},link,.Fleet(.Memory(owner.clone(),.Share)))
+        } else if s.memory.host {v.text_box("scope","One CTX search and one permitted Mac action per turn. Other actions are declined automatically.",.Fill,.Hug,meta)}
+        else if s.memory.snapshot_provider!=CREATIVE && !ctx_default_for(s) && s.memory.resume.is_empty() {v.text_box("scope",if s.memory.saving {"No connectors, tools or prior history."} else {"Temporary chat · No connectors, tools or history."},.Fill,.Hug,meta)}
+        let instructions = if ctx_default_for(s) {session_instructions(bot,s.fleet_skill,FleetMemory {host:true,ctx_only:!s.autonomous,workspace_memory:workspace_memory_prompt(s.workspace_memory)})} else {session_instructions(bot,s.fleet_skill,s.memory)}
+        if !instructions.is_empty() {task_context_view(s,mut v,bot)}
+        if !s.memory.resume.is_empty() {
+            let turns = s.memory.prior.len()/2
+            let unit = if turns == 1 {"turn"} else {"turns"}
+            v.text_box("history",if s.memory.branch_origin is .Some(origin) {"Branched chat · ${turns} ${unit} from ${origin.bot_name}. Your next Send shares these turns. The original chat stays open."} else if !s.memory.fork_from.is_empty() {"New chat · ${turns} selected ${unit}. Your next Send shares these turns. The original stays saved separately."} else {"Continue · ${turns} saved ${unit}. Your next Send shares this entire conversation with OpenAI and appends new turns locally."},.Fill,.Hug,meta)
+            v.button_styled("unlink","Start fresh",link,.Fleet(.Memory(owner.clone(),.Clear)))
+            for line in s.memory.prior {
+                v.text_box("old-${line.id}",if line.author.is_empty() {"You\n${line.body}"} else {"${line.author}\n${line.body}"},.Fill,.Hug,body)
+            }
+        }
+        if !direct_eligible(s) {v.text_box("next","Next, check your ChatGPT sign-in. Start chat shares the bot’s instructions with OpenAI.",.Fill,.Hug,body)}
+        if s.fleet_skill is .Some(j) {
+            if j < bot.skills.len() {v.text_box("skill",bot.skills[j].path,.Fill,.Hug,meta)}
+            v.button_styled("clear-skill","Remove skill",link,.Fleet(.ClearSkill))
+        } else if !bot.skills.is_empty() {
+            v.text_box("skill","To add a skill, open it in Skills.",.Fill,.Hug,meta)
+        }
+        if instructions.is_empty() {
+            v.text_box("unsupported","Cannot continue: these instructions are unsupported.",.Fill,.Hug,body)
+        } else if s.context_expanded {
+            if ctx_default_for(s) && !s.autonomous {
+                v.text_box("host-base","Base instructions\n${CTX_BASE}",.Fill,.Hug,body)
+            } else if s.memory.host || ctx_default_for(s) {
+                v.text_box("host-base","Base instructions\n${HOST_BASE}",.Fill,.Hug,body)
+            } else if s.memory.share {
+                v.text_box("read-policy","Read permissions",.Fill,.Hug,meta)
+                v.text_box("read-base",if s.memory.snapshot_provider == LIVE_LINEAR {"Read current assigned Linear issue identifiers and titles once per turn. Send results automatically to OpenAI. No Linear writes."} else {FLEET_READ_BASE},.Fill,.Hug,body)
+            }
+            v.text_box("review-label","Exact instructions",.Fill,.Hug,meta)
+            v.text_box("instructions",instructions,.Fill,.Hug,body)
+        }
+        let bot_flags = bot_controls_effective(s.bot_controls,bot.id)
+        let bot_overridden = bot_controls_has_override(s.bot_controls.file,bot.id)
+        let ctrl_stamp = s.service_token
+        bot_controls_card(mut v,bot_flags,bot_overridden,s.bot_controls.file.defaults,
+            .BotControls(ctrl_stamp,.SetBotWorkers(bot.id.clone(),.Some(!bot_flags.use_worker_agents))),
+            .BotControls(ctrl_stamp,.SetBotTracking(bot.id.clone(),.Some(!bot_flags.track_tasks_and_questions))),
+            .BotControls(ctrl_stamp,.ToggleGlobalWorkers),
+            .BotControls(ctrl_stamp,.ToggleGlobalTracking),
+            .BotControls(ctrl_stamp,.ResetBot(bot.id.clone())),
+            s.bot_controls.load_failed,s.bot_controls.save_failed)
+        let is_pinned = bot_is_pinned(s.orca_sidebar.prefs,bot.id)
+        let quiet_btn = action_style(mut v,CHROME,INK,12.5,false)
+        let quiet_off = action_style(mut v,CHROME,MUTED,12.5,false)
+        v.row("orca-bot-actions",ui.Box {w:.Fill,align:.Center,gap:6.0}) {mut v =>
+            v.button_styled("pin-bot",if is_pinned {"Pinned"} else {"Pin bot"},if is_pinned {action_style(mut v,WASH,INK,12.5,true)} else {quiet_off},.OrcaSidebar(ctrl_stamp,if is_pinned {.UnpinBot(bot.id.clone())} else {.PinBot(bot.id.clone())}))
+            v.describe(if is_pinned {ui.SELECTED} else {ui.SELECTABLE},if is_pinned {"Unpin ${bot.name} from top of sidebar"} else {"Pin ${bot.name} to top of sidebar"})
+            if is_pinned && s.orca_sidebar.prefs.pinned_bots.len() > 1 {
+                let pin_pos = sidebar_pin_index(s.orca_sidebar.prefs,bot.id) ?? 0u64
+                let at_top = pin_pos == 0
+                let at_end = pin_pos + 1 >= s.orca_sidebar.prefs.pinned_bots.len()
+                v.button_styled("pin-up","↑",quiet_btn,if at_top {.Locked} else {.OrcaSidebar(ctrl_stamp,.MovePinUp(bot.id.clone()))})
+                v.describe(if at_top {ui.DISABLED} else {0u8},"Move ${bot.name} up in pinned bots")
+                v.button_styled("pin-down","↓",quiet_btn,if at_end {.Locked} else {.OrcaSidebar(ctrl_stamp,.MovePinDown(bot.id.clone()))})
+                v.describe(if at_end {ui.DISABLED} else {0u8},"Move ${bot.name} down in pinned bots")
+            }
+            v.space()
+            v.button_styled("quick-start","Start a chat",quiet_btn,.OrcaSidebar(ctrl_stamp,.OpenQuickStart))
+            v.describe(0u8,"Start a chat anywhere without leaving your flow")
+            v.button_styled("send-task","Send task",quiet_btn,.TaskDispatch(ctrl_stamp,s.task_dispatch.epoch,.Open))
+            v.describe(0u8,"Send a GitHub, GitLab, Linear, or Jira task to a bot")
+            v.button_styled("unified-mode",if s.orca_sidebar.prefs.unified_sidebar {"Unified · On"} else {"Unified"},if s.orca_sidebar.prefs.unified_sidebar {action_style(mut v,WASH,INK,12.5,true)} else {quiet_off},.OrcaSidebar(ctrl_stamp,.ToggleUnified))
+            v.describe(if s.orca_sidebar.prefs.unified_sidebar {ui.SELECTED} else {ui.SELECTABLE},"Toggle unified threads and bots sidebar")
+        }
+    } else if tab == 1 {
+        let nested = 0u64
+        for skill in bot.skills {if skill.nested {nested += 1}}
+        let direct_n = bot.skills.len() - nested
+        if bot.skills.is_empty() {
+            v.text("empty","No skills listed.",body)
+        } else {
+            let tight_sk = v.height() < 520.0
+            v.row("skills-toolbar", ui.Box { w:.Fill, align:.Center, gap:6.0, pad:ui.Insets { bottom: if tight_sk { 0.0 } else { 4.0 } } }) { mut v =>
+                for pair in [(0u64, "All", bot.skills.len()), (1u64, "Direct", direct_n), (2u64, "Bundled", nested)] {
+                    let (fk, flbl, fcnt) = pair
+                    let on = s.skill_filter == fk
+                    let fpad = if tight_sk { ui.Insets.xy(7.5, 2.5) } else { ui.Insets.xy(8.5, 4.0) }
+                    let st = if on {
+                        v.style(ui.Style { bg:.Some(rgb(OB_PROGRESS_BG)), border_w:1.0, border:.Some(rgb(OB_PROGRESS_BORDER)), color:.Some(rgb(OB_PROGRESS_FG)), font:font(12.0, true), radius:7.0, pad:fpad })
+                    } else if fcnt == 0 && fk != 0 {
+                        v.style(ui.Style { bg:.Some(rgb(OB_CARD_SURFACE)), hover_bg:.Some(rgb(WASH)), color:.Some(rgb(0x6b7280)), font:font(12.0, false), radius:7.0, pad:fpad })
+                    } else {
+                        v.style(ui.Style { bg:.Some(rgb(CHROME)), hover_bg:.Some(rgb(WASH)), color:.Some(rgb(BODY)), font:font(12.0, false), radius:7.0, pad:fpad })
+                    }
+                    v.button_styled("skf-${flbl}", "${flbl} ${fcnt}", st, .Fleet(.SkillFilter(fk)))
+                }
+                if v.width() >= 680.0 {
+                    v.space()
+                    let sk_in = v.style(ui.Style {
+                        bg:.Some(rgb(OB_CARD_SURFACE)), border_w:1.0, border:.Some(rgb(LINE)),
+                        color:.Some(rgb(if s.skill_query.is_empty() { 0x7c828d } else { INK })),
+                        font:font(12.5, false), radius:7.5,
+                        pad:ui.Insets { left: 28.0, right: 8.0, top: 4.5, bottom: 4.5 },
+                        caret_ink:.Some(rgb(OB_PROGRESS_FG))
+                    })
+                    v.stack("sk-find-wrap", ui.Box { w:.Fixed(200.0), h:.Fixed(28.0) }) { mut v =>
+                        v.field("sk-find", "Filter skills…", s.skill_query, ui.FieldSpec { w:.Fill, h:.Fixed(28.0), style:sk_in }, { move q => Msg.Fleet(.SkillQuery(move q)) })
+                        v.row("mark", ui.Box { h:.Fill, align:.Center, pad:ui.Insets { left: 8.0 } }) { mut v =>
+                            v.decorative()
+                            workspace_icon(mut v, "magnifyingglass", 15.0, MUTED)
+                        }
+                    }
+                }
+            }
+            let sq = std.text.ascii_lower_str(s.skill_query.trim())
+            let shown_sk = 0u64
+            for i in 0..bot.skills.len() {
+                let skill = bot.skills[i]
+                if s.skill_filter == 1 && skill.nested { continue }
+                if s.skill_filter == 2 && !skill.nested { continue }
+                if !sq.is_empty() {
+                    let hay = std.text.ascii_lower_str("${profile_skill_title(skill.path)} ${skill.path} ${ob_skill_summary(skill)}")
+                    if saved_match_span(hay, sq).is_none() { continue }
+                }
+                profile_skill(mut v,skill,i,profile_measure(s,v.width()),s.fleet_chat_enabled)
+                shown_sk += 1
+            }
+            if shown_sk == 0 {
+                v.text("no-skill-match", "No skills match your filter.", meta)
+            }
+        }
+    } else if tab == 2 {
+        v.text_box("note",if s.fleet_chat_enabled {"Read access · Review before sharing"} else {"Saved assignments only. No connections are active here."},.Fill,.Hug,label_style(mut v,12.5,MUTED,false))
+        if connector_busy(s) {
+            let name = if s.memory.slack {"Slack"} else {grant_name(s.memory.access.provider)}
+            tool_ribbon(mut v,if name.is_empty() {"Checking connector…"} else {"Checking ${name}…"},s.tool_ms,s.instant_ink,false,false)
+        }
+        if s.fleet_chat_enabled {access_panel(s,mut v,bot,owner)}
+        if bot.connectors.is_empty() {v.text("empty","No connectors listed.",body)}
+        if !bot.connectors.is_empty() {
+            if s.fleet_chat_enabled {
+                v.col("assigned-card", ui.Box { w:.Fill, gap:7.0, pad:ui.Insets.xy(13.0, 11.0), style:ob_card_style(mut v, PAPER, 10.0) }) { mut v =>
+                    v.text("assigned","Imported assignments",label_style(mut v,12.5,MUTED,true))
+                    for i in 0..bot.connectors.len() {
+                        let label = bot.connectors[i]
+                        if i > 0 { separator(mut v, "as-sep-${i}", false) }
+                        v.col("as-${i}", ui.Box { w:.Fill, gap:2.0 }) { mut v =>
+                            connector_assignment(mut v,s.connector_art,i,label,body)
+                            v.text_box("support-${i}",connector_support(bot,label),.Fill,.Hug,label_style(mut v,12.0,MUTED,false))
+                        }
+                    }
+                }
+            } else {
+                for i in 0..bot.connectors.len() {
+                    connector_assignment(mut v,s.connector_art,i,bot.connectors[i],body)
+                }
+            }
+        }
+    } else if tab == 3 && s.fleet_doc < bot.skills.len() {
+        let skill = bot.skills[s.fleet_doc]
+        if s.fleet_chat_enabled {
+            v.col("skill-doc-head", ui.Box { w:.Fill, gap:2.0, pad:ui.Insets.xy(13.0, 10.0), style:ob_card_style(mut v, OB_CARD_SURFACE, 10.0) }) { mut v =>
+                v.text("title", profile_skill_title(skill.path), label_style(mut v, 15.0, INK, true))
+                v.text("path", skill.path, v.style(ui.Style { color:.Some(rgb(MUTED)), font:md_font(.Code, 11.5, false) }))
+            }
+            v.button_styled("choose-skill","Use this skill in Chat",bot_primary(mut v),.Fleet(.UseSkill(s.fleet_doc)))
+            profile_document(mut v,skill.body,profile_measure(s,v.width()),bot.name)
+        } else {
+            v.text("path",skill.path,meta)
+            v.text_box("body",skill.body,.Fill,.Hug,body)
+        }
+    } else {
+        // The read-only library's scroll page is the file card (see fleet_view).
+        // Header, hairline and verbatim inert text stay its direct children.
+        if !s.fleet_chat_enabled {
+            let caption = metadata_style(mut v,12.0,MUTED)
+            let mode = label_style(mut v,11.5,MUTED,false)
+            v.row("head",ui.Box {w:.Fill,align:.Center}) {mut v =>
+                v.text("path","SOUL.md",caption)
+                v.space()
+                v.text("mode","Read only",mode)
+            }
+            v.rect("soul-rule",ui.Box {h:.Fixed(1.0),style:surface(mut v,0xebebeb,0.0)})
+            v.decorative()
+        }
+        let sheet = if s.fleet_chat_enabled {body} else {label_style(mut v,16.0,BODY,false)}
+        if bot.soul.is_empty() {v.text_box("empty","No SOUL.md available.",.Fill,.Hug,sheet)}
+        // Keep the read-only library’s verbatim document label. Chat setup also
+        // exposes the exact source separately before connecting.
+        else if s.fleet_chat_enabled {
+            profile_document(mut v,bot.soul,profile_measure(s,v.width()),bot.name)
+        } else {profile_source(mut v,bot.soul,profile_measure(s,v.width())-32.0)}
+        if tab == 0 && s.active_space_id != "create-something" && s.fleet_chat_enabled {
+            let sk_n = bot.skills.len()
+            let cn_n = bot.connectors.len()
+            let sk_lbl = if sk_n == 1 {"1 skill"} else {"${sk_n} skills"}
+            let cn_lbl = if cn_n == 1 {"1 connector"} else {"${cn_n} connectors"}
+            let summary = if cn_n > 0 {"${sk_lbl} · ${cn_lbl} (reconnect in Connectors)"} else {"${sk_lbl} · No connectors"}
+            let open_style = v.style(ui.Style {
+                bg: .Some(rgb(OB_PROGRESS_FG)),
+                hover_bg: .Some(rgb(0x1e40af)),
+                pressed_bg: .Some(rgb(0x1e3a8a)),
+                color: .Some(rgb(PAPER)),
+                font: ui.Font.sized(12.5, CHROME_SEMIBOLD),
+                radius: 7.0,
+                pad: ui.Insets.xy(12.0, 6.0)
+            })
+            let conn_btn_style = v.style(ui.Style {
+                bg: .Some(rgb(PAPER)),
+                hover_bg: .Some(rgb(WASH)),
+                pressed_bg: .Some(rgb(ACTIVE)),
+                border_w: 1.0,
+                border: .Some(rgb(OB_NEUTRAL_BORDER)),
+                color: .Some(rgb(INK)),
+                font: ui.Font.sized(12.5, CHROME_SEMIBOLD),
+                radius: 7.0,
+                pad: ui.Insets.xy(10.0, 5.5)
+            })
+            v.row("space-provenance", ui.Box {
+                w: .Fill,
+                align: .Center,
+                gap: 8.0,
+                pad: ui.Insets.xy(14.0, 11.0),
+                style: ob_card_style(mut v, OB_CARD_SURFACE, 10.0)
+            }) { mut v =>
+                v.col("info", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                    v.text("space", "Space · ${space_active_label(s)}", label_style(mut v, 13.0, INK, true))
+                    v.text_box("caps", summary, .Fill, .Hug, label_style(mut v, 12.5, MUTED, false))
+                }
+                if cn_n > 0 {
+                    v.button_styled("reconnect-conns", "Connectors", conn_btn_style, .Fleet(.Tab(2)))
+                    v.describe(0u8, "Review and reconnect connectors for ${bot.name}")
+                }
+                v.button_styled("open-chat", "Open chat", open_style, .Fleet(.Tab(4)))
+                v.describe(0u8, "Open Codex chat setup for ${bot.name}")
+            }
+        }
+    }
+}
+
+fn profile_room(s:State,width:f32) -> f32 {
+    let small = width<800.0
+    width-(if s.sidebar {if small {217.0} else {279.0}} else if small {28.0} else {52.0})
+}
+
+// Documents and skill lists keep a readable column on wide windows.
+fn profile_measure(s:State,width:f32) -> f32 {
+    std.num.min(680.0,profile_room(s,width))
+}
+
+fn fleet_controls(s:State) -> ui.Id {
+    if s.sidebar {ui.key("fleet").child("roster")} else {ui.key("fleet").child("reader").child("tools")}
+}
+
+fn fleet_view(s:State,mut v:ui.View<Msg>) {
+    if s.custom.open {custom_view(s,mut v);return}
+    let small = v.width() < 800.0
+    let width = if small {188.0} else {226.0}
+    let reader_avail = v.width() - (if s.sidebar { width + 1.0 } else { 0.0 })
+    let pad = if small {14.0} else {std.num.max(26.0, (reader_avail - 680.0) * 0.5)}
+    let reveal = std.num.clamp(v.spring("sidebar-reveal",if s.sidebar {1.0} else {0.0},motion.SWIFT),0.0,1.0)
+    let base = v.style(ui.Style {bg:.Some(motion_mix(PAPER,CHROME,reveal))})
+    let paper = surface(mut v,PAPER,0.0)
+    let title = label_style(mut v,if small {17.0} else {19.0},INK,true)
+    let meta = metadata_style(mut v,12.0,MUTED)
+    let input = v.style(ui.Style {bg:.Some(rgb(0xeaecef)),border_w:1.0,border:.Some(rgb(0xe1e3e8)),color:.Some(rgb(if s.fleet_query.is_empty() {0x7c828d} else {INK})),font:font(13.0,false),
+        radius:8.0,pad:ui.Insets {left:29.0,right:8.0,top:5.0,bottom:5.0},caret_ink:.Some(rgb(LINK))})
+    let selected = action_style(mut v,WASH,INK,13.0,true)
+    let idle = action_style(mut v,PAPER,MUTED,13.0,false)
+    let i = s.desk.active
+    v.key(.Char(98u32),ui.Mods {cmd:true},.Fleet(.Sidebar))
+    v.key(.Char(102u32),ui.Mods {cmd:true},.Fleet(.Find))
+    if s.fleet_chat_enabled {v.key(.Char(102u32),ui.Mods {cmd:true,shift:true},.Fleet(.HistorySearch(.Show)))}
+    if s.fleet_chat_enabled {v.key(.Char(97u32),ui.Mods {cmd:true,shift:true},.Automations(s.service_token,.Show))}
+    v.key(.Char(113u32),ui.Mods {cmd:true},.Quit)
+    if s.totals.open {v.key(.Escape,ui.Mods {},.Fleet(.Totals))}
+    else if s.fleet_tab == 6 && s.memory.results.is_some() && !s.memory.confirm {v.key(.Escape,ui.Mods {},saved_msg(.Results))}
+    else if s.fleet_tab == 3 {v.key(.Escape,ui.Mods {},.Fleet(.Tab(1)))}
+    v.row("fleet",ui.Box {h:.Fill,style:base}) {mut v =>
+        if s.sidebar {
+            v.col("roster",ui.Box {w:.Fixed(width),h:.Fill,pad:ui.Insets {left:8.0,right:8.0,top:2.0,bottom:if small {4.0} else {14.0}},gap:if small {2.0} else {4.0}}) {mut v =>
+                v.row("heading",ui.Box {h:.Fixed(28.0),align:.Center,pad:ui.Insets {left:64.0}}) {mut v =>
+                    v.text("title","Substrate",label_style(mut v,if small && palette_available(s) {12.0} else {13.0},INK,true))
+                    v.space()
+                    let size=if small {22.0} else {26.0}
+                    if palette_available(s) {icon_button(mut v,"commands","Commands. Shift Command P.","command",size,false,palette_msg(s,.Open))}
+                    icon_button(mut v,"hide","Hide bot sidebar. Command B.","sidebar.left",size,false,.Fleet(.Sidebar))
+                }
+                v.stack("row-search",ui.Box {w:.Fill,h:.Fixed(32.0)}) {mut v =>
+                    v.field("search",if s.custom.ready {"Name or local role"} else {"Search bots"},s.fleet_query,ui.FieldSpec {style:input,h:.Fixed(32.0)},{move q => Msg.Fleet(.Filter(move q))})
+                    v.on_key(.Escape,ui.Mods {},.Fleet(.Filter("")))
+                    v.row("mark",ui.Box {h:.Fill,align:.Center,pad:ui.Insets {left:6.0,right:4.0}}) {mut v =>
+                        v.decorative()
+                        workspace_icon(mut v,"magnifyingglass",18.0,MUTED)
+                        v.space()
+                    }
+                    if !s.fleet_query.is_empty() {
+                        v.row("clear-wrap",ui.Box {h:.Fill,align:.Center,justify:.End,pad:ui.Insets {right:4.0}}) {mut v =>
+                            let clr = v.style(ui.Style {
+                                bg:.Some(rgb(WASH)),hover_bg:.Some(rgb(ACTIVE)),pressed_bg:.Some(rgb(LINE)),
+                                color:.Some(rgb(MUTED)),font:font(11.0,true),radius:9.0,pad:ui.Insets.xy(5.0,1.5)
+                            })
+                            v.button_styled("clear","×",clr,.Fleet(.Filter("")))
+                            v.describe(0u8,"Clear sidebar search")
+                        }
+                    }
+                }
+                // One line at both sidebar widths: a short title beside Guide,
+                // and a bare count when there is no New bot action.
+                let creating = s.fleet_chat_enabled && !s.totals.open
+                let migrated_space = s.active_space_id != "create-something"
+                v.row("group",ui.Box {h:.Fixed(if migrated_space {28.0} else {24.0}),align:.Center,gap:if creating {6.0} else {8.0},pad:ui.Insets {left:if migrated_space {4.0} else {10.0},right:if migrated_space {4.0} else {8.0}}}) {mut v =>
+                    if migrated_space {
+                        let active_lbl = space_active_label(s)
+                        let pill_hit = v.style(ui.Style {
+                            bg: .Some(rgb(OB_PROGRESS_BG)),
+                            hover_bg: .Some(rgb(0xdce8ff)),
+                            pressed_bg: .Some(rgb(OB_PROGRESS_BORDER)),
+                            border_w: 1.0,
+                            border: .Some(rgb(OB_PROGRESS_BORDER)),
+                            radius: 7.0,
+                            pad: ui.Insets.zero(),
+                            font: font(1.0, false),
+                            color: .Some(ui.Color.clear())
+                        })
+                        let mono_bg = v.style(ui.Style { bg: .Some(rgb(0x1f2937)), radius: 4.0 })
+                        let mono_txt = v.style(ui.Style { color: .Some(rgb(PAPER)), font: ui.Font.aligned(8.5, CHROME_SEMIBOLD, .Center) })
+                        v.stack("space-switch", ui.Box { w: .Fill, h: .Fixed(26.0) }) { mut v =>
+                            v.button_box("space-badge", active_lbl, .Fill, .Fill, pill_hit, .Spaces)
+                            v.describe(0u8, "Active Space: ${active_lbl}. Open Spaces to switch workspaces.")
+                            v.row("art", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 5.0, pad: ui.Insets.xy(5.0, 0.0) }) { mut v =>
+                                v.decorative()
+                                v.col("mono", ui.Box { w: .Fixed(17.0), h: .Fixed(17.0), align: .Center, style: mono_bg }) { mut v =>
+                                    v.space()
+                                    v.text("m", migrate_space_monogram(active_lbl), mono_txt)
+                                    v.space()
+                                }
+                                v.text("lbl", fit(mut v, active_lbl, std.num.max(36.0, width - 154.0), 11.5, true), label_style(mut v, 11.5, OB_PROGRESS_FG, true))
+                                v.space()
+                                v.text("chev", "▾", label_style(mut v, 11.0, OB_PROGRESS_FG, false))
+                            }
+                        }
+                    } else {
+                        v.text("label", if s.onboarding.enabled || small { "Bots" } else { "Create Something" }, medium_style(mut v,12.0,MUTED))
+                        v.space()
+                    }
+                    if s.onboarding.enabled {
+                        v.button_styled("guide","Guide",action_style(mut v,CHROME,MUTED,11.5,false),.Guide(.Show))
+                        v.describe(0u8,"Review model selection, Auto tools and what goes to OpenAI")
+                    }
+                    if creating {
+                        v.button_styled("new-bot","+ New bot",action_style(mut v,CHROME,LINK,12.5,true),.Fleet(.Custom(s.service_token,.New)))
+                    } else {v.text("count","${s.fleet.len()}",label_style(mut v,11.5,MUTED,false))}
+                }
+                if s.custom.ready {roster_filters(s,mut v)}
+                if s.orca_sidebar.load_failed || s.orca_sidebar.save_failed {
+                    v.text_box("sidebar-error",if s.orca_sidebar.load_failed {"Sidebar pins couldn’t be loaded."} else {"Sidebar changes couldn’t be saved. Next change retries."},.Fill,.Hug,label_style(mut v,11.5,ALERT,true))
+                }
+                let matches=roster_matches(s)
+                let (shown_pinned,shown_regular)=sidebar_ordered_bots_from(s.fleet,matches,s.orca_sidebar.prefs)
+                v.scroll("list",ui.Box {h:.Fill,gap:2.0}) {mut v =>
+                    let drawn = 0u64
+                    if s.fleet_chat_enabled && s.orca_sidebar.prefs.unified_sidebar {
+                        let q = std.text.ascii_lower_str(s.fleet_query.trim())
+                        let can_switch = s.memory.draft.is_empty() && !s.memory.missing_thread
+                        for t in s.parked {
+                            let tlabel = session_label(s,t.bot)
+                            if !q.is_empty() && !std.text.ascii_lower_str(tlabel).contains(q) {continue}
+                            let act = tab_activity(t)
+                            let tneeds = if inbox_group(t) == .Attention {1u64} else {0u64}
+                            let sub = if act.is_empty() {"Open chat"} else {act.clone()}
+                            let mark = if t.unread {"• "} else {""}
+                            v.row("uthread-${t.bot.session}",ui.Box {w:.Fill,align:.Center,gap:4.0}) {mut v =>
+                                v.button_styled("open",fit(mut v,"${mark}${tlabel}",std.num.max(32.0,width-104.0),12.5,t.unread),action_style(mut v,PAPER,INK,12.5,t.unread),if can_switch {.Tabs(s.service_token,.Switch(t.bot.session))} else {.Locked})
+                                v.describe(if can_switch {ui.SELECTABLE} else {ui.DISABLED},if can_switch {"${tlabel}, ${sub}${if tneeds > 0 {", needs you"} else {""}}"} else {"${tlabel}, finish or remove the current draft before switching"})
+                                v.space()
+                                if tneeds > 0 {
+                                    v.row("needs",ui.Box {w:.Hug,style:surface(mut v,NEEDS_YOU_BG,8.0),pad:ui.Insets.xy(5.0,1.0)}) {mut v =>
+                                        v.text("n","1",label_style(mut v,10.5,NEEDS_YOU_FG,true))
+                                    }
+                                } else {v.text("st",fit(mut v,sub,58.0,11.0,false),meta)}
+                            }
+                            drawn += 1
+                        }
+                    }
+                    if !shown_pinned.is_empty() {
+                        v.row("pinned-head",ui.Box {align:.Center,pad:ui.Insets.xy(8.0,2.0)}) {mut v =>
+                            v.button_styled("pinned-toggle",if s.orca_sidebar.prefs.pinned_collapsed {"▸ Pinned (${shown_pinned.len()})"} else {"▾ Pinned (${shown_pinned.len()})"},action_style(mut v,CHROME,MUTED,11.5,true),.OrcaSidebar(s.service_token,.TogglePinnedCollapsed))
+                            v.describe(0u8,if s.orca_sidebar.prefs.pinned_collapsed {"Expand ${shown_pinned.len()} pinned bots"} else {"Collapse ${shown_pinned.len()} pinned bots"})
+                        }
+                        drawn += 1
+                        if !s.orca_sidebar.prefs.pinned_collapsed {
+                            for n in shown_pinned {fleet_row(s,mut v,n,width,reveal);drawn += 1}
+                        }
+                    }
+                    for n in shown_regular {fleet_row(s,mut v,n,width,reveal);drawn += 1}
+                    drawn += ob_sidebar_conversations_view(s,mut v,width)
+                    if drawn == 0 {
+                        v.text("empty",if !s.fleet_query.trim().is_empty() {"No matching bots"} else if s.roster_filter==.Local {"No local bots yet"} else {"No paused bots"},meta)
+                        if s.custom.ready {v.button_styled("reset","Show all bots",selected,.Fleet(.ResetRoster))}
+                    }
+                }
+                if s.fleet_chat_enabled {
+                    separator(mut v,"usage-rule",false)
+                    if !s.spaces.is_empty() {profile_tool(mut v,"spaces","sidebar.left","Spaces","Review business spaces",false,false,.Spaces)}
+                    inbox_button(s,mut v,false)
+                    if !s.automations.registry.jobs.is_empty() || !s.automations.attention.items.is_empty() {automations_button(s,mut v,false)}
+                    profile_tool(mut v,"saved-search","magnifyingglass","Search workspace","Search chats, skills, memory, and automations",false,false,.Fleet(.HistorySearch(.Show)))
+                    let wm_count = s.workspace_memory.notes.len()
+                    if wm_count > 0 || v.height() >= 520.0 {
+                        let wm_lbl = if wm_count > 0 { "Workspace memory · ${wm_count}" } else { "Workspace memory" }
+                        profile_tool(mut v,"workspace-memory","bookmark",wm_lbl,"Review, add, or edit local workspace rules",s.workspace_memory_panel.open,false,.WorkspaceMemory(s.service_token,.Open))
+                    }
+                    profile_tool(mut v,"usage","chart.bar","Token usage","Usage across saved chats on this Mac",s.totals.open,false,.Fleet(.Totals))
+                    if v.height() >= 520.0 {
+                        profile_tool(mut v,"migrate","tray.and.arrow.down","Migrate","Import bots, rules, and routines from Orca.dev or OpenBot",s.migration.open,false,.Migrate(s.service_token,.Open))
+                        profile_tool(mut v,"settings","slider.horizontal.3","Settings","Preferences, guardrails, and keyboard shortcuts (⌘,)",s.settings.open,false,.Settings(s.service_token,.Open(.Preferences)))
+                    }
+                    if s.software.enabled {updates_entry(s,mut v,true)}
+                }
+            }
+            separator(mut v,"divider",true)
+        }
+        v.col("reader",ui.Box {w:.Fill,h:.Fill,pad:ui.Insets {left:pad,right:pad,top:if !s.sidebar {32.0} else {16.0},bottom:14.0},gap:if s.totals.open {14.0} else {6.0},style:paper}) {mut v =>
+            if !s.sidebar {
+                v.row("tools",ui.Box {align:.Center,gap:8.0}) {mut v =>
+                    icon_button(mut v,"show","Show bot sidebar. Command B.","sidebar.left",26.0,false,.Fleet(.Sidebar))
+                    v.button_styled("find","Find bot",selected,.Fleet(.Find))
+                    if s.fleet_chat_enabled {
+                        v.space()
+                        if !s.spaces.is_empty() {v.button_styled("spaces","Spaces",selected,.Spaces)}
+                        inbox_button(s,mut v,true)
+                        automations_button(s,mut v,true)
+                        v.button_styled("saved-search","Search workspace",selected,.Fleet(.HistorySearch(.Show)))
+                        v.button_styled("usage","Token usage",selected,.Fleet(.Totals))
+                        if s.onboarding.enabled {onboarding_help(s,mut v)}
+                    }
+                }
+            }
+            if !s.sidebar && s.fleet_chat_enabled && s.software.enabled {updates_entry(s,mut v,false)}
+            if s.recovery.failed {v.text_box("restore-error","Workspace unavailable. Changes and drafts won’t be saved.",.Fill,.Hug,meta)}
+            else if !s.recovery.note.is_empty() {v.text_box("restore-note",s.recovery.note,.Fill,.Hug,meta)}
+            else if s.recovery.enabled && !s.totals.open {
+                let left = restore_left(s)
+                if left > 0 {v.button_styled("restore","Previous workspace · ${left}",selected,.Inbox(s.service_token,.ShowAll))}
+                else if s.fleet_tab == 4 {v.text_box("local","Drafts saved locally · Plain text",.Fill,.Hug,meta)}
+            }
+            if !s.parked.is_empty() {tab_strip(s,mut v,false)}
+            if s.fleet_chat_enabled && !s.totals.open {tab_pins_view(s,mut v)}
+            if s.fleet_chat_enabled && !s.totals.open {
+                let ny_room = profile_room(s,v.width())
+                ob_needs_you_strip(s,mut v,ny_room)
+            }
+            if s.totals.open {usage_history_view(s,mut v,small)}
+            else if i < s.fleet.len() && i < s.desk.spaces.len() {
+                let bot = s.fleet[i]
+                v.row("identity",ui.Box {w:.Fill,max_w:680.0,align:.Center,gap:12.0,pad:ui.Insets {top:6.0,bottom:4.0}}) {mut v =>
+                    fleet_face(s,mut v,i,if small {34.0} else {40.0})
+                    v.col("info",ui.Box {w:.Fill,gap:1.0}) {mut v =>
+                        v.text_box("name",bot.name,.Fill,.Hug,title)
+                        v.text("scope",if s.studio.target==s.fleet_tab && s.studio.target<3 && s.studio.actor==bot.name {"Opened ${studio_label(s.fleet_tab)}"} else if bot.paused {if custom_owned(s,i) {"Paused · Local bot"} else {"Paused · Read only"}} else if s.fleet_chat_enabled && s.fleet_tab == 2 {"Connectors · This Mac"} else if s.fleet_chat_enabled && s.fleet_tab == 4 {if s.memory.saving {"Saved chat · Codex"} else {"Temporary chat · Codex"}} else if custom_owned(s,i) {"Active · Local bot"} else if s.active_space_id != "create-something" {"${space_active_label(s)} · Migrated profile · Codex"} else {"Local · Read only"},meta)
+                    }
+                    if custom_owned(s,i) {v.button_styled("edit-bot","Edit bot",selected,.Fleet(.Custom(s.service_token,.Edit)))}
+                    if s.fleet_chat_enabled && v.width() >= 980.0 {
+                        let is_pinned = bot_is_pinned(s.orca_sidebar.prefs,bot.id)
+                        let pin_style = v.style(ui.Style {
+                            bg:.Some(rgb(if is_pinned {WASH} else {PAPER})),hover_bg:.Some(rgb(WASH)),pressed_bg:.Some(rgb(ACTIVE)),
+                            border_w:1.0,border:.Some(rgb(if is_pinned {OB_NEUTRAL_BORDER} else {LINE})),
+                            color:.Some(rgb(if is_pinned {INK} else {BODY})),font:font(12.0,is_pinned),
+                            radius:7.0,pad:ui.Insets.xy(9.0,4.5)
+                        })
+                        v.button_styled("pin-bot",if is_pinned {"Pinned"} else {"Pin"},pin_style,.OrcaSidebar(s.service_token,if is_pinned {.UnpinBot(bot.id.clone())} else {.PinBot(bot.id.clone())}))
+                        v.describe(if is_pinned {ui.SELECTED} else {ui.SELECTABLE},if is_pinned {"Unpin ${bot.name} from top of sidebar"} else {"Pin ${bot.name} to top of sidebar"})
+                        if is_pinned && s.orca_sidebar.prefs.pinned_bots.len() > 1 {
+                            let pin_pos = sidebar_pin_index(s.orca_sidebar.prefs,bot.id) ?? 0u64
+                            let at_top = pin_pos == 0
+                            let at_end = pin_pos + 1 >= s.orca_sidebar.prefs.pinned_bots.len()
+                            v.button_styled("pin-up","↑",idle,if at_top {.Locked} else {.OrcaSidebar(s.service_token,.MovePinUp(bot.id.clone()))})
+                            v.describe(if at_top {ui.DISABLED} else {0u8},"Move ${bot.name} up in pinned bots")
+                            v.button_styled("pin-down","↓",idle,if at_end {.Locked} else {.OrcaSidebar(s.service_token,.MovePinDown(bot.id.clone()))})
+                            v.describe(if at_end {ui.DISABLED} else {0u8},"Move ${bot.name} down in pinned bots")
+                        }
+                        icon_button(mut v,"quick-start","Start a chat anywhere","square.and.pencil",26.0,false,.OrcaSidebar(s.service_token,.OpenQuickStart))
+                        icon_button(mut v,"send-task","Send task to bot","paperplane",26.0,false,.TaskDispatch(s.service_token,s.task_dispatch.epoch,.Open))
+                        icon_button(mut v,"unified-mode",if s.orca_sidebar.prefs.unified_sidebar {"Switch to classic sidebar"} else {"Enable unified sidebar"},"list.bullet.indent",26.0,s.orca_sidebar.prefs.unified_sidebar,.OrcaSidebar(s.service_token,.ToggleUnified))
+                    }
+                    if profile_session(s) is .Some(session) {
+                        if s.parked.len()>1 {
+                            v.button_styled("return",profile_return_label(s,session),action_style(mut v,WASH,INK,13.0,true),.Tabs(s.service_token,.Switch(session)))
+                            v.describe(0u8,"Return to the most recently open chat for this bot")
+                        }
+                        if s.parked.len()>1 && s.parked.len()<4 && s.fleet_tab!=4 {
+                            v.button_styled("new-chat","+ New chat",action_style(mut v,CHROME,MUTED,12.5,true),.Fleet(.Tab(4)))
+                        }
+                    }
+                }
+                fleet_tabs(s,mut v)
+                if s.fleet_tab == 3 {v.button_styled("back","All skills",selected,.Fleet(.Tab(1)))}
+                let document = s.fleet_tab == 0 || s.fleet_tab == 1 || s.fleet_tab == 3
+                let file_card = s.fleet_tab == 0 && !s.fleet_chat_enabled
+                // text_box ignores bg and border, so the page itself draws the
+                // file card. Its children keep their page-level ids.
+                let card_width = profile_measure(s,v.width())
+                let sheet_frame = if file_card {v.style(ui.Style {bg:.Some(rgb(0xfafafa)),border_w:1.0,border:.Some(rgb(LINE)),radius:10.0})}
+                    else {v.style(ui.Style {})}
+                v.scroll("page-${i}-${s.fleet_tab}-${s.fleet_doc}",ui.Box {
+                    w:if file_card {.Fixed(card_width)} else {.Fill},h:.Fill,
+                    max_w:if document {680.0} else {0.0},
+                    gap:if s.fleet_tab==1 {7.0} else if file_card {10.0} else {12.0},
+                    pad:if file_card {ui.Insets.xy(16.0,14.0)} else {ui.Insets {top:if small {4.0} else {10.0}}},
+                    style:sheet_frame}) {mut v =>
+                    fleet_content(s,mut v,small)
+                }
+                if s.fleet_tab == 4 && s.fleet_chat_enabled {
+                    v.row("chat-actions",ui.Box {gap:6.0}) {mut v =>
+                        if bot.paused && custom_owned(s,i) {
+                            v.button_styled("review-resume","Review resume",bot_primary(mut v),.Fleet(.ReviewResume(s.service_token,bot.id.clone())))
+                            v.describe(0u8,"Review ${bot.name} before saving. The bot stays paused until you save.")
+                        } else if restore_full(s) {v.text("full","Review previous tabs",meta)}
+                        else if s.parked.len() >= 4 {v.text("limit","4 chats open",meta)}
+                        else if s.memory.saving && tab_saved_busy(s,s.desk.spaces[i].entry.key) {v.text("busy","Saved chat open",meta)}
+                        else if !fleet_instructions(bot,s.fleet_skill).is_empty() {
+                            if direct_eligible(s) {
+                                v.button_styled("continue","Open chat",bot_primary(mut v),.Fleet(.OpenChat(s.service_token,i)))
+                                v.describe(0u8,"Check Codex and open this bot. Your message waits for Send.")
+                                if !small {v.button_styled("setup","Setup",idle,.Fleet(.Continue))
+                                v.describe(0u8,"Review accounts, instructions, models and usage")}
+                            } else {v.button_styled("continue","Continue",bot_primary(mut v),.Fleet(.Continue))}
+                        }
+                        let owner = "fleet/${bot.id}"
+                        if !bot.paused && s.memory.resume.is_empty() {
+                            v.button_styled("save",if s.memory.saving {"Save locally · On"} else {"Save locally · Off"},if s.memory.saving {selected} else {idle},.Fleet(.Memory(owner.clone(),.Save)))
+                            v.describe(if s.memory.saving {ui.SELECTED} else {ui.SELECTABLE},"Save this chat as plain text on this Mac")
+                        }
+                        v.button_styled("saved",if small && direct_eligible(s) {"History"} else {"Saved chats"},idle,.Fleet(.Memory(owner,.Browse)))
+                    }
+                }
+                let wn_room = profile_room(s,v.width())
+                ob_working_now_pill(s,mut v,wn_room)
+            } else {v.text("empty","No local bot selected",meta)}
+        }
+    }
+}

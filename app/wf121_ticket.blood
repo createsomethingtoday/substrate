@@ -1,0 +1,49 @@
+namespace substrate
+
+// A linked ticket read and a version's stored Zendesk metadata are distinct.
+// Keep only a minimal version-bound projection, never subjects, bodies or IDs.
+fn wf121_ticket_context(raw:str,version:str)->str {
+    if wf118_asset_from_context(raw,version,"").is_empty() {return ""}
+    let doc=try {std.json.decode<std.json.Value>(raw)?} catch {_=>return ""}
+    let payload=if rpc_has(doc,"structuredContent") {rpc_field(doc,"structuredContent")} else {
+        let .List {items}=rpc_field(doc,"content") else {return ""}
+        try {std.json.decode<std.json.Value>(rpc_text(items[0],"text"))?} catch {_=>return ""}
+    }
+    let ctx=rpc_field(rpc_field(payload,"data"),"context")
+    let record=rpc_field(ctx,"version")
+    let fields=rpc_field(record,"rawFields")
+    let visible=!rpc_text(record,"zendeskTicketId").trim().is_empty() || !rpc_text(fields,"🧘ZD ID").trim().is_empty() || rpc_field(fields,"🧘ZD ID").as_u64() is .Some(_)
+    let evidence=if visible {"ticket_id_present"} else {"no_visible_ticket_id"}
+    let button=rpc_field(fields,"🕸️Open Zendesk")
+    let link=if !rpc_has(button,"url") {"unknown"} else if rpc_field(button,"url") is .Null {"not_visible"} else if rpc_text(button,"url").starts_with("https://") {"visible"} else {"unknown"}
+    let status=std.text.ascii_lower_str(rpc_text(fields,"🧘ZD Status New").trim())
+    let label=if status=="hold" || status=="open" || status=="pending" || status=="solved" || status=="closed" || status=="new" {status.clone()} else {"unknown"}
+    let n=match rpc_field(fields,"#️⃣🧘ZD Messages").as_u64() {.Some(count)=>"${count}",.None=>"null"}
+    "{\"source\":\"template_review_get_review_context\",\"version_id\":${std.json.encode(version)},\"thread_status\":\"unavailable\",\"ticket_id_evidence\":\"${evidence}\",\"thread_read\":false,\"stored_status\":${std.json.encode(label)},\"recorded_message_count\":${n},\"ticket_link\":${std.json.encode(link)}}"
+}
+
+fn wf122_ticket_args(args:std.json.Value)->bool {
+    if !unique_object_tree(args) || !wf_record_id_valid(rpc_text(args,"version_id")) {return false}
+    let .Object {keys,values}=args else {return false}
+    for i in 0..keys.len() {
+        if keys[i]=="version_id" {continue}
+        if keys[i]=="include_internal_notes" && values[i].as_bool()==.Some(false) {continue}
+        if keys[i]=="limit" {
+            let .Some(n)=values[i].as_u64() else {return false}
+            if n>=1 && n<=100 {continue}
+        }
+        return false
+    }
+    true
+}
+
+fn wf121_ticket_result(why:str,args:std.json.Value,projection:str)->str {
+    let fallback="{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(why)}}],\"isError\":true}"
+    if !why.starts_with("template_review_get_ticket_thread [route]") || projection.is_empty() || !wf122_ticket_args(args) {return fallback}
+    let data=try {std.json.decode<std.json.Value>(projection)?} catch {_=>return fallback}
+    if rpc_text(data,"version_id")!=rpc_text(args,"version_id") {return fallback}
+    let route=if why.contains("catalog_unavailable") {"catalog_unavailable"} else if why.contains("method_unavailable") {"method_unavailable"} else {"unavailable"}
+    let reason=if route=="catalog_unavailable" {"The reviewer Hub did not expose the ticket tool. Check catalog registration and reviewer visibility."} else {"Ticket route unavailable."}
+    let body="{\"ok\":false,\"route_status\":${std.json.encode(route)},\"reason\":\"${reason} No live ticket was read. Check the ticket link and status manually. Stored fields do not confirm a live hold or an empty thread.\",\"data\":${projection}}"
+    "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(body)}}],\"structuredContent\":${body},\"isError\":true}"
+}

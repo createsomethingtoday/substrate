@@ -1,0 +1,60 @@
+namespace substrate
+
+fn schema_accounts(root: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(shape) = schema_load("${root}/v2/GetAccountResponse.json") else { return false }
+    let known = r#"{"type":"chatgpt","email":"test@example.invalid","planType":"plus"}"#
+    for account in ["null",known.clone(),r#"{"type":"unknown"}"#] {
+        let text = "{\"account\":${account},\"requiresOpenaiAuth\":true,\"userId\":null}"
+        let value = try { std.json.decode<std.json.Value>(text)? } catch { _ => return false }
+        if schema_accept(shape,value,shape) != (account == known || account == "null") {
+            std.sys.Stdio.eprintln("Unexpected offline GetAccountResponse shape.")
+            return false
+        }
+    }
+    true
+}
+
+fn schema_examples(shape: std.json.Value) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        let huge = std.text.repeat("x",20000)
+        let text = "{\"type\":\"dynamicToolCall\",\"id\":\"call\",\"tool\":\"get_status\",\"arguments\":{\"data\":\"${huge}\"},\"status\":\"completed\",\"success\":true}"
+        if !schema_accept(shape,schema_history(std.json.decode<std.json.Value>(text)?),shape) { return false }
+        for bad in [r#"{"type":"inputAudio"}"#,r#"{"type":"inputImage","imageUrl":5}"#,r#"{"type":"inputVideo","text":"x"}"#] {
+            let broken = "{\"type\":\"dynamicToolCall\",\"id\":\"call\",\"tool\":\"example\",\"arguments\":{},\"status\":\"completed\",\"contentItems\":[${bad}]}"
+            if schema_accept(shape,schema_history(std.json.decode<std.json.Value>(broken)?),shape) { return false }
+        }
+        let .Some(sparse) = schema_load("fixtures/sparse-history/observations.json") else { return false }
+        let .List { items:rows } = rpc_field(sparse,"observations") else { return false }
+        if rows.len() != 3 { return false }
+        for i in 0..rows.len() {
+            if schema_accept(shape,schema_history(rpc_field(rows[i],"item")),shape) != (i == 0) { return false }
+        }
+        for name in ["roster","scan-1","scan-2"] {
+            let .Some(pair) = schema_load("fixtures/mixed-history/${name}.json") else { return false }
+            let later = rpc_field(pair,"later")
+            if !schema_accept(shape,schema_history(later),shape) || rpc_has(later,"contentItems") == (name == "scan-1") {
+                std.sys.Stdio.eprintln("Unexpected mixed-result admission for ${name}.")
+                return false
+            }
+            let .Some(series) = schema_load("fixtures/tool-timeline/${name}.json") else { return false }
+            let .List { items } = rpc_field(series,"observations") else { return false }
+            if schema_accept(shape,series,shape) || items.len() < 4 { return false }
+            for i in 0..items.len() {
+                let expected = i == 0 || (i == 3 && name == "scan-2")
+                if schema_accept(shape,schema_history(items[i]),shape) != expected { return false }
+            }
+            let .Some(long) = schema_load("fixtures/long-output/${name}.json") else { return false }
+            let item = rpc_field(long,"item")
+            let saved = rpc_field(long,"saved")
+            if !schema_accept(shape,schema_history(item),shape) || schema_accept(shape,long,shape) ||
+                schema_accept(shape,schema_history(saved),shape) ||
+                schema_accept(shape,schema_history(rpc_field(saved,"output")),shape) { return false }
+            for state in ["interrupted","unverifiable"] {
+                let bad = later.encode().replace(std.json.encode(rpc_text(later,"status")),std.json.encode(state))
+                if schema_accept(shape,schema_history(std.json.decode<std.json.Value>(bad)?),shape) { return false }
+            }
+        }
+        up_print("Five mixed results and one omitted result, three large texts, sparse timeline controls and a 20,000-character inert argument checked.")?
+        true
+    } catch { _ => false }
+}

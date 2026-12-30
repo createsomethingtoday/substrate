@@ -1,0 +1,285 @@
+namespace substrate
+
+@derive(Copy,Eq)
+enum GrantAction {Hosted(HostedAction,u64),Browser,Reconnect,Review,Apply(u64),Discard(u64),Add,Check,Forget,Confirm,Keep,List,Detail,Slot(u64)}
+
+// Slot numbers identify isolated local credential entries, never remote accounts.
+struct ConnectorAccess {
+    hosted:BrokerResult = BrokerResult {status:""} 
+    new_slot:bool = false
+    drive_expiry:i64 = 0
+    verified_at:u64 = 0
+    slack_slot:u64 = 1
+    linear_slot:u64 = 1
+    google_slot:u64 = 1
+    pending_slot:u64 = 1
+    snapshot_slot:u64 = 1
+    choices:Vec<PreviewChoice> = []
+    selected:str = ""
+    pending:Option<GrantAction> = .None
+    owner:str = ""
+    provider:str = ""
+    note:str = ""
+    removing:bool = false
+    token_binding:str = ""
+    previous_id:str = ""
+    previous_binding:str = ""
+    candidate_id:str = ""
+}
+
+fn grant_name(provider:str) -> str {
+    match provider {"slack" => "Slack", "linear-live" => "Linear", "linear" => "Linear", "notion" => "Notion", "google" => "Google Drive", "role-context" => "Role context", "repository-context" => "Repository paths", _ => mcp_label(provider)}
+}
+
+fn grant_slots(bot:FleetBot,provider:str) -> u64 {
+    if !profile_eligible(bot,provider) {return 0}
+    let label = match provider {"slack" => "Slack", "linear" => "Linear", "google" => "Google", _ => ""}
+    if label.is_empty() {return 1}
+    let count = 0u64
+    for assigned in bot.connectors {
+        if assigned == label {count = std.num.max(count,1u64)}
+        if assigned.starts_with("${label} (") && assigned.ends_with(")") {
+            let digits = assigned[label.len()+2..assigned.len()-1]
+            if digits.is_empty() || digits.len() > 6 || digits.starts_with("0") {continue}
+            let valid = true
+            let value = 0u64
+            for c in digits.chars() {
+                if c < 48 || c > 57 {valid = false;break}
+                value = value*10+(c-48).to_u64()
+            }
+            if valid {count = std.num.max(count,value)}
+        }
+    }
+    count
+}
+
+fn grant_slot(access:ConnectorAccess,provider:str) -> u64 {
+    match provider {"slack" => access.slack_slot,"linear" => access.linear_slot,"google" => access.google_slot,_ => 1}
+}
+
+fn grant_select_slot(mut s:State,provider:str,slot:u64) {
+    let i = s.desk.active
+    if !s.fleet_chat_enabled || s.fleet_session || s.fleet_tab != 2 || i >= s.fleet.len() ||
+        s.memory.slack || s.memory.access.pending.is_some() || slot == 0 || slot > grant_slots(s.fleet[i],provider) {return}
+    if grant_slot(s.memory.access,provider) == slot {return}
+    grant_reset_snapshot(mut s.memory)
+    s.memory.access.removing = false
+    s.memory.access.note = ""
+    s.memory.access.provider = provider.clone()
+    s.memory.access.owner = s.fleet[i].id.clone()
+    if provider == "slack" {s.memory.access.slack_slot = slot}
+    if provider == "linear" {s.memory.access.linear_slot = slot}
+    if provider == "google" {s.memory.access.google_slot = slot}
+    s.memory.snapshot_provider = provider.clone()
+    s.memory.access.snapshot_slot = slot
+}
+
+fn grant_reset_snapshot(mut m:FleetMemory) {
+    m.access.hosted = BrokerResult {status:""}
+    m.access.new_slot = false
+    m.access.drive_expiry = 0
+    m.access.verified_at = 0
+    m.detail = false
+    m.access.choices.clear()
+    m.access.selected = ""
+    m.verified = ""
+    m.access.token_binding = ""
+    m.access.previous_id = ""
+    m.access.previous_binding = ""
+    m.access.candidate_id = ""
+    m.status = ""
+    m.channels = ""
+    m.share = false
+    m.listing = false
+}
+
+fn grant_action(mut s:State,provider:str,op:GrantAction) {
+    let i = s.desk.active
+    if op == .Review || (op == .Browser && !desktop_supported(provider)) {return}
+    if op is .Apply(_) || op is .Discard(_) {
+        rotation_decide(mut s,provider,op)
+        return
+    }
+    if !s.fleet_chat_enabled || s.fleet_session || s.fleet_tab != 2 || i >= s.fleet.len() ||
+        !profile_eligible(s.fleet[i],provider) || s.memory.slack || s.memory.access.pending.is_some() {return}
+    if ext_provider(provider) && op == .Detail {return}
+    if op is .Slot(slot) {grant_select_slot(mut s,provider,slot);return}
+    let bot = s.fleet[i]
+    let slot = grant_slot(s.memory.access,provider)
+    if slot == 0 || slot > grant_slots(bot,provider) {return}
+    if op == .Confirm || op == .Keep {
+        if !s.memory.access.removing || s.memory.access.owner != bot.id || s.memory.access.provider != provider || s.memory.access.pending_slot != slot {return}
+        s.memory.access.removing = false
+        if op == .Keep {return}
+    }
+    if (op == .List || op == .Detail) && (provider != s.memory.snapshot_provider || s.memory.access.provider != provider ||
+        s.memory.access.owner != bot.id || s.memory.access.snapshot_slot != slot || s.memory.access.token_binding.is_empty() || s.memory.verified.is_empty()) {return}
+    if op is .Hosted(action,version) {hosted_action(mut s,provider,action,version);return}
+    let previous = if (op == .Reconnect || op == .Browser) && s.memory.access.owner == bot.id && s.memory.snapshot_provider == provider &&
+        s.memory.access.snapshot_slot == slot && !s.memory.access.token_binding.is_empty() {s.memory.verified.clone()} else {""}
+    let previous_binding = if previous.is_empty() {""} else {s.memory.access.token_binding.clone()}
+    if provider != s.memory.snapshot_provider {grant_reset_snapshot(mut s.memory)}
+    s.memory.access.provider = provider.clone()
+    s.memory.access.owner = bot.id.clone()
+    s.memory.access.note = ""
+    s.memory.access.pending_slot = slot
+    s.memory.access.removing = op == .Forget
+    if op == .Forget {return}
+    if op == .List || op == .Detail {
+        if op == .List {s.memory.access.choices.clear();s.memory.access.selected = ""}
+        s.memory.detail = false
+        s.memory.channels = "";s.memory.status = "";s.memory.share = false
+    }
+    else {grant_reset_snapshot(mut s.memory)}
+    s.memory.snapshot_provider = provider.clone()
+    s.memory.access.snapshot_slot = slot
+    if op == .Reconnect || op == .Browser || (desktop_supported(provider) && (op == .Check || op == .List || op == .Detail)) {
+        s.rotation_generation += 1
+        s.memory.access.previous_id = previous.clone()
+        s.memory.access.previous_binding = previous_binding.clone()
+    }
+    if ext_provider(provider) && op == .List {s.mcp_generation += 1}
+    s.memory.access.pending = .Some(op)
+}
+
+fn grant_valid(s:State,provider:str,owner:str) -> bool {
+    let i = s.desk.active
+    s.fleet_chat_enabled && !s.fleet_session && s.fleet_tab == 2 && i < s.fleet.len() &&
+        i < s.desk.spaces.len() && s.fleet[i].id == owner && s.desk.spaces[i].entry.key == "fleet/${owner}" &&
+        s.memory.access.owner == owner && s.memory.access.provider == provider &&
+        s.memory.access.pending.is_some() && profile_eligible(s.fleet[i],provider) &&
+        s.memory.access.pending_slot == grant_slot(s.memory.access,provider) &&
+        s.memory.access.pending_slot > 0 && s.memory.access.pending_slot <= grant_slots(s.fleet[i],provider)
+}
+
+fn grant_begin(mut pool:Vec<SlackProbe>,mut s:State,op:GrantAction,home:str) -> str
+    needs {ConnectorPrompt,FleetKeychain,std.Unsafe,std.sys.Fs,std.sys.Clock,std.sys.Process,std.os.Libc} {
+    let bot = s.fleet[s.desk.active]
+    let service = s.memory.access.provider
+    let slot = s.memory.access.pending_slot
+    if op == .Browser {
+        if !desktop_supported(service) {return "Unsupported sign-in."}
+        if desktop_client(home,service).is_none() {return if service == "linear" {LINEAR_SETUP} else {DRIVE_SETUP}}
+        let old = vault_slot_read(bot.id,service,slot) ?? ""
+        return drive_launch(mut pool,mut s,home,old,"","")
+    }
+    if op == .Reconnect {
+        let .Some(old) = vault_slot_read(bot.id,service,slot) else {return "No readable token in this slot. Use Add token for a new account."}
+        let .Some(candidate) = connector_prompt(bot,service,slot,true) else {return "Cancelled. Saved token unchanged."}
+        return rotation_begin(mut pool,s,old,candidate,profile_command(service))
+    }
+    if op == .Confirm {
+        if vault_slot_delete(bot.id,service,slot) {return "Removed from this Mac. The service token has not been revoked."}
+        return "No credential removed. Check Keychain access."
+    }
+    if ext_provider(service) && (op == .List || op == .Detail) {return "Use the assigned MCP reader."}
+    let reading = op == .List || op == .Detail
+    let target = s.memory.access.selected
+    if op == .Detail && service == "google" {return "File content preview is unavailable."}
+    if op == .Detail && !preview_member(s.memory.access,target) {return "Select an item again."}
+    if op != .Check && op != .Add && !reading {return "Cancelled."}
+    let entered = if op == .Add {connector_prompt(bot,service,slot)} else {vault_slot_read(bot.id,service,slot)}
+    let .Some(token) = entered else {
+        return if op == .Add {"No token added."} else {"Saved token unavailable. Check Keychain access or add a token."}
+    }
+    if desktop_supported(service) && op != .Add && token.starts_with("{") {
+        let .Some(session) = drive_session(token,service) else {return "Invalid saved session. Sign in again."}
+        if reading && (output_digest(token) != s.memory.access.token_binding || session.permission != s.memory.verified) {
+            grant_reset_snapshot(mut s.memory)
+            return "Saved account changed. Check again."
+        }
+        if drive_due(session,std.sys.Clock.wall().ns) {
+            return drive_launch(mut pool,mut s,home,token,session.grant.refresh,session.permission)
+        }
+        let request = if op == .Detail {detail_command(service,target)} else if reading {titles_command(service)} else {profile_command(service)}
+        if !profile_pipe(mut pool,bot,service,session.grant.access,request,reading) {return "Cannot verify access."}
+        if op == .Detail {pool[0].detail_id = target.clone()}
+        pool[0].account_slot = slot
+        pool[0].drive_identity = session.permission.clone()
+        pool[0].drive_expiry = session.grant.expires
+        pool[0].pending_secret = token.clone()
+        return ""
+    }
+    if !profile_token_valid(service,token) {return "Unsupported token format. Nothing was sent."}
+    if reading && !grant_token_matches(s.memory,service,token) {
+        grant_reset_snapshot(mut s.memory)
+        return "Token changed. Check the account again."
+    }
+    let cmd = if op == .Detail {detail_command(service,target)} else if op == .List {if service == "slack" {fleet_slack_command(true)} else {titles_command(service)}} else {profile_command(service)}
+    if !profile_pipe(mut pool,bot,service,token,cmd,reading) {return "Couldn’t start the verification request."}
+    pool[0].account_slot = slot
+    if op == .Detail {pool[0].detail_id = target.clone()}
+    if op == .Add || op == .Check {pool[0].pending_secret = token.clone()}
+    ""
+}
+
+fn grant_finish(mut s:State,op:GrantAction,result:str,saved:bool,binding:str) -> str {
+    if result.is_empty() || (op == .Detail && result.trim().is_empty()) {
+        if ext_provider(s.memory.access.provider) {
+            let reason = mcp_access_hint(s.memory.access.provider)
+            return if op == .Add {"Nothing saved. ${reason}"} else if op == .List {"No results. ${reason}"} else {"Access unconfirmed. ${reason}"}
+        }
+        if op == .Detail {return "No readable text. Check access or select another item."}
+        if op == .List {
+            if s.memory.access.provider == "slack" {return "Channel list unavailable. Check channels:read access."}
+            return "No titles available. Check access or try again."
+        }
+        if op == .Add {return "Verification failed. Nothing saved."}
+        return "Identity unconfirmed. Check the saved token or network."
+    }
+    if op == .Add && !saved {return "Verified, but Keychain could not add this token. Existing entries were left intact."}
+    if op == .List || op == .Detail {
+        s.memory.detail = op == .Detail
+        s.memory.channels = result.clone()
+        s.memory.status = result.clone()
+        return ""
+    }
+    s.memory.verified = result.clone()
+    s.memory.access.token_binding = binding.clone()
+    if op == .Add {"Saved in Keychain."} else {"Keychain token verified."}
+}
+
+fn grant_step(mut pool:Vec<SlackProbe>,mut s:State,home:str = "")
+    needs {ConnectorPrompt,FleetKeychain,std.Unsafe,std.sys.Fs,std.sys.Clock,std.sys.Process,std.os.Libc} {
+    let owner = s.memory.access.owner.clone()
+    let provider = s.memory.access.provider.clone()
+    if grant_valid(s,provider,owner) && (pool.is_empty() || (pool[0].owner == owner && pool[0].provider == provider && pool[0].account_slot == s.memory.access.pending_slot && pool[0].detail_id == s.memory.access.selected)) {
+        if s.memory.access.pending is .Some(op) {
+            if op is .Hosted(action,_) {
+                if action == .Login {
+                    if identity_step(mut pool,mut s) {return}
+                } else if hosted_step(mut pool,mut s,action) {return}
+            } else
+            if !pool.is_empty() && !pool[0].drive_client_hash.is_empty() && op != .Review && !(op is .Apply(_)) {
+                if drive_step(mut pool,mut s,op) {return}
+            } else if op == .Review || op is .Apply(_) || (!pool.is_empty() && (pool[0].rotation != 0 || op == .Reconnect)) {
+                if rotation_step(mut pool,mut s,op) {return}
+            } else {
+                let note = if pool.is_empty() {grant_begin(mut pool,mut s,op,home)} else {""}
+                if !note.is_empty() {s.memory.access.note = move note}
+                else if !pool[0].drive_client_hash.is_empty() || pool[0].rotation != 0 {return}
+                else {
+                    let .Some(result) = slack_poll(mut pool[0]) else {return}
+                    if !pool[0].drive_identity.is_empty() && op == .Check && result != pool[0].drive_identity {result = ""}
+                    if !result.is_empty() && pool[0].drive_expiry > 0 {s.memory.access.drive_expiry = pool[0].drive_expiry}
+                    let saved = op == .Add && !result.is_empty() && vault_slot_add(owner,provider,s.memory.access.pending_slot,pool[0].pending_secret)
+                    if op == .List && !result.is_empty() {
+                        if provider == "google" {s.memory.access.choices.clear()}
+                        else {s.memory.access.choices = preview_choices(provider,pool[0].data,result)}
+                    }
+                    let binding = if op == .Check || op == .Add {output_digest(pool[0].pending_secret)} else {""}
+                    let outcome = grant_finish(mut s,op,result,saved,binding)
+                    s.memory.access.note = move outcome
+                }
+            }
+        }
+    }
+    if !pool.is_empty() {try {slack_close(pool.swap_remove(0)?)} catch {_ => {}}}
+    if !s.memory.verified.is_empty() && s.memory.access.verified_at == 0 {s.memory.access.verified_at = std.sys.Clock.now()}
+    s.memory.access.new_slot = false
+    s.memory.access.candidate_id = ""
+    s.memory.access.previous_id = ""
+    s.memory.access.previous_binding = ""
+    s.memory.access.pending = .None
+    s.refresh = true
+}

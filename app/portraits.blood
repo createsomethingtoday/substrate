@@ -1,0 +1,175 @@
+namespace substrate
+
+// Local opt-in artwork is a sibling of the binary. No profile search, loose
+// filename lookup, archive access or network fallback is performed at runtime.
+struct Portrait { key:str, name:str, handle:ui.ImageId, circle:ui.ImageId }
+
+const ARTWORK:[(str,str,str);8] = [
+    ("local/kata","Kata","ac064d482ff399d0"),
+    ("local/bobbin","Bobbin","2577bd58b7af8a7c"),
+    ("local/folio","Folio","3f88f4f7136009b2"),
+    ("local/canon","Canon","5c472db2023283b2"),
+    ("local/loupe","Loupe","437c9649e584b909"),
+    ("local/scout","Scout","7e5d438acec281c3"),
+    ("local/pennant","Pennant","5d66d95a489a7da4"),
+    ("local/nib","Nib","036f43b7be7da872")
+]
+
+fn read_portrait(base:str,name:str,revision:str) -> Option<image.Image> needs {std.sys.Fs} {
+    let folder = "${base}/portraits"
+    try {
+        if !(std.sys.Fs.lstat(folder)?.kind is .Dir) {return .None}
+        let path = "${folder}/${std.text.ascii_lower_str(name)}.png"
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path,2097152)?
+        let hash = std.enc.hex_str_in(std.crypto.sha256(bytes.view_of()),.Lower)
+        if revision.len() != 16 || !hash.starts_with(revision) {return .None}
+        let pixels = image.png_decode(bytes.view_of(),image.Caps {max_pixels:262144,max_chunks:512},.Libpng)?
+        if pixels.w != 512 || pixels.h != 512 || pixels.pixels.len() != 1048576 {return .None}
+        .Some(image.resize(pixels,96,96)?)
+    } catch { _ => .None }
+}
+
+fn portrait_key(entry:Entry) -> str {
+    if entry.kind != .Bot {return ""}
+    if entry.name == "Nib" && entry.key == "imported/02eae8d5f169325b41113072a1fc0a853e7b72a48766ba2ed71de4cbd432b1dd" {return "local/nib"}
+    entry.key.clone()
+}
+
+// The Metal image primitive draws a rectangular texture even with a rounded
+// style. Rasterize corner coverage once per window, never per frame.
+fn portrait_texture(pixels:[u8],radius:f32) -> Vec<u8> {
+    let out = Vec.filled<u8>(96*96*4,0u8)
+    if pixels.len() != out.len() {return move out}
+    for y in 0..96u64 {
+        let dy = std.num.max(0.0,radius-std.num.min(y,95-y).to_f32()-0.5)
+        for x in 0..96u64 {
+            let dx = std.num.max(0.0,radius-std.num.min(x,95-x).to_f32()-0.5)
+            let cover = std.num.min(1.0,std.num.max(0.0,radius+0.5-std.f32.sqrt(dx*dx+dy*dy)))
+            let at = (y*96+x)*4
+            for i in 0..3u64 {out[at+i] = pixels[at+i]}
+            out[at+3] = (pixels[at+3].to_u64().to_f32()*cover).to_u64().to_u8()
+        }
+    }
+    move out
+}
+
+fn append_portrait(mut out:Vec<Portrait>,mut win:ui.Window,base:str,key:str,name:str,revision:str) needs {ui.WindowHost,std.sys.Fs} {
+    let .Some(img) = read_portrait(base,name,revision) else {return}
+    let tile = portrait_texture(img.pixels.view_of(),23.0)
+    let handle = win.upload_image(tile.view_of(),96,96)
+    if handle.is_none() {return}
+    let small = portrait_texture(img.pixels.view_of(),48.0)
+    let circle = win.upload_image(small.view_of(),96,96)
+    if circle.is_none() {win.release_image(handle);return}
+    out.push(Portrait {key:key.clone(),name:name.clone(),handle,circle})
+}
+
+// Never associate a custom or imported profile with a starter by name alone.
+fn starter_revision(b:FleetBot) -> str {
+    if !b.folder.is_empty() || !b.avatar.is_empty() {return ""}
+    if b.id=="starter-canon" && b.name=="Canon" {return "5c472db2023283b2"}
+    if b.id=="starter-flick" && b.name=="Flick" {return "f4b1cb3664744d1b"}
+    if b.id=="starter-nib" && b.name=="Nib" {return "036f43b7be7da872"}
+    if b.id=="starter-loupe" && b.name=="Loupe" {return "437c9649e584b909"}
+    ""
+}
+
+fn starter_portraits(s:State,mut win:ui.Window,base:str) -> Vec<Portrait> needs {ui.WindowHost,std.sys.Fs} {
+    let out = Vec.new<Portrait>()
+    if base.is_empty() {return move out}
+    for b in s.fleet {
+        let revision = starter_revision(b)
+        if revision.is_empty() {continue}
+        append_portrait(mut out,mut win,base,"fleet/${b.id}",b.name,revision)
+    }
+    move out
+}
+
+fn load_portraits(d:Desk,base:str,mut win:ui.Window) -> Vec<Portrait> needs {ui.WindowHost,std.sys.Fs} {
+    let out = Vec.new<Portrait>()
+    if base.is_empty() {return move out}
+    for record in ARTWORK {
+        let (key,name,revision) = record
+        let visible = false
+        for space in d.spaces {
+            if space.entry.name == name && portrait_key(space.entry) == key {visible = true;break}
+        }
+        if !visible {continue}
+        append_portrait(mut out,mut win,base,key,name,revision)
+    }
+    move out
+}
+
+fn original_portrait(s:State,mut v:ui.View<Msg>,entry:Entry,size:f32,circle:bool) -> bool {
+    let key = portrait_key(entry)
+    for p in s.portraits {
+        if key == p.key && entry.name == p.name {
+            let style = v.style(ui.Style {radius:if circle {size*0.5} else {size*0.24},clip_children:true})
+            v.image_styled("original",ui.Size {w:size,h:size},if circle {p.circle} else {p.handle},style)
+            v.decorative()
+            return true
+        }
+    }
+    false
+}
+
+fn attach_portraits<W: std.Storable>(mut runner:ui.app.Runner<W,Msg>,mut s:State,base:str) -> bool needs {ui.WindowHost,std.sys.Fs} {
+    let lease = runner.take_slot(0)
+    if move lease is .Some(slot) {
+        for p in s.portraits {slot.sh.release_image(p.handle);slot.sh.release_image(p.circle)}
+        if s.fleet.is_empty() {s.portraits = load_portraits(s.desk,base,mut slot.sh)}
+        else {
+            if s.active_space_id == "create-something" {
+                s.portraits = starter_portraits(s,mut slot.sh,base)
+                for p in fleet_portraits(s,mut slot.sh) {s.portraits.push(p.clone())}
+            } else {
+                s.portraits = migrated_fleet_portraits(s,mut slot.sh)
+            }
+            if s.connector_art.is_empty() {s.connector_art=connector_images(base,mut slot.sh)}
+            if s.webflow_art.is_empty() || s.spaces.len() > 2 {
+                for p in s.webflow_art {
+                    slot.sh.release_image(p.handle)
+                    if p.circle.raw != p.handle.raw {slot.sh.release_image(p.circle)}
+                }
+                s.webflow_art = space_portraits(s, mut slot.sh)
+            }
+            if !s.spaces.is_empty() && s.space_art.is_empty() {s.space_art=space_images(s.space_home,base,mut slot.sh)}
+            for i in 0..s.fleet.len() {if local_art(s,mut slot.sh,s.active_store_root,i) is .Some(p) {s.portraits.push(p.clone())}}
+        }
+        runner.restore_slot(0,move slot)
+        runner.invalidate_all()
+        return true
+    }
+    false
+}
+
+fn migrated_fleet_portraits(s:State,mut win:ui.Window) -> Vec<Portrait> needs {ui.WindowHost,std.sys.Fs} {
+    let out = Vec.new<Portrait>()
+    if !portable_home(s.space_home) || s.active_space_id == "create-something" {return move out}
+    let dir = "${migrate_spaces_root(s.space_home)}/${s.active_space_id}"
+    if !archive_directory(dir) {return move out}
+    for b in s.fleet {
+        if !inv_leaf(b.folder) {continue}
+        let .Some(img) = read_portrait(dir,b.folder,b.avatar) else {continue}
+        let tile = portrait_texture(img.pixels.view_of(),23.0)
+        let round = portrait_texture(img.pixels.view_of(),48.0)
+        let handle = win.upload_image(tile.view_of(),96,96)
+        let circle = win.upload_image(round.view_of(),96,96)
+        if !handle.is_none() && !circle.is_none() {
+            out.push(Portrait {key:"fleet/${b.id}",name:b.name.clone(),handle,circle})
+        }
+    }
+    move out
+}
+
+fn fleet_portraits(s:State,mut win:ui.Window,root:str = FLEET_ROOT) -> Vec<Portrait> needs {ui.WindowHost,std.sys.Fs} {
+    let out = Vec.new<Portrait>()
+    for b in s.fleet {
+        if b.avatar.is_empty() || !inv_leaf(b.name) {continue}
+        let .Some(img) = read_portrait(root,b.name,b.avatar) else {continue}
+        let tile = portrait_texture(img.pixels.view_of(),23.0)
+        let handle = win.upload_image(tile.view_of(),96,96)
+        if !handle.is_none() {out.push(Portrait {key:"fleet/${b.id}",name:b.name.clone(),handle,circle:handle})}
+    }
+    move out
+}

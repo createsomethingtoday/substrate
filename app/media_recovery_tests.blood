@@ -1,0 +1,87 @@
+namespace substrate
+
+test "mixed history reopens unchanged without media requests approvals or dispatch" {
+    provide { std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let pool = Vec.new<Worker>()
+        defer shutdown(move pool)
+        let (pid,seed) = std.sys.Fs.temp_seed("mixed-recovery")
+        let root = ".blood/mixed-recovery-${pid}-${seed}"
+        std.sys.Fs.create_dir_mode(root,448u32)?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let s = State { desk:new_desk(),local:true }
+        assert open_history_sample(mut s.desk)
+        let at = current(s.desk)
+        let who = s.desk.spaces[at.space].entry.key.clone()
+        s.desk.items.push(Item { owner:move who,chat:0,body:"Review the proof?",question:true })
+        draft(mut s.desk,"Keep my note")
+        assert submit(mut s.desk) == .Note
+        draft(mut s.desk,"Leave this unsent")
+        assert read_history(mut pool,mut s,exe)
+        history_input(mut s,.Restore)
+        pump_once(mut pool,mut s,exe,root)
+        let file = "${root}/desk.json"
+        let original = std.sys.Fs.read_text(file)?
+        assert original == std.json.encode(s.desk) && !original.contains("assets.invalid")
+        for i in 0..3u64 {
+            history_input(mut s,.Compare)
+            history_input(mut s,.PickResult(2,i))
+            history_input(mut s,.Media(i))
+            let tab = if i == 0 { MediaTab.Saved } else if i == 1 { MediaTab.Later } else { MediaTab.Text }
+            history_input(mut s,.MediaSide(i,.Saved,tab))
+            assert media_shown(s) == .Some(tab)
+            let cmds = ui.Cmds.new<Msg>()
+            on(mut s,.Send,mut cmds)
+            on(mut s,.Prompt("/task discard"),mut cmds)
+            on(mut s,.Decide(fixture_vote(),true),mut cmds)
+            for action in [HistoryAction.Restore,.Retry,.Read,.Change,.LongOutput(i),.Timeline(i),.Fields(i,true)] {
+                history_input(mut s,action)
+            }
+            pump_once(mut pool,mut s,exe,root)
+            assert media_shown(s) == .Some(tab) && pool.is_empty() && !s.dirty && s.vote.is_none()
+            assert std.sys.Fs.read_text(file)? == original && std.json.encode(s.desk) == original
+            let .Some(d) = load_desk(root) else { assert false; return }
+            s = State { desk:move d,local:true }
+            pump_once(mut pool,mut s,exe,root)
+            assert media_shown(s).is_none() && s.history.stage == .Closed && pool.is_empty()
+            assert active_chat(s.desk.spaces[at.space].chats[at.chat]) == false
+            assert std.json.encode(s.desk) == original && read_history(mut pool,mut s,exe) && s.history.missing == 0
+        }
+    }
+}
+
+test "mixed history refuses stale tabs and a changed invocation then offers a fresh retry" {
+    provide { std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let pool = Vec.new<Worker>()
+        defer shutdown(move pool)
+        let s = restored_sample()
+        let at = current(s.desk)
+        let original = std.json.encode(s.desk)
+        history_input(mut s,.Compare)
+        history_input(mut s,.LongOutput(2))
+        history_input(mut s,.Media(2))
+        assert media_shown(s).is_none()
+        history_input(mut s,.Back)
+        history_input(mut s,.Media(2))
+        let prior = s.history.token
+        history_input(mut s,.MediaSide(1,.Saved,.Text))
+        history_input(mut s,.MediaSide(2,.Later,.Text))
+        assert media_shown(s) == .Some(.Saved) && s.history.token == prior
+        history_input(mut s,.MediaSide(2,.Saved,.Text))
+        history_input(mut s,.MediaSide(2,.Text,.Saved))
+        history_action(mut s,at,prior,.Back)
+        assert s.history.token != prior && media_shown(s) == .Some(.Saved)
+        let old = s.history.token
+        s.history.reader.entries[4].middle[3].text[0] = "Replaced"
+        history_input(mut s,.MediaSide(2,.Saved,.Later))
+        assert s.history.stage == .Failed && s.history.reader.issue == .Changed && s.history.comparison.is_none()
+        history_action(mut s,at,old,.Back)
+        assert s.history.stage == .Failed && s.history.token != old
+        history_input(mut s,.Retry)
+        assert drain_processes(mut pool,mut s,exe)
+        history_input(mut s,.Compare)
+        history_input(mut s,.Media(2))
+        assert media_shown(s) == .Some(.Saved) && std.json.encode(s.desk) == original && pool.is_empty()
+    }
+}

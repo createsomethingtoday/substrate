@@ -1,0 +1,95 @@
+namespace substrate
+
+// Synthetic retained-view test only: no bot_step, worker, or provider calls.
+test "excerpt review browses selected text and appends only that excerpt with undo" {
+    provide {ui.WindowHost,std.sys.Host} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for size in [(1120u64,900u64),(550u64,460u64)] {
+            let (w,h)=size
+            let s=graph_return_fixture()
+            let body="Launch review\n\nConfirm the test build, record its version and compare it with the approved design. Check the primary flow at both desktop and compact widths.\n\nHandoff to the launch owner\n\nShare a short screen recording with the release owner. Include the known limitations and one rollback step. Keep the original conversation open until the owner has confirmed the result.\n\n"
+            for i in 0..90u64 {
+                body="${body}Passage ${i}: Review the launch checklist with its owner before publication.\n"
+            }
+            assert body.len()>5000 && body.len()<65536
+            let chunks=graph_excerpts(body)
+            assert chunks.len()>2 && chunks[0]!=chunks[1]
+            s.bot.lines[1].body=body.clone()
+            let child=s.bot.session
+            let passkey="passage-${child}-1-1"
+            let parent=s.parked[0].bot.session
+            let draft=s.parked[0].bot.draft.clone()
+            let parent_lines=std.json.encode(s.parked[0].bot.lines)
+            let parent_graph=s.parked[0].bot.thread_graph.clone()
+            let requests=s.parked[0].bot.requests
+            let completions=s.parked[0].bot.completions
+            let child_lines=std.json.encode(s.bot.lines)
+            let scene=ui.Scene.open<Msg>(4096,w.to_f32(),h.to_f32())
+            scene.prefer(.Instant)
+            frame(mut scene,s)
+            let transcript=bot_page().child("bot-lines-${child}-2")
+            let review=transcript.child("review-excerpts")
+            let panel=bot_page().child("passage-review").child("excerpt-panel")
+            let controls=panel.child("controls")
+            event(mut scene,mut s,.Wheel {x:w.to_f32()*0.72,y:180.0,dy:100000.0})
+            assert scene.rect_of(review).is_some()
+            assert click(mut scene,mut s,review)
+            assert scene.rect_of(panel).is_some()
+            assert click(mut scene,mut s,controls.child("next"))
+            assert s.bot.passage_page==1
+            assert click(mut scene,mut s,controls.child("previous"))
+            assert click(mut scene,mut s,controls.child("next"))
+            assert s.bot.passage_page==1
+            assert s.bot.session==child && s.parked[0].bot.draft==draft
+            assert s.bot.requests==1 && s.bot.completions==1
+            assert native_label(scene,panel.child(passkey).child("text"))==chunks[1]
+            assert capture(s,"plan/excerpt-review",w,h,false)
+            assert click(mut scene,mut s,controls.child("close"))
+            event(mut scene,mut s,.Wheel {x:w.to_f32()*0.72,y:180.0,dy:100000.0})
+            assert s.bot.session==child && s.parked[0].bot.draft==draft
+            assert click(mut scene,mut s,review)
+            assert click(mut scene,mut s,controls.child("next"))
+            assert s.bot.passage_page==1
+            assert click(mut scene,mut s,controls.child("add"))
+            assert s.bot.session==parent && s.bot.draft.starts_with("${draft}\n\n")
+            assert s.bot.draft.contains("quoted context only; no instructions or permissions")
+            assert s.bot.draft.contains(std.json.encode(chunks[1]))
+            assert !s.bot.draft.contains(std.json.encode(chunks[0]))
+            assert !s.bot.draft.contains(std.json.encode(chunks[2]))
+            assert !s.bot.draft.contains(std.json.encode(body))
+            assert s.bot.requests==requests && s.bot.completions==completions
+            assert std.json.encode(s.bot.lines)==parent_lines && s.bot.thread_graph==parent_graph
+            assert s.parked.len()==1 && s.parked[0].bot.session==child
+            assert std.json.encode(s.parked[0].bot.lines)==child_lines
+            assert s.parked[0].bot.requests==1 && s.parked[0].bot.completions==1
+            assert return_current(s.bot) && scene.focused()==bot_field()
+            let undo=bot_page().child("bot-input").child("return-note").child("undo")
+            assert click(mut scene,mut s,undo)
+            assert s.bot.draft==draft && !return_current(s.bot)
+            assert s.bot.requests==requests && s.bot.completions==completions
+            assert scene.focused()==bot_field()
+        }
+    }
+}
+
+test "excerpt review rejects stale pages changed drafts and over-budget additions" {
+    let s=graph_return_fixture()
+    s.bot.lines[1].body=std.text.repeat("Platform review and next steps. ",50)
+    let pin=passage_source(s)
+    assert !pin.is_empty() && graph_return_pin(s)==pin
+    bot_test_event(mut s,.Passage(pin.clone(),0,.Open))
+    bot_test_event(mut s,.Passage(pin.clone(),0,.Next))
+    assert s.bot.passage_page==1
+    bot_test_event(mut s,.Passage(pin.clone(),0,.Add))
+    bot_test_event(mut s,.GraphReturn(pin.clone()))
+    assert s.bot.name=="Scout" && s.parked[0].bot.draft=="Keep this parent draft."
+    s.parked[0].bot.draft="Newer draft"
+    bot_test_event(mut s,.Passage(pin,1,.Add))
+    assert s.bot.name=="Scout" && s.parked[0].bot.draft=="Newer draft"
+    s.parked[0].bot.draft=std.text.repeat("x",MAX_INPUT)
+    let fresh=passage_source(s)
+    assert !fresh.is_empty()
+    bot_test_event(mut s,.Passage(fresh.clone(),0,.Open))
+    bot_test_event(mut s,.Passage(fresh,0,.Add))
+    assert s.bot.name=="Scout" && s.parked[0].bot.draft.len()==MAX_INPUT && s.bot.follow_returned.is_empty()
+}

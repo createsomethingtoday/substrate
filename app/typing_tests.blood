@@ -1,0 +1,49 @@
+namespace substrate
+
+test "typing burst preserves draft and caret beyond accessible hint length" {
+    for burst in [false,true] {
+        let s=conversation_sample()
+        s.bot.draft=""
+        s.bot.stage=.Ready
+        let scene=ui.Scene.open<Msg>(4096,if burst {550.0} else {1120.0},if burst {460.0} else {740.0})
+        scene.prefer(.Instant)
+        frame(mut scene,s)
+        assert click(mut scene,mut s,bot_field())
+        let text="Let's work with the team to organize socials around a review for the coming week and beyond"
+        for i in 0..text.len() {
+            scene.input_with(mut s,.Commit {text:text[i..i+1].clone()},render,dispatch)
+            if !burst || i%7==0 {frame(mut scene,s)}
+            assert s.bot.draft==text[0..i+1]
+            let .Some(c)=scene.eph.caret else {assert false;return}
+            assert c.at.to_u64()==i+1
+        }
+        frame(mut scene,s)
+        event(mut scene,mut s,.Commit {text:" café 🌿"})
+        event(mut scene,mut s,.Key {key:.Left})
+        event(mut scene,mut s,.Commit {text:"fresh "})
+        assert s.bot.draft=="${text} café fresh 🌿"
+        event(mut scene,mut s,.Key {key:.Char(97u32),mods:ui.Mods {cmd:true}})
+        event(mut scene,mut s,.Commit {text:"Replacement"})
+        assert s.bot.draft=="Replacement"
+        assert scene.focused()==bot_field()
+    }
+}
+
+test "typing long bot roles preserves the end of the draft" {
+    provide {std.sys.Host} {
+        let root=sub_scratch()?
+        defer {let _=try std.sys.Fs.remove_tree(root)}
+        let s=fleet_picker_fixture()
+        fleet_enable(mut s,root)
+        s.autonomous=true
+        let scene=ui.Scene.open<Msg>(4096,1120.0,740.0)
+        scene.prefer(.Instant)
+        frame(mut scene,s)
+        assert click(mut scene,mut s,ui.key("fleet").child("roster").child("group").child("new-bot"))
+        assert click(mut scene,mut s,ui.key("custom").child("role"))
+        let role="Review the weekly project plan and identify gaps in the schedule."
+        event(mut scene,mut s,.Commit {text:role.clone()})
+        event(mut scene,mut s,.Commit {text:" Then summarize."})
+        assert s.custom.role=="${role} Then summarize."
+    }
+}

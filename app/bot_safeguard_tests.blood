@@ -1,0 +1,185 @@
+namespace substrate
+
+test "bot chat disallows any deviation from the one approved request" {
+    let b = BotChat {key:"local/kata",draft:BOT_CHECK_TEXT}
+    let w = ChatWire {phase:.Ready,thread:"fixture"}
+    let .Some(wire) = chat_wire_send(mut w,BOT_CHECK_TEXT) else { assert false; return }
+    assert bot_fixed_input(b,wire,"fixture")
+    assert !bot_fixed_input(b,wire,"other")
+    for bad in [wire.replace(BOT_CHECK_TEXT,PLAN_PROMPT),wire.replace(BOT_CHECK_TEXT,"${BOT_CHECK_TEXT}."),
+        wire.replace("\"id\":4","\"id\":5"),wire.replace("turn/start","turn/steer"),
+        wire.replace("\"input\":","\"tools\":[],\"input\":"),"${wire}\n${wire}"] {
+        assert bad != wire && !bot_fixed_input(b,bad,"fixture")
+    }
+    b.draft = PLAN_PROMPT
+    assert !bot_fixed_input(b,wire,"fixture")
+    b.draft = BOT_CHECK_TEXT
+    b.key = "local/folio"
+    assert !bot_fixed_input(b,wire,"fixture")
+    b.key = "local/kata"
+    b.requests = 1
+    assert !bot_fixed_input(b,wire,"fixture")
+    b.requests = 0
+    b.lines.push(Line {id:1,body:"private"})
+    assert !bot_fixed_input(b,wire,"fixture")
+}
+
+test "bot chat transport omits inherited environment and private desk paths" {
+    let fake = "/Users/synthetic"
+    let root = "/private/tmp/substrate-blood-example"
+    for connected in [true,false] {
+        let cmd = bot_server_command("/fixture/binary",root,if connected { fake } else { "" },connected)
+        assert cmd.program == SUB_SANDBOX && cmd.cwd == "${root}/empty"
+        let .Some(env) = cmd.env else { assert false; return }
+        assert env.len() == 5 && env[4] == "CODEX_CA_CERTIFICATE=/private/etc/ssl/cert.pem" &&
+            env[0] == SUB_PATH && env[1] == "HOME=${root}/home" &&
+            env[2] == "TMPDIR=${root}/tmp" && env[3] == "CODEX_HOME=${root}/profile"
+        assert cmd.args[0] == "-p" && cmd.args[2] == "/fixture/binary"
+        let rules = cmd.args[1]
+        assert rules.contains("(deny process-exec)") && rules.contains("(deny file-write*)")
+        assert rules.contains("(deny network*)") == !connected
+        assert rules.contains("(allow file-read* (literal \"${fake}/.codex/auth.json\"))") == connected
+        assert rules.contains("(deny file-write* (literal \"${fake}/.codex/auth.json\")") == connected
+        assert !rules.contains("config.toml") && !rules.contains("/.orca") && !rules.contains("Application Support")
+        if !connected { assert !rules.contains("auth.json") && !rules.contains(fake) }
+        for flag in ["app-server","stdio://",r#"model_provider="openai""#,r#"forced_login_method="chatgpt""#,
+            r#"history.persistence="none""#,r#"web_search="disabled""#,"mcp_servers={}","features.apps=false",
+            "features.shell_tool=false","features.hooks=false","features.plugins=false","project_doc_max_bytes=0"] {
+            assert cmd.args.contains(flag)
+        }
+        for flag in cmd.args {
+            assert !flag.contains(BOT_CHECK_TEXT) && !flag.contains("turn/start") && !flag.contains("API_KEY")
+        }
+    }
+    let opener = bot_opening("local/kata")
+    assert opener.contains("Kata") && !opener.contains(BOT_CHECK_TEXT) && !opener.contains("local note")
+    assert PLAN_ACCOUNT.contains("\"refreshToken\":false")
+}
+
+test "bot chat synthetic sign-in link is read-only in policy and removed without following it" {
+    provide { std.sys.Host } {
+        let home = sub_scratch()?
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        let root = sub_scratch()?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let path = "${home}/.codex/auth.json"
+        assert sub_prepare(root)
+        assert !bot_link_signin(root,home)
+        std.sys.Fs.create_dir_mode("${home}/.codex",448u32)?
+        std.sys.Fs.write_atomic(path,b"test-only-marker")?
+        assert bot_link_signin(root,home)
+        assert std.sys.Fs.read_link("${root}/profile/auth.json")? == path
+        assert !bot_link_signin(root,home)
+        assert bot_remove(root)
+        assert !std.sys.Fs.exists(root)? && sub_artifact(path)? == "test-only-marker"
+        let other = sub_scratch()?
+        defer { let _ = try std.sys.Fs.remove_tree(other) }
+        std.sys.Fs.symlink("${home}/.codex","${other}/profile")?
+        assert !bot_remove(other) && !bot_link_signin(other,home)
+        assert sub_artifact(path)? == "test-only-marker"
+        std.sys.Fs.remove("${other}/profile")?
+        assert bot_remove(other)
+    }
+}
+
+test "bot chat consumes its one-use guard even when a write is ambiguous" {
+    provide { std.sys.Host } {
+        let root = sub_scratch()?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let marker = "synthetic-rehearsal"
+        let plan = "${root}/plan.json"
+        let dir = "${root}/trial"
+        let claim = BotClaim {reserved:bot_stamp(),proof_sha256:output_digest(marker)}
+        let body = "${std.json.encode(claim)}\n"
+        let proof = output_digest(body)
+        assert sub_write_once(root,"plan.json",marker) && sub_reserve(dir,body)
+        assert bot_unused_claim(dir,plan,proof)
+        assert !bot_unused_claim(dir,plan,output_digest("wrong guard"))
+        assert !bot_mark_attempt(dir,"invalid proof")
+        assert bot_mark_attempt(dir,proof)
+        let once = sub_artifact("${dir}/attempt.json")?
+        assert !bot_unused_claim(dir,plan,proof) && !bot_mark_attempt(dir,proof)
+        assert sub_artifact("${dir}/attempt.json")? == once && !sub_reserve(dir,body)
+        let interrupted = "${root}/interrupted"
+        assert sub_reserve(interrupted,body) && sub_write_once(interrupted,"attempt.json","{")
+        assert !bot_unused_claim(interrupted,plan,proof) && !bot_mark_attempt(interrupted,proof)
+        let bad = body.replace("\"attempts\":1","\"attempts\":2")
+        assert bad != body && sub_reserve("${root}/double",bad)
+        assert !bot_unused_claim("${root}/double",plan,output_digest(bad))
+    }
+}
+
+test "bot chat deadline includes setup and follows the faster of two clocks" {
+    let start = BotBudget {mono:100,wall:100}
+    assert bot_remaining(start,100,100) == 90_000_000_000
+    assert bot_remaining(start,101,13_000_000_100) == 77_000_000_000
+    assert bot_remaining(start,89_000_000_100,100) == 1_000_000_000
+    assert bot_remaining(start,101,90_000_000_100) == 0
+    assert bot_remaining(start,90_000_000_100,100) == 0
+    assert bot_remaining(start,98,100) == 0 && bot_remaining(start,100,98) == 0
+}
+
+test "bot guard regression retired stdin probes are unavailable in the new desktop" {
+    provide { std.sys.Host } {
+        let root = sub_scratch()?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let exe = std.sys.Fs.resolve("substrate")?
+        for retired in ["--codex-inspect","--codex-plan-preflight","--codex-plan-test"] {
+            // Empty environment and empty input. There is no upstream process.
+            assert startup_check(exe,root,retired) == 2u8
+        }
+        assert std.sys.Fs.list(root)?.is_empty()
+    }
+}
+
+test "bot chat hidden account button cannot proceed without authority" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let s = bot_test_state()
+        let runner = ui.app.Runner.open_headless<ui.app.Main,Msg>(.Scale1x)
+        defer runner.close()
+        runner.set_idle_wait_ms(0)
+        let original = std.json.encode(s.desk)
+        assert runner.next(mut s,shell,draw,on)
+        assert host_press(mut runner,provider_button())
+        assert runner.next(mut s,shell,draw,on)
+        assert host_press(mut runner,bot_page().child("providers").child("detail").child("actions").child("connect"))
+        assert runner.next(mut s,shell,draw,on)
+        assert s.bot.stage == .Connecting && s.bot.route == .Codex && s.bot.requests == 0
+        let pool = Vec.new<BotWorker>()
+        defer bot_shutdown(move pool)
+        bot_step(mut pool,mut s,"",BotAccess {})
+        assert s.bot.stage == .Failed && s.bot.issue == .Unsupported && pool.is_empty()
+        assert !s.bot.opened && !s.bot.account_checked && s.bot.requests == 0 && std.json.encode(s.desk) == original
+    }
+}
+
+// Historical guard checks operate exclusively in throwaway fixture directories.
+fn sub_reserve(folder: str, guard: str) -> bool needs { std.sys.Fs } {
+    try {
+        if std.sys.Fs.exists(folder)? { return false }
+        std.sys.Fs.create_dir_mode(folder,448u32)?
+        if !sub_write_once(folder,"send-guard.json",guard) { return false }
+        true
+    } catch { _ => false }
+}
+
+fn bot_unused_claim(folder: str, rehearsal: str, digest: str) -> bool needs { std.sys.Fs } {
+    try {
+        if !(std.sys.Fs.lstat(folder)?.kind is .Dir) || std.sys.Fs.exists("${folder}/attempt.json")? ||
+           std.sys.Fs.exists("${folder}/result.json")? { return false }
+        let raw = sub_artifact("${folder}/send-guard.json")?
+        let guard = std.json.decode<BotClaim>(raw)?
+        output_digest(raw) == digest && bot_claim_matches(guard,output_digest(sub_artifact(rehearsal)?),raw)
+    } catch { _ => false }
+}
+
+fn bot_fixed_input(b: BotChat, wire: str, thread: str) -> bool {
+    !thread.is_empty() && b.key == "local/kata" && b.requests == 0 && b.lines.is_empty() &&
+        b.draft == BOT_CHECK_TEXT && wire == bot_expected_wire(thread)
+}
+
+fn bot_mark_attempt(folder: str, digest: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if !sub_digest(digest) { return false }
+    let attempt = BotClaim {proof_sha256:digest.clone(),reserved:bot_stamp()}
+    sub_write_once(folder,"attempt.json","${std.json.encode(attempt)}\n")
+}

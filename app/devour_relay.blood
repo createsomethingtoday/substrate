@@ -1,0 +1,96 @@
+namespace substrate
+
+struct DevourRecord {
+    ns:i64
+    id:u64
+    event:DevourEvent
+    value:u64
+}
+
+fn devour_parse(leaf:str) -> Option<DevourRecord> {
+    if leaf.len()>96 || !leaf.starts_with("dv.") {return .None}
+    let parts=leaf.split(".")
+    if parts.len()!=5 {return .None}
+    try {
+        let ns=std.num.parse_i64(parts[1])?
+        let id=std.num.parse_u64(parts[2])?
+        let value=std.num.parse_u64(parts[4])?
+        if ns<=0 {return .None}
+        for e in [DevourEvent.Dispatch,.Launched,.LaunchFailed,.Progress,.Stalled,.Resumed,.Completed,
+            .Failed,.Cancelled,.ScheduledOk,.ScheduledFailed,.ScheduledSkipped,.ScheduledUncertain,.Beat,.BeatFail] {
+            if leaf=="dv.${ns}.${id}.${devour_kind(e)}.${value}" {return .Some(DevourRecord {ns,id,event:e,value})}
+        }
+    } catch {_ => return .None}
+    .None
+}
+
+fn devour_body(r:DevourRecord) -> str {
+    let level=match r.event {
+        .Failed | .LaunchFailed | .ScheduledFailed | .ScheduledUncertain => "error"
+        .Stalled | .Cancelled | .ScheduledSkipped => "warn"
+        _ => "info"
+    }
+    let line="id=${r.id} event=${devour_kind(r.event)} value=${r.value}"
+    "{\"streams\":[{\"stream\":{\"service_name\":\"substrate-blood\",\"level\":\"${level}\"},\"values\":[[\"${r.ns}\",\"${line}\"]]}]}"
+}
+
+// Never replay an old heartbeat as current health. Preserve the dated Loki
+// receipt even when its corresponding liveness signal is too late.
+fn devour_fresh(ns:i64,now:i64) -> bool {ns>0 && ns<=now && now-ns<15_000_000_000}
+
+fn devour_drain(d:str,port:u16,desktop:bool=false) -> bool needs {std.sys.Fs,std.sys.Clock,std.sys.Net,std.sys.Poll} {
+    let lock="${d}/relay.lock"
+    if !auto_path_safe(lock) {return false}
+    try {
+        std.sys.Fs.with_lock(lock,.ExclusiveNonBlocking) {
+            let leaves=Vec.new<str>()
+            for f in std.sys.Fs.list(d)? {
+                if f.kind is .File && f.name.starts_with("dv.") {leaves.push(f.name.clone())}
+            }
+            leaves.sort()
+            for leaf in leaves {
+                let .Some(r)=devour_parse(leaf) else {continue}
+                let path="${d}/${leaf}"
+                let info=std.sys.Fs.lstat(path)?
+                if !(info.kind is .File) || info.len!=0 {continue}
+                if r.event==.Beat || r.event==.BeatFail {
+                    if devour_fresh(r.ns,std.sys.Clock.wall().ns) {
+                        let suffix=if r.event==.BeatFail {"/fail"} else {""}
+                        if !devour_post(port,"/heartbeat/job-${r.id}${suffix}","") {return false}
+                    }
+                } else if !devour_post(port,"/loki/api/v1/push",devour_body(r)) {return false}
+                if desktop {std.sys.Fs.rename(path,"${d}/ack.${leaf}")?}
+                else {std.sys.Fs.remove(path)?}
+            }
+            true
+        }?
+    } catch {_ => false}
+}
+
+fn devour_cli(args:Vec<str>) -> u8 needs {std.sys.Fs,std.sys.Clock,std.sys.Net,std.sys.Poll,std.sys.Env,std.sys.Stdio} {
+    if args.len()==2 && args[1]=="--heartbeat-name" {
+        let .Some(job)=std.sys.Env.var("SUBSTRATE_DEVOUR_JOB") else {return 2u8}
+        if !auto_id_valid(job) {return 2u8}
+        try {std.sys.Stdio.write_out(std.bytes.of_str("job-${devour_job_id(job)}\n"))?} catch {_ => return 1u8}
+        return 0u8
+    }
+    if args.len()!=3 || (args[2]!="--once" && args[2]!="--watch") {
+        std.sys.Stdio.eprintln("Usage: --devour-relay PORT --once|--watch")
+        return 2u8
+    }
+    let port=try {std.num.parse_u16(args[1])?} catch {_ => return 2u8}
+    if port<1024 {return 2u8}
+    let .Some(d)=devour_dir() else {
+        std.sys.Stdio.eprintln("Set SUBSTRATE_DEVOUR_DIR to a canonical private directory ending in /devour-outbox.")
+        return 2u8
+    }
+    let healthy=true
+    loop {
+        if devour_dir()!=.Some(d.clone()) {return 2u8}
+        let ok=devour_drain(d,port,std.sys.Env.var("SUBSTRATE_DEVOUR_DESKTOP")==.Some("1"))
+        if !ok && healthy {std.sys.Stdio.eprintln("Devour relay unavailable. Pending events retained.")}
+        if args[2]=="--once" {return if ok {0u8} else {1u8}}
+        healthy=ok
+        std.sys.Clock.sleep(std.time.millis(if ok {250} else {2000}))
+    }
+}

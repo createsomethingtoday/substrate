@@ -1,0 +1,771 @@
+namespace substrate
+
+// Blood-native Webflow Template Review Hub client & stdio MCP server.
+// Talks directly to createsomething.agency entitlements -> id.createsomething.space admin-mint
+// -> wf-template-review-micah.mcp.createsomething.agency/mcp with zero Node / reviewer.mjs dependency.
+// Strictly read-only: write/mutation tools are never requested, advertised, or proxied here.
+
+const WF_HUB_LANE: str = "wf-template-review-micah"
+const WF_HUB_URL: str = "https://wf-template-review-micah.mcp.createsomething.agency/mcp"
+const WF_ENTITLEMENTS_URL: str = "https://createsomething.agency/api/internal/mcp-entitlements/check"
+const WF_ADMIN_MINT_URL: str = "https://id.createsomething.space/v1/mcp/sessions/admin-mint"
+const WF_HUB_SUBJECT: str = "b8adb839-ddbb-4747-968e-7668687cf140"
+const WF_HUB_ACCOUNT: str = "acct_wf_micah"
+const WF_HUB_TENANT: str = "tenant_webflow_marketplace"
+const WF_INFISICAL_PROJECT: str = "e1532079-2f2b-46b5-8972-cf7a025eb803"
+const WF_HUB_SESSION_TTL_S: u64 = 1800
+const WF_HUB_MAX_RESP_BYTES: u64 = 8_388_608
+const WF_HUB_MAX_LINE_BYTES: u64 = 65536
+
+@derive(Eq)
+struct WfHubSession {
+    token: str = ""
+    expires_s: i64 = 0
+    published_scope: bool = false
+}
+
+@derive(Eq, std.Json)
+struct WfHoldCheck {
+    verified: bool = false
+    has_hold: bool = false
+    comment_count: u64 = 0
+    note: str = ""
+}
+
+fn wf_hub_readonly_tools() -> Vec<str> {
+    [
+        "template_review_health",
+        "template_review_get_metrics",
+        "template_review_list_queue",
+        "template_review_my_queue",
+        "template_review_search_assets",
+        "template_review_search_versions",
+        "template_review_get_asset",
+        "template_review_list_versions",
+        "template_review_get_version",
+        "template_review_get_review_context",
+        "template_review_get_comprehensive_review_contract",
+        "template_review_format_agent_review_feedback",
+        "template_review_prepare_published_site_sandbox",
+        "template_review_list_releases",
+        "template_review_get_field_map",
+        "template_review_run_published_site_validation",
+        "template_review_list_comments",
+        "template_review_get_checklists",
+        "template_review_get_submission_guidelines",
+        "template_review_get_ticket_thread",
+        "template_review_capture_published_site_screenshots",
+        "template_review_run_published_site_sandbox",
+        "template_review_fetch_published_site_stylesheet",
+        "template_review_get_published_page_text",
+        "template_review_check_feedback_text",
+        "template_review_prepare_admin_template_fill"
+    ]
+}
+
+fn wf_hub_readonly_tool_allowed(name: str) -> bool {
+    for t in wf_hub_readonly_tools() {
+        if t == name { return true }
+    }
+    false
+}
+
+fn wf_hub_readonly_prefixes() -> Vec<str> {
+    let out: Vec<str> = []
+    for t in wf_hub_readonly_tools() {
+        out.push("webflow-template-review-mcp__${t}")
+    }
+    move out
+}
+
+// Only the two expensive published-site tools use a minimal Hub catalog.
+fn wf_hub_published_tool(name: str) -> bool {
+    name == "template_review_run_published_site_validation" || name == "template_review_run_published_site_sandbox"
+}
+
+fn wf_hub_session_tool_allowed(sess: WfHubSession, name: str) -> bool {
+    wf_hub_readonly_tool_allowed(name) && (!sess.published_scope || wf_hub_published_tool(name))
+}
+
+fn wf_hub_session_prefixes(published: bool) -> Vec<str> {
+    if !published { return wf_hub_readonly_prefixes() }
+    ["webflow-template-review-mcp__template_review_run_published_site_validation",
+     "webflow-template-review-mcp__template_review_run_published_site_sandbox"]
+}
+
+fn wf_hub_url_allowed(url: str) -> bool {
+    url == WF_ENTITLEMENTS_URL || url == WF_ADMIN_MINT_URL || url == WF_HUB_URL
+}
+
+fn wf_hub_header_safe(line: str) -> bool {
+    if line.is_empty() || line.len() > 1024 { return false }
+    for b in std.bytes.of_str(line) {
+        if b < 32u8 || b >= 127u8 || b == 34u8 || b == 92u8 { return false }
+    }
+    true
+}
+
+fn wf_hub_infisical_bin() -> Option<str> needs { std.sys.Fs } {
+    let resolved = try { std.sys.Fs.resolve("/opt/homebrew/bin/infisical")? } catch { _ => return .None }
+    if !resolved.starts_with("/opt/homebrew/Cellar/infisical/") || !resolved.ends_with("/bin/infisical") {
+        return .None
+    }
+    if !(try { std.sys.Fs.lstat(resolved)?.kind is .File } catch { _ => false }) { return .None }
+    .Some(move resolved)
+}
+
+fn wf_hub_curl_bin() -> Option<str> needs { std.sys.Fs } {
+    let resolved = try { std.sys.Fs.resolve("/usr/bin/curl")? } catch { _ => return .None }
+    if resolved != "/usr/bin/curl" { return .None }
+    if !(try { std.sys.Fs.lstat(resolved)?.kind is .File } catch { _ => false }) { return .None }
+    .Some(move resolved)
+}
+
+fn wf_hub_secret(home: str, key: str) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !bundle_home_valid(home) { return .None }
+    if key != "AGENCY_INTERNAL_API_KEY" && key != "IDENTITY_API_KEY" { return .None }
+    let .Some(bin) = wf_hub_infisical_bin() else { return .None }
+    let user = wf_claude_user(home)
+    let env: Vec<str> = [
+        "HOME=${home}",
+        "PATH=/opt/homebrew/bin:/usr/bin:/bin",
+        "LC_ALL=en_US.UTF-8",
+        "NO_COLOR=1"
+    ]
+    if !user.is_empty() { env.push("USER=${user}") }
+    let cmd = std.sys.command(bin)
+    cmd.cwd = "/var/empty"
+    cmd.env = .Some(move env)
+    cmd.args = [
+        "secrets", "get", key.clone(),
+        "--projectId", WF_INFISICAL_PROJECT,
+        "--plain", "--silent", "--env=prod", "--path=/", "--include-imports=true"
+    ]
+    let (code, timed_out, out) = auto_exec_bounded(cmd, "", 20u64, 4096u64)
+    if timed_out || code != 0 { return .None }
+    let val = out.trim()
+    if val.is_empty() || val.len() > 512 || !wf_hub_header_safe(val) { return .None }
+    .Some(val.clone())
+}
+
+// Parse JSON directly or extract the JSON payload from an SSE `data: {...}` stream.
+fn wf_hub_unwrap_body(raw: str) -> str {
+    let t = raw.trim()
+    if t.starts_with("{") { return t.clone() }
+    let last_data = ""
+    for line in t.split("\n") {
+        let l = line.trim()
+        if l.starts_with("data:") {
+            let payload = l[5..].trim()
+            if payload.starts_with("{") { last_data = payload.clone() }
+        }
+    }
+    move last_data
+}
+
+fn wf_hub_split_http_output(raw: str) -> (i64, str) {
+    let trimmed = raw.trim_end()
+    let bytes = std.bytes.of_str(trimmed)
+    let last_nl = -1i64
+    for i in 0..bytes.len() {
+        if bytes[i] == 10u8 { last_nl = i.to_i64() }
+    }
+    let code_str = if last_nl >= 0 { trimmed[(last_nl.to_u64() + 1u64)..].trim().clone() } else { trimmed.clone() }
+    let body = if last_nl >= 0 { trimmed[0..last_nl.to_u64()].clone() } else { "" }
+    let code = try { std.text.parse_i64(code_str)? } catch { _ => 0i64 }
+    (code, move body)
+}
+
+fn wf_hub_https_post(url: str, header_line: str, body: str, timeout_s: u64) -> Result<str, str>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    wf_hub_https_post_for_tool(url, header_line, body, timeout_s, "")
+}
+
+fn wf_hub_https_post_for_tool(url: str, header_line: str, body: str, timeout_s: u64, tool_name: str) -> Result<str, str>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !wf_hub_url_allowed(url) { return .Err("Disallowed Hub endpoint URL.") }
+    if !wf_hub_header_safe(header_line) { return .Err("Unsafe HTTP authorization header.") }
+    let .Some(curl) = wf_hub_curl_bin() else { return .Err("curl unavailable.") }
+    let t_cap = std.num.clamp(timeout_s, 5u64, 120u64)
+    for attempt in 0u64..2u64 {
+        let cmd = std.sys.command(curl.clone())
+        cmd.cwd = "/var/empty"
+        cmd.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=en_US.UTF-8", "NO_COLOR=1"])
+        cmd.args = [
+            "-q", "--config", "-", "--silent", "--show-error",
+            "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2",
+            "--connect-timeout", "6", "--max-time", "${t_cap}",
+            "--max-filesize", "${WF_HUB_MAX_RESP_BYTES}", "--max-redirs", "0",
+            "--write-out", "\n%{http_code}",
+            "--request", "POST",
+            "--header", "Content-Type: application/json",
+            "--header", "Accept: application/json, text/event-stream",
+            "--data-binary", body.clone(),
+            url.clone()
+        ]
+        let cfg_stdin = "header = \"${header_line}\"\n"
+        let (rc, timed_out, out) = auto_exec_bounded(cmd, cfg_stdin, t_cap + 5u64, WF_HUB_MAX_RESP_BYTES + 4096u64)
+        let (http_code, resp_body) = wf_hub_split_http_output(out)
+        if url == WF_HUB_URL && wf118_queue_empty_response(out) && wf118_queue_retryable(tool_name, attempt, rc, timed_out, http_code) { continue }
+        if timed_out { return .Err("Hub HTTPS request timed out.") }
+        if rc != 0 { return .Err("Hub HTTPS transport failed (curl exit ${rc}).") }
+        if http_code != 200 { return .Err("Hub HTTPS declined (HTTP ${http_code}).") }
+        let unwrapped = wf_hub_unwrap_body(resp_body)
+        if unwrapped.is_empty() { return .Err("Empty JSON response from Hub.") }
+        return .Ok(move unwrapped)
+    }
+    .Err("Hub HTTPS retry exhausted.")
+}
+
+fn wf_hub_validate_entitlement(raw: str) -> bool {
+    let doc = try { std.json.decode<std.json.Value>(raw)? } catch { _ => return false }
+    if !(doc is .Object {..}) || !unique_object_tree(doc) { return false }
+    if rpc_field(doc, "allowed").as_bool() != .Some(true) { return false }
+    let checks = rpc_field(doc, "checks")
+    if rpc_field(checks, "policy_accepted").as_bool() != .Some(true) { return false }
+    rpc_text(doc, "account_id") == WF_HUB_ACCOUNT &&
+        rpc_text(doc, "workspace_account_id") == WF_HUB_ACCOUNT &&
+        rpc_text(doc, "tenant_id") == WF_HUB_TENANT
+}
+
+fn wf_hub_parse_u64_slice(s: str, start: u64, len: u64) -> Option<i64> {
+    if start + len > s.len() { return .None }
+    let sub = s[start..(start + len)].clone()
+    for b in std.bytes.of_str(sub) {
+        if b < 48u8 || b > 57u8 { return .None }
+    }
+    try { .Some(std.text.parse_i64(sub)?) } catch { _ => .None }
+}
+
+fn wf_hub_is_leap(y: i64) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+}
+
+// Parse strict ISO-8601 UTC timestamp `YYYY-MM-DDTHH:MM:SS[.fff]Z` into Unix seconds.
+fn wf_hub_parse_iso_utc_s(ts: str) -> Option<i64> {
+    let t = ts.trim()
+    if t.len() < 20 || t.len() > 32 || !t.ends_with("Z") { return .None }
+    let bytes = std.bytes.of_str(t)
+    if bytes[4] != 45u8 || bytes[7] != 45u8 || bytes[10] != 84u8 || bytes[13] != 58u8 || bytes[16] != 58u8 {
+        return .None
+    }
+    if t.len() > 20 {
+        if t.len() < 22 || bytes[19] != 46u8 { return .None }
+        for i in 20..(t.len() - 1) {
+            if bytes[i] < 48u8 || bytes[i] > 57u8 { return .None }
+        }
+    }
+    let .Some(yr) = wf_hub_parse_u64_slice(t, 0, 4) else { return .None }
+    let .Some(mo) = wf_hub_parse_u64_slice(t, 5, 2) else { return .None }
+    let .Some(dy) = wf_hub_parse_u64_slice(t, 8, 2) else { return .None }
+    let .Some(hr) = wf_hub_parse_u64_slice(t, 11, 2) else { return .None }
+    let .Some(mi) = wf_hub_parse_u64_slice(t, 14, 2) else { return .None }
+    let .Some(sc) = wf_hub_parse_u64_slice(t, 17, 2) else { return .None }
+    if yr < 2024 || yr > 2100 || mo < 1 || mo > 12 || dy < 1 || hr > 23 || mi > 59 || sc > 59 { return .None }
+    let mdays: Vec<i64> = [31, if wf_hub_is_leap(yr) { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    if dy > mdays[(mo - 1).to_u64()] { return .None }
+    let days = 0i64
+    let y = 1970i64
+    while y < yr {
+        days += if wf_hub_is_leap(y) { 366 } else { 365 }
+        y += 1
+    }
+    let m = 1i64
+    while m < mo {
+        days += mdays[(m - 1).to_u64()]
+        m += 1
+    }
+    days += dy - 1
+    .Some(days * 86400 + hr * 3600 + mi * 60 + sc)
+}
+
+fn wf_hub_validate_session(raw: str, now_s: i64) -> Option<WfHubSession> {
+    let doc = try { std.json.decode<std.json.Value>(raw)? } catch { _ => return .None }
+    if !(doc is .Object {..}) || !unique_object_tree(doc) { return .None }
+    let policy = rpc_field(doc, "policy")
+    if rpc_text(policy, "decision") != "allow" { return .None }
+    if rpc_text(doc, "account_id") != WF_HUB_ACCOUNT ||
+        rpc_text(doc, "user_id") != WF_HUB_SUBJECT ||
+        rpc_text(doc, "tenant_id") != WF_HUB_TENANT ||
+        rpc_text(doc, "bound_host") != WF_HUB_LANE ||
+        rpc_text(doc, "tool_mode") != "read_only" {
+        return .None
+    }
+    let token = rpc_text(doc, "token").trim()
+    if !token.starts_with("ms_tok_") || token.len() < 16 || token.len() > 512 || !wf_hub_header_safe(token) {
+        return .None
+    }
+    let expires_at = rpc_text(doc, "expires_at").trim()
+    let .Some(exp_s) = wf_hub_parse_iso_utc_s(expires_at) else { return .None }
+    let max_exp = now_s + WF_HUB_SESSION_TTL_S.to_i64() + 120
+    if exp_s <= now_s + 60 || exp_s > max_exp { return .None }
+    let bounded_exp = if exp_s < now_s + WF_HUB_SESSION_TTL_S.to_i64() { exp_s } else { now_s + WF_HUB_SESSION_TTL_S.to_i64() }
+    .Some(WfHubSession { token: token.clone(), expires_s: bounded_exp })
+}
+
+fn wf_hub_mint_readonly(home: str, published: bool = false) -> Result<WfHubSession, str>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(agency_key) = wf_hub_secret(home, "AGENCY_INTERNAL_API_KEY") else {
+        return .Err("Missing AGENCY_INTERNAL_API_KEY from Infisical.")
+    }
+    let ent_body = "{\"auth_subject\":${std.json.encode(WF_HUB_SUBJECT)},\"account_id\":${std.json.encode(WF_HUB_ACCOUNT)},\"tenant_id\":${std.json.encode(WF_HUB_TENANT)}}"
+    let ent_raw = match wf_hub_https_post(WF_ENTITLEMENTS_URL, "X-API-Key: ${agency_key}", ent_body, 25u64) {
+        .Ok(r) => r
+        .Err(e) => return .Err("Entitlement check failed: ${e}")
+    }
+    if !wf_hub_validate_entitlement(ent_raw) {
+        return .Err("Reviewer entitlement check denied.")
+    }
+
+    let .Some(id_key) = wf_hub_secret(home, "IDENTITY_API_KEY") else {
+        return .Err("Missing IDENTITY_API_KEY from Infisical.")
+    }
+    let prefixes_json = std.json.encode(wf_hub_session_prefixes(published))
+    let mint_body = "{\"account_id\":${std.json.encode(WF_HUB_ACCOUNT)},\"host\":${std.json.encode(WF_HUB_LANE)},\"bound_host\":${std.json.encode(WF_HUB_LANE)},\"tool_mode\":\"read_only\",\"ttl_seconds\":${WF_HUB_SESSION_TTL_S},\"toolkit_profile\":[],\"allowed_tool_prefixes\":${prefixes_json},\"actor\":\"operator:substrate-blood-webflow\",\"consent_record_id\":\"consent_cre2787_micah_ongoing_20261218\",\"consent_granted_at\":\"2026-12-18T14:50:47Z\",\"metadata\":{\"client_slug\":${std.json.encode(WF_HUB_LANE)},\"workspace_account_id\":${std.json.encode(WF_HUB_ACCOUNT)},\"lane_slug\":${std.json.encode(WF_HUB_LANE)},\"lane_host_key\":${std.json.encode(WF_HUB_LANE)},\"lane_hub_url\":${std.json.encode(WF_HUB_URL)},\"partner_key\":\"webflow-marketplace\",\"purpose\":\"Substrate Blood read-only Webflow template review\",\"delivery\":\"substrate_blood_native\"}}"
+    let mint_raw = match wf_hub_https_post(WF_ADMIN_MINT_URL, "X-API-Key: ${id_key}", mint_body, 25u64) {
+        .Ok(r) => r
+        .Err(e) => return .Err("Session mint failed: ${e}")
+    }
+    let .Some(sess) = wf_hub_validate_session(mint_raw, auto_now_s()) else {
+        return .Err("Minted Hub session failed read-only scope verification.")
+    }
+    sess.published_scope = published
+    .Ok(move sess)
+}
+
+fn wf_hub_value_contains_token(v: std.json.Value, token: str, depth: u64 = 0) -> bool {
+    if depth > 32 || token.is_empty() { return true }
+    match v {
+        .Str(s) => s.contains(token)
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i].contains(token) || wf_hub_value_contains_token(values[i], token, depth + 1) { return true }
+            }
+            false
+        }
+        .List { items } => {
+            for item in std.buf.view_of(items) {
+                if wf_hub_value_contains_token(item, token, depth + 1) { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+fn wf_hub_proxy_args(tool_name: str, args_json: str) -> Result<str, str> {
+    let clean_args = if args_json.trim().is_empty() { "{}" } else { args_json.trim().clone() }
+    let args_val = try { std.json.decode<std.json.Value>(clean_args)? } catch { _ => return .Err("Invalid tool arguments JSON.") }
+    if !(args_val is .Object {..}) || !unique_object_tree(args_val) {
+        return .Err("Tool arguments must be a valid JSON object.")
+    }
+    if tool_name=="template_review_get_ticket_thread" {
+        if !wf122_ticket_args(args_val) {return .Err("Use a version ID, public comments only, and an optional limit of 1 to 100.")}
+        let version=std.json.encode(rpc_text(args_val,"version_id"))
+        let limit=match rpc_field(args_val,"limit").as_u64() {.Some(n)=>",\"limit\":${n}",.None=>""}
+        return .Ok("{\"version_id\":${version},\"include_internal_notes\":false${limit}}")
+    }
+    let forwarded=if tool_name=="template_review_list_queue" || tool_name=="template_review_my_queue" {
+        match wf_queue_args(tool_name,args_val) {.Ok(a)=>a,.Err(why)=>return .Err(why)}
+    } else if tool_name=="template_review_run_published_site_sandbox" {
+        let .Object {keys,values}=args_val else {return .Err("Sandbox arguments must be an object.")}
+        let fields=Vec.new<str>()
+        for i in 0..keys.len() {
+            if keys[i]=="max_pages" {
+                let valid=match values[i].as_u64() {.Some(n)=>n>=1,.None=>false}
+                if !valid {return .Err("Sandbox max_pages must be a positive integer.")}
+            } else {fields.push("${std.json.encode(keys[i])}:${values[i].encode()}")}
+        }
+        fields.push("\"max_pages\":1")
+        "{${std.text.join(fields,",")}}"
+    } else {clean_args.clone()}
+    .Ok(forwarded)
+}
+
+fn wf_hub_call_proxy(sess: WfHubSession, tool_name: str, args_json: str) -> Result<str, str>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !wf_hub_readonly_tool_allowed(tool_name) {
+        return .Err("Tool is not in the Blood read-only Webflow allowlist.")
+    }
+    if !wf_hub_session_tool_allowed(sess, tool_name) {
+        return .Err("Tool is outside the published-site session scope.")
+    }
+    if sess.token.is_empty() || !sess.token.starts_with("ms_tok_") {
+        return .Err("Invalid Hub session token.")
+    }
+    let forwarded = match wf_hub_proxy_args(tool_name, args_json) {.Ok(a)=>a,.Err(why)=>return .Err(why)}
+    let proxy_name = "webflow-template-review-mcp__${tool_name}"
+    let rpc_body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"hub_execute_proxy_tool\",\"arguments\":{\"proxyToolName\":${std.json.encode(proxy_name)},\"args\":${forwarded}}}}"
+    let raw = match wf_hub_https_post_for_tool(WF_HUB_URL, "Authorization: Bearer ${sess.token}", rpc_body, 90u64, tool_name) {
+        .Ok(r) => r
+        .Err(e) => return .Err("${tool_name} [transport] ${e} Check Hub connectivity and reviewer access.")
+    }
+    if raw.contains(sess.token) {
+        return .Err("Refused Hub response echoing session credential.")
+    }
+    let doc = try { std.json.decode<std.json.Value>(raw)? } catch { _ => return .Err("Invalid JSON-RPC response from Hub.") }
+    if !(doc is .Object {..}) || !unique_object_tree(doc) { return .Err("Unexpected JSON-RPC response shape.") }
+    if wf_hub_value_contains_token(doc, sess.token) {
+        return .Err("Refused Hub response echoing decoded session credential.")
+    }
+    if rpc_has(doc, "error") && !(rpc_field(doc, "error") is .Null) {
+        return .Err(wf_hub_diagnostic(tool_name,rpc_field(doc,"error")))
+    }
+    let result = rpc_field(doc, "result")
+    if !(result is .Object {..}) { return .Err("Hub JSON-RPC missing result object.") }
+    if wf_hub_result_failure(tool_name,result) is .Some(why) {return .Err(why)}
+    let encoded = result.encode()
+    if encoded.contains(sess.token) {
+        return .Err("Refused Hub result echoing session credential.")
+    }
+    if tool_name=="template_review_get_ticket_thread" {
+        let request=try {std.json.decode<std.json.Value>(forwarded)?} catch {_=>return .Err("Invalid ticket request.")}
+        return wf126_ticket_reply(result,rpc_text(request,"version_id"))
+    }
+    .Ok(move encoded)
+}
+
+// Deterministic inspection of live comment payloads for owner hold indicators.
+fn wf_hub_text_has_hold(raw: str) -> bool {
+    let low = std.text.ascii_lower_str(raw.trim())
+    if low.is_empty() { return false }
+    let scrubbed = low
+        .replace("no owner hold", " ")
+        .replace("no hold", " ")
+        .replace("not on hold", " ")
+        .replace("off hold", " ")
+        .replace("hold cleared", " ")
+        .replace("hold removed", " ")
+        .replace("hold lifted", " ")
+    scrubbed.contains("[hold]") || scrubbed.contains("hold:") || scrubbed.starts_with("hold ") ||
+        scrubbed.contains("on hold") || scrubbed.contains("owner hold") || scrubbed.contains("hold note") ||
+        scrubbed.contains("do not review") || scrubbed.contains("don't review") ||
+        scrubbed.contains("hold until") || scrubbed.contains("paused by owner") ||
+        scrubbed.contains("please hold") || scrubbed.contains("holding this")
+}
+
+fn wf_hub_comment_text(item: std.json.Value) -> Option<str> {
+    if !(item is .Object {..}) { return .None }
+    for field in ["text", "body", "comment", "message", "content"] {
+        if rpc_has(item, field) {
+            if rpc_field(item, field).as_str() is .Some(s) {
+                return .Some(s.clone())
+            }
+        }
+    }
+    .None
+}
+
+fn wf_hub_envelope_ok(v: std.json.Value) -> bool {
+    if !(v is .Object {..}) { return false }
+    if rpc_has(v, "isError") && rpc_field(v, "isError").as_bool() != .Some(false) { return false }
+    if rpc_has(v, "ok") && rpc_field(v, "ok").as_bool() != .Some(true) { return false }
+    if rpc_has(v, "error") && !(rpc_field(v, "error") is .Null) { return false }
+    true
+}
+
+fn wf_hub_parse_hold_result(result_json: str) -> WfHoldCheck {
+    let doc = try { std.json.decode<std.json.Value>(result_json)? } catch {
+        _ => return WfHoldCheck { verified: false, note: "Could not decode template_review_list_comments response." }
+    }
+    if !(doc is .Object {..}) || !unique_object_tree(doc) || !wf_hub_envelope_ok(doc) {
+        return WfHoldCheck { verified: false, note: wf_hub_diagnostic("template_review_list_comments",doc) }
+    }
+    let structured = rpc_field(doc, "structuredContent")
+    let payload_val = if structured is .Object {..} {
+        structured
+    } else {
+        let .List { items } = rpc_field(doc, "content") else {
+            return WfHoldCheck { verified: false, note: "Comments response missing content list." }
+        }
+        if items.len() == 0 {
+            return WfHoldCheck { verified: false, note: "Comments response content list is empty." }
+        }
+        let first_text = rpc_text(items[0], "text")
+        try { std.json.decode<std.json.Value>(first_text)? } catch {
+            _ => return WfHoldCheck { verified: false, note: "Comments response text is not valid JSON." }
+        }
+    }
+    if !(payload_val is .Object {..}) || !unique_object_tree(payload_val) || !wf_hub_envelope_ok(payload_val) {
+        return WfHoldCheck { verified: false, note: "Comments payload is malformed or returned error." }
+    }
+    let inner = if rpc_has(payload_val, "data") {
+        let d = rpc_field(payload_val, "data")
+        if !wf_hub_envelope_ok(d) {
+            return WfHoldCheck { verified: false, note: "Comments data wrapper is invalid or returned error." }
+        }
+        d
+    } else {
+        payload_val
+    }
+    let comments_field = if rpc_has(inner, "comments") { rpc_field(inner, "comments") }
+        else if rpc_has(inner, "items") { rpc_field(inner, "items") }
+        else { std.json.Value.Null }
+    let .List { items } = comments_field else {
+        return WfHoldCheck { verified: false, note: "Comments payload missing explicit comments array." }
+    }
+    let count = items.len()
+    let has_hold = false
+    for item in std.buf.view_of(items) {
+        let .Some(body) = wf_hub_comment_text(item) else {
+            return WfHoldCheck { verified: false, note: "Malformed comment entry in comments array." }
+        }
+        if wf_hub_text_has_hold(body) { has_hold = true }
+    }
+    WfHoldCheck {
+        verified: true,
+        has_hold,
+        comment_count: count,
+        note: "Verified ${count} live comment(s) directly via Blood-native Hub (has_hold=${has_hold})."
+    }
+}
+
+fn wf_hub_verify_hold_note(home: str, version_id: str) -> WfHoldCheck
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !wf_record_id_valid(version_id) {
+        return WfHoldCheck { verified: false, note: "Invalid version_id." }
+    }
+    let sess = match wf_hub_mint_readonly(home) {
+        .Ok(s) => s
+        .Err(e) => return WfHoldCheck { verified: false, note: "Hub session unavailable: ${e}" }
+    }
+    let args = "{\"version_id\":${std.json.encode(version_id)}}"
+    let res = match wf_hub_call_proxy(sess, "template_review_list_comments", args) {
+        .Ok(r) => r
+        .Err(e) => return WfHoldCheck { verified: false, note: "Live comments lookup failed: ${e}" }
+    }
+    wf_hub_parse_hold_result(res)
+}
+
+fn wf_hub_tool_input_schema(name: str) -> str {
+    match name {
+        "template_review_health" | "template_review_get_field_map" => r#"{"type":"object","properties":{},"additionalProperties":false}"#
+        "template_review_get_metrics" => r#"{"type":"object","properties":{"days":{"type":"number"}},"additionalProperties":true}"#
+        "template_review_list_queue" => wf_queue_schema(true)
+        "template_review_my_queue" => wf_queue_schema(false)
+        "template_review_search_assets" => r#"{"type":"object","properties":{"query":{"type":"string"},"mode":{"type":"string"},"limit":{"type":"number"}},"required":["query"],"additionalProperties":true}"#
+        "template_review_search_versions" => r#"{"type":"object","properties":{"query":{"type":"string"},"mode":{"type":"string"},"asset_limit":{"type":"number"},"versions_per_asset_limit":{"type":"number"}},"required":["query"],"additionalProperties":true}"#
+        "template_review_get_asset" => r#"{"type":"object","properties":{"asset_id":{"type":"string"},"version_id":{"type":"string","description":"Use the review-context asset for this exact version without version history."},"versions_limit":{"type":"number"},"summary":{"type":"boolean"}},"required":["asset_id"],"additionalProperties":true}"#
+        "template_review_list_versions" => r#"{"type":"object","properties":{"asset_id":{"type":"string"},"version_id":{"type":"string"},"limit":{"type":"number"}},"required":["asset_id"],"additionalProperties":true}"#
+        "template_review_get_version" => r#"{"type":"object","properties":{"version_id":{"type":"string"},"compact":{"type":"boolean"}},"required":["version_id"],"additionalProperties":true}"#
+        "template_review_get_review_context" | "template_review_list_comments" | "template_review_get_checklists" => r#"{"type":"object","properties":{"version_id":{"type":"string"}},"required":["version_id"],"additionalProperties":true}"#
+        "template_review_get_ticket_thread" => r#"{"type":"object","properties":{"version_id":{"type":"string"},"include_internal_notes":{"type":"boolean","enum":[false]},"limit":{"type":"integer","minimum":1,"maximum":100}},"required":["version_id"],"additionalProperties":false}"#
+        "template_review_get_submission_guidelines" => r#"{"type":"object","properties":{"section":{"type":"string"},"validator_check":{"type":"string"},"format":{"type":"string"},"refresh":{"type":"boolean"}},"additionalProperties":true}"#
+        "template_review_get_comprehensive_review_contract" => r#"{"type":"object","properties":{"published_url":{"type":"string"}},"additionalProperties":true}"#
+        "template_review_run_published_site_validation" => r#"{"type":"object","properties":{"published_url":{"type":"string"},"asset_id":{"type":"string"},"summary":{"type":"boolean"},"max_pages":{"type":"integer","minimum":1,"maximum":100},"page_slugs":{"type":"array","items":{"type":"string"}},"checks":{"type":"array","items":{"type":"string"}}},"required":["published_url"],"additionalProperties":true}"#
+        "template_review_capture_published_site_screenshots" => r#"{"type":"object","properties":{"published_url":{"type":"string"},"viewports":{"type":"array","items":{"type":"string"}},"full_page":{"type":"boolean"},"settle_ms":{"type":"number"},"max_segments":{"type":"number"}},"required":["published_url"],"additionalProperties":true}"#
+        "template_review_run_published_site_sandbox" => r#"{"type":"object","properties":{"published_url":{"type":"string"},"viewports":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"width":{"type":"number"},"height":{"type":"number"}},"required":["name","width","height"]}},"max_pages":{"type":"integer","minimum":1,"maximum":3,"default":1,"description":"Each page runs in a fresh single-page sandbox. For multiple pages set include_screenshots=false."},"include_screenshots":{"type":"boolean"}},"required":["published_url"],"additionalProperties":true}"#
+        "template_review_prepare_published_site_sandbox" => r#"{"type":"object","properties":{"published_url":{"type":"string"},"viewports":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"width":{"type":"number"},"height":{"type":"number"}},"required":["name","width","height"]}},"max_pages":{"type":"number"},"include_screenshots":{"type":"boolean"}},"required":["published_url"],"additionalProperties":true}"#
+        "template_review_fetch_published_site_stylesheet" => r#"{"type":"object","properties":{"published_url":{"type":"string"},"include_css":{"type":"boolean"},"max_chars":{"type":"number"},"offset":{"type":"number"},"search":{"type":"array","items":{"type":"string"}}},"required":["published_url"],"additionalProperties":true}"#
+        "template_review_get_published_page_text" => r#"{"type":"object","properties":{"published_url":{"type":"string"},"search":{"type":"string"},"include_text":{"type":"boolean"},"max_chars":{"type":"number"},"offset":{"type":"number"}},"required":["published_url"],"additionalProperties":true}"#
+        "template_review_check_feedback_text" => r#"{"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":true}"#
+        "template_review_prepare_admin_template_fill" => r#"{"type":"object","properties":{"version_id":{"type":"string"},"include_script":{"type":"boolean"},"include_bookmarklet":{"type":"boolean"}},"required":["version_id"],"additionalProperties":true}"#
+        "template_review_list_releases" => r#"{"type":"object","properties":{"limit":{"type":"number"}},"additionalProperties":true}"#
+        _ => r#"{"type":"object","additionalProperties":true}"#
+    }
+}
+
+fn wf_hub_tool_schema_entry(name: str) -> str {
+    let desc = match name {
+        "template_review_health" => "Check Webflow template review Hub and Airtable connectivity."
+        "template_review_get_metrics" => "Read template review queue metrics."
+        "template_review_list_queue" => "List template reviews. Use ready_to_review for Ready for Review. changes_requested includes Response to Review. Inspect changesRequestedKind."
+        "template_review_my_queue" => "List template review items assigned to the current reviewer."
+        "template_review_search_assets" => "Search Webflow template assets by query."
+        "template_review_search_versions" => "Search template versions by query or status."
+        "template_review_get_asset" => "Pass asset_id and version_id for verified review-context asset fields only. Without a matching context the asset_id-only Hub route requires separate availability."
+        "template_review_list_versions" => "List versions for a Webflow template asset_id."
+        "template_review_get_version" => "Get template version details by version_id."
+        "template_review_get_review_context" => "Get combined asset, version, checklist, and review context for version_id."
+        "template_review_get_comprehensive_review_contract" => "Fetch the comprehensive Webflow template review contract."
+        "template_review_format_agent_review_feedback" => "Format plain-text agent review feedback."
+        "template_review_prepare_published_site_sandbox" => "Prepare published-site sandbox validation plan for published_url."
+        "template_review_list_releases" => "List available marketplace releases."
+        "template_review_get_field_map" => "Get Airtable field mapping metadata."
+        "template_review_run_published_site_validation" => "Run read-only published-site validation checks on published_url."
+        "template_review_list_comments" => "List live Airtable review comments for version_id to verify hold notes."
+        "template_review_get_checklists" => "Get review and publishing checklist status for version_id."
+        "template_review_get_submission_guidelines" => "Fetch official Webflow Marketplace submission guidelines."
+        "template_review_get_ticket_thread" => "Read linked Zendesk ticket thread for version_id."
+        "template_review_capture_published_site_screenshots" => "Capture published-site screenshots for published_url."
+        "template_review_run_published_site_sandbox" => "Run published-site DOM/sandbox checks on published_url; max_pages defaults to 1 (maximum 3), with each page in a fresh single-page sandbox. Multi-page calls require include_screenshots=false and return isolated_runs with coverage_complete. At most one fresh same-cap mobile diagnostic may supplement capped evidence; original counts are retained and the cause remains unproven."
+        "template_review_fetch_published_site_stylesheet" => "Fetch published site CSS stylesheet for published_url."
+        "template_review_get_published_page_text" => "Fetch published page text content for published_url."
+        "template_review_check_feedback_text" => "Check plain-text feedback formatting against Airtable round-trip rules."
+        "template_review_prepare_admin_template_fill" => "Check New Asset Admin publishing field completeness (read-only)."
+        _ => "Read-only Webflow template review tool."
+    }
+    let schema = wf_hub_tool_input_schema(name)
+    "{\"name\":${std.json.encode(name)},\"description\":${std.json.encode(desc)},\"inputSchema\":${schema},\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false}}"
+}
+
+fn wf_hub_mcp_tools_list() -> str {
+    let entries: Vec<str> = []
+    for t in wf_hub_readonly_tools() {
+        entries.push(wf_hub_tool_schema_entry(t))
+    }
+    "{\"tools\":[${std.text.join(entries, ",")}]}"
+}
+
+fn wf_hub_mcp_read_line() -> Option<std.json.Value>
+    needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let line = std.bytes.Bytes.new()
+    while line.len() < WF_HUB_MAX_LINE_BYTES {
+        if std.sys.Stdio.read_in_max(mut line, 1)? == 0 {
+            if line.len() == 0 { return .None }
+            fail std.Malformed { at: line.len() }
+        }
+        if line.byte(line.len() - 1) == 10 {
+            let text = line.to_str()?.trim()
+            if text.is_empty() { line = std.bytes.Bytes.new(); continue }
+            return .Some(std.json.decode<std.json.Value>(text)?)
+        }
+    }
+    fail std.Malformed { at: WF_HUB_MAX_LINE_BYTES }
+}
+
+fn wf_hub_mcp_protocol_ok(ver: str) -> bool {
+    ver == "2025-06-18" || ver == "2025-03-26" || ver == "2024-11-05" || ver == "2025-11-25"
+}
+
+fn wf_hub_mcp_serve(home: str,receipt:str="") -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !bundle_home_valid(home) { return 2u8 }
+    let initialized = false
+    let last_asset=""
+    let last_ticket=""
+    let ordinary_session = WfHubSession {}
+    let published_session = WfHubSession {}
+    let ordinary_backoff_until = 0i64
+    let published_backoff_until = 0i64
+    for _ in 0..256 {
+        let frame_opt = try { wf_hub_mcp_read_line()? } catch { _ => return 0u8 }
+        let .Some(frame) = frame_opt else { return 0u8 }
+        let id = rpc_id(rpc_field(frame, "id"))
+        let resp_id = if id.is_empty() { "null" } else { id.clone() }
+        if !(frame is .Object {..}) || !unique_object_tree(frame) || rpc_text(frame, "jsonrpc") != "2.0" {
+            let _ = try peer_send(mcp_server_error(resp_id, -32600, "Invalid JSON-RPC request"))
+            continue
+        }
+        let method = rpc_text(frame, "method")
+        if method == "notifications/initialized" && !rpc_has(frame, "id") {
+            continue
+        }
+        if method.starts_with("notifications/") && !rpc_has(frame, "id") {
+            continue
+        }
+        if id.is_empty() || method.is_empty() {
+            let _ = try peer_send(mcp_server_error(resp_id, -32600, "Invalid request"))
+            continue
+        }
+        if method == "ping" {
+            let _ = try peer_send(mcp_server_result(id, "{}"))
+            continue
+        }
+        if method == "initialize" {
+            last_asset=""
+            let req_ver = rpc_text(rpc_field(frame, "params"), "protocolVersion")
+            let use_ver = if wf_hub_mcp_protocol_ok(req_ver) { req_ver.clone() } else { "2025-06-18" }
+            initialized = true
+            let init_res = "{\"protocolVersion\":${std.json.encode(use_ver)},\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"substrate-webflow-review\",\"version\":\"1.0.0\"}}"
+            let _ = try peer_send(mcp_server_result(id, init_res))
+            continue
+        }
+        if !initialized {
+            let _ = try peer_send(mcp_server_error(id, -32000, "Server not initialized"))
+            continue
+        }
+        if method == "tools/list" {
+            let _ = try peer_send(mcp_server_result(id, wf_hub_mcp_tools_list()))
+            continue
+        }
+        if method != "tools/call" {
+            let _ = try peer_send(mcp_server_error(id, -32601, "Method not found"))
+            continue
+        }
+        let params = rpc_field(frame, "params")
+        let name = rpc_text(params, "name")
+        if !wf_hub_readonly_tool_allowed(name) {
+            let _ = try peer_send(mcp_server_error(id, -32602, "Tool not permitted in read-only Blood Webflow bridge"))
+            continue
+        }
+        let args_val = rpc_field(params, "arguments")
+        let args_json = if args_val is .Null { "{}" } else if args_val is .Object {..} { args_val.encode() } else {
+            let _ = try peer_send(mcp_server_error(id, -32602, "Tool arguments must be an object"))
+            continue
+        }
+        let published = wf_hub_published_tool(name)
+        if name=="template_review_get_review_context" {last_asset=""; last_ticket=""}
+        let session = if published { published_session.clone() } else { ordinary_session.clone() }
+        let backoff_until = if published { published_backoff_until } else { ordinary_backoff_until }
+        let now = auto_now_s()
+        if session.token.is_empty() || session.expires_s <= now + 300 {
+            if !published {last_asset=""}
+            if now < backoff_until {
+                let err_res = "{\"content\":[{\"type\":\"text\",\"text\":\"Webflow Hub session temporarily backing off after renewal error.\"}],\"isError\":true}"
+                let _ = try peer_send(mcp_server_result(id, err_res))
+                continue
+            }
+            match wf_hub_mint_readonly(home, published) {
+                .Ok(s) => {
+                    session = move s
+                    if published { published_session = session.clone() } else { ordinary_session = session.clone() }
+                }
+                .Err(why) => {
+                    if published {
+                        published_session = WfHubSession {}
+                        published_backoff_until = now + 30
+                    } else {
+                        ordinary_session = WfHubSession {}
+                        ordinary_backoff_until = now + 30
+                    }
+                    let err_res = "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(why)}}],\"isError\":true}"
+                    let _ = try peer_send(mcp_server_result(id, err_res))
+                    continue
+                }
+            }
+        }
+        match wf118_dispatch(session, name, args_json, last_asset) {
+            .Ok(result_json) => {
+                if name=="template_review_run_published_site_sandbox" {wf121_record(receipt,last_asset,rpc_text(args_val,"published_url"),result_json)}
+                if name=="template_review_get_review_context" {last_asset=wf118_asset_from_context(result_json,rpc_text(args_val,"version_id"),"")}
+                if name=="template_review_get_review_context" {last_ticket=wf121_ticket_context(result_json,rpc_text(args_val,"version_id"))}
+                let _ = try peer_send(mcp_server_result(id, result_json))
+            }
+            .Err(why) => {
+                if name=="template_review_run_published_site_sandbox" {wf121_record(receipt,last_asset,"","")}
+                if published { published_session = WfHubSession {} } else { ordinary_session = WfHubSession {} }
+                let err_res = wf121_ticket_result(why,args_val,last_ticket)
+                let _ = try peer_send(mcp_server_result(id, err_res))
+            }
+        }
+    }
+    0u8
+}
+
+fn wf_hub_cli_health(home: str) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let sess = match wf_hub_mint_readonly(home) {
+        .Ok(s) => s
+        .Err(why) => {
+            std.sys.Stdio.eprintln("Blood-native Webflow Hub auth failed: ${why}")
+            return 1u8
+        }
+    }
+    let res = match wf_hub_call_proxy(sess, "template_review_health", "{}") {
+        .Ok(r) => r
+        .Err(why) => {
+            std.sys.Stdio.eprintln("Blood-native Webflow Hub health call failed: ${why}")
+            return 1u8
+        }
+    }
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${res}\n"))
+    0u8
+}
+
+fn wf_hub_cli_hold_check(home: str, version_id: str) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let hc = wf_hub_verify_hold_note(home, version_id)
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${std.json.encode(hc)}\n"))
+    if hc.verified { 0u8 } else { 1u8 }
+}

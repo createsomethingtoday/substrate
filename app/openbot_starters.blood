@@ -1,0 +1,159 @@
+namespace substrate
+
+// Contextual skill-derived starter prompt cards on fresh empty bot chats
+// (inspired by CopilotKit/OpenBot starter-tour & empty-channel launchpad).
+// Clicking a card populates b.draft cleanly and focuses the composer — never auto-sends.
+
+struct StarterPromptCard {
+    tag: str = ""
+    title: str = ""
+    summary: str = ""
+    prompt: str = ""
+}
+
+fn ob_empty_starter_cards(s: State) -> Vec<StarterPromptCard> {
+    let out: Vec<StarterPromptCard> = []
+    let bot_name = s.bot.name.clone()
+    let bot_opt: Option<FleetBot> = if s.bot.at is .Some(at) && at.space < s.fleet.len() { .Some(s.fleet[at.space].clone()) } else { .None }
+    if bot_opt is .Some(bot) {
+        // 1. Derive cards from the bot's top skills first.
+        let sk_cap = std.num.min(bot.skills.len(), 2u64)
+        for i in 0..sk_cap {
+            let sk = bot.skills[i]
+            let sname = profile_skill_title(sk.path)
+            let ssum = ob_trim_words(ob_skill_summary(sk), 64)
+            out.push(StarterPromptCard {
+                tag: "Skill",
+                title: "Use ${sname}",
+                summary: move ssum,
+                prompt: "Use your ${sname} skill to review the current workspace and propose the next step."
+            })
+        }
+        // 2. Fill remaining slots up to 3 with crisp, role-aware local starters.
+        if out.len() < 3 {
+            out.push(StarterPromptCard {
+                tag: "Plan",
+                title: "Scope a concrete next step",
+                summary: "Break down an open task into bounded checks with clear acceptance criteria.",
+                prompt: "Help me scope our next task into concrete, verifiable steps before changing any files."
+            })
+        }
+        if out.len() < 3 {
+            out.push(StarterPromptCard {
+                tag: "Audit",
+                title: "Review recent changes",
+                summary: "Inspect current local files, flag regressions, and summarize open risks.",
+                prompt: "Inspect the current workspace state, check for any edge-case regressions, and summarize what needs attention."
+            })
+        }
+    } else {
+        out.push(StarterPromptCard {
+            tag: "Start",
+            title: "Start a focused working session",
+            summary: "Ask ${bot_name} to review context, plan changes, or verify a build.",
+            prompt: "Help me plan and verify the next step in this workspace."
+        })
+    }
+    move out
+}
+
+fn ob_empty_starters_view(s: State, mut v: ui.View<Msg>, at: Visit, stamp: u64, width: f32, body: ui.StyleId, _scope_hint: str = "") {
+    let b = s.bot
+    let compact = width < 640.0
+    let cards = ob_empty_starter_cards(s)
+    let subtle = label_style(mut v, 12.5, MUTED, false)
+    let card_title = label_style(mut v, 13.5, INK, true)
+    let card_sub = label_style(mut v, 12.0, MUTED, false)
+    let cap_box = v.style(ui.Style { bg: .Some(rgb(OB_CARD_SURFACE)), border_w: 1.0, border: .Some(rgb(LINE)), radius: 5.0 })
+    let cap_txt = v.style(ui.Style { color: .Some(rgb(BODY)), font: md_font(.Code, 10.5, true) })
+
+    v.col("empty-launchpad", ui.Box { w: .Fill, gap: 16.0, pad: ui.Insets { top: if compact { 8.0 } else { 22.0 }, bottom: 12.0 } }) { mut v =>
+        v.row("hero", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+            if s.fleet_session && b.at is .Some(loc) && loc.space < s.desk.spaces.len() {
+                fleet_face(s, mut v, loc.space, if compact { 36.0 } else { 44.0 })
+            }
+            v.col("copy", ui.Box { w: .Fill, gap: 3.0 }) { mut v =>
+                v.text("empty-title", "Your chat with ${b.name} is ready", label_style(mut v, if compact { 16.0 } else { 18.0 }, INK, true))
+                let scope_line = if s.fleet_session {
+                    "Tools run locally with your workspace rules · Drafts never send until you press ⌘↵"
+                } else {
+                    "Local session on this Mac · Nothing sent until you press Send"
+                }
+                v.text_box("empty-note", scope_line, .Fill, .Hug, subtle)
+            }
+        }
+
+        if !cards.is_empty() {
+            v.col("starters-block", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                v.text("starters-head", "Suggested starting points", medium_style(mut v, 11.5, MUTED))
+                if compact {
+                    for i in 0..cards.len() {
+                        let c = cards[i]
+                        let btn_st = v.style(ui.Style {
+                            bg: .Some(rgb(OB_CARD_SURFACE)), hover_bg: .Some(rgb(WASH)), pressed_bg: .Some(rgb(ACTIVE)),
+                            border_w: 1.0, border: .Some(rgb(OB_CARD_BORDER_LIT)),
+                            radius: 10.0, pad: ui.Insets.zero(), color: .Some(ui.Color.clear()), font: font(1.0, false)
+                        })
+                        v.stack("starter-${i}", ui.Box { w: .Fill, h: .Fixed(64.0) }) { mut v =>
+                            v.button_box("pick", c.title, .Fill, .Fill, btn_st, .Bot(at, stamp, .Draft(c.prompt.clone())))
+                            v.describe(0u8, "Fill draft: ${c.prompt}")
+                            v.col("body", ui.Box { w: .Fill, h: .Fill, justify: .Center, gap: 3.0, pad: ui.Insets.xy(12.0, 8.0) }) { mut v =>
+                                v.decorative()
+                                v.text("t", c.title, card_title)
+                                v.text("s", fit(mut v, c.summary, std.num.max(120.0, width - 48.0), 12.0, false), card_sub)
+                            }
+                        }
+                    }
+                } else {
+                    v.row("starter-grid", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+                        for i in 0..cards.len() {
+                            let c = cards[i]
+                            let hovered = v.is_hovered(v.scope_id().child("starter-${i}").child("pick"))
+                            let lift = std.num.clamp(v.spring("st-${i}", if hovered { 1.0 } else { 0.0 }, motion.SWIFT), 0.0, 1.0)
+                            let btn_st = v.style(ui.Style {
+                                bg: .Some(motion_mix(OB_CARD_SURFACE, PAPER, lift)),
+                                pressed_bg: .Some(rgb(WASH)),
+                                border_w: 1.0, border: .Some(motion_mix(OB_CARD_BORDER_LIT, OB_PROGRESS_BORDER, lift)),
+                                radius: 11.0, pad: ui.Insets.zero(), color: .Some(ui.Color.clear()), font: font(1.0, false)
+                            })
+                            let tag_col = if c.tag == "Skill" { OB_PROGRESS_FG } else if c.tag == "Plan" { OB_SUCCESS_FG } else { OB_WARNING_FG }
+                            let tag_bg = if c.tag == "Skill" { OB_PROGRESS_BG } else if c.tag == "Plan" { OB_SUCCESS_BG } else { OB_WARNING_BG }
+                            v.stack("starter-${i}", ui.Box { w: .Fill, h: .Fixed(116.0) }) { mut v =>
+                                v.button_box("pick", c.title, .Fill, .Fill, btn_st, .Bot(at, stamp, .Draft(c.prompt.clone())))
+                                v.describe(0u8, "Fill draft with starter prompt: ${c.prompt}")
+                                v.col("body", ui.Box { w: .Fill, h: .Fill, gap: 6.0, pad: ui.Insets.xy(13.0, 11.0) }) { mut v =>
+                                    v.decorative()
+                                    v.row("top", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                                        v.row("tag", ui.Box { w: .Hug, style: surface(mut v, tag_bg, 5.0), pad: ui.Insets.xy(6.0, 1.5) }) { mut v =>
+                                            v.text("k", c.tag, medium_style(mut v, 10.5, tag_col))
+                                        }
+                                        v.space()
+                                        v.system_symbol("go", "arrow.up.right", 14.0, 11.0, 1, .Color(motion_mix(MUTED, OB_PROGRESS_FG, lift)))
+                                    }
+                                    v.text_box("t", c.title, .Fill, .Hug, card_title)
+                                    v.text_box("s", ob_trim_words(c.summary, 84), .Fill, .Hug, card_sub)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !compact {
+            let sym_txt = v.style(ui.Style { color: .Some(rgb(BODY)), font: ui.Font.sized(11.5, CHROME_SEMIBOLD) })
+            v.row("quick-tips", ui.Box { w: .Fill, align: .Center, gap: 14.0, pad: ui.Insets { top: 4.0 } }) { mut v =>
+                for tip in [("/", "Insert skill"), ("@", "Mention teammate"), ("⌥⌘F", "Find in chat"), ("⌘/", "All shortcuts")] {
+                    let (k, l) = tip
+                    let is_single = k == "/" || k == "@"
+                    v.row("tip-${k}", ui.Box { w: .Hug, align: .Center, gap: 5.5 }) { mut v =>
+                        v.row("cap", ui.Box { w: .Hug, pad: ui.Insets.xy(if is_single { 7.5 } else { 6.0 }, 2.0), style: cap_box }) { mut v =>
+                            v.text("k", k, if is_single { sym_txt } else { cap_txt })
+                        }
+                        v.text("l", l, label_style(mut v, 11.5, MUTED, false))
+                    }
+                }
+            }
+        }
+    }
+}

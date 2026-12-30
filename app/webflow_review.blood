@@ -1,0 +1,770 @@
+namespace substrate
+
+// First-class Blood-native Webflow Marketplace Template Review workflow
+// (Phases 1-4 strictly read-only via Claude + micah-reviewer MCP;
+// Phase 5 disposition writes strictly gated behind explicit operator confirmation).
+
+const WF_REVIEW_CASES_FILE: str = "webflow-review-cases-v1.json"
+const WF_REVIEW_MAX_CASES: u64 = 64
+const WF_REVIEW_MAX_FEEDBACK_BYTES: u64 = 8000
+
+const WF_STATUS_READY: str = "🆕Ready for Review"
+const WF_STATUS_IN_REVIEW: str = "🏃🏾In Review"
+const WF_STATUS_RESPONSE: str = "🔁Response to Review"
+const WF_STATUS_CHANGES: str = "📤Changes Requested"
+const WF_STATUS_APPROVED: str = "✅Approved"
+const WF_STATUS_REJECTED: str = "❌Rejected"
+
+@derive(Copy, Eq)
+enum WfDecisionAction { RequestChanges, Approve }
+
+@derive(Eq, std.Json)
+struct WfDesignerReport {
+    status: str = ""
+    designer_loaded: bool = false
+    read_only_confirmed: bool = false
+    designer_title: str = ""
+    pages_summary: str = ""
+    style_manager_summary: str = ""
+    published_audit: str = ""
+    password_401_status: str = ""
+    not_found_404_status: str = ""
+    artifacts: Vec<str> = []
+    summary: str = ""
+}
+
+@derive(Eq, std.Json)
+struct WfReviewCase {
+    case_id: str = ""
+    asset_id: str = ""
+    version_id: str = ""
+    name: str = ""
+    reviewer: str = ""
+    starting_status: str = ""
+    is_new_asset: bool = false
+    has_hold_note: bool = false
+    hold_note_verified: bool = false
+    mrp_id: str = ""
+    publishing_complete: bool = false
+    preview_url: str = ""
+    designer_preview_url: str = ""
+    recommendation: str = ""
+    draft_feedback: str = ""
+    gallery_url: str = ""
+    rubric_coverage: str = "partial_published_site_validation"
+    evidence_summary: str = ""
+    confirmed_findings: str = ""
+    editorial_suggestions: str = ""
+    validation_complete: bool = false
+    evidence_version: u64 = 0
+    manual_checks: str = ""
+    designer_status: str = ""
+    designer_summary: str = ""
+    designer_artifacts: Vec<str> = []
+    updated_s: i64 = 0
+}
+
+@derive(Eq, std.Json)
+struct WfReviewStore {
+    schema: u64 = 1
+    revision: u64 = 0
+    cases: Vec<WfReviewCase> = []
+}
+
+@derive(Eq, std.Json)
+struct WfDecisionPlan {
+    allowed: bool = false
+    version_id: str = ""
+    asset_id: str = ""
+    action: str = ""
+    starting_status: str = ""
+    target_status: str = ""
+    reason: str = ""
+    steps: Vec<str> = []
+    warnings: Vec<str> = []
+}
+
+fn wf_record_id_valid(id: str) -> bool {
+    if id.len() < 6 || id.len() > 40 { return false }
+    if !id.starts_with("rec") { return false }
+    for b in std.bytes.of_str(id) {
+        if !((b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8)) {
+            return false
+        }
+    }
+    true
+}
+
+fn wf_starts_md_heading(line: str) -> bool {
+    let bytes = std.bytes.of_str(line)
+    let i = 0u64
+    while i < bytes.len() && bytes[i] == 35u8 { i += 1 }
+    i >= 1 && i <= 6 && i < bytes.len() && (bytes[i] == 32u8 || bytes[i] == 9u8)
+}
+
+fn wf_starts_md_prefix(line: str) -> bool {
+    let bytes = std.bytes.of_str(line)
+    if bytes.len() < 2 { return false }
+    let b0 = bytes[0]
+    let b1 = bytes[1]
+    (b0 == 45u8 || b0 == 42u8 || b0 == 43u8 || b0 == 62u8) && (b1 == 32u8 || b1 == 9u8)
+}
+
+fn wf_starts_numbered_paren(line: str) -> bool {
+    let bytes = std.bytes.of_str(line)
+    let i = 0u64
+    while i < bytes.len() && bytes[i] >= 48u8 && bytes[i] <= 57u8 { i += 1 }
+    i > 0 && i < bytes.len() && bytes[i] == 41u8
+}
+
+fn wf_strip_trail_punct(s: str) -> str {
+    let out = s.trim().clone()
+    while !out.is_empty() {
+        let last = std.bytes.of_str(out)[out.len() - 1]
+        if last == 44u8 || last == 33u8 || last == 46u8 || last == 58u8 || last == 59u8 {
+            out = out[0..(out.len() - 1)].clone()
+        } else { break }
+    }
+    move out
+}
+
+fn wf_is_greeting_line(low: str) -> bool {
+    let clean = wf_strip_trail_punct(low.replace("\t", " "))
+    let parts = clean.split(" ")
+    let first = if parts.is_empty() { "" } else { wf_strip_trail_punct(parts[0]) }
+    first == "hi" || first == "hello" || first == "hey" || first == "dear" ||
+        clean.starts_with("good morning") || clean.starts_with("good afternoon") || clean.starts_with("good evening")
+}
+
+fn wf_is_signoff_line(low: str) -> bool {
+    let clean = wf_strip_trail_punct(low.replace("\t", " "))
+    let parts = clean.split(" ")
+    let first = if parts.is_empty() { "" } else { wf_strip_trail_punct(parts[0]) }
+    clean == "best" || clean == "thanks" || clean == "thank you" || clean == "regards" ||
+        clean == "cheers" || clean == "sincerely" || clean == "warmly" ||
+        clean.starts_with("best regards") || clean.starts_with("best wishes") ||
+        clean.starts_with("kind regards") || clean.starts_with("warm regards") ||
+        clean.starts_with("many thanks") || clean.starts_with("thanks again") ||
+        clean.starts_with("all the best") ||
+        (first == "thanks" && parts.len() <= 4) ||
+        low.ends_with("best,") || low.ends_with("thanks,") || low.ends_with("regards,") || low.ends_with("wishes,")
+}
+
+fn wf_feedback_text_valid(text: str) -> (bool, str) {
+    let t = text.trim()
+    if t.is_empty() { return (false, "Feedback text is required for Changes Requested.") }
+    if t.len() > WF_REVIEW_MAX_FEEDBACK_BYTES { return (false, "Feedback text exceeds 8,000 bytes.") }
+    if !detail_text_valid(t) { return (false, "Feedback text contains unsafe control or bidi characters.") }
+    if !harness_shareable(t) { return (false, "Feedback text contains credential-like markers.") }
+    if t.contains("**") || t.contains("__") || t.contains("```") || t.contains("](") {
+        return (false, "Airtable review_feedback must be plain text without Markdown (**, __, ```, links).")
+    }
+    let non_empty: Vec<str> = []
+    for line in t.split("\n") {
+        let l = line.trim()
+        if l.is_empty() { continue }
+        non_empty.push(l.clone())
+        if wf_starts_md_heading(l) || wf_starts_md_prefix(l) {
+            return (false, "Airtable review_feedback must be plain text without Markdown headings, quotes, or bullets.")
+        }
+        // Airtable rewrites "N)" list markers on save and triggers FEEDBACK_TEXT_CHANGED.
+        if wf_starts_numbered_paren(l) {
+            return (false, "Use '1.' list markers instead of '1)' to avoid Airtable FEEDBACK_TEXT_CHANGED.")
+        }
+    }
+    if non_empty.is_empty() { return (false, "Feedback text is required for Changes Requested.") }
+    let first_low = std.text.ascii_lower_str(non_empty[0])
+    if wf_is_greeting_line(first_low) {
+        return (false, "Omit greeting; the Webflow email wrapper adds greeting and sign-off.")
+    }
+    let last_low = std.text.ascii_lower_str(non_empty[non_empty.len() - 1])
+    if wf_is_signoff_line(last_low) {
+        return (false, "Omit sign-off; the Webflow email wrapper adds greeting and sign-off.")
+    }
+    if non_empty.len() >= 2 {
+        let prev_low = std.text.ascii_lower_str(non_empty[non_empty.len() - 2])
+        if wf_is_signoff_line(prev_low) && non_empty[non_empty.len() - 1].len() <= 40 {
+            return (false, "Omit sign-off; the Webflow email wrapper adds greeting and sign-off.")
+        }
+    }
+    (true, "")
+}
+
+fn wf_review_evaluate_gate(c: WfReviewCase, action: WfDecisionAction) -> WfDecisionPlan {
+    let act_name = match action { .RequestChanges => "changes-requested", .Approve => "approve" }
+    let target = match action { .RequestChanges => WF_STATUS_CHANGES, .Approve => WF_STATUS_APPROVED }
+    if !wf_record_id_valid(c.version_id) || !wf_record_id_valid(c.asset_id) {
+        return WfDecisionPlan {
+            allowed: false, version_id: c.version_id.clone(), asset_id: c.asset_id.clone(),
+            action: act_name, starting_status: c.starting_status.clone(), target_status: target,
+            reason: "Valid Airtable asset_id and version_id (rec...) are required."
+        }
+    }
+    if c.has_hold_note {
+        return WfDecisionPlan {
+            allowed: false, version_id: c.version_id.clone(), asset_id: c.asset_id.clone(),
+            action: act_name, starting_status: c.starting_status.clone(), target_status: target,
+            reason: "Owner hold note is present on this version. Stop until the owner clears the hold."
+        }
+    }
+    if !c.hold_note_verified {
+        return WfDecisionPlan {
+            allowed: false, version_id: c.version_id.clone(), asset_id: c.asset_id.clone(),
+            action: act_name, starting_status: c.starting_status.clone(), target_status: target,
+            reason: "HOLD_NOTE_UNVERIFIED: Live review comments were not checked via template_review_list_comments. Verify comments and hold status before any Phase 5 disposition."
+        }
+    }
+    if c.starting_status == WF_STATUS_CHANGES {
+        return WfDecisionPlan {
+            allowed: false, version_id: c.version_id.clone(), asset_id: c.asset_id.clone(),
+            action: act_name, starting_status: c.starting_status.clone(), target_status: target,
+            reason: "Version is already Changes Requested. Transitioning via In Review triggers an extra review-started email and replaces the Zendesk ticket; requires explicit re-entry plan."
+        }
+    }
+    if c.starting_status != WF_STATUS_READY && c.starting_status != WF_STATUS_IN_REVIEW && c.starting_status != WF_STATUS_RESPONSE {
+        return WfDecisionPlan {
+            allowed: false, version_id: c.version_id.clone(), asset_id: c.asset_id.clone(),
+            action: act_name, starting_status: c.starting_status.clone(), target_status: target,
+            reason: "Starting status '${c.starting_status}' is not eligible for Phase 5 disposition."
+        }
+    }
+
+    let steps: Vec<str> = [
+        "1. Re-read live version context (template_review_get_review_context + template_review_list_comments) to verify status unchanged and no parked draft comments.",
+        "2. Claim version ownership: template_review_assign_self(version_id=${c.version_id})."
+    ]
+    if c.starting_status == WF_STATUS_READY {
+        steps.push("3. Enter active review: template_review_set_review_status(version_id=${c.version_id}, status=${WF_STATUS_IN_REVIEW}).")
+    }
+    let warnings: Vec<str> = [
+        "Creator-facing write: sends an official Webflow Marketplace email to the creator.",
+        "Post-write verification required: inspect post_write_state and re-read template_review_list_comments (never trust ok alone)."
+    ]
+
+    match action {
+        .RequestChanges => {
+            if c.evidence_version!=1 || !wf_review_evidence_allows(c, action) {
+                return WfDecisionPlan {version_id:c.version_id.clone(), asset_id:c.asset_id.clone(), action:act_name, target_status:target, starting_status:c.starting_status.clone(),
+                    reason:"No verified draft. Match each change to a required guideline, page, observation and buyer impact."}
+            }
+            let (ok, why) = wf_feedback_text_valid(c.draft_feedback)
+            if !ok {
+                return WfDecisionPlan {
+                    allowed: false, version_id: c.version_id.clone(), asset_id: c.asset_id.clone(),
+                    action: act_name, starting_status: c.starting_status.clone(), target_status: target,
+                    reason: why
+                }
+            }
+            steps.push("4. Verify exact Airtable text round-trip: template_review_check_feedback_text(exact draft_feedback).")
+            steps.push("5. Execute disposition: template_review_request_changes(version_id=${c.version_id}, feedback=<verified text>).")
+            steps.push("6. Read back post_write_state + template_review_list_comments to confirm delivery state.")
+            warnings.push("Webflow email template strips list numbers and inner line breaks; keep each issue concise on its own line.")
+            WfDecisionPlan {
+                allowed: true, version_id: c.version_id.clone(), asset_id: c.asset_id.clone(),
+                action: act_name, starting_status: c.starting_status.clone(), target_status: target,
+                reason: "Ready for explicit operator-authorized Changes Requested write.",
+                steps: move steps, warnings: move warnings
+            }
+        }
+        .Approve => {
+            if c.is_new_asset && (c.mrp_id.trim().is_empty() || !c.publishing_complete) {
+                return WfDecisionPlan {
+                    allowed: false, version_id: c.version_id.clone(), asset_id: c.asset_id.clone(),
+                    action: act_name, starting_status: c.starting_status.clone(), target_status: target,
+                    reason: "PUBLISHING_INCOMPLETE: New Asset requires publishing steps before approval (prepare_admin_template_fill -> create_admin_template -> complete_admin_template -> set_checklist_items -> complete_publishing -> approve_version).",
+                    steps: [
+                        "1. template_review_prepare_admin_template_fill (verify missing_fields is empty)",
+                        "2. template_review_create_admin_template (WARNING: listing may go live within seconds)",
+                        "3. template_review_complete_admin_template (verify stored fields)",
+                        "4. template_review_set_checklist_items (check off verified publishing items only)",
+                        "5. template_review_complete_publishing (attach chosen release)",
+                        "6. template_review_approve_version + readback verification"
+                    ],
+                    warnings: [
+                        "template_review_create_admin_template can make the listing live within seconds before approval completes.",
+                        "Publishing checklist item 9 (thumbnail) requires manual Admin thumbnail confirmation."
+                    ]
+                }
+            }
+            if c.evidence_version!=1 || !wf_review_evidence_allows(c, action) {
+                return WfDecisionPlan {version_id:c.version_id.clone(), asset_id:c.asset_id.clone(), action:act_name, target_status:target, starting_status:c.starting_status.clone(),
+                    reason:"Review incomplete. Verify published validation and Designer panels and resolve all manual checks."}
+            }
+            if !c.draft_feedback.trim().is_empty() {
+                let (ok, why) = wf_feedback_text_valid(c.draft_feedback)
+                if !ok {
+                    return WfDecisionPlan {
+                        allowed: false, version_id: c.version_id.clone(), asset_id: c.asset_id.clone(),
+                        action: act_name, starting_status: c.starting_status.clone(), target_status: target,
+                        reason: "Optional approval message invalid: ${why}"
+                    }
+                }
+                steps.push("4. Save and read back approval message: template_review_save_draft_feedback(version_id=${c.version_id}) -> readback.")
+            }
+            steps.push("5. Execute disposition: template_review_approve_version(version_id=${c.version_id}).")
+            steps.push("6. Read back post_write_state + version status + template_review_list_comments.")
+            warnings.push("template_review_approve_version emails whatever text is currently saved in Airtable Review Feedback; verify no stale prior-round feedback remains.")
+            WfDecisionPlan {
+                allowed: true, version_id: c.version_id.clone(), asset_id: c.asset_id.clone(),
+                action: act_name, starting_status: c.starting_status.clone(), target_status: target,
+                reason: "Ready for explicit operator-authorized Approval write.",
+                steps: move steps, warnings: move warnings
+            }
+        }
+    }
+}
+
+fn wf_blood_mcp_json(exe: str, receipt:str="") -> Option<str> needs { std.sys.Fs } {
+    if exe.trim().is_empty() { return .None }
+    let resolved = try { std.sys.Fs.resolve(exe)? } catch { _ => return .None }
+    if !(try { std.sys.Fs.lstat(resolved)?.kind is .File } catch { _ => false }) { return .None }
+    let suffix=if receipt.is_empty() {""} else {",${std.json.encode(receipt)}"}
+    let cfg = "{\"mcpServers\":{\"webflow-review\":{\"type\":\"stdio\",\"command\":${std.json.encode(resolved)},\"args\":[\"--mcp-webflow-review\"${suffix}]}}}"
+    .Some(move cfg)
+}
+
+fn wf_readonly_allowed_tools() -> Vec<str> {
+    let out: Vec<str> = []
+    for t in wf_hub_readonly_tools() {
+        out.push("mcp__webflow-review__${t}")
+    }
+    move out
+}
+
+fn wf_claude_user(home: str) -> str {
+    let parts = home.split("/")
+    if !parts.is_empty() {
+        let leaf = parts[parts.len() - 1]
+        if !leaf.is_empty() && inv_leaf(leaf) { return leaf.clone() }
+    }
+    ""
+}
+
+fn wf_claude_auth_command(home: str, model: str) -> Option<std.sys.Command> needs { std.sys.Fs } {
+    if !bundle_home_valid(home) || !claude_model(model) { return .None }
+    let bin = try { std.sys.Fs.resolve("${home}/.local/bin/claude")? } catch { _ => return .None }
+    let prefix = "${home}/.local/share/claude/versions/"
+    if !bin.starts_with(prefix) || !inv_leaf(bin[prefix.len()..]) { return .None }
+    let user = wf_claude_user(home)
+    let env: Vec<str> = [
+        "HOME=${home}",
+        "PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+        "LC_ALL=en_US.UTF-8",
+        "NO_COLOR=1",
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
+        "DISABLE_AUTOUPDATER=1"
+    ]
+    if !user.is_empty() { env.push("USER=${user}") }
+    let cmd = std.sys.command(bin)
+    cmd.cwd = "/var/empty"
+    cmd.env = .Some(move env)
+    cmd.args = ["auth", "status", "--json"]
+    .Some(move cmd)
+}
+
+fn wf_claude_mcp_command(exe: str, home: str, model: str, mcp_profile: str, system_prompt: str, receipt:str="") -> Option<std.sys.Command>
+    needs { std.sys.Fs } {
+    if !bundle_home_valid(home) || !claude_model(model) { return .None }
+    let bin = try { std.sys.Fs.resolve("${home}/.local/bin/claude")? } catch { _ => return .None }
+    let prefix = "${home}/.local/share/claude/versions/"
+    if !bin.starts_with(prefix) || !inv_leaf(bin[prefix.len()..]) { return .None }
+    let user = wf_claude_user(home)
+    let env: Vec<str> = [
+        "HOME=${home}",
+        "PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+        "LC_ALL=en_US.UTF-8",
+        "NO_COLOR=1",
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
+        "DISABLE_AUTOUPDATER=1"
+    ]
+    if !user.is_empty() { env.push("USER=${user}") }
+    let cmd = std.sys.command(bin)
+    cmd.cwd = "/var/empty"
+    cmd.env = .Some(move env)
+    cmd.args = [
+        "--print", "--input-format", "text", "--output-format", "json",
+        "--permission-mode", "dontAsk", "--disable-slash-commands",
+        "--no-chrome", "--no-session-persistence", "--strict-mcp-config",
+        "--tools", "", "--model", model.clone(),
+        "--system-prompt", system_prompt.clone()
+    ]
+    if mcp_profile == "webflow_review_readonly" {
+        let .Some(cfg) = wf_blood_mcp_json(exe,receipt) else { return .None }
+        cmd.args.push("--mcp-config")
+        cmd.args.push(move cfg)
+        cmd.args.push("--allowedTools")
+        for tool in wf_readonly_allowed_tools() {
+            cmd.args.push(tool.clone())
+        }
+    } else if !mcp_profile.is_empty() {
+        return .None
+    }
+    .Some(move cmd)
+}
+
+fn wf_claude_mcp_reply_diag(raw: str, model: str) -> (Option<str>, str) {
+    if raw.is_empty() { return (.None, "empty stdout") }
+    if raw.len() > CLAUDE_WIRE_BYTES { return (.None, "stdout exceeds CLAUDE_WIRE_BYTES (${raw.len()})") }
+    if !claude_model(model) { return (.None, "unsupported model") }
+    let frame = try { std.json.decode<std.json.Value>(raw)? } catch { _ => return (.None, "json decode failed") }
+    if !(frame is .Object {..}) { return (.None, "root not object") }
+    if !unique_object_tree(frame) { return (.None, "duplicate JSON keys in envelope") }
+    if claude_field(frame, "type").as_str() != .Some("result") ||
+        claude_field(frame, "subtype").as_str() != .Some("success") ||
+        claude_field(frame, "is_error").as_bool() != .Some(false) {
+        return (.None, "status mismatch (type=${rpc_text(frame, "type")}, subtype=${rpc_text(frame, "subtype")})")
+    }
+    let errs = claude_field(frame, "errors")
+    if !(errs is .Null) {
+        let .List { items } = errs else { return (.None, "errors field non-list") }
+        if items.len() != 0 { return (.None, "errors non-empty (count=${items.len()})") }
+    }
+    let .Some(reply) = claude_field(frame, "result").as_str() else { return (.None, "missing result string") }
+    if reply.trim().is_empty() || reply.len() > CLAUDE_REPLY_BYTES { return (.None, "reply empty or oversized") }
+    let .Object { keys, values } = claude_field(frame, "modelUsage") else { return (.None, "missing modelUsage") }
+    if keys.len() == 0 || keys.len() > 2 { return (.None, "modelUsage key count=${keys.len()}") }
+    let seen_primary = false
+    for i in 0..keys.len() {
+        if !(values[i] is .Object {..}) { return (.None, "modelUsage value not object") }
+        if keys[i] == model {
+            seen_primary = true
+        } else if keys[i] != "claude-haiku-5-5" {
+            return (.None, "unexpected modelUsage key=${keys[i]}")
+        }
+    }
+    if !seen_primary { return (.None, "primary model missing in modelUsage") }
+    let denials = claude_field(frame, "permission_denials")
+    if !(denials is .Null) {
+        let .List { items } = denials else { return (.None, "permission_denials not list") }
+        if items.len() != 0 {
+            let first_name = rpc_text(items[0], "tool_name")
+            return (.None, "permission_denials non-empty (count=${items.len()}, first=${first_name})")
+        }
+    }
+    (.Some(reply.clone()), "")
+}
+
+fn wf_safe_https_url(url: str) -> bool {
+    if url.len() < 12 || url.len() > 512 || !url.starts_with("https://") { return false }
+    for b in std.bytes.of_str(url) {
+        if b <= 32u8 || b >= 127u8 || b == 34u8 || b == 39u8 || b == 92u8 || b == 60u8 || b == 62u8 || b == 96u8 {
+            return false
+        }
+    }
+    true
+}
+
+fn wf_url_authority(url: str) -> str {
+    if !url.starts_with("https://") { return "" }
+    let rest = url[8..].clone()
+    let bytes = std.bytes.of_str(rest)
+    let end = bytes.len()
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == 47u8 || b == 63u8 || b == 35u8 { // '/', '?', '#'
+            end = i
+            break
+        }
+    }
+    rest[0..end].clone()
+}
+
+fn wf_host_clean(host: str) -> bool {
+    if host.is_empty() || host.len() > 253 || host.contains("@") || host.contains(":") || host.contains("..") {
+        return false
+    }
+    if host.starts_with(".") || host.ends_with(".") || host.starts_with("-") || host.ends_with("-") {
+        return false
+    }
+    for b in std.bytes.of_str(host) {
+        let ok = (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 46u8
+        if !ok { return false }
+    }
+    true
+}
+
+fn wf_designer_url_valid(url: str) -> bool {
+    if !wf_safe_https_url(url) { return false }
+    let auth = std.text.ascii_lower_str(wf_url_authority(url))
+    if auth != "preview.webflow.com" { return false }
+    url.starts_with("https://preview.webflow.com/preview/") && url.len() > 36
+}
+
+fn wf_preview_url_valid(url: str) -> bool {
+    if !wf_safe_https_url(url) { return false }
+    let host = std.text.ascii_lower_str(wf_url_authority(url))
+    if !wf_host_clean(host) || !host.ends_with(".webflow.io") || host.len() <= 11 { return false }
+    let sub = host[0..(host.len() - 11)].clone()
+    !sub.is_empty() && !sub.ends_with(".") && !sub.ends_with("-")
+}
+
+fn wf_review_cli_designer(root: str, home: str, version_id: str) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    if !wf_record_id_valid(version_id) {
+        std.sys.Stdio.eprintln("Invalid version_id.")
+        return 2u8
+    }
+    let store = wf_review_load_cases(root)
+    let found: Option<WfReviewCase> = .None
+    for c in store.cases {
+        if c.version_id == version_id { found = .Some(c.clone()); break }
+    }
+    let .Some(item) = found else {
+        std.sys.Stdio.eprintln("No saved review case for ${version_id}. Run --webflow-review-run first.")
+        return 2u8
+    }
+    let drep = wf_review_inspect(mut item,root,home)
+    wf_review_calibrate(mut item)
+    item.updated_s = auto_now_s()
+    if !wf_review_save_case(root, item) {
+        std.sys.Stdio.eprintln("Failed to save updated review case.")
+        return 2u8
+    }
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${std.json.encode(drep)}\n"))
+    if drep.designer_loaded {0u8} else {1u8}
+}
+
+fn wf_claude_mcp_reply(raw: str, model: str) -> Option<str> {
+    let (reply, _) = wf_claude_mcp_reply_diag(raw, model)
+    move reply
+}
+
+fn wf_review_load_strict(dir: str) -> Option<WfReviewStore> needs { std.sys.Fs } {
+    let path = "${dir}/${WF_REVIEW_CASES_FILE}"
+    if !auto_path_safe(path) { return .None }
+    let exists = try { std.sys.Fs.lstat(path)?; true } catch {
+        std.sys.IoError { kind: .NotFound, .. } => false
+        _ => return .None
+    }
+    if !exists { return .Some(WfReviewStore {}) }
+    let .Some(raw) = auto_read_bounded(dir, WF_REVIEW_CASES_FILE) else { return .None }
+    if raw.trim().is_empty() { return .None }
+    let tree = try { std.json.decode<std.json.Value>(raw)? } catch { _ => return .None }
+    if !(tree is .Object {..}) || !unique_object_tree(tree) { return .None }
+    try {
+        let store = std.json.decode<WfReviewStore>(raw)?
+        if store.schema == 1 { .Some(move store) } else { .None }
+    } catch { _ => .None }
+}
+
+fn wf_review_load_cases(root: str) -> WfReviewStore needs { std.sys.Fs } {
+    let .Some(dir) = auto_resolve_dir(root, false) else { return WfReviewStore {} }
+    match wf_review_load_strict(dir) {
+        .Some(store) => store
+        .None => WfReviewStore {}
+    }
+}
+
+fn wf_review_save_case(root: str, item: WfReviewCase) -> bool needs { std.sys.Fs } {
+    if !wf_record_id_valid(item.version_id) || !wf_record_id_valid(item.asset_id) { return false }
+    let .Some(dir) = auto_resolve_dir(root, true) else { return false }
+    let lock = "${dir}/wf-review.flock"
+    if !auto_path_safe(lock) { return false }
+    try {
+        std.sys.Fs.with_lock(lock, .Exclusive) {
+            let .Some(curr) = wf_review_load_strict(dir) else { return false }
+            let next_cases: Vec<WfReviewCase> = [item.clone()]
+            for old in curr.cases {
+                if old.version_id == item.version_id { continue }
+                if next_cases.len() >= WF_REVIEW_MAX_CASES { break }
+                next_cases.push(old.clone())
+            }
+            let updated = WfReviewStore { schema: 1, revision: curr.revision + 1, cases: move next_cases }
+            let path = "${dir}/${WF_REVIEW_CASES_FILE}"
+            if !auto_path_safe(path) { return false }
+            let payload = "${std.json.encode(updated)}\n"
+            std.sys.Fs.write_atomic(path, std.bytes.of_str(payload))?
+            true
+        }?
+    } catch { _ => false }
+}
+
+// Atomically update hold verification fields on a saved case under wf-review.flock without overwriting concurrent fields.
+fn wf_review_update_hold(root: str, version_id: str, hc: WfHoldCheck, now_s: i64) -> bool needs { std.sys.Fs } {
+    if !wf_record_id_valid(version_id) { return false }
+    let .Some(dir) = auto_resolve_dir(root, false) else { return false }
+    let lock = "${dir}/wf-review.flock"
+    if !auto_path_safe(lock) { return false }
+    try {
+        std.sys.Fs.with_lock(lock, .Exclusive) {
+            let .Some(curr) = wf_review_load_strict(dir) else { return false }
+            let next_cases: Vec<WfReviewCase> = []
+            let matched = false
+            for old in curr.cases {
+                let item = old.clone()
+                if item.version_id == version_id {
+                    matched = true
+                    wf120_apply_hold(mut item, hc)
+                    item.updated_s = now_s
+                }
+                next_cases.push(move item)
+            }
+            if !matched { return false }
+            let updated = WfReviewStore { schema: 1, revision: curr.revision + 1, cases: move next_cases }
+            let path = "${dir}/${WF_REVIEW_CASES_FILE}"
+            if !auto_path_safe(path) { return false }
+            let payload = "${std.json.encode(updated)}\n"
+            std.sys.Fs.write_atomic(path, std.bytes.of_str(payload))?
+            true
+        }?
+    } catch { _ => false }
+}
+
+fn wf_extract_json_block(text: str) -> str {
+    let t = text.trim()
+    if t.starts_with("{") && t.ends_with("}") { return t.clone() }
+    let fence = "```json"
+    if t.contains(fence) {
+        let parts = t.split(fence)
+        if parts.len() >= 2 {
+            let tail = parts[1]
+            let end_parts = tail.split("```")
+            if !end_parts.is_empty() { return end_parts[0].trim().clone() }
+        }
+    }
+    let first = -1i64
+    let last = -1i64
+    let bytes = std.bytes.of_str(t)
+    for i in 0..bytes.len() {
+        if bytes[i] == 123u8 && first < 0 { first = i.to_i64() }
+        if bytes[i] == 125u8 { last = i.to_i64() }
+    }
+    if first >= 0 && last > first {
+        return t[first.to_u64()..(last.to_u64() + 1u64)].clone()
+    }
+    ""
+}
+
+fn wf_review_triage_prompt(target_version: str) -> str {
+    let target_clause = if target_version.is_empty() {
+        "Pick the first unassigned Ready for Review submission that has a published preview URL."
+    } else {
+        "Inspect version_id ${target_version} specifically."
+    }
+    "Run a strictly READ-ONLY Webflow Template Review pass (Phases 1-4). Do NOT call any write tools.
+1. Call template_review_health then template_review_my_queue without filters. Call template_review_list_queue with status=ready_to_review, assigned=unassigned and limit=1. Use queue keys only. Never pass health display labels or retry with broader filters. ${target_clause}
+2. Load template_review_get_comprehensive_review_contract and template_review_get_submission_guidelines.
+3. Call template_review_get_review_context for the selected version. Use its exact asset_id and version_id together in template_review_get_asset (review-context asset only, no version history). Never invent IDs or retry missing routes. Call template_review_get_checklists, and template_review_list_comments (check for any owner hold note).
+For the same version, call template_review_get_ticket_thread once with include_internal_notes=false. Distinguish a successful read from a route error or unavailable ticket. If only stored context is available, keep a separate manual task to verify the Zendesk link and current status. Do not infer an empty thread or a current ticket hold from a null link, recorded message count or stored status. Do not retry or request private notes.
+4. Use the exact published URL for template_review_run_published_site_validation, template_review_run_published_site_sandbox (max_pages=3, include_screenshots=false, timeout_ms=45000, one call with isolated per-page budgets), and template_review_capture_published_site_screenshots. Check coverage_complete and every page and viewport. Report failed or missing renders separately from console errors. Never retry a batch or treat partial coverage as success. When a tool is unavailable record its name, diagnostic category and next step in manual_checks. Do not repeat denied calls. Use get_review_context for verified record fields and template_review_get_published_page_text for linked page evidence. Do not infer validator counts or sandbox results. Leave hold verification and Designer checks to Blood.
+${wf_review_evidence_prompt()}
+5. Return ONLY a single JSON object matching this exact schema (no prose outside JSON). Leave hold_note_verified=false and has_hold_note=false as placeholders; Blood performs authoritative live comment verification. Do not add manual hold/comment verification tasks or infer a hold from zero comments. Preserve ticket status concerns as separate ticket tasks:
+{\"case_id\":\"wf-<version_id>\",\"asset_id\":\"rec...\",\"version_id\":\"rec...\",\"name\":\"...\",\"reviewer\":\"...\",\"starting_status\":\"...\",\"is_new_asset\":true,\"has_hold_note\":false,\"hold_note_verified\":false,\"mrp_id\":\"\",\"publishing_complete\":false,\"preview_url\":\"https://...\",\"designer_preview_url\":\"https://preview.webflow.com/preview/... or empty\",\"recommendation\":\"manual-review, changes-requested or approve\",\"confirmed_findings\":\"\",\"editorial_suggestions\":\"\",\"validation_complete\":false,\"draft_feedback\":\"Plain text numbered 1. items with concrete buyer impact, no Markdown, no greeting/sign-off\",\"gallery_url\":\"https://...\",\"rubric_coverage\":\"partial_published_site_validation\",\"evidence_summary\":\"Concise summary of contract version, validation results, screenshot capture, and confirmed findings\",\"manual_checks\":\"Remaining manual Designer / Ego browser / visual checks\"}"
+}
+
+fn wf_review_safe_text(item:WfReviewCase) -> bool {
+    // The shared guard rejects empty strings. Only the evidence summary is mandatory.
+    if !harness_shareable(item.evidence_summary) {return false}
+    for field in [item.draft_feedback.clone(),item.editorial_suggestions.clone(),item.confirmed_findings.clone(),item.manual_checks.clone()] {
+        if !field.is_empty() && !harness_shareable(field) {return false}
+    }
+    true
+}
+
+fn wf_review_cli_run(exe: str, root: str, home: str, target_version: str) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    if !target_version.is_empty() && !wf_record_id_valid(target_version) {
+        std.sys.Stdio.eprintln("Invalid version_id (expected Airtable rec... ID).")
+        return 2u8
+    }
+    let model = "claude-sonnet-5-5"
+    // Verify Claude auth first (with USER for macOS Keychain lookup)
+    let .Some(auth_cmd) = wf_claude_auth_command(home, model) else {
+        std.sys.Stdio.eprintln("Claude CLI unavailable at ~/.local/bin/claude.")
+        return 2u8
+    }
+    let (ac, ato, aout) = auto_exec_bounded(auth_cmd, "", 15u64, 16384u64)
+    if ato || ac != 0 || !claude_account(aout) {
+        std.sys.Stdio.eprintln(claude_signin_note(aout))
+        return 2u8
+    }
+    let sys_prompt = "You are Swatch, Webflow Marketplace Template Reviewer running inside Substrate Blood. Perform strictly read-only Phases 1-4 analysis using the Blood-native webflow-review MCP tools only. Never call any write tool. Output strictly valid JSON matching the requested schema."
+    let receipt=try {sub_scratch()?} catch {_=>return 2u8}
+    defer {let _=try std.sys.Fs.remove_tree(receipt)}
+    let .Some(cmd) = wf_claude_mcp_command(exe, home, model, "webflow_review_readonly", sys_prompt,receipt) else {
+        std.sys.Stdio.eprintln("Blood-native Webflow Template Review MCP unavailable.")
+        return 2u8
+    }
+    let prompt = wf_review_triage_prompt(target_version)
+    let (code, timed_out, stdout) = auto_exec_bounded(cmd, prompt, 360u64, 524288u64)
+    if timed_out || code != 0 {
+        std.sys.Stdio.eprintln("Template review read-only pass failed (exit=${code}, timed_out=${timed_out}).")
+        return 1u8
+    }
+    let (reply_opt, diag) = wf_claude_mcp_reply_diag(stdout, model)
+    let .Some(reply) = reply_opt else {
+        std.sys.Stdio.eprintln("Could not verify Claude MCP reply envelope: ${diag}")
+        return 1u8
+    }
+    let json_text = wf_extract_json_block(reply)
+    let parsed = try { std.json.decode<WfReviewCase>(json_text)? } catch {
+        _ => {
+            std.sys.Stdio.eprintln("Could not parse structured WfReviewCase JSON from reply.")
+            return 1u8
+        }
+    }
+    let item = parsed.clone()
+    if !target_version.is_empty() && item.version_id != target_version {
+        std.sys.Stdio.eprintln("Returned version_id '${item.version_id}' does not match requested '${target_version}'.")
+        return 1u8
+    }
+    if !wf_record_id_valid(item.version_id) || !wf_record_id_valid(item.asset_id) {
+        std.sys.Stdio.eprintln("Returned case has invalid Airtable asset_id or version_id.")
+        return 1u8
+    }
+    if !wf_review_safe_text(item) {
+        std.sys.Stdio.eprintln("Review requires a nonempty evidence summary and credential-free text.")
+        return 1u8
+    }
+    // Authoritative Blood-native live hold-note check via Hub (never trust LLM self-report)
+    let hold = wf_hub_verify_hold_note(home, item.version_id)
+    wf120_apply_hold(mut item, hold)
+    let page=wf121_page(receipt,item)
+    if !page.is_empty() {item.manual_checks=wf121_console_checks(item.manual_checks,page)}
+    if !hold.note.is_empty() {
+        item.evidence_summary = "${item.evidence_summary} [Blood Hub hold check: ${hold.note}]"
+    }
+    item.updated_s = auto_now_s()
+    if item.case_id.is_empty() { item.case_id = "wf-${item.version_id}" }
+    item.evidence_version=1
+    wf_review_verify_approval(mut item,home)
+    let _ = wf_review_inspect(mut item,root,home)
+    wf_review_calibrate(mut item)
+    if !wf_review_save_case(root, item) {
+        std.sys.Stdio.eprintln("Parsed review case but failed to save locally.")
+        return 2u8
+    }
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${std.json.encode(item)}\n"))
+    0u8
+}
+
+fn wf_review_cli_decide(root: str, version_id: str, action_str: str, dry_run: bool) -> u8
+    needs { std.sys.Fs, std.sys.Stdio } {
+    if !wf_record_id_valid(version_id) {
+        std.sys.Stdio.eprintln("Invalid version_id.")
+        return 2u8
+    }
+    let action = if action_str == "changes-requested" { WfDecisionAction.RequestChanges }
+        else if action_str == "approve" { WfDecisionAction.Approve }
+        else {
+            std.sys.Stdio.eprintln("Action must be 'changes-requested' or 'approve'.")
+            return 2u8
+        }
+    let store = wf_review_load_cases(root)
+    let found: Option<WfReviewCase> = .None
+    for c in store.cases {
+        if c.version_id == version_id { found = .Some(c.clone()); break }
+    }
+    let .Some(item) = found else {
+        std.sys.Stdio.eprintln("No saved Blood review case for ${version_id}. Run --webflow-review-run --version ${version_id} first.")
+        return 2u8
+    }
+    let plan = wf_review_evaluate_gate(item, action)
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${std.json.encode(plan)}\n"))
+    if !plan.allowed { return 1u8 }
+    if !dry_run {
+        std.sys.Stdio.eprintln("Live creator-facing Phase 5 writes require explicit interactive operator approval in Substrate UI; dry-run gate verified only.")
+        return 2u8
+    }
+    0u8
+}

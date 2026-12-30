@@ -1,0 +1,62 @@
+namespace substrate
+
+test "graph history restores private summaries and pages without resending" {
+    provide {ui.WindowHost,std.sys.Host} {
+        let root=sub_scratch()?
+        defer {let _=try std.sys.Fs.remove_tree(root)}
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let s=markdown_fixture("The revised draft is ready for review.")
+        s.memory.saving=true
+        s.memory.active="test-saved-chat"
+        s.memory.owner=s.bot.key.clone()
+        let .Some(key)=graph_durable_key(s) else {assert false;return}
+        s.bot.group_critic="Loupe"
+        let graph=graph_build_consultation(ThreadGraph {},key,s.bot,[
+            TeamNote {name:"Scout",body:"Check the original brief."},
+            TeamNote {name:"Flick",body:"Use a six-second loop."},
+            TeamNote {name:"Nib",body:"Open with the naming joke."},
+            TeamNote {name:"Splice"},
+            TeamNote {name:"Loupe",body:"VERDICT: REVISE\nCall it a prototype until the release is confirmed."}],12)
+        assert graph_save(root,graph)
+        graph_sync_session(mut s,root)
+        assert s.bot.graph_saved && graph_history_visible(s)
+        let requests=s.bot.requests
+        let scene=ui.Scene.open<Msg>(4096,1120.0,960.0)
+        scene.prefer(.Instant)
+        let card=bot_page().child("bot-lines-${s.bot.session}-2").child("graph-history")
+        frame(mut scene,s)
+        assert scene.rect_of(card.child("toggle")).is_some()
+        assert scene.rect_of(card.child("node-4")).is_none()
+        assert capture(s,"plan/history-folded",550,460)
+        assert click(mut scene,mut s,card.child("toggle"))
+        assert s.bot.graph_open && native_label(scene,card.child("node-4").child("name"))=="Loupe"
+        assert capture(s,"plan/history-wide",1120,900)
+        assert capture(s,"plan/history-small",550,460,true)
+        assert click(mut scene,mut s,card.child("pages").child("older"))
+        assert s.bot.graph_page==1 && native_label(scene,card.child("node-0").child("name"))=="Scout"
+        bot_test_event(mut s,.GraphOlder)
+        assert s.bot.graph_page==1
+        assert click(mut scene,mut s,card.child("pages").child("newer"))
+        assert s.bot.graph_page==0
+        assert click(mut scene,mut s,card.child("toggle"))
+        assert !s.bot.graph_open && requests==s.bot.requests && s.bot.consultation.notes.is_empty()
+        s.memory.active="another-chat"
+        scene.invalidate()
+        assert !graph_history_visible(s)
+        frame(mut scene,s)
+        assert scene.rect_of(card.child("toggle")).is_none()
+        bot_test_event(mut s,.ToggleGraph)
+        assert !s.bot.graph_open
+        s.memory.active="test-saved-chat"
+        s.memory.owner="another-bot"
+        assert !graph_history_visible(s)
+        s.memory=FleetMemory {}
+        assert !graph_history_visible(s)
+        s.bot.graph_saved=false
+        s.bot.graph_key="${s.bot.key}#ephemeral/${s.bot.session}"
+        s.bot.thread_graph.thread_key=s.bot.graph_key.clone()
+        assert graph_history_visible(s)
+        s.bot.session+=1
+        assert !graph_history_visible(s)
+    }
+}

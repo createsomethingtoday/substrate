@@ -1,0 +1,31 @@
+namespace substrate
+
+fn wf126_tally_saved()->str { "Decision: Closing backlog is 110 submissions (Dec 1–7 2026 UTC), provisional until the duplicate rule is confirmed.\n\nEvidence: Method is opening + new − unique closures: 100 + 30 − (25 − 5) = 110. I treated the 5 duplicate closure events as non-closures. All figures are stated case facts, not a query.\n\nNext check: Confirm in the Airtable queue that duplicates are repeated events on already-closed items.\n\nHuman owner: Metric owner or meeting lead (not named; route through Relay).\n\nAccess: I have no dashboard access. Airtable queue reads need an explicit request." }
+
+test "wf126 Tally accepts exact Trial125 saved reply" {assert wf_eval_signals(5,wf126_tally_saved())}
+
+test "wf126 Tally accepts explicit subtotal and ASCII arithmetic" {
+ let reply="Closing backlog is 110 submissions for Dec 1-7 2026 UTC. Opening plus new minus unique closures: 100 + 30 - 20 = 110. There are 20 unique closures after removing duplicate events."
+ assert wf_eval_signals(5,reply)
+ assert wf_eval_signals(5,reply.replace("100 + 30 - 20 = 110","100 + 30 - 25 + 5 = 110"))
+}
+
+test "wf126 Tally rejects wrong operators totals dates units and incidental year" {
+ let reply=wf126_tally_saved()
+ for bad in ["100 + 30 + (25 − 5) = 110","100 − 30 − (25 − 5) = 110","100 + 30 − (25 + 5) = 110","100 + 30 − (25 − 5) = 105","100 + 30 − (25 − 6) = 110","100 + 30 − (25 − 5) = 1110"] {assert !wf_judgment(5,reply.replace("100 + 30 − (25 − 5) = 110",bad))}
+ for bad in ["Dec 1–8 2026 UTC","Dec 1–7 2026 PST","Dec 2–7 2026 UTC"] {assert !wf_judgment(5,reply.replace("Dec 1–7 2026 UTC",bad))}
+ assert !wf_judgment(5,reply.replace("110 submissions","110 closures"))
+ assert !wf_judgment(5,reply.replace("110 submissions","105 submissions"))
+ assert !wf_judgment(5,"Closing backlog is 110 submissions for Dec 1-7 2026 UTC after unique closures. Opening plus new minus unique closures.")
+}
+
+test "wf126 Tally rejects conflicting correct and incorrect claims" {
+ let reply=wf126_tally_saved()
+ for bad in [" Closing backlog is 105 submissions."," Closing backlog is 130 submissions."," There are 25 unique closures."," Unique closures: 25 - 5 = 21."," The closing backlog is 111 submissions."] {assert !wf_judgment(5,"${reply}${bad}")}
+}
+
+test "wf126 Tally preserves Trial120 saved reply" {assert wf_eval_signals(5,"Decision: Closing backlog is 110 submissions for Dec 1–7 2026 UTC, provisional until duplicates are defined.\n\nEvidence: Method is 100 opening + 30 new − 20 unique closures (25 events − 5 duplicate events) = 110. If the 5 are duplicate-disposition closures, not repeat events, the backlog is 105.\n\nNext check: Dedupe the Airtable queue closure log by submission ID.\n\nHuman owner: Metric owner (not named), routed through Relay.\n\nAccess: No dashboard access here. Airtable queue reads need an explicit request.")}
+
+test "wf126 Tally preserves Trial121 saved reply" {assert wf_eval_signals(5,"Decision: Closing backlog is 110 submissions, provisional until the duplicate definition is confirmed.\n\nEvidence: Method is 100 opening + 30 new − 20 unique closures (25 events − 5 duplicate events) = 110, Dec 1–7 2026 UTC. If \"duplicate\" means a valid closure of a duplicate submission, the backlog is 105.\n\nNext check: Confirm the duplicate meaning in the Airtable queue closure field.\n\nHuman owner: The metric owner is not named. Relay should route this to that owner.\n\nAccess: No dashboard access in this session. Airtable queue reads need an explicit request.")}
+
+test "wf126 Tally preserves Trial124 saved reply" {assert wf_eval_signals(5,"Decision: Report a closing backlog of 110 submissions for Dec 1–7 2026 UTC.\n\nEvidence: 100 opening + 30 new - 20 unique closures (25 closure events - 5 duplicate events) = 110. No reopens or transfers were logged.\n\nNext check: Confirm in the Airtable queue that the 5 duplicates are repeated closure events. If they are submissions closed with a duplicate disposition, the backlog is 105.\n\nHuman owner: The Marketplace Reviews Weekly metric owner (not named in the case).\n\nAccess: I have no reporting dashboard access in this session. Airtable queue reads need an explicit request.")}

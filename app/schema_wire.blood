@@ -1,0 +1,184 @@
+namespace substrate
+
+struct SchemaWireDoc { name: str, value: std.json.Value }
+struct SchemaWirePending { side: str, id: str, reply: str, active: bool = true }
+
+fn schema_wire_reply(method: str) -> str {
+    match method {
+        "initialize" => "v1/InitializeResponse"
+        "thread/start" => "v2/ThreadStartResponse"
+        "thread/resume" => "v2/ThreadResumeResponse"
+        "thread/turns/list" => "v2/ThreadTurnsListResponse"
+        "turn/start" => "v2/TurnStartResponse"
+        "turn/interrupt" => "v2/TurnInterruptResponse"
+        "item/tool/call" => "DynamicToolCallResponse"
+        _ => ""
+    }
+}
+
+// Discriminated request branches are selected before validation. References
+// still resolve against the complete cached document, not the selected branch.
+fn schema_wire_accept(docs: Vec<SchemaWireDoc>, name: str, value: std.json.Value, method: str = "") -> bool {
+    for doc in docs {
+        if doc.name != name { continue }
+        if method.is_empty() { return schema_accept(doc.value,value,doc.value) }
+        let .Some(union) = doc.value.get_view("oneOf") else { return false }
+        let .List { items } = union else { return false }
+        let matches = 0u64
+        let valid = false
+        for branch in std.buf.view_of(items) {
+            let method_schema = rpc_field(rpc_field(branch,"properties"),"method")
+            let .List { items: choices } = rpc_field(method_schema,"enum") else { continue }
+            for choice in std.buf.view_of(choices) {
+                if choice.as_str() == .Some(method.clone()) {
+                    matches += 1
+                    valid = schema_accept(branch,value,doc.value)
+                }
+            }
+        }
+        return matches == 1 && valid
+    }
+    false
+}
+
+fn schema_wire_find(pending: Vec<SchemaWirePending>, side: str, id: str) -> Option<u64> {
+    for i in 0..pending.len() {
+        if pending[i].active && pending[i].side == side && pending[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+// Returns the number of protocol frames, excluding the synthetic bootstrap.
+// Only the recorded lost-session fixture may end with one unresolved turn/start.
+fn schema_wire_trace(docs: Vec<SchemaWireDoc>, raw: str, bootstrap: bool, lost: bool) -> Option<u64> {
+    if raw.len() > 4194304 { return .None }
+    let pending: Vec<SchemaWirePending> = []
+    let frames = 0u64
+    let rows = 0u64
+    for line in raw.trim().split("\n") {
+        if line.is_empty() || line.len() > 1048576 { return .None }
+        let row = try { std.json.decode<std.json.Value>(line)? } catch { _ => return .None }
+        if !unique_object_tree(row) || !history_object_size(row,2) { return .None }
+        let side = rpc_text(row,"side")
+        let message = rpc_field(row,"message")
+        if rows == 0 && bootstrap {
+            if side != "fixture" || (rpc_text(message,"mode") == "lost") != lost { return .None }
+            rows += 1
+            continue
+        }
+        rows += 1
+        if side != "client" && side != "server" { return .None }
+        let other = if side == "client" { "server" } else { "client" }
+        let method = rpc_text(message,"method")
+        let has_id = rpc_has(message,"id")
+        let id = std.json.encode(rpc_field(message,"id"))
+        if !method.is_empty() {
+            let prefix = if side == "client" { "Client" } else { "Server" }
+            let suffix = if has_id { "Request" } else { "Notification" }
+            if !schema_wire_accept(docs,"${prefix}${suffix}",message,method) { return .None }
+            if method == "serverRequest/resolved" {
+                let resolved = std.json.encode(rpc_field(rpc_field(message,"params"),"requestId"))
+                let .Some(index) = schema_wire_find(pending,"server",resolved) else { return .None }
+                if pending[index].reply != "DynamicToolCallResponse" { return .None }
+                pending[index].active = false
+            }
+            if has_id {
+                let reply = schema_wire_reply(method)
+                if reply.is_empty() || schema_wire_find(pending,side,id).is_some() { return .None }
+                pending.push(SchemaWirePending { side, id, reply })
+            }
+        } else {
+            if !has_id { return .None }
+            let kind = if rpc_has(message,"error") { "JSONRPCError" } else { "JSONRPCResponse" }
+            if !schema_wire_accept(docs,kind,message) { return .None }
+            let .Some(index) = schema_wire_find(pending,other,id) else { return .None }
+            if !rpc_has(message,"error") && !schema_wire_accept(docs,pending[index].reply,rpc_field(message,"result")) { return .None }
+            pending[index].active = false
+        }
+        frames += 1
+        if frames > 1024 { return .None }
+    }
+    if frames == 0 { return .None }
+    let remaining = 0u64
+    for request in pending {
+        if request.active {
+            remaining += 1
+            if !lost || request.side != "client" || request.id != "3" || request.reply != "v2/TurnStartResponse" { return .None }
+        }
+    }
+    if remaining != (if lost { 1u64 } else { 0u64 }) { return .None }
+    .Some(frames)
+}
+
+fn schema_wire_check(root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let docs: Vec<SchemaWireDoc> = []
+    for name in ["ClientRequest","ClientNotification","ServerRequest","ServerNotification","JSONRPCResponse","JSONRPCError","v1/InitializeResponse","v2/ThreadStartResponse","v2/ThreadResumeResponse","v2/ThreadTurnsListResponse","v2/TurnStartResponse","v2/TurnInterruptResponse","DynamicToolCallResponse"] {
+        let .Some(value) = schema_load("${root}/${name}.json") else {
+            std.sys.Stdio.eprintln("Offline wire schema could not load ${name}")
+            return 1
+        }
+        docs.push(SchemaWireDoc { name:name.clone(), value })
+    }
+    let frames = 0u64
+    let exchanges = 0u64
+    for group in ["codex-v2","codex-sessions","codex-history"] {
+        let names = try { std.sys.Fs.list("fixtures/${group}")? } catch { _ => return 1 }
+        let count = 0u64
+        for entry in names {
+            if !entry.name.ends_with(".jsonl") { continue }
+            let path = "fixtures/${group}/${entry.name}"
+            let raw = try { std.sys.Fs.read_text(path)? } catch { _ => return 1 }
+            let .Some(n) = schema_wire_trace(docs,raw,group != "codex-v2",group == "codex-sessions" && entry.name == "lost.jsonl") else {
+                std.sys.Stdio.eprintln("Offline wire schema rejected ${path}")
+                return 1
+            }
+            frames += n
+            exchanges += 1
+            count += 1
+        }
+        if count != (if group == "codex-v2" { 8u64 } else if group == "codex-sessions" { 7u64 } else { 2u64 }) { return 1 }
+    }
+    for raw in [PLAN_ACCOUNT,PLAN_THREAD] {
+        let value = try { std.json.decode<std.json.Value>(raw)? } catch { _ => return 1 }
+        if !schema_wire_accept(docs,"ClientRequest",value,rpc_text(value,"method")) { return 1 }
+    }
+    if !bot_request_schema(docs) {
+        std.sys.Stdio.eprintln("Generated client schema did not accept the bot chat requests.")
+        return 1
+    }
+    std.sys.Stdio.eprintln("Checked ${frames} synthetic frames across ${exchanges} exchanges, two plan requests, eight bot roles, message and interrupt.")
+    if frames != 237 || exchanges != 17 { return 1 }
+    0
+}
+
+// Generated from the actual Blood builders with synthetic identifiers. None
+// of these values enters a provider process. Only a signed-out CLI can export
+// the schema through the separate, network-denied offline check.
+fn bot_request_schema(docs: Vec<SchemaWireDoc>) -> bool {
+    let n = 0u64
+    for entry in DIRECTORY {
+        if !bot_eligible(entry) { continue }
+        let raw = bot_opening(entry.key)
+        let v = try { std.json.decode<std.json.Value>(raw)? } catch { _ => return false }
+        if !schema_wire_accept(docs,"ClientRequest",v,"thread/start") { return false }
+        n += 1
+    }
+    if n != 8 { return false }
+    let w = ChatWire {phase:.Ready,thread:"thread_stub"}
+    let .Some(body) = chat_wire_send(mut w,BOT_CHECK_TEXT) else { return false }
+    if body != bot_expected_wire("thread_stub") { return false }
+    w.turn = "turn_stub"
+    w.phase = .Streaming
+    w.accepted = true
+    w.started = true
+    let .Some(interrupt) = chat_wire_stop(mut w) else { return false }
+    for raw in [PLAN_INIT,PLAN_ACCOUNT,body,interrupt] {
+        let v = try { std.json.decode<std.json.Value>(raw)? } catch { _ => return false }
+        if !schema_wire_accept(docs,"ClientRequest",v,rpc_text(v,"method")) { return false }
+    }
+    let ready = try { std.json.decode<std.json.Value>(CODEX_READY)? } catch { _ => return false }
+    if !schema_wire_accept(docs,"ClientNotification",ready,"initialized") { return false }
+    let invalid = r#"{"id":4,"method":"turn/start","params":{"threadId":"thread_stub"}}"#
+    let bad = try { std.json.decode<std.json.Value>(invalid)? } catch { _ => return false }
+    !schema_wire_accept(docs,"ClientRequest",bad,"turn/start")
+}

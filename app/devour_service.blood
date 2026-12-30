@@ -1,0 +1,128 @@
+namespace substrate
+
+const DEVOUR_SERVICE_SHA:str="ceb10d4e322dc42fc827c73a8b297435329ef01d3cdfda105b2cc4aced1ec3ee"
+
+struct DevourProcess {
+    child:std.sys.IoChild
+    relay:bool=false
+    ready:bool=false
+    port:u64
+    since:u64
+    startup:Vec<u8>=[]
+}
+
+fn devour_service_stop(move jobs:Vec<DevourProcess>) needs {std.sys.Process} {
+    for job in move jobs {job.child.abort()}
+}
+
+fn devour_service_clear(mut jobs:Vec<DevourProcess>,mut p:DevourPanel,problem:str) needs {std.sys.Process} {
+    while !jobs.is_empty() {
+        let job=try {jobs.swap_remove(0)?} catch {_=>return}
+        job.child.abort()
+    }
+    p.active=false;p.wanted=false;p.outbox="";p.problem=problem.clone();p.startup_attempt=0;p.startup_port=0
+}
+
+fn devour_service_command(program:str,args:Vec<str>,root:str,outbox:str="") -> std.sys.Command {
+    let cmd=std.sys.command(program)
+    cmd.args=args.clone()
+    cmd.cwd=root.clone()
+    // Explicit replacement, never inheritance: no model, account or tool secrets.
+    cmd.env=.Some(["HOME=${root}","TMPDIR=${root}","PATH=/usr/bin:/bin:/usr/sbin:/sbin","LC_ALL=C"])
+    if !outbox.is_empty() {
+        cmd.env=.Some(["HOME=${root}","TMPDIR=${root}","PATH=/usr/bin:/bin:/usr/sbin:/sbin","LC_ALL=C",
+            "SUBSTRATE_DEVOUR_DIR=${outbox}","SUBSTRATE_DEVOUR_DESKTOP=1"])
+    }
+    cmd
+}
+
+fn devour_service_pin(exe:str) -> Option<str> needs {std.sys.Fs} {
+    try {
+        let folder=std.path.parent(exe)?
+        let helper="${folder}/devour"
+        if std.sys.Fs.resolve(helper)?!=helper {return .None}
+        let raw=std.sys.Fs.read_regular_bounded_nofollow(helper,67108864)?
+        if std.enc.hex_str_in(std.crypto.sha256(raw.view_of()),.Lower)!=DEVOUR_SERVICE_SHA {return .None}
+        .Some(helper)
+    } catch {_=>.None}
+}
+
+// Retry only before readiness and before a relay exists. No events are replayed.
+fn devour_service_retry(mut jobs:Vec<DevourProcess>,mut p:DevourPanel) -> bool needs {std.sys.Process} {
+    if jobs.len()!=1 || jobs[0].relay || jobs[0].ready || p.startup_attempt>=3 {return false}
+    let job=try {jobs.swap_remove(0)?} catch {_=>return false}
+    job.child.abort()
+    p.active=false;p.outbox="";p.problem=""
+    true
+}
+
+fn devour_service_step(mut jobs:Vec<DevourProcess>,mut p:DevourPanel,exe:str,root:str)
+    needs {std.sys.Process,std.sys.Fs,std.sys.Env,std.sys.Clock} {
+    if !p.wanted {
+        if !jobs.is_empty() || p.active || !p.outbox.is_empty() || p.startup_attempt>0 {devour_service_clear(mut jobs,mut p,"")}
+        return
+    }
+    let now=std.sys.Clock.now()
+    if jobs.is_empty() {
+        if !root.starts_with("/") || exe.is_empty() {
+            devour_service_clear(mut jobs,mut p,"Devour could not start. Restart the app to create a private session folder.");return
+        }
+        let .Some(helper)=devour_service_pin(exe) else {
+            devour_service_clear(mut jobs,mut p,"Bundled Devour is missing or failed verification. Reinstall this build.");return
+        }
+        let port=if p.startup_attempt==0 {49152u64+now%16384} else {49152u64+(p.startup_port-49152+7919)%16384}
+        p.startup_port=port
+        p.startup_attempt+=1
+        let cmd=devour_service_command(helper,["serve","--listen","127.0.0.1:${port}","--data-dir","${root}/data","--retention-days","2"],root)
+        let child=try {std.sys.spawn_io(cmd,std.sys.SpawnOptions {stdin:.Pipe,stdout:.Capture,stderr:.Null,own_group:true,reset_sigpipe:true})?} catch {_=>{
+            devour_service_clear(mut jobs,mut p,"Devour could not launch. Reinstall this build and try again.");return
+        }}
+        child.close_stdin()
+        jobs.push(DevourProcess {child:move child,port,since:now})
+        p.problem="";p.active=false;p.outbox=""
+        return
+    }
+    for i in 0..jobs.len() {
+        let exited=try {jobs[i].child.wait_within(0)?.is_some()} catch {_=>true}
+        if exited {
+            if devour_service_retry(mut jobs,mut p) {return}
+            let problem=if !jobs[i].ready && !jobs[i].relay {"Devour could not start after three attempts. Turn it on again to retry."} else {"Devour stopped unexpectedly. Turn it on again to retry."}
+            devour_service_clear(mut jobs,mut p,problem);return
+        }
+        let bytes=std.bytes.Bytes.new()
+        let n=try {jobs[i].child.read_stdout_within(mut bytes,0)?} catch {
+            std.sys.IoError {kind:.TimedOut,..}=>0u64
+            _=>{devour_service_clear(mut jobs,mut p,"Devour output could not be read. Turn it on again to retry.");return}
+        }
+        if !jobs[i].ready && !jobs[i].relay {
+            if n>16384-jobs[i].startup.len() {
+                devour_service_clear(mut jobs,mut p,"Devour did not confirm startup. Turn it on again to retry.");return
+            }
+            for byte in bytes.view_of() {jobs[i].startup.push(byte)}
+            let text=try {std.text.from_utf8(jobs[i].startup)?} catch {_=>""}
+            jobs[i].ready=devour_service_listening(text,jobs[i].port)
+            if !jobs[i].ready && (now<jobs[i].since || now-jobs[i].since>=10_000_000_000) {
+                if devour_service_retry(mut jobs,mut p) {return}
+                devour_service_clear(mut jobs,mut p,"Devour could not listen on a private local port. Turn it on again to retry.");return
+            }
+        }
+    }
+    if jobs.len()==1 && jobs[0].ready {
+        let port=jobs[0].port
+        let outbox="${root}/devour-outbox"
+        let cmd=devour_service_command(exe,["--devour-relay","${port}","--watch"],root,outbox)
+        let child=try {std.sys.spawn_io(cmd,std.sys.SpawnOptions {stdin:.Pipe,stdout:.Capture,stderr:.Null,own_group:true,reset_sigpipe:true})?} catch {_=>{
+            devour_service_clear(mut jobs,mut p,"The Devour relay could not start. Turn it on again to retry.");return
+        }}
+        child.close_stdin()
+        jobs.push(DevourProcess {child:move child,relay:true,ready:true,port,since:now})
+        p.outbox=outbox;p.active=true
+    }
+}
+
+fn devour_service_listening(text:str,port:u64) -> bool {
+    for line in text.split("\n") {
+        if line.trim()=="listening on http://127.0.0.1:${port}" {return true}
+    }
+    false
+}

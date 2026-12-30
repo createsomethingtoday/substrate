@@ -1,0 +1,139 @@
+namespace substrate
+
+// Synthetic local Responses endpoint. The caller owns and closes the loopback
+// listener. This helper owns exactly one accepted socket, including on failure.
+fn fleet_loopback_deadline(deadline: u64) needs { std.sys.Clock } fails { std.sys.IoError } {
+    if std.sys.Clock.now() >= deadline {
+        fail std.sys.io(std.sys.IoKind.TimedOut, "synthetic loopback")
+    }
+}
+
+fn fleet_loopback_header_name(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let c = a.byte(i)
+        let lower = if c >= 65 && c <= 90 { c + 32 } else { c }
+        if lower != b.byte(i) { return false }
+    }
+    true
+}
+
+// Reject ambiguous framing: one Content-Length, no Transfer-Encoding. The
+// returned body must parse as a JSON object before any response is written.
+fn fleet_loopback_length(header: str) -> u64 fails { std.Malformed } {
+    let lines = header.split("\r\n")
+    if lines.len() < 3 || !lines[0].starts_with("POST ") || !lines[0].ends_with(" HTTP/1.1") {
+        fail std.Malformed { at: 0 }
+    }
+    let found = false
+    let length: u64 = 0
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if !line.is_empty() {
+            let pair = try { line.split_once(":")? } catch { std.NotFound {} => { fail std.Malformed { at: i } } }
+            if fleet_loopback_header_name(pair.before, "transfer-encoding") { fail std.Malformed { at: i } }
+            if fleet_loopback_header_name(pair.before, "content-length") {
+                if found { fail std.Malformed { at: i } }
+                found = true
+                let digits = pair.after.trim()
+                if digits.is_empty() || digits.len() > 5 { fail std.Malformed { at: i } }
+                for j in 0..digits.len() {
+                    let c = digits.byte(j)
+                    if c < 48 || c > 57 { fail std.Malformed { at: i } }
+                    length = length * 10 + (c - 48).to_u64()
+                }
+                if length == 0 || length > 65536 { fail std.Malformed { at: i } }
+            }
+        }
+    }
+    if !found { fail std.Malformed { at: 0 } }
+    length
+}
+
+fn fleet_loopback_recv(socket: std.os.Fd, mut bytes: std.bytes.Bytes, max: u64, deadline: u64)
+    needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    loop {
+        fleet_loopback_deadline(deadline)?
+        let count = try { std.sys.Net.recv_upto(socket, mut bytes, max)? } catch {
+            error => {
+                if error.kind != .WouldBlock { fail error }
+                std.sys.Clock.sleep(std.time.millis(10))
+                continue
+            },
+        }
+        if count == 0 { fail std.sys.io(std.sys.IoKind.UnexpectedEof, "synthetic loopback") }
+        return
+    }
+}
+
+fn fleet_loopback_once(listener: std.os.Fd, sse: str, get_fixture:bool = false) -> str
+    needs { std.sys.Net, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if sse.len() > 65536 { fail std.Malformed { at: 0 } }
+    let deadline = std.sys.Clock.now().saturating_add(15000000000)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let socket = loop {
+        fleet_loopback_deadline(deadline)?
+        let client = try { std.sys.Net.accept_nonblocking(listener)? } catch {
+            error => {
+                if error.kind != .WouldBlock { fail error }
+                std.sys.Clock.sleep(std.time.millis(10))
+                continue
+            },
+        }
+        break move client
+    }
+    defer std.sys.Net.close_quiet(move socket)
+    std.sys.Net.set_nonblocking(socket, true)?
+    let header = std.bytes.Bytes.new()
+    loop {
+        if header.len() >= 16384 { fail std.Malformed { at: 16384 } }
+        fleet_loopback_recv(socket, mut header, 1, deadline)?
+        let n = header.len()
+        if n >= 4 && header.byte(n-4) == 13 && header.byte(n-3) == 10 && header.byte(n-2) == 13 && header.byte(n-1) == 10 { break }
+    }
+    let h = header.to_str()?
+    if get_fixture && (h.starts_with("GET /fixture HTTP/1.1\r\n") || h.starts_with("GET /json/list HTTP/1.1\r\n")) {
+        let bytes = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: ${sse.len()}\r\nConnection: close\r\n\r\n${sse}")
+        std.sys.Net.send(socket,bytes)?
+        return h.clone()
+    }
+    if h.starts_with("GET /v1/responses HTTP/1.1\r\n") {
+        std.sys.Net.send(socket,b"HTTP/1.1 426 Upgrade Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+        return ""
+    }
+    if !h.starts_with("POST /v1/responses HTTP/1.1\r\n") {fail std.Malformed {at:0}}
+    let length = fleet_loopback_length(h)?
+    let body = std.bytes.Bytes.new()
+    while body.len() < length {
+        fleet_loopback_recv(socket, mut body, length - body.len(), deadline)?
+    }
+    let raw = body.to_str()?
+    let value = std.json.decode<std.json.Value>(raw)?
+    if !(value is .Object { .. }) { fail std.Malformed { at: 0 } }
+    let response = std.bytes.Bytes.new()
+    for byte in std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${sse.len()}\r\nConnection: close\r\n\r\n${sse}") {response.push_byte(byte)}
+    let sent: u64 = 0
+    while sent < response.len() {
+        fleet_loopback_deadline(deadline)?
+        let count = try { std.sys.Net.send_from(socket, response, sent)? } catch {
+            error => {
+                if error.kind != .WouldBlock { fail error }
+                std.sys.Clock.sleep(std.time.millis(10))
+                continue
+            },
+        }
+        if count == 0 { fail std.sys.io(std.sys.IoKind.BrokenPipe, "synthetic loopback") }
+        sent = sent + count
+    }
+    move raw
+}
+
+test "fleet loopback rejects missing duplicate oversized and chunked framing" {
+    assert fleet_loopback_length("POST /responses HTTP/1.1\r\nContent-Length: 2\r\n\r\n")? == 2
+    assert fleet_loopback_length("POST /responses HTTP/1.1\r\ncontent-length: 2\r\n\r\n")? == 2
+    for header in ["POST / HTTP/1.1\r\n\r\n", "POST / HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n", "POST / HTTP/1.1\r\nContent-Length: 65537\r\n\r\n", "POST / HTTP/1.1\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n"] {
+        let rejected = try { let _ = fleet_loopback_length(header)?; false } catch { std.Malformed { .. } => true }
+        assert rejected
+    }
+}

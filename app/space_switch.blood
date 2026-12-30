@@ -1,0 +1,192 @@
+namespace substrate
+
+// Clean Switch Boundary for switching between CREATE SOMETHING ("create-something")
+// and migrated Codex Spaces (e.g. "half-dozen") with per-Space workspace-v1.json
+// checkpointing, isolated state folders, and zero cross-Space turn/grant leakage.
+
+fn space_active_bot_short(s: State) -> str {
+    if s.desk.active >= s.fleet.len() { return "" }
+    let full = s.fleet[s.desk.active].name
+    if full.trim().is_empty() { return "" }
+    let parts = full.split(" · ")
+    parts[0].trim().clone()
+}
+
+fn space_can_switch(s: State) -> str {
+    if s.local || !s.fleet_chat_enabled { return "Workspace switching is unavailable in this mode." }
+    let space_lbl = space_active_label(s)
+    if bot_busy(s.bot) || background_active(s) {
+        let bot = space_active_bot_short(s)
+        if !bot.is_empty() {
+            return "Finish or stop active turns in ${space_lbl} (${bot}) before switching Spaces."
+        }
+        return "Finish or stop active turns in ${space_lbl} before switching Spaces."
+    }
+    if aside_running(s.aside.chat) { return "Finish or stop the active side chat in ${space_lbl} before switching Spaces." }
+    if !s.bot.read_request.is_empty() { return "Resolve the pending approval in ${space_lbl} before switching Spaces." }
+    if s.console.open && !s.console.request.is_empty() { return "Stop the running terminal command before switching Spaces." }
+    if s.studio_space.chat.phase != .Idle { return "Finish or stop the active Claude chat before switching Spaces." }
+    if s.memory.load || s.memory.erase || s.memory.slack || s.memory.access.pending.is_some() {
+        return "Finish the current workspace action before switching Spaces."
+    }
+    if !s.automations.running_job.is_empty() { return "Wait for the running automation to finish before switching Spaces." }
+    ""
+}
+
+fn space_store_root(home: str, space_id: str, create: bool = true) -> Option<str> needs { std.sys.Fs } {
+    if space_id == "create-something" { return .Some(STORE_DIR) }
+    if !import_part(space_id) || migrate_space_id_reserved(space_id) || !portable_home(home) {
+        return .None
+    }
+    let root = migrate_spaces_root(home)
+    let dir = "${root}/${space_id}"
+    if !archive_directory(root) || !archive_directory(dir) { return .None }
+    let state_dir = "${dir}/state"
+    try {
+        if !std.sys.Fs.exists(state_dir)? {
+            if !create { return .Some(move state_dir) }
+            std.sys.Fs.create_dir_mode(state_dir, 448u32)?
+        }
+        if !archive_directory(state_dir) { return .None }
+        .Some(std.sys.Fs.resolve(state_dir)?)
+    } catch { _ => .None }
+}
+
+fn space_active_label(s: State) -> str {
+    for sp in s.spaces {
+        if sp.id == s.active_space_id { return sp.name.clone() }
+    }
+    if s.active_space_id == "create-something" { "My workspace" } else { s.active_space_id.clone() }
+}
+
+fn space_load_codex_roster(home: str, space_id: str) -> Option<Vec<FleetBot>> needs { std.sys.Fs } {
+    if space_id == "create-something" {
+        let base = starter_fleet()
+        return .Some(base.fleet)
+    }
+    migrate_space_load_fleet(home, space_id)
+}
+
+// Perform an atomic, fail-closed workspace switch:
+// 1. Refuse if any turn, approval, or worker is active.
+// 2. Checkpoint outgoing workspace-v1.json (drafts + open chat references).
+// 3. Shut down idle Codex workers, clear transient session state, bump tokens.
+// 4. Mount target Space's FleetBot roster + isolated state directory (workspace-v1.json,
+//    workspace-memory-v1.json, local-bots-v1.json, preferences, tab pins, prompts).
+fn space_switch_apply(
+    mut chats: Vec<BotWorker>,
+    mut parked: Vec<BotWorker>,
+    mut writer: WorkspaceWriter,
+    mut s: State,
+    target_id: str,
+    open_bot: Option<u64>,
+    now: u64
+) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let blocked = space_can_switch(s)
+    if !blocked.is_empty() {
+        s.studio_space.note = blocked
+        s.refresh = true
+        return false
+    }
+    if target_id == "webflow" {
+        s.studio_space.note = "Webflow Marketplace uses Claude profiles inside Spaces."
+        s.refresh = true
+        return false
+    }
+    let .Some(new_root) = space_store_root(s.space_home, target_id, true) else {
+        s.studio_space.note = "Could not open private storage for this Space."
+        s.refresh = true
+        return false
+    }
+    let .Some(target_bots) = space_load_codex_roster(s.space_home, target_id) else {
+        s.studio_space.note = "Could not load verified bots for this Space."
+        s.refresh = true
+        return false
+    }
+    if target_bots.is_empty() {
+        s.studio_space.note = "This Space has no bots to open."
+        s.refresh = true
+        return false
+    }
+
+    // Same Space already active: just jump directly to the requested bot/workspace.
+    if target_id == s.active_space_id {
+        s.spaces_open = false
+        s.studio_space = SpaceDesk {}
+        if open_bot is .Some(idx) && idx < s.fleet.len() && idx < s.desk.spaces.len() {
+            s.desk.active = idx
+            s.fleet_tab = 4
+            s.fleet_skill = .None
+            s.fleet_doc = 0
+            s.memory = FleetMemory {}
+        }
+        s.refresh = true
+        return true
+    }
+
+    // 1. Checkpoint outgoing Space's workspace-v1.json before tearing down.
+    let old_root = s.active_store_root.clone()
+    if s.recovery.enabled && !s.recovery.failed {
+        restore_sync(mut s, mut writer, old_root, now, true)
+    }
+
+    // 2. Shut down idle Codex worker processes and clear transient session state.
+    while !chats.is_empty() { let _ = bot_reap(mut chats) }
+    while !parked.is_empty() { let _ = bot_reap(mut parked) }
+
+    s.parked = []
+    s.memory = FleetMemory {}
+    s.bot = BotChat {}
+    s.fleet_session = false
+    s.fleet_skill = .None
+    s.fleet_tab = 0
+    s.fleet_doc = 0
+    s.inbox = ActivityInbox {}
+    s.recovery = Recovery {}
+    s.custom = CustomEditor {}
+    s.saved = SavedSearch {}
+    s.totals = UsageHistory {}
+    s.aside = SideChat {}
+    s.compact = CompactPlan {}
+    s.branch = BranchPanel {}
+    s.console = Console {}
+    s.studio_space = SpaceDesk {}
+    s.fleet_query = ""
+    s.roster_filter = .All
+    s.spaces_open = false
+    writer = WorkspaceWriter {}
+
+    // Bump all generation/token counters so late messages from the old Space are dropped.
+    s.service_token += 1
+    s.rotation_generation += 1
+    s.mcp_generation += 1
+
+    // 3. Mount target Space's FleetBot roster and isolated store root.
+    let new_desk = Desk {}
+    for b in target_bots {
+        let entry = Entry { key: "fleet/${b.id}", name: b.name.clone(), summary: "Local copy", color: 0x477075 }
+        new_desk.spaces.push(Space { entry: move entry, chats: [Chat {}] })
+    }
+    s.desk = move new_desk
+    s.fleet = move target_bots
+    s.active_space_id = target_id.clone()
+    s.active_store_root = new_root.clone()
+    s.desk.active = 0
+
+    // Re-enable per-Space local bots, preferences, workspace memory, tab pins, prompts, and recovery.
+    fleet_enable(mut s, new_root)
+    restore_start(mut s, new_root)
+
+    // Keep global automations loaded from STORE_DIR so scheduled jobs stay visible everywhere.
+    automations_load_state(mut s, STORE_DIR)
+
+    if open_bot is .Some(idx) && idx < s.fleet.len() && idx < s.desk.spaces.len() {
+        s.desk.active = idx
+        s.fleet_tab = 4
+        s.inbox.open = false
+    } else {
+        s.inbox.open = false
+    }
+    s.refresh = true
+    true
+}

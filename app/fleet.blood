@@ -1,0 +1,163 @@
+namespace substrate
+
+const FLEET_ROOT:str = ".cs-fleet"
+@derive(std.Json)
+struct FleetSkill {path:str,body:str,nested:bool}
+@derive(std.Json)
+struct FleetBot {
+    id:str,folder:str,name:str,agent:str,avatar:str,soul:str,
+    skills:Vec<FleetSkill>,connectors:Vec<str>,paused:bool
+}
+
+@derive(std.Json)
+struct FleetRecord {
+    id:str,folder:str,name:str,agent:str,avatar:str,paused:bool,
+    slack:u64,linear:u64,google:u64,github:u64
+}
+
+// Both fixed statements project only identity, membership and connection counts.
+// No account identifiers, URLs, tokens, chat payloads or settings leave SQLite.
+const FLEET_MEMBERS:str = r#"SELECT json_group_array(json_extract(j.value,'$.botId')) FROM bot_groups b,json_each(b.record,'$.members') j WHERE json_extract(b.record,'$.name')='Create Something';"#
+const FLEET_PROFILES:str = r#"SELECT json_group_array(json_object(
+'id',b.value->>'id','folder',b.value->>'folder','name',b.value->>'name',
+'agent',b.value->>'agent','avatar',b.value->>'avatar','paused',json(iif(b.value->>'paused','true','false')),
+'slack',max(ifnull(json_array_length(b.value,'$.slackApps'),0),iif(json_type(b.value,'$.slack')='object',1,0)),
+'linear',max(ifnull(json_array_length(b.value,'$.linearWorkspaces'),0),iif(json_type(b.value,'$.linear')='object',1,0)),
+'google',max(ifnull(json_array_length(b.value,'$.googleAccounts'),0),iif(b.value->>'google',1,0)),
+'github',iif(json_type(b.value,'$.github')='object',1,0)))
+FROM profile_state_documents d,json_each(d.payload) b WHERE d.domain='bots';"#
+
+fn fleet_query_db(path:str,groups:bool) -> Option<str> needs {std.sys.Fs,std.sys.Process} {
+    try {
+        if !(std.sys.Fs.lstat(path)?.kind is .File) || std.sys.Fs.resolve(path)? != path {return .None}
+        let cmd = std.sys.command("/usr/bin/sqlite3")
+        cmd.args = ["-batch","-init","/dev/null","-readonly",path.clone(),if groups {FLEET_MEMBERS} else {FLEET_PROFILES}]
+        cmd.env = .Some(["HOME=/var/empty","PATH=/usr/bin:/bin","LC_ALL=C"])
+        cmd.stdout = .Capture
+        cmd.stderr = .Capture
+        cmd.timeout_ns = 5000000000
+        let out = std.sys.Process.run(cmd)?
+        if out.timed_out || out.stdout.len() > 262144 {return .None}
+        .Some(out.stdout.trim().clone())
+    } catch { _ => .None }
+}
+
+fn fleet_connectors(folder:str,record:FleetRecord) -> Option<Vec<str>> needs {std.sys.Fs} {
+    let labels:Vec<str> = []
+    for pair in [("Slack",record.slack),("Linear",record.linear),("Google",record.google),("GitHub",record.github)] {
+        let (name,count) = pair
+        if count > 0 {labels.push(if count == 1 {name.clone()} else {"${name} (${count})"})}
+    }
+    try {
+        for sub in std.sys.Fs.list(folder)? {
+            if sub.name != ".orca" {continue}
+            let root = "${folder}/.orca"
+            if !(std.sys.Fs.lstat(root)?.kind is .Dir) {return .None}
+            for file in std.sys.Fs.list(root)? {
+                if file.name != "bot-tools.json" {continue}
+                let data = std.json.decode<std.json.Value>(sub_artifact("${root}/bot-tools.json",1048576)?)?
+                let .List {items} = rpc_field(data,"servers") else {return .None}
+                for i in 0..items.len() {
+                    let name = rpc_text(items[i],"name")
+                    if !inv_leaf(name) {return .None}
+                    labels.push("MCP · ${name}")
+                }
+            }
+        }
+        .Some(move labels)
+    } catch { _ => .None }
+}
+
+fn fleet_collect(root:str) -> Option<Vec<FleetBot>> needs {std.sys.Fs,std.sys.Process} {
+    let .Some(group) = fleet_query_db("${root}/orchestration.db",true) else {return .None}
+    let .Some(profile) = fleet_query_db("${root}/profiles/local-default/profile-state.db",false) else {return .None}
+    try {
+        let ids = std.json.decode<Vec<str>>(group)?
+        let records = std.json.decode<Vec<FleetRecord>>(profile)?
+        if ids.is_empty() || ids.len() > MAX_SPACES {return .None}
+        let bots:Vec<FleetBot> = []
+        for id in ids {
+            let before = bots.len()
+            for b in records {
+                if b.id != id {continue}
+                if !inv_leaf(b.folder) || !inv_leaf(b.id) || !inv_leaf(b.name) || !b.avatar.starts_with("upload:") || b.avatar.len() != 23 {return .None}
+                for prior in bots {if prior.id == id || prior.folder == b.folder || prior.name == b.name {return .None}}
+                let folder = "${root}/bots/${b.folder}"
+                if !(std.sys.Fs.lstat(folder)?.kind is .Dir) || std.sys.Fs.resolve(folder)? != folder {return .None}
+                let meta = std.json.decode<std.json.Value>(sub_artifact("${folder}/bot.json",65536)?)?
+                if rpc_text(meta,"id") != id || rpc_text(meta,"name") != b.name || rpc_text(meta,"agent") != b.agent ||
+                    rpc_text(meta,"avatar") != b.avatar {return .None}
+                let soul = sub_artifact("${folder}/SOUL.md",262144)?
+                let .Some(skills) = fleet_skills(folder) else {return .None}
+                let .Some(connectors) = fleet_connectors(folder,b) else {return .None}
+                bots.push(FleetBot {id:id.clone(),folder:b.folder.clone(),name:b.name.clone(),agent:b.agent.clone(),
+                    avatar:b.avatar[7..].clone(),soul:move soul,skills:move skills,connectors:move connectors,paused:b.paused})
+            }
+            if bots.len() != before+1 {return .None}
+        }
+        .Some(move bots)
+    } catch { _ => .None }
+}
+
+fn fleet_state(bots:Vec<FleetBot>) -> State {
+    let s = State {desk:Desk {},fleet:bots.clone()}
+    for bot in bots {
+        let entry = Entry {key:"fleet/${bot.id}",name:bot.name.clone(),summary:"Local copy",color:0x477075}
+        s.desk.spaces.push(Space {entry:move entry,chats:[Chat {}]})
+    }
+    move s
+}
+
+fn fleet_open(root:str) -> Option<State> needs {std.sys.Fs} {
+    try {
+        if !(std.sys.Fs.lstat(root)?.kind is .Dir) {return .None}
+        let raw = sub_artifact("${root}/library.json",16777216)?
+        if output_digest(raw) != sub_artifact("${root}/library.sha256",64)? {return .None}
+        let bots = std.json.decode<Vec<FleetBot>>(raw)?
+        if bots.is_empty() || bots.len() > MAX_SPACES {return .None}
+        for bot in bots {
+            if !inv_leaf(bot.name) || !inv_leaf(bot.id) || bot.soul.trim().is_empty() ||
+                read_portrait(root,bot.name,bot.avatar).is_none() {return .None}
+        }
+        .Some(fleet_state(bots))
+    } catch { _ => .None }
+}
+
+fn fleet_check(s:State) -> u8 needs {std.sys.Stdio} {
+    let direct = 0u64
+    let nested = 0u64
+    let links = 0u64
+    for b in s.fleet {
+        for skill in b.skills {if skill.nested {nested += 1} else {direct += 1}}
+        links += b.connectors.len()
+        std.sys.Stdio.eprintln("${b.name} · ${b.skills.len()} skill documents · ${b.connectors.len()} connector labels")
+    }
+    std.sys.Stdio.eprintln("${s.fleet.len()} profiles with SOUL · ${direct} direct · ${nested} bundled · ${links} connector labels · offline")
+    0u8
+}
+
+fn fleet_snapshot() -> u8 needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Stdio} {
+    let .Some(home) = sub_user_home() else {return 2u8}
+    let source = "${home}/Library/Application Support/orca-dev-business-suggestions"
+    let .Some(bots) = fleet_collect(source) else {std.sys.Stdio.eprintln("Could not validate group, profiles or dependencies.");return 2u8}
+    let root = FLEET_ROOT
+    try {
+        if std.sys.Fs.exists(root)? {std.sys.Stdio.eprintln("Snapshot already present. No changes.");return 2u8}
+        std.sys.Fs.create_dir_mode(root,448u32)?
+        let done = false
+        defer {if !done {let _ = try std.sys.Fs.remove_tree(root)}}
+        std.sys.Fs.create_dir_mode("${root}/portraits",448u32)?
+        for b in bots {
+            let bytes = std.sys.Fs.read_regular_bounded_nofollow("${source}/bots/${b.folder}/avatar.png",2097152)?
+            let name = std.text.ascii_lower_str(b.name)
+            std.sys.Fs.write_atomic("${root}/portraits/${name}.png",bytes.view_of())?
+        }
+        let raw = std.json.encode(bots)
+        std.sys.Fs.write_atomic("${root}/library.json",std.bytes.of_str(raw))?
+        std.sys.Fs.write_atomic("${root}/library.sha256",std.bytes.of_str(output_digest(raw)))?
+        let .Some(s) = fleet_open(root) else {std.sys.Stdio.eprintln("Snapshot verification failed.");return 2u8}
+        if std.json.encode(s.fleet) != raw {return 2u8}
+        done = true
+        fleet_check(s)
+    } catch { _ => {std.sys.Stdio.eprintln("Snapshot storage failed.");2u8} }
+}

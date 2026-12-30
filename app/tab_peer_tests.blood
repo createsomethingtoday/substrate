@@ -1,0 +1,73 @@
+namespace substrate
+
+// Only the network-denied sample peer can enter the pool. Pump that child
+// directly during setup so a missing fixture cannot launch a desktop agent.
+fn tab_peer_start(mut primary:Vec<BotWorker>,mut s:State,exe:str,question:str) -> bool
+    needs {std.sys.Process,std.sys.Clock} {
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s,.Fleet(.Tab(4)),mut cmds)
+    on(mut s,.Fleet(.Continue),mut cmds)
+    bot_test_event(mut s,.Connect)
+    let cmd = bot_fixture_command(exe,"sample")
+    if cmd.program != SUB_SANDBOX || !cmd.args[1].contains("(deny network*)") {return false}
+    if !bot_child(mut primary,s.bot,cmd,"") {return false}
+    if !daily_wait(mut primary[0],mut s,.Checked) {return false}
+    bot_test_event(mut s,.StartChat)
+    if !daily_wait(mut primary[0],mut s,.Ready) {return false}
+    bot_test_send(mut s,question)
+    daily_wait(mut primary[0],mut s,.Completed)
+}
+
+test "conversation tabs isolated sample peers retain their pipes and drafts until explicit send" {
+    provide {std.sys.Host} {
+        if std.sys.Env.var("SUBSTRATE_TABS_PEER") != .Some("1") {return}
+        let exe = std.sys.Fs.resolve("substrate-tabs")?
+        let primary = Vec.new<BotWorker>()
+        defer bot_shutdown(move primary)
+        let parked = Vec.new<BotWorker>()
+        defer bot_shutdown(move parked)
+        let s = fleet_picker_fixture()
+        let cmds = ui.Cmds.new<Msg>()
+        assert tab_peer_start(mut primary,mut s,exe,"FIRST")
+        let first = s.bot.session
+        let first_key = s.bot.key.clone()
+        let first_pid = primary[0].child.pid()
+        bot_test_event(mut s,.Draft("FIRST_FOLLOWUP"))
+        on(mut s,.Tabs(s.service_token,.Home),mut cmds)
+        tab_route(mut primary,mut parked,mut s)
+        assert !s.fleet_session && s.parked.len() == 1 && primary.is_empty()
+        assert parked.len() == 1 && parked[0].child.pid() == first_pid
+        on(mut s,.Fleet(.Pick(1)),mut cmds)
+        assert tab_peer_start(mut primary,mut s,exe,"SECOND")
+        let second = s.bot.session
+        let second_pid = primary[0].child.pid()
+        assert second != first && second_pid != first_pid && s.bot.key != first_key
+        bot_test_event(mut s,.Draft("SECOND_FOLLOWUP"))
+        let second_lines = std.json.encode(s.bot.lines)
+
+        on(mut s,.Tabs(s.service_token,.Switch(first)),mut cmds)
+        tab_route(mut primary,mut parked,mut s)
+        assert primary.len() == 1 && primary[0].child.pid() == first_pid
+        assert parked.len() == 1 && parked[0].child.pid() == second_pid
+        assert s.bot.session == first && s.bot.stage == .Completed
+        bot_step(mut primary,mut s,"",BotAccess {desktop:true})
+        assert s.bot.draft == "FIRST_FOLLOWUP" && s.bot.lines[0].body == "FIRST"
+        assert primary[0].wire.requests == 1 && parked[0].wire.requests == 1
+        bot_test_event(mut s,.Submit(s.bot.revision))
+        assert s.bot.stage == .Queued
+        tab_route(mut primary,mut parked,mut s)
+        bot_step(mut primary,mut s,"",BotAccess {desktop:true})
+        assert daily_wait(mut primary[0],mut s,.Completed)
+        assert primary[0].child.pid() == first_pid && primary[0].wire.requests == 2
+        assert s.bot.lines[3].body == "Sample reply — you wrote: \"FIRST_FOLLOWUP\""
+
+        on(mut s,.Tabs(s.service_token,.Switch(second)),mut cmds)
+        tab_route(mut primary,mut parked,mut s)
+        assert primary.len() == 1 && primary[0].child.pid() == second_pid
+        assert parked.len() == 1 && parked[0].child.pid() == first_pid
+        assert s.bot.session == second && s.bot.stage == .Completed
+        bot_step(mut primary,mut s,"",BotAccess {desktop:true})
+        assert s.bot.draft == "SECOND_FOLLOWUP" && std.json.encode(s.bot.lines) == second_lines
+        assert primary[0].wire.requests == 1 && parked[0].wire.requests == 2
+    }
+}

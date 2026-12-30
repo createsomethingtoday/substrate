@@ -1,0 +1,75 @@
+namespace substrate
+
+// Capture only the hidden Metal surface. Reopen a saved, nondefault
+// workspace first so no result can depend on one captured thread ID.
+fn capture_review_set(s: State, label: str) -> bool needs { ui.WindowHost, std.sys.Fs } {
+    for size in [(550u64,460u64),(880u64,540u64),(1120u64,740u64)] {
+        let (w,h) = size
+        if !capture(s,label,w,h) { return false }
+    }
+    true
+}
+
+test "native frames for mixed result types and omitted output after reopening" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let pool = Vec.new<Worker>()
+        defer shutdown(move pool)
+        let (pid,seed) = std.sys.Fs.temp_seed("media-frames")
+        let root = ".blood/media-frames-${pid}-${seed}"
+        std.sys.Fs.create_dir_mode(root,448u32)?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let s = State { desk:new_desk(),local:true }
+        toggle_group(mut s.desk,"local/client")
+        toggle_group(mut s.desk,"local/ops")
+        open_space(mut s.desk,"local/bobbin")
+        assert open_history_sample(mut s.desk)
+        let at = current(s.desk)
+        assert archive_thread(at) != "thr_archive_0_2" && read_history(mut pool,mut s,exe)
+        history_input(mut s,.Restore)
+        pump_once(mut pool,mut s,exe,root)
+        assert s.history.stage == .Restored
+        let file = "${root}/desk.json"
+        let saved = std.sys.Fs.read_text(file)?
+        let .Some(reopened) = load_desk(root) else { assert false; return }
+        s = State { desk:move reopened,local:true }
+        assert read_history(mut pool,mut s,exe) && s.history.missing == 0
+        history_input(mut s,.Compare)
+        let prior = 2u64
+        let calls = ["roster","scan-1","scan-2"]
+        for index in 0..3u64 {
+            history_input(mut s,.PickResult(prior,index))
+            history_input(mut s,.Media(index))
+            let from_tab = MediaTab.Saved
+            for side in [MediaTab.Saved,.Later,.Text] {
+                if side != from_tab { history_input(mut s,.MediaSide(index,from_tab,side)) }
+                assert media_shown(s) == .Some(side)
+                assert capture_review_set(s,"media-${calls[index]}-${media_key(side)}")
+                from_tab = side
+            }
+            history_input(mut s,.Back)
+            assert media_shown(s).is_none() && comparing(s,index)
+            assert pool.is_empty() && !s.dirty && std.json.encode(s.desk) == saved && std.sys.Fs.read_text(file)? == saved
+            prior = index
+        }
+    }
+}
+
+test "native frames for the disconnected provider chooser and a local draft" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let s = State {desk:new_desk()}
+        new_chat(mut s.desk)
+        draft(mut s.desk,"Draft an invitation to the open studio.")
+        let original = std.json.encode(s.desk)
+        let at = current(s.desk)
+        let cmds = ui.Cmds.new<Msg>()
+        assert capture_review_set(s,"providers-entry")
+        on(mut s,.Service(at,s.service_token,.Open),mut cmds)
+        assert s.service == .Some(.Codex) && s.probe == .Idle
+        assert capture_review_set(s,"providers-codex")
+        on(mut s,.Service(at,s.service_token,.Pick(.Claude)),mut cmds)
+        assert s.service == .Some(.Claude) && s.probe == .Idle
+        assert capture_review_set(s,"providers-claude")
+        assert live_count(s.desk) == 0 && std.json.encode(s.desk) == original && !s.dirty
+    }
+}

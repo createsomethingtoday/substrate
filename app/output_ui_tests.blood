@@ -1,0 +1,280 @@
+namespace substrate
+
+test "large output keyboard selects only verified full text and restores every level of focus" {
+    let s = restored_sample()
+    let original = std.json.encode(s.desk)
+    let scene = ui.Scene.open<Msg>(1024,550.0,460.0)
+    scene.prefer(.Instant)
+    let panel = comparison_panel()
+    let open = panel.child("actions").child("compare")
+    let back = panel.child("heading").child("return")
+    let long = panel.child("scope").child("long")
+    let start = panel.child("read").child("saved")
+    let full = panel.child("read").child("full")
+    let nav = panel.child("navigate")
+    frame(mut scene,s)
+    assert click(mut scene,mut s,open) && scene.focused() == back
+    for _ in 0..3u64 { event(mut scene,mut s,.Key {key:.Tab}) }
+    assert scene.focused() == long && native_label(scene,long) == "Long output"
+    event(mut scene,mut s,.Key {key:.Enter})
+    assert output_location(s.history) == .Overview && scene.focused() == back
+    assert native_label(scene,panel.child("verdict")) == "Different output"
+    let facts = panel.child("facts")
+    assert native_label(scene,facts.child("original").child("size")) == "84,065 bytes"
+    assert native_label(scene,facts.child("received").child("size")) == "84,065 bytes"
+    assert native_label(scene,facts.child("original").child("digest")) != native_label(scene,facts.child("received").child("digest"))
+    assert scene.rect_of(full).is_none() && scene.a11y.node(full).is_none()
+    event(mut scene,mut s,.Activate {id:full})
+    assert output_location(s.history) == .Overview
+    event(mut scene,mut s,.Key {key:.Tab})
+    assert scene.focused() == start
+    event(mut scene,mut s,.Key {key:.Enter})
+    assert output_location(s.history) == .Reading(false,0) && scene.focused() == back
+    let text = panel.child("page").child("text")
+    let .Some(node) = scene.a11y.node(text) else { assert false; return }
+    assert node.role == .Label && native_label(scene,text).starts_with("Friday proof · Both sides")
+    event(mut scene,mut s,.Activate {id:text})
+    assert scene.focused() != text && output_location(s.history) == .Reading(false,0)
+    assert scene.a11y.speak(nav.child("previous")).contains("dimmed")
+    event(mut scene,mut s,.Key {key:.PageUp})
+    assert output_location(s.history) == .Reading(false,0)
+    event(mut scene,mut s,.Key {key:.PageDown})
+    assert output_location(s.history) == .Reading(false,1) && scene.focused() == nav.child("next")
+    event(mut scene,mut s,.Key {key:.PageUp})
+    assert output_location(s.history) == .Reading(false,0) && scene.focused() == nav.child("first")
+    event(mut scene,mut s,.Activate {id:nav.child("middle")})
+    assert scene.a11y.speak(nav.child("middle")).contains("selected")
+    assert native_label(scene,text).contains("… output truncated when saved, 84065 bytes in total …")
+    assert !native_label(scene,text).contains("10:00")
+    for id in [start,long] {
+        event(mut scene,mut s,.Key {key:.Escape})
+        assert scene.focused() == id
+    }
+    assert click(mut scene,mut s,panel.child("results").child("pick-0"))
+    assert click(mut scene,mut s,long) && native_label(scene,panel.child("verdict")) == "Full output verified"
+    assert scene.a11y.speak(full).contains("verified full output")
+    for id in [start,full] {
+        event(mut scene,mut s,.Key {key:.Tab})
+        assert scene.focused() == id
+    }
+    event(mut scene,mut s,.Key {key:.Enter})
+    let .Some(page) = visible_page(s) else { assert false; return }
+    assert page.full && page.index == page.middle && native_label(scene,text).contains("All six chose the Friday session.")
+    assert scene.focused() == back && native_label(scene,panel.child("heading").child("title")) == "Verified output"
+    assert click(mut scene,mut s,nav.child("last"))
+    assert native_label(scene,text).contains("All six asked to try the next session.")
+    assert scene.a11y.speak(nav.child("next")).contains("dimmed")
+    assert click(mut scene,mut s,nav.child("first")) && output_location(s.history) == .Reading(true,0)
+    event(mut scene,mut s,.Key {key:.Char(102u32),mods:ui.Mods {cmd:true}})
+    event(mut scene,mut s,.Commit {text:"Bobbin"})
+    event(mut scene,mut s,.Key {key:.PageDown})
+    assert s.query == "Bobbin" && output_location(s.history) == .Reading(true,0)
+    event(mut scene,mut s,.Key {key:.Escape})
+    assert s.query.is_empty() && output_location(s.history) == .Reading(true,0)
+    for id in [full,long,open] {
+        event(mut scene,mut s,.Key {key:.Escape})
+        assert scene.focused() == id
+    }
+    assert s.history.comparison.is_none() && std.json.encode(s.desk) == original && s.vote.is_none()
+}
+
+fn inside_output(scene: ui.Scene<Msg>, panel: ui.Id, id: ui.Id) -> bool {
+    let .Some(outer) = scene.rect_of(panel) else { return false }
+    let .Some(r) = scene.rect_of(id) else { return false }
+    r.w > 0.0 && r.h > 0.0 && r.x >= outer.x-0.5 && r.y >= outer.y-0.5 &&
+        r.x+r.w <= outer.x+outer.w+0.5 && r.y+r.h <= outer.y+outer.h+0.5
+}
+
+test "large output all sample controls and visible pages fit the short window at every sidebar width" {
+    let s = restored_sample()
+    history_input(mut s,.Compare)
+    let scene = ui.Scene.open<Msg>(1024,550.0,460.0)
+    scene.prefer(.Instant)
+    let panel = comparison_panel()
+    let open = panel.child("scope").child("long")
+    let back = panel.child("heading").child("return")
+    let nav = panel.child("navigate")
+    let widths: [f32; 6] = [550.0,680.0,790.0,880.0,1000.0,1120.0]
+    let titles = ["Full output verified","Running preview only","Different output"]
+    frame(mut scene,s)
+    for i in 0..3u64 {
+        assert click(mut scene,mut s,panel.child("results").child("pick-${i}"))
+        for w in widths {
+            event(mut scene,mut s,.Resize {width:w,height:460.0})
+            assert inside_output(scene,panel,open)
+        }
+        assert click(mut scene,mut s,open) && output_location(s.history) == .Overview
+        assert native_label(scene,panel.child("verdict")) == titles[i]
+        for w in widths {
+            event(mut scene,mut s,.Resize {width:w,height:460.0})
+            for id in [back,panel.child("hint"),panel.child("read").child("saved"),panel.child("retained"),
+                       panel.child("facts").child("received").child("digest"),panel.child("explain")] {
+                assert inside_output(scene,panel,id)
+            }
+            if i == 0 { assert inside_output(scene,panel,panel.child("read").child("full")) }
+            else { assert scene.rect_of(panel.child("read").child("full")).is_none() }
+        }
+        for full in [false,true] {
+            if full && i != 0 { continue }
+            let key = if full { "full" } else { "saved" }
+            assert click(mut scene,mut s,panel.child("read").child(key))
+            for action in ["first","next","middle","last","previous"] {
+                assert click(mut scene,mut s,nav.child(action))
+                let .Some(shown) = visible_page(s) else { assert false; return }
+                assert shown.full == full && shown.text.len() <= OUTPUT_PAGE_BYTES
+                if action == "middle" && !full && i != 1 {
+                    assert shown.text.contains("output truncated when saved")
+                }
+                for w in widths {
+                    event(mut scene,mut s,.Resize {width:w,height:460.0})
+                    for id in [back,nav.child("previous"),nav.child("middle"),nav.child("next"),panel.child("range"),
+                               panel.child("page").child("text"),panel.child("hint"),panel.child("identity").child("position")] {
+                        assert inside_output(scene,panel,id)
+                    }
+                    assert native_label(scene,panel.child("identity").child("position")) == "Page ${shown.index+1} of ${shown.count}"
+                }
+            }
+            assert click(mut scene,mut s,back) && output_location(s.history) == .Overview
+        }
+        assert click(mut scene,mut s,back) && scene.focused() == open
+    }
+}
+
+test "large output headless host refuses stale navigation and preserves search and keyboard focus" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let s = restored_sample()
+        close_history(mut s)
+        let pool = Vec.new<Worker>()
+        defer shutdown(move pool)
+        assert read_history(mut pool,mut s,exe)
+        let original = std.json.encode(s.desk)
+        let owner = current(s.desk)
+        let host = ui.app.Runner.open_headless<ui.app.Main,Msg>(.Scale1x)
+        defer host.close()
+        host.set_idle_wait_ms(0)
+        let panel = comparison_panel()
+        let open = panel.child("actions").child("compare")
+        let long = panel.child("scope").child("long")
+        let saved = panel.child("read").child("saved")
+        let back = panel.child("heading").child("return")
+        assert desktop_step(mut host,mut pool,mut s,exe)
+        for control in [open,long,saved] {
+            assert host_press(mut host,control)
+            for _ in 0..2u64 { assert desktop_step(mut host,mut pool,mut s,exe) }
+            assert history_host_focused(mut host,back)
+        }
+        assert output_location(s.history) == .Reading(false,0)
+        let stale = s.history.token
+        assert host_press(mut host,panel.child("navigate").child("next"))
+        for _ in 0..2u64 { assert desktop_step(mut host,mut pool,mut s,exe) }
+        assert output_location(s.history) == .Reading(false,1)
+        assert host.send(mut s,ui.app.MAIN,.History(owner,stale,.Back),on)
+        assert desktop_step(mut host,mut pool,mut s,exe)
+        assert history_host_focused(mut host,panel.child("navigate").child("next"))
+        assert post(mut host,ui.engine.EV_KEY,1,102,3)
+        assert desktop_step(mut host,mut pool,mut s,exe)
+        assert host.send(mut s,ui.app.MAIN,.Search("Bobbin"),on)
+        assert desktop_step(mut host,mut pool,mut s,exe)
+        assert post(mut host,ui.engine.EV_KEY,0,27,53)
+        assert desktop_step(mut host,mut pool,mut s,exe)
+        assert s.query.is_empty() && output_location(s.history) == .Reading(false,1)
+        for id in [saved,long,open] {
+            assert post(mut host,ui.engine.EV_KEY,0,27,53)
+            for _ in 0..2u64 { assert desktop_step(mut host,mut pool,mut s,exe) }
+            assert history_host_focused(mut host,id)
+        }
+        assert pool.is_empty() && std.json.encode(s.desk) == original && s.vote.is_none() && !s.dirty
+    }
+}
+
+test "large output regression repeated Return on Next moves forward and a jump keeps its focus" {
+    let s = restored_sample()
+    sample_output(mut s,0)
+    history_input(mut s,.ReadOutput(0,false))
+    let scene = ui.Scene.open<Msg>(1024,550.0,460.0)
+    scene.prefer(.Instant)
+    let nav = comparison_panel().child("navigate")
+    let next = nav.child("next")
+    frame(mut scene,s)
+    assert click(mut scene,mut s,next) && output_location(s.history) == .Reading(false,1)
+    assert scene.focused() == next
+    event(mut scene,mut s,.Key {key:.Enter})
+    assert output_location(s.history) == .Reading(false,2) && scene.focused() == next
+    assert click(mut scene,mut s,nav.child("middle"))
+    let .Some(page) = visible_page(s) else { assert false; return }
+    assert page.index == page.middle && scene.focused() == nav.child("middle")
+    let previous = nav.child("previous")
+    assert click(mut scene,mut s,previous) && scene.focused() == previous
+    event(mut scene,mut s,.Key {key:.Enter})
+    assert output_location(s.history) == .Reading(false,page.middle-2)
+}
+
+test "large output regression the verdict remains visible while paging through a conflicting report" {
+    let s = restored_sample()
+    sample_output(mut s,2)
+    history_input(mut s,.ReadOutput(2,false))
+    let scene = ui.Scene.open<Msg>(1024,550.0,460.0)
+    scene.prefer(.Instant)
+    let panel = comparison_panel()
+    frame(mut scene,s)
+    for action in ["first","middle","last"] {
+        assert click(mut scene,mut s,panel.child("navigate").child(action))
+        for size in [(550.0f32,460.0f32),(880.0f32,540.0f32),(1120.0f32,740.0f32)] {
+            let (w,h) = size
+            event(mut scene,mut s,.Resize {width:w,height:h})
+            assert native_label(scene,panel.child("verdict")) == "Different output"
+            assert inside_output(scene,panel,panel.child("verdict"))
+            assert scene.a11y.node(panel.child("read").child("full")).is_none()
+        }
+    }
+}
+
+test "large output regression changed history retires stale Back actions and offers keyboard retry" {
+    let s = restored_sample()
+    let original = std.json.encode(s.desk)
+    sample_output(mut s,0)
+    history_input(mut s,.ReadOutput(0,true))
+    let scene = ui.Scene.open<Msg>(1024,550.0,460.0)
+    scene.prefer(.Instant)
+    let panel = comparison_panel()
+    let owner = current(s.desk)
+    let stale = s.history.token
+    frame(mut scene,s)
+    s.history.reader.entries[1].middle[1].text[0] = "Changed source"
+    event(mut scene,mut s,.Key {key:.PageDown})
+    assert s.history.stage == .Failed && s.history.comparison.is_none()
+    history_action(mut s,owner,stale,.Back)
+    assert s.history.stage == .Failed && s.history.token != stale
+    let retry = panel.child("actions").child("retry")
+    assert native_label(scene,retry) == "Read again" && scene.focused() == retry
+    event(mut scene,mut s,.Key {key:.Enter})
+    assert s.history.stage == .Queued && std.json.encode(s.desk) == original
+}
+
+test "large output shifted page keys skip twenty pages without crossing a boundary or moving during search" {
+    let s = restored_sample()
+    sample_output(mut s,0)
+    let scene = ui.Scene.open<Msg>(1024,550.0,460.0)
+    scene.prefer(.Instant)
+    let panel = comparison_panel()
+    frame(mut scene,s)
+    assert click(mut scene,mut s,panel.child("read").child("full"))
+    let .Some(mid) = visible_page(s) else { assert false; return }
+    let shift = ui.Mods {shift:true}
+    event(mut scene,mut s,.Key {key:.PageDown,mods:shift})
+    assert output_location(s.history) == .Reading(true,mid.index+20)
+    event(mut scene,mut s,.Key {key:.PageUp,mods:shift})
+    assert output_location(s.history) == .Reading(true,mid.index)
+    let nav = panel.child("navigate")
+    assert click(mut scene,mut s,nav.child("first")) && click(mut scene,mut s,nav.child("next"))
+    event(mut scene,mut s,.Key {key:.PageUp,mods:shift})
+    assert output_location(s.history) == .Reading(true,0)
+    assert click(mut scene,mut s,nav.child("last")) && click(mut scene,mut s,nav.child("previous"))
+    event(mut scene,mut s,.Key {key:.PageDown,mods:shift})
+    assert output_location(s.history) == .Reading(true,mid.count-1)
+    event(mut scene,mut s,.Key {key:.Char(102u32),mods:ui.Mods {cmd:true}})
+    event(mut scene,mut s,.Commit {text:"Bobbin"})
+    event(mut scene,mut s,.Key {key:.PageUp,mods:shift})
+    assert s.query == "Bobbin" && output_location(s.history) == .Reading(true,mid.count-1)
+}

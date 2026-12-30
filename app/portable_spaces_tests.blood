@@ -1,0 +1,32 @@
+namespace substrate
+
+test "portable spaces keep the starter roster without a local catalog" {
+    provide {std.sys.Host} {
+        let s=starter_fleet()
+        portable_spaces(mut s,"")
+        assert s.spaces.len()==1 && s.spaces[0].name=="My workspace"
+        assert s.spaces[0].members.len()==4 && s.webflow_root.is_empty()
+    }
+}
+
+test "portable spaces restore the verified local Webflow workspace separately" {
+    provide {std.sys.Host,ui.WindowHost} {
+        if std.sys.Env.var("SUBSTRATE_PORTABLE_REVIEW")!=.Some("1") {return}
+        let .Some(home)=sub_user_home() else {assert false;return}
+        let s=starter_fleet()
+        s.fleet_chat_enabled=true
+        s.autonomous=true
+        portable_spaces(mut s,home)
+        assert s.spaces.len()==2
+        assert s.spaces[1].id=="webflow" && s.spaces[1].members.len()==11
+        let cmds=ui.Cmds.new<Msg>()
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        on(mut s,.Spaces,mut cmds)
+        on(mut s,.Space(1),mut cmds)
+        assert s.spaces_open && s.space_index==1
+        assert capture(s,"plan/guide-canon-webflow",550,460)
+        assert capture(s,"plan/guide-canon-webflow",1120,740)
+        on(mut s,.Spaces,mut cmds)
+        assert !s.spaces_open && s.fleet.len()==4 && starter_coordinator(s.fleet[0])
+    }
+}

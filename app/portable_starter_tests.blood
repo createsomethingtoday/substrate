@@ -1,0 +1,28 @@
+namespace substrate
+
+test "portable starter bots have distinct local identities and usable inline skills" {
+    let s=starter_fleet()
+    assert s.fleet.len()==4 && s.desk.spaces.len()==4
+    for i in 0..s.fleet.len() {
+        let b=s.fleet[i]
+        let entry=s.desk.spaces[i].entry
+        assert entry.key=="fleet/${b.id}" && entry.name==b.name
+        assert b.folder.is_empty() && b.avatar.is_empty() && b.connectors.is_empty()
+        assert fleet_role_available(b) && b.skills.len()==1 && !b.skills[0].nested
+        assert fleet_instructions(b,.None).contains(b.soul)
+        assert fleet_instructions(b,.Some(0u64)).contains(b.skills[0].body)
+        assert fleet_instructions(b,.Some(1u64)).is_empty()
+        for j in 0..i {
+            assert b.id!=s.fleet[j].id && b.name!=s.fleet[j].name
+            assert entry.color!=s.desk.spaces[j].entry.color
+        }
+    }
+}
+
+test "portable onboarding recognizes only the original coordinator" {
+    let s=starter_fleet()
+    assert starter_coordinator(s.fleet[0])
+    assert !starter_coordinator(s.fleet[1])
+    s.fleet[0].soul="Changed role"
+    assert !starter_coordinator(s.fleet[0])
+}

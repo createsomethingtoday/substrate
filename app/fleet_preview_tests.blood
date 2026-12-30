@@ -1,0 +1,93 @@
+namespace substrate
+
+fn preview_fixture_raw(provider:str) -> str {
+    let body = if provider == "linear" {
+        r#"{"data":{"viewer":{"assignedIssues":{"nodes":[{"id":"01234567-89ab-4cde-8f01-23456789abcd","identifier":"QA-42","title":"Review navigation"}]}}}}"#
+    } else if provider == "notion" {
+        r#"{"object":"list","results":[{"object":"page","id":"01234567-89ab-4cde-8f01-23456789abcd","properties":{"Name":{"type":"title","title":[{"plain_text":"Launch notes"}]}}}]}"#
+    } else {
+        r#"{"ok":true,"channels":[{"id":"C123","name":"design","is_channel":true,"is_private":false,"is_archived":false}]}"#
+    }
+    "${body}\n200"
+}
+
+test "fleet detail reads only selected list records and sends the reviewed text through offline peers" {
+    provide {std.sys.Host,ui.WindowHost,ConnectorPrompt,FleetKeychain,std.Unsafe,std.os.Libc} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for provider in ["linear","notion","slack"] {
+            let token = if provider == "linear" {"lin_api_synthetic_fixture_123456"} else if provider == "notion" {"ntn_synthetic_fixture_123456"} else {"xoxb-synthetic-fixture-123456"}
+            let id = if provider == "slack" {"C123"} else {"01234567-89ab-4cde-8f01-23456789abcd"}
+            let s = access_fixture()
+            let key = "fleet/kata"
+            memory_action(mut s,key,.Grant(provider.clone(),.Check))
+            let _ = grant_finish(mut s,.Check,"Fixture account",false,output_digest(token))
+            s.memory.access.pending = .None
+            let raw = preview_fixture_raw(provider)
+            let display = if provider == "slack" {slack_channels(raw) ?? ""} else {titles_response(provider,raw) ?? ""}
+            let bytes = Vec.new<u8>()
+            for b in std.bytes.of_str(raw) {bytes.push(b)}
+            assert preview_choices(provider,bytes,"stale").is_empty()
+            s.memory.access.choices = preview_choices(provider,bytes,display)
+            assert s.memory.access.choices.len() == 1 && s.memory.access.choices[0].id == id
+            let _ = grant_finish(mut s,.List,display,false,"")
+            assert capture(s,"plan/cook-${provider}-select",1120,740,true)
+            memory_action(mut s,key,.Preview(provider.clone(),"other"))
+            memory_action(mut s,key,.Grant(provider.clone(),.Detail))
+            assert s.memory.access.pending.is_none()
+            s.memory.share = true
+            let scene = ui.Scene.open<Msg>(4096,1120.0,1400.0)
+            scene.prefer(.Instant)
+            let reader = ui.key("fleet").child("reader")
+            let card = reader.child("page-0-2-0").child(provider)
+            frame(mut scene,s)
+            assert click(mut scene,mut s,card.child("preview-0"))
+            assert s.memory.access.pending == .Some(.Detail) && !s.memory.share && s.memory.channels.is_empty()
+            let failed = s.clone()
+            let _ = grant_finish(mut failed,.Detail,"",false,"")
+            failed.memory.access.pending = .None
+            memory_action(mut failed,key,.Share)
+            assert !failed.memory.share && !failed.memory.detail
+            let cmd = diagnostic_command(std.sys.Fs.resolve("substrate")?,provider)
+            cmd.args[3] = "--detail-fixture"
+            assert cmd.program == SUB_SANDBOX && cmd.args[1].contains("(deny network*)")
+            let pool = Vec.new<SlackProbe>()
+            defer {for p in move pool {slack_close(move p)}}
+            assert profile_pipe(mut pool,s.fleet[0],provider,token,cmd,true)
+            pool[0].detail_id = id.clone()
+            let until = std.sys.Clock.now()+3000000000
+            while !pool.is_empty() && std.sys.Clock.now() < until {
+                grant_step(mut pool,mut s)
+                std.sys.Clock.sleep(std.time.millis(8))
+            }
+            assert s.memory.detail && !s.memory.share && s.memory.channels == "Reviewed excerpt"
+            assert capture(s,"plan/cook-${provider}-detail",1120,740,true)
+            // The desktop host invalidates the scene after every grant step.
+            scene.invalidate()
+            frame(mut scene,s)
+            assert click(mut scene,mut s,card.child("share"))
+            assert s.memory.share && s.fleet_tab == 4
+            assert capture(s,"plan/cook-${provider}-excerpt",550,460)
+            let chat = s.clone()
+            let cmds = ui.Cmds.new<Msg>()
+            on(mut chat,.Fleet(.Continue),mut cmds)
+            bot_test_event(mut chat,.Connect)
+            assert bot_target(chat)
+            let workers = Vec.new<BotWorker>()
+            defer bot_shutdown(move workers)
+            let peer = bot_fixture_command(std.sys.Fs.resolve("substrate")?,"fleet-${provider}-detail")
+            assert peer.program == SUB_SANDBOX && peer.args[1].contains("(deny network*)")
+            assert bot_child(mut workers,chat.bot,peer,"")
+            assert daily_wait(mut workers[0],mut chat,.Checked)
+            bot_test_event(mut chat,.StartChat)
+            assert daily_wait(mut workers[0],mut chat,.Ready)
+            bot_test_send(mut chat,"Review the excerpt")
+            assert fleet_test_allow(mut workers[0],mut chat)
+            assert daily_wait(mut workers[0],mut chat,.Completed)
+            assert workers[0].wire.tool.request_ids.len() == 1
+
+            let nav = ui.Cmds.new<Msg>()
+            fleet_action(mut s,.Pick(1),mut nav)
+            assert !s.memory.detail && !s.memory.share && s.memory.access.choices.is_empty()
+        }
+    }
+}

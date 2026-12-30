@@ -1,0 +1,83 @@
+namespace substrate
+
+// Discard model-supplied and previous capture claims before attaching this run.
+fn wf_review_attach(mut item:WfReviewCase, d:WfDesignerReport) {
+    item.designer_status=d.status.clone()
+    item.designer_summary=d.summary.clone()
+    item.designer_artifacts=d.artifacts.clone()
+    item.rubric_coverage=if d.status=="ok" && d.designer_loaded && d.read_only_confirmed {
+        "published_site_plus_ego_designer"
+    } else {
+        "designer_pending"
+    }
+}
+
+fn wf_review_inspect(mut item:WfReviewCase, root:str, home:str) -> WfDesignerReport
+    needs {std.sys.Fs,std.sys.Process,std.sys.Clock} {
+    let d=wf_ego_designer_inspect(root,home,item.version_id,item.designer_preview_url,item.preview_url)
+    let report=match d {
+        .Some(r)=>r
+        .None=>WfDesignerReport {status:"unavailable",summary:"Designer inspection unavailable. Check the preview URL and browser access."}
+    }
+    wf_review_attach(mut item,report)
+    move report
+}
+
+fn wf_review_display(c:WfReviewCase) -> WfReviewCase {
+    let item=c.clone()
+    if item.evidence_version==0 {
+        wf_review_attach(mut item,WfDesignerReport {status:"unverified",summary:"Earlier review. Recheck the Designer canvas and both panels."})
+        item.validation_complete=false
+    }
+    wf_review_calibrate(mut item)
+    wf120_apply_hold(mut item, WfHoldCheck { verified: item.hold_note_verified, has_hold: item.has_hold_note })
+    move item
+}
+
+// A model's completion flag alone cannot establish a current validator pass.
+fn wf_current_submission(raw:str, url:str) -> bool {
+    let doc=try {std.json.decode<std.json.Value>(raw)?} catch {_=>return false}
+    if !unique_object_tree(doc) || !wf_hub_envelope_ok(doc) {return false}
+    let structured=rpc_field(doc,"structuredContent")
+    let payload=if structured is .Object {..} {structured} else {
+        let .List {items}=rpc_field(doc,"content") else {return false}
+        if items.len()==0 {return false}
+        try {std.json.decode<std.json.Value>(rpc_text(items[0],"text"))?} catch {_=>return false}
+    }
+    if !unique_object_tree(payload) || !wf_hub_envelope_ok(payload) || rpc_field(payload,"ok").as_bool()!=.Some(true) {return false}
+    let validation=rpc_field(rpc_field(payload,"data"),"validation")
+    let gate=rpc_field(validation,"submissionGate")
+    let result=rpc_field(gate,"result")
+    wf_preview_url_valid(url) && rpc_text(validation,"publishedUrl")==url &&
+        rpc_text(gate,"status")=="current" && rpc_field(result,"passed").as_bool()==.Some(true) &&
+        rpc_field(result,"totalErrors").encode()=="0" && rpc_field(result,"score").encode()=="100"
+}
+
+fn wf_review_verify_approval(mut item:WfReviewCase, home:str) needs {std.sys.Fs,std.sys.Clock,std.sys.Process} {
+    let requested=item.validation_complete && item.recommendation=="approve"
+    item.validation_complete=false
+    if !requested || !wf_preview_url_valid(item.preview_url) || !item.hold_note_verified || item.has_hold_note {return}
+    let .Ok(session)=wf_hub_mint_readonly(home,true) else {
+        item.manual_checks.push(" Verify the current validator run. The Hub session was unavailable.")
+        return
+    }
+    let args="{\"published_url\":${std.json.encode(item.preview_url)},\"asset_id\":${std.json.encode(item.asset_id)},\"summary\":true}"
+    match wf_hub_call_proxy(session,"template_review_run_published_site_validation",args) {
+        .Ok(raw)=>{
+            item.validation_complete=wf_current_submission(raw,item.preview_url)
+            if !item.validation_complete {item.manual_checks.push(" Verify the current submission gate and exact published URL.")}
+        }
+        .Err(reason)=>{item.manual_checks.push(" ${reason}")}
+    }
+}
+
+fn wf_review_citations(rows:str) -> str {
+    let text=""
+    for row in rows.split("\n") {
+        let f=row.split("|")
+        if f.len()!=5 {continue}
+        if !text.is_empty() {text.push("\n")}
+        text.push("${f[0].trim()} · ${f[1].trim()}\n${f[2].trim()} · ${f[3].trim()}")
+    }
+    move text
+}

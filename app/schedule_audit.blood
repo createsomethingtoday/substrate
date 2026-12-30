@@ -1,0 +1,65 @@
+namespace substrate
+
+// A roster match establishes identity only. Nothing here imports or enables jobs.
+fn schedule_report(raw:str,ids:Vec<str>) -> Option<str> {
+    if raw.is_empty() || raw.len()>1048576 || ids.is_empty() {return .None}
+    let doc = try {std.json.decode<std.json.Value>(raw)?} catch {_ => return .None}
+    if !unique_object_tree(doc) || rpc_field(doc,"ok").as_bool()!=.Some(true) {return .None}
+    let result = rpc_field(doc,"result")
+    if rpc_field(result,"orphanCount").as_i64()!=.Some(0) {return .None}
+    let .List {items:jobs} = rpc_field(result,"automations") else {return .None}
+    let .List {items:index} = rpc_field(result,"items") else {return .None}
+    if jobs.len()>1024 || index.len()!=jobs.len() {return .None}
+    let keys:Vec<str> = []
+    for i in 0..index.len() {
+        let row = index[i]
+        let id = rpc_text(row,"automationId")
+        if id.trim().is_empty() || id.len()>256 || keys.contains(id) {return .None}
+        keys.push(id.clone())
+    }
+    let seen:Vec<str> = []
+    let matched:Vec<str> = []
+    let enabled = 0u64
+    let covered = 0u64
+    for i in 0..jobs.len() {
+        let job = jobs[i]
+        let id = rpc_text(job,"id")
+        if !keys.contains(id) || seen.contains(id) {return .None}
+        seen.push(id.clone())
+        let .Some(active) = rpc_field(job,"enabled").as_bool() else {return .None}
+        if !active {continue}
+        enabled += 1
+        let bot = rpc_text(rpc_field(job,"bot"),"botId")
+        if !bot.is_empty() && ids.contains(bot) {
+            covered += 1
+            if !matched.contains(bot) {matched.push(bot.clone())}
+        }
+    }
+    .Some("Schedules ${jobs.len()} · enabled ${enabled} · roster matches ${covered} across ${matched.len()} bots · unmatched enabled ${enabled-covered} · no jobs transferred")
+}
+
+fn schedule_audit() -> u8 needs {std.sys.Fs,std.sys.Stdio} {
+    let .Some(s) = fleet_open(FLEET_ROOT) else {return 2u8}
+    let ids:Vec<str> = []
+    for b in s.fleet {
+        if ids.contains(b.id) {return 2u8}
+        ids.push(b.id.clone())
+    }
+    try {
+        let buf = std.bytes.Bytes.new()
+        while buf.len()<=1048576 {
+            if std.sys.Stdio.read_in_max(mut buf,1048577-buf.len())?==0 {break}
+        }
+        let .Some(report) = schedule_report(buf.to_str()?,ids) else {return 2u8}
+        std.sys.Stdio.write_out(std.bytes.of_str("${report}\n"))?
+        0u8
+    } catch {_ => 2u8}
+}
+
+test "schedule report counts identity matches without disclosing job text" {
+    let raw = r#"{"ok":true,"result":{"orphanCount":0,"items":[{"automationId":"b"},{"automationId":"a"},{"automationId":"c"},{"automationId":"d"}],"automations":[{"id":"a","enabled":true,"bot":{"botId":"one"},"prompt":"private"},{"id":"b","enabled":true,"bot":{"botId":"one"}},{"id":"c","enabled":true,"bot":{"botId":"outside"}},{"id":"d","enabled":false}]}}"#
+    assert schedule_report(raw,["one"])==.Some("Schedules 4 · enabled 3 · roster matches 2 across 1 bots · unmatched enabled 1 · no jobs transferred")
+    for bad in ["",raw.replace("true","null"),raw.replace("true","false"),raw.replace("Count\":0","Count\":1"),raw.replace("\"b\"","\"a\""),raw.replace("Id\":\"d\"","Id\":\"z\""),raw.replace("\"ok\":true","\"ok\":true,\"ok\":true"),std.text.repeat("x",1048577)] {
+        assert schedule_report(bad,["one"]).is_none()
+    }
+}

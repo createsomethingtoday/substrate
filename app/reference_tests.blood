@@ -1,0 +1,43 @@
+namespace substrate
+
+test "copied session IDs take precedence over reopened tab IDs" {
+    assert session_reference("  structured-agent-session-AbCd9876 ") == "AbCd9876"
+    assert session_reference("agent-session:abcd9876") == "abcd9876"
+    assert session_reference("orca_session_id:lab_session") == "lab_session"
+    assert session_reference("ORCATabId: agent-session:old09876\r\n  orcaSessionId: New98765  ") == "New98765"
+    assert session_reference("orcaTabId: structured-agent-session-abc12345") == "abc12345"
+    for value in ["", "  ", "short", "  orca_session_id: ", "term_12345", "structworker_12345", "bad/value", "orcaTabId:"] {
+        assert session_reference(value).is_empty()
+    }
+}
+
+test "a chat reference only finds a local tab and never falls back to the active one" {
+    let s = State { desk: new_desk(), panel: .Chats }
+    let index = space_index(s.desk, "runtime:lab/bobbin") ?? 0
+    let target = chat_id(index, 0)
+    s.query = "orcaTabId: agent-session:old09876\nOrcaSessionId: ${target}"
+    let matches = choices(s)
+    assert matches.len() == 1 && matches[0].index == index
+    assert matches[0].chat == .Some(0u64)
+    s.query = "orca_session_id:no_such_session"
+    assert choices(s).is_empty()
+    assert s.desk.active == 0
+}
+
+test "rename accepts copied chat targets and keeps pinned Home and unrelated chats intact" {
+    let d = new_desk()
+    new_chat(mut d)
+    draft(mut d, "/rename @orca_session_id:${chat_id(0, 1)} Review plan")
+    assert submit(mut d) == .Started
+    open_space(mut d, "local/bobbin")
+    finish_pending(mut d)
+    assert d.spaces[0].chats[1].title == "Review plan"
+    assert d.spaces[0].chats[0].title == "Home"
+    assert !rename_chat(mut d, 0, 1, "@ invalid").is_empty()
+    assert !rename_chat(mut d, 0, 1, "@missing123 Other title").is_empty()
+    assert !rename_chat(mut d, 0, 1, "@${chat_id(0, 0)} Not pinned").is_empty()
+    assert d.spaces[0].chats[1].title == "Review plan"
+    assert rename_chat(mut d, 0, 1, "Final review").is_empty()
+    assert d.spaces[0].chats[1].title == "Final review"
+    assert valid_desk(d)
+}

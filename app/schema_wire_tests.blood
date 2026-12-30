@@ -1,0 +1,24 @@
+namespace substrate
+
+test "offline wire request reply mapping is explicit" {
+    assert schema_wire_reply("initialize") == "v1/InitializeResponse"
+    assert schema_wire_reply("thread/resume") == "v2/ThreadResumeResponse"
+    assert schema_wire_reply("thread/turns/list") == "v2/ThreadTurnsListResponse"
+    assert schema_wire_reply("item/tool/call") == "DynamicToolCallResponse"
+    assert schema_wire_reply("account/delete").is_empty()
+}
+
+test "offline wire pending requests bind side and JSON id type" {
+    let pending: Vec<SchemaWirePending> = [SchemaWirePending { side: "client", id: "3", reply: "v2/TurnStartResponse" },SchemaWirePending { side: "server", id: "3", reply: "DynamicToolCallResponse", active: false }]
+    assert schema_wire_find(pending,"client","3") == .Some(0)
+    assert schema_wire_find(pending,"server","3").is_none()
+    assert schema_wire_find(pending,"client","\"3\"").is_none()
+}
+
+test "offline wire rejects empty malformed and fixture only transcripts" {
+    let docs: Vec<SchemaWireDoc> = []
+    assert schema_wire_trace(docs,"",false,false).is_none()
+    assert schema_wire_trace(docs,"broken",false,false).is_none()
+    assert schema_wire_trace(docs,r#"{"side":"fixture","message":{"mode":"normal"}}"#,true,false).is_none()
+    assert schema_wire_trace(docs,r#"{"side":"fixture","message":{"mode":"normal"}}"#,false,false).is_none()
+}

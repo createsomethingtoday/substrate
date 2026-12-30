@@ -1,0 +1,191 @@
+namespace substrate
+
+test "the Codex fixture owns its chat and never enters the desk command queue" {
+    let d = new_desk()
+    new_chat(mut d)
+    draft(mut d, "/codex task Review the draft")
+    assert submit(mut d) == .Started
+    assert d.spaces[0].chats[2].pending == 0
+    assert running(d.spaces[0].chats[2])
+    finish_pending(mut d)
+    assert d.items.is_empty()
+    assert d.spaces[0].chats[2].lines[1].author == "Codex fixture"
+    assert valid_desk(d)
+}
+
+@derive(std.Json)
+struct WireRecord { side: str, message: std.json.Value }
+
+fn fixture_trace(name: str, folder: str = "codex-v2") -> Vec<WireRecord> needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    let records = Vec.new<WireRecord>()
+    let text = std.sys.Fs.read_text("fixtures/${folder}/${name}.jsonl")?
+    for line in text.split("\n") {
+        if !line.is_empty() { records.push(std.json.decode<WireRecord>(line)?) }
+    }
+    move records
+}
+
+test "the Blood client matches each client write and event in the recorded Codex sessions" {
+    provide { std.sys.Host } {
+        for name in ["readback", "retry", "allow", "deny", "cancel", "cancel-request", "limit", "failure"] {
+            let trace = fixture_trace(name)?
+            let input = rpc_field(rpc_field(trace[5].message, "params"), "input")
+            let prompt = try { rpc_text(input.at(0)?, "text") } catch { _ => "" }
+            assert !prompt.is_empty()
+            let c = CodexClient { prompt: prompt.clone() }
+            let writes = Vec.new<str>()
+            writes.push(CODEX_INIT.clone())
+            let i = 0u64
+            let events = Vec.new<CodexEvent>()
+            for entry in trace {
+                if entry.side == "client" {
+                    if rpc_text(entry.message, "method") == "turn/interrupt" {
+                        let .Some(wire) = codex_interrupt(mut c) else { assert false; return }
+                        writes.push(move wire)
+                    } else if rpc_has(entry.message, "result") {
+                        let vote = Packet { kind: if name == "allow" { .Allow } else { .Deny },
+                            run: "recorded", seq: 2, text: "Check the handoff", tool: TOOL_NAME }
+                        let .Some(wire) = codex_result(mut c, vote) else { assert false; return }
+                        writes.push(move wire)
+                    }
+                    assert i < writes.len()
+                    assert std.json.decode<std.json.Value>(writes[i])? == entry.message
+                    i += 1
+                } else {
+                    assert entry.side == "server" && i == writes.len()
+                    let .Some(effect) = codex_receive(mut c, entry.message.encode()) else { assert false; return }
+                    for write in effect.writes { writes.push(write.clone()) }
+                    for event in effect.events { events.push(event.clone()) }
+                }
+            }
+            assert c.phase == .Finished && writes.len() == i
+            assert events[0].kind == .Usage
+            let used = if name == "limit" { 4096u64 } else { 128u64 }
+            assert events[0].context == .Some(ContextUse { used, window: 4096 })
+            let last = events[events.len() - 1]
+            if name == "failure" { assert last.kind == .Fail }
+            else if name == "limit" { assert last.kind == .ContextLimit }
+            else if name.starts_with("cancel") {
+                assert c.accepted && c.interrupted && last.kind == .Stopped
+                assert events[events.len() - 2].kind == .StopAccepted
+                assert c.resolved == (name == "cancel-request")
+            } else {
+                assert last.kind == .Done
+                if name == "retry" { assert events[1].kind == .Retry }
+                if name == "allow" || name == "deny" {
+                    assert c.settled && c.vote == .Some(name == "allow")
+                    assert events[1].kind == .Tool && events[1].text == "Check the handoff"
+                }
+            }
+            assert codex_receive(mut c, trace[trace.len() - 1].message.encode()).is_none()
+        }
+    }
+}
+
+test "a desktop Codex turn streams through a real pipe and saves provider usage" {
+    provide { std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let s = State { desk: new_desk() }
+        let workers = Vec.new<Worker>()
+        defer shutdown(move workers)
+        new_chat(mut s.desk)
+        draft(mut s.desk, "/codex Where are we?")
+        assert submit(mut s.desk) == .Started
+        assert drain_processes(mut workers, mut s, exe)
+        let t = s.desk.spaces[0].chats[2].turns[0]
+        assert t.provider == .Codex && t.end == .Complete
+        assert t.events[1].kind == .Usage && t.events[2].kind == .Delta
+        assert s.desk.spaces[0].chats[2].lines[1].body == "Offline readback\nWhere are we?"
+        assert valid_desk(s.desk)
+    }
+}
+
+test "Codex retry reuses one run and context history follows the latest turn" {
+    provide { std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let s = State { desk: new_desk() }
+        let pool = Vec.new<Worker>()
+        defer shutdown(move pool)
+        new_chat(mut s.desk)
+        assert run_dialogue(mut pool, mut s, exe, .Codex, "retry")
+        assert run_dialogue(mut pool, mut s, exe, .Codex, "limit")
+        let c = s.desk.spaces[0].chats[2]
+        assert c.turns.len() == 2 && c.lines.len() == 4
+        let t = c.turns[0]
+        let .Some(start) = replay_frame(t, 0) else { assert false; return }
+        let .Some(before) = replay_frame(t, 1) else { assert false; return }
+        let .Some(retrying) = replay_frame(t, 2) else { assert false; return }
+        let .Some(recovered) = replay(t) else { assert false; return }
+        assert start.usage.is_none() && before.usage == .Some(ContextUse { used: 128, window: 4096 })
+        assert before.retries == 0 && retrying.retries == 1 && retrying.text.is_empty()
+        assert recovered.retries == 1 && t.end == .Complete && recovered.finished
+        assert recovered.text == "The retry succeeded.\nThe fixture finished the original turn."
+        let .Some(limit) = replay(c.turns[1]) else { assert false; return }
+        assert c.turns[1].end == .Failed && limit.failed && limit.retries == 0
+        assert limit.usage == .Some(ContextUse { used: 4096, window: 4096 })
+        assert c.lines[3].body == LIMIT_MESSAGE && valid_desk(s.desk)
+    }
+}
+
+test "Codex interruption has an absolute timeout with or without a receipt" {
+    provide { std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let s = State { desk: new_desk() }
+        let pool = Vec.new<Worker>()
+        defer shutdown(move pool)
+        for receipt in [false, true] {
+            new_chat(mut s.desk)
+            let at = current(s.desk)
+            assert start_turn(mut s.desk, "slow Keep this fragment", .Codex) == .Started
+            assert await_kind(mut pool, mut s, exe, .Delta)
+            let pid = pool[0].child.pid()
+            let run = pool[0].run.clone()
+            stop_pending(mut s.desk)
+            assert codex_interrupt(mut pool[0].rpc).is_some()
+            // Simulate a dropped interrupt or a missing terminal after receipt.
+            if receipt {
+                pool[0].rpc.accepted = true
+                assert append_codex(mut s.desk, at, run, CodexEvent { kind: .StopAccepted })
+            }
+            assert !end_run(mut s.desk, at, run, .Cancelled)
+            assert !append_codex(mut s.desk, at, run, CodexEvent { kind: .Delta, text: "late" })
+            let deadline = pool[0].activity + STOP_IDLE_NS
+            pump_workers(mut pool, mut s, exe, deadline)
+            assert pool.is_empty() && reaped(pid)
+            let c = s.desk.spaces[at.space].chats[at.chat]
+            let .Some(p) = replay(c.turns[0]) else { assert false; return }
+            assert c.turns[0].end == .Unconfirmed && !p.stopped && p.accepted == receipt
+            assert c.lines[1].body.contains("Stopped locally") && !c.lines[1].body.contains("Stop confirmed")
+            assert !p.text.is_empty() && valid_desk(s.desk)
+        }
+    }
+}
+
+test "version two scripted desks reopen without provider or context fields and cannot smuggle Codex turns" {
+    provide { std.sys.MemFs } {
+        let d = new_desk()
+        new_chat(mut d)
+        let at = current(d)
+        let run = run_id(at, 1)
+        assert start_turn(mut d, "keep this history") == .Started
+        assert apply_event(mut d, at, Packet { kind: .Delta, text: "All done.", run: run.clone(), seq: 1 })
+        assert apply_event(mut d, at, Packet { kind: .Done, run: run.clone(), seq: 2 })
+        assert end_run(mut d, at, run, .Complete)
+        let expected = std.json.encode(d)
+        d.format = 2
+        let raw = changed_wire(std.json.encode(d), ",\"provider\":\"Script\"", "")
+        raw = changed_wire(raw, ",\"context\":null", "")
+        assert !raw.contains("\"provider\"") && !raw.contains("\"context\"")
+        std.sys.Fs.create_dir(STORE_DIR)?
+        std.sys.write_text(STORE_FILE, raw)?
+        let .Some(loaded) = load_desk() else { assert false; return }
+        assert std.sys.Fs.read_text(STORE_FILE)? == raw && std.json.encode(loaded) == expected
+        assert save_desk(loaded) && std.sys.Fs.read_text(STORE_FILE)? == expected
+        let other = new_desk()
+        assert start_turn(mut other, "hello", .Codex) == .Started
+        assert valid_desk(other)
+        other.format = 2
+        std.sys.write_text(STORE_FILE, std.json.encode(other))?
+        assert load_desk().is_none()
+    }
+}

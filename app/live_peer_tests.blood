@@ -1,0 +1,296 @@
+namespace substrate
+
+fn live_test_peer(scenario: str) -> std.sys.IoChild needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    let exe = std.sys.Fs.resolve("substrate")?
+    std.sys.spawn_io(live_peer_command(exe,scenario),std.sys.SpawnOptions {
+        stdin:.Pipe,stdout:.Capture,stderr:.Capture,own_group:true,reset_sigpipe:true
+    })?
+}
+fn live_test_send(mut child: std.sys.IoChild, step: u64) needs { std.sys.Process } fails { std.sys.IoError } {
+    child.write_all(std.bytes.of_str("${live_peer_expected(step)}\n"))?
+}
+fn live_test_account(mut child: std.sys.IoChild) needs { std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    live_test_send(mut child,0)?
+    let init = qualification_frame(mut child)?
+    assert rpc_field(init,"id").as_u64() == .Some(1u64)
+    live_test_send(mut child,1)?
+    live_test_send(mut child,2)?
+}
+fn live_test_turn(mut child: std.sys.IoChild) needs { std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    live_test_account(mut child)?
+    assert qualification_frame(mut child)? == std.json.decode<std.json.Value>(ACCOUNT_PEER_OK)?
+    live_test_send(mut child,3)?
+    let opened = qualification_frame(mut child)?
+    assert rpc_text(rpc_field(rpc_field(opened,"result"),"thread"),"id") == LIVE_PEER_THREAD
+    live_test_send(mut child,4)?
+}
+
+test "live peer bounded sandbox and exact single Kata turn oracle" {
+    let cmd = live_peer_command("/synthetic/substrate","ok")
+    assert cmd.program == SUB_SANDBOX && cmd.cwd == "/" && cmd.args.len() == 5
+    assert cmd.args[2] == "/synthetic/substrate" && cmd.args[3] == "--live-peer" && cmd.args[4] == "ok"
+    assert cmd.args[1].contains("(deny network*)") && cmd.args[1].contains("(deny file-write*)")
+    assert cmd.args[1].contains("(subpath \"/Users\")") && cmd.timeout_ns == 5_000_000_000
+    let .Some(env) = cmd.env else { assert false; return }
+    assert env.is_empty()
+    assert live_peer_expected(3) == bot_opening("local/kata")
+    assert live_peer_expected(4) == bot_expected_wire(LIVE_PEER_THREAD)
+    assert BOT_CHECK_TEXT == "Reply with exactly SUBSTRATE_BLOOD_OK"
+    let s = account_desk()
+    assert s.desk.items.is_empty()
+    for step in 0..5 {
+        let expected = live_peer_expected(step)
+        assert live_peer_accept(step,"${expected}\n")
+        for bad in [expected," ${expected}\n","${expected}\r\n","${expected}\n\n"] {
+            assert !live_peer_accept(step,bad)
+        }
+        for other in 0..5 {
+            if other != step { assert !live_peer_accept(step,"${live_peer_expected(other)}\n") }
+        }
+    }
+    assert !live_peer_accept(5,"${live_peer_expected(4)}\n")
+    assert !live_peer_accept(3,"${bot_opening("local/bobbin")}\n")
+    assert !live_peer_accept(2,"${PLAN_ACCOUNT.replace("false","true")}\n")
+    assert !live_peer_scenario("") && !live_peer_scenario("live") && !live_peer_scenario("retry")
+}
+
+// The single-reply helper is valid only for a request that guarantees one
+// frame. These synthetic peers can emit a whole turn in one pipe write. Keep
+// trailing bytes, including partial lines, and require every byte at EOF.
+struct LiveTestPipe {
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    start: u64 = 0
+}
+
+fn live_unread(stream: LiveTestPipe, end: u64) -> str fails { std.Malformed } {
+    if end < stream.start || end > stream.bytes.len() { fail std.Malformed {at:end} }
+    let bytes = Vec.new<u8>()
+    for i in stream.start..end { bytes.push(stream.bytes.byte(i)) }
+    try { std.text.from_utf8(bytes)? } catch { _ => fail std.Malformed {at:end} }
+}
+fn live_test_read(mut child: std.sys.IoChild, mut stream: LiveTestPipe) -> std.json.Value
+    needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let deadline = std.sys.Clock.now() + 3_000_000_000
+    let offset = stream.start
+    while stream.bytes.len() <= 65536 {
+        for i in offset..stream.bytes.len() {
+            if stream.bytes.byte(i) == 10 {
+                let frame = live_unread(stream,i)?
+                stream.start = i + 1
+                return std.json.decode<std.json.Value>(frame)?
+            }
+        }
+        offset = stream.bytes.len()
+        let now = std.sys.Clock.now()
+        if now >= deadline || child.read_stdout_within(mut stream.bytes,deadline-now)? == 0 { break }
+    }
+    fail std.Malformed {at:offset}
+}
+
+test "live peer success delivers correlated exact reply and refuses second input" {
+    provide { std.sys.Host } {
+        for scenario in ["ok","advisory-ok","bad-exit","wrong-reply"] {
+            let child = live_test_peer(scenario)?
+            defer child.abort()
+            let stream = LiveTestPipe {}
+            live_test_account(mut child)?
+            if scenario == "advisory-ok" {
+                let advisory = live_test_read(mut child,mut stream)?
+                assert rpc_text(advisory,"method") == "warning"
+            }
+            assert live_test_read(mut child,mut stream)? == std.json.decode<std.json.Value>(ACCOUNT_PEER_OK)?
+            live_test_send(mut child,3)?
+            let opened = live_test_read(mut child,mut stream)?
+            let w = ChatWire {phase:.Opening}
+            assert chat_wire_frame(mut w,std.json.encode(opened)).is_empty()
+            assert w.phase == .Ready && w.thread == LIVE_PEER_THREAD
+            let .Some(request) = chat_wire_send(mut w,BOT_CHECK_TEXT) else { assert false; return }
+            assert request == live_peer_expected(4)
+            child.write_all(std.bytes.of_str("${request}\n"))?
+            for index in 0..6 {
+                let frame = live_test_read(mut child,mut stream)?
+                assert chat_wire_frame(mut w,std.json.encode(frame)).is_empty()
+            }
+            assert w.phase == .Complete && w.accepted && w.started && w.requests == 1
+            assert (w.text == "SUBSTRATE_BLOOD_OK") == (scenario != "wrong-reply")
+            assert child.try_wait()?.is_none()
+            child.close_stdin()
+            let code = if scenario == "bad-exit" { 5u8 } else { 0u8 }
+            assert child.wait_within(3_000_000_000)? == .Some(.Code(code))
+            assert stream.start == stream.bytes.len()
+            account_test_empty(mut child)?
+        }
+        for tail in ["x","\n","${live_peer_expected(4)}\n","${PLAN_ACCOUNT}\n"] {
+            let child = live_test_peer("ok")?
+            defer child.abort()
+            let stream = LiveTestPipe {}
+            live_test_turn(mut child)?
+            for index in 0..6 { let _ = live_test_read(mut child,mut stream)? }
+            child.write_all(std.bytes.of_str(tail))?
+            child.close_stdin()
+            assert child.wait_within(3_000_000_000)? == .Some(.Code(4u8))
+            assert stream.start == stream.bytes.len()
+            account_test_empty(mut child)?
+        }
+    }
+}
+
+test "live peer startup failures are distinct and require EOF without retries" {
+    provide { std.sys.Host } {
+        for entry in [("invalid-request",LiveSignal.InvalidRequest),("internal",LiveSignal.Internal),
+            ("busy",LiveSignal.Busy),("notification",LiveSignal.Notification),("wrong-id",LiveSignal.UnexpectedId),
+            ("workspace",LiveSignal.Internal),("requirements",LiveSignal.Internal)] {
+            let (scenario,signal) = entry
+            let child = live_test_peer(scenario)?
+            defer child.abort()
+            let stream = LiveTestPipe {}
+            live_test_account(mut child)?
+            let frame = live_test_read(mut child,mut stream)?
+            assert live_classify(.Account,std.json.encode(frame)) == signal
+            assert child.try_wait()?.is_none()
+            child.close_stdin()
+            assert child.wait_within(3_000_000_000)? == .Some(.Code(0u8))
+            assert stream.start == stream.bytes.len()
+            account_test_empty(mut child)?
+        }
+        for scenario in ["signed-out","api-key","changed","refresh","open-error"] {
+            let child = live_test_peer(scenario)?
+            defer child.abort()
+            let stream = LiveTestPipe {}
+            live_test_account(mut child)?
+            let frame = live_test_read(mut child,mut stream)?
+            let w = ChatWire {phase:.Account}
+            let _ = chat_wire_frame(mut w,std.json.encode(frame))
+            if scenario == "changed" || scenario == "refresh" || scenario == "open-error" {
+                assert w.phase == .Checked
+                if scenario == "open-error" {
+                    let .Some(request) = chat_wire_open(mut w,"local/kata") else { assert false; return }
+                    child.write_all(std.bytes.of_str("${request}\n"))?
+                }
+                let failure = live_test_read(mut child,mut stream)?
+                assert chat_wire_frame(mut w,std.json.encode(failure)).is_empty()
+            }
+            assert w.phase == .Failed
+            child.close_stdin()
+            assert child.wait_within(3_000_000_000)? == .Some(.Code(0u8))
+            assert stream.start == stream.bytes.len()
+            account_test_empty(mut child)?
+        }
+    }
+}
+
+test "live peer rejects role prompt handshake mutations before advancing" {
+    provide { std.sys.Host } {
+        for entry in [(0u64,"${PLAN_INIT}\r\n"),(1u64,"${PLAN_ACCOUNT}\n"),
+            (2u64,"${PLAN_ACCOUNT.replace("false","true")}\n"),
+            (3u64,"${bot_opening("local/bobbin")}\n"),
+            (4u64,"${live_peer_expected(4).replace(BOT_CHECK_TEXT,"another prompt")}\n")] {
+            let (step,bad) = entry
+            let child = live_test_peer("ok")?
+            defer child.abort()
+            let stream = LiveTestPipe {}
+            if step > 0 {
+                live_test_send(mut child,0)?
+                let _ = live_test_read(mut child,mut stream)?
+            }
+            if step > 1 { live_test_send(mut child,1)? }
+            if step > 2 {
+                live_test_send(mut child,2)?
+                let _ = live_test_read(mut child,mut stream)?
+            }
+            if step > 3 {
+                live_test_send(mut child,3)?
+                let _ = live_test_read(mut child,mut stream)?
+            }
+            child.write_all(std.bytes.of_str(bad))?
+            child.close_stdin()
+            assert child.wait_within(3_000_000_000)? == .Some(.Code(2u8))
+            assert stream.start == stream.bytes.len()
+            account_test_empty(mut child)?
+        }
+    }
+}
+
+test "live peer tool turn failure and stale thread fail the actual wire" {
+    provide { std.sys.Host } {
+        for scenario in ["tool","turn-error","late"] {
+            let child = live_test_peer(scenario)?
+            defer child.abort()
+            let stream = LiveTestPipe {}
+            live_test_turn(mut child)?
+            let w = ChatWire {phase:.Ready,thread:LIVE_PEER_THREAD}
+            let .Some(request) = chat_wire_send(mut w,BOT_CHECK_TEXT) else { assert false; return }
+            assert request == live_peer_expected(4)
+            let count = if scenario == "late" { 6u64 } else { 3u64 }
+            for index in 0..count {
+                let frame = live_test_read(mut child,mut stream)?
+                assert chat_wire_frame(mut w,std.json.encode(frame)).is_empty()
+            }
+            assert w.phase == .Failed && w.requests == 1
+            let expected = if scenario == "tool" { ChatFault.Tool } else if scenario == "late" { ChatFault.Mismatch } else { ChatFault.TurnFailed }
+            assert w.fault == expected
+            child.close_stdin()
+            assert child.wait_within(3_000_000_000)? == .Some(.Code(0u8))
+            assert stream.start == stream.bytes.len()
+            account_test_empty(mut child)?
+        }
+    }
+}
+
+test "live peer malformed and partial output remain synthetic unparseable bytes" {
+    provide { std.sys.Host } {
+        for scenario in ["malformed","partial"] {
+            let child = live_test_peer(scenario)?
+            defer child.abort()
+            let stream = LiveTestPipe {}
+            if scenario == "malformed" { live_test_account(mut child)? }
+            else {
+                live_test_turn(mut child)?
+                let _ = live_test_read(mut child,mut stream)?
+                let _ = live_test_read(mut child,mut stream)?
+            }
+            child.close_stdin()
+            assert child.wait_within(3_000_000_000)? == .Some(.Code(0u8))
+            while child.read_stdout_some(mut stream.bytes)? != 0 {}
+            let raw = live_unread(stream,stream.bytes.len())?
+            stream.start = stream.bytes.len()
+            if scenario == "malformed" { assert raw == "{synthetic-private-malformed\n" }
+            else { assert raw == "{\"method\":\"item/agentMessage/" }
+            let w = ChatWire {phase:.Account}
+            assert chat_wire_frame(mut w,raw).is_empty() && w.phase == .Failed
+            assert stream.start == stream.bytes.len()
+            account_test_empty(mut child)?
+        }
+    }
+}
+
+
+test "live peer trailing tool and account change invalidate matching completed turn" {
+    provide { std.sys.Host } {
+        for scenario in ["after-tool","after-change"] {
+            let child = live_test_peer(scenario)?
+            defer child.abort()
+            let stream = LiveTestPipe {}
+            live_test_turn(mut child)?
+            let w = ChatWire {phase:.Ready,thread:LIVE_PEER_THREAD}
+            let .Some(request) = chat_wire_send(mut w,BOT_CHECK_TEXT) else { assert false; return }
+            assert request == live_peer_expected(4)
+            for index in 0..6 {
+                let frame = live_test_read(mut child,mut stream)?
+                assert chat_wire_frame(mut w,std.json.encode(frame)).is_empty()
+            }
+            assert w.phase == .Complete && w.text == "SUBSTRATE_BLOOD_OK"
+            let trailing = live_test_read(mut child,mut stream)?
+            assert chat_wire_frame(mut w,std.json.encode(trailing)).is_empty()
+            assert w.phase == .Failed
+            let expected = if scenario == "after-tool" { ChatFault.Tool } else { ChatFault.ChangedAccount }
+            assert w.fault == expected
+            child.close_stdin()
+            assert child.wait_within(3_000_000_000)? == .Some(.Code(0u8))
+            assert stream.start == stream.bytes.len()
+            account_test_empty(mut child)?
+        }
+    }
+}

@@ -1,0 +1,173 @@
+namespace substrate
+
+// Only the explicit qualification command uses these disposable stores.
+// Parity uses identical input bytes. Isolation uses one marker per root.
+fn comparison_command(bin:str,dir:str) -> std.sys.Command {
+    let cmd=std.sys.command(bin)
+    cmd.cwd=dir.clone()
+    cmd.env=.Some(["HOME=${dir}","TMPDIR=${dir}","PATH=/usr/bin:/bin","NO_COLOR=1","CTX_DATA_ROOT=${dir}/db","CTX_BLOOD_DATA_ROOT=${dir}/db"])
+    cmd.timeout_ns=15_000_000_000
+    cmd.stdout=.Capture
+    cmd.stderr=.Null
+    cmd
+}
+
+fn comparison_import(bin:str,dir:str,file:str) -> std.sys.Command {
+    let cmd=comparison_command(bin,dir)
+    cmd.args=["--data-root","${dir}/db","import","--input-format","ctx-history-jsonl-v2","--path",file.clone(),"--progress","none","--no-blame","--format","json"]
+    cmd
+}
+
+fn comparison_pair(a:std.sys.Command,b:std.sys.Command) -> bool needs {std.sys.Process} {
+    try {
+        let opts=std.sys.SpawnOptions {stdin:.Null,stdout:.Null,stderr:.Null,own_group:true,reset_sigpipe:true}
+        let first=std.sys.spawn_io(a,opts)?
+        defer first.abort()
+        let second=std.sys.spawn_io(b,opts)?
+        defer second.abort()
+        let ok=first.wait_within(15_000_000_000)?==.Some(.Code(0u8))
+        second.wait_within(15_000_000_000)?==.Some(.Code(0u8)) && ok
+    } catch {_=>false}
+}
+
+fn comparison_hits(raw:str,term:str,phase:u64) -> Option<Vec<str>> {
+    let data=try {std.json.decode<std.json.Value>(raw)?} catch {_=>return .None}
+    let .List {items}=rpc_field(data,"results") else {return .None}
+    let count=if term=="workflow" || term=="cobalt" {3u64} else if term=="compass" {2u64}
+        else if term=="absentmarker" || (term=="lantern" && phase!=1) {0u64} else {1u64}
+    if items.len()!=count || rpc_field(rpc_field(data,"result_window"),"returned").as_u64()!=.Some(count) {return .None}
+    let rows:Vec<str>=[]
+    let seen:Vec<str>=[]
+    for index in 0..items.len() {
+        let item=items[index]
+        let session=rpc_text(item,"provider_session_id")
+        let sid=rpc_text(item,"ctx_session_id")
+        let eid=rpc_text(item,"ctx_event_id")
+        let excerpt=rpc_text(item,"snippet")
+        if rpc_text(item,"provider_key")!="demo-agent" || rpc_text(item,"source_id")!="demo-source" ||
+            sid.is_empty() || eid.is_empty() || !excerpt.contains(term) {return .None}
+        let valid=match term {
+            "workflow"=>session=="fixture-1" || session=="fixture-2" || session=="fixture-3" ||
+                session=="fixture-4" || (phase==1 && session=="fixture-5"),
+            "parser"=>session=="fixture-1",
+            "ui"=>session=="fixture-2",
+            "lantern"=>session=="fixture-5",
+            "cobalt"=>session==["fixture-6","fixture-8","fixture-7"][index],
+            "compass"=>session=="fixture-9" || session=="fixture-10",
+            "holiday"=>session=="fixture-11",
+            "café"=>session=="fixture-11",
+            "東京"=>session=="fixture-11",
+            "westmarker"=>session=="fixture-1",
+            "eastmarker"=>session=="fixture-1",
+            _=>false,
+        }
+        if !valid {return .None}
+        for id in seen {if id==session {return .None}}
+        seen.push(session.clone())
+        let columns:Vec<str>=[session,sid,eid,excerpt]
+        rows.push(std.json.encode(columns))
+    }
+    .Some(move rows)
+}
+
+fn comparison_query(bin:str,dir:str,term:str,expected:str,phase:u64) -> Option<Vec<str>> needs {std.sys.Process} {
+    let cmd=comparison_command(bin,dir)
+    cmd.args=["--data-root","${dir}/db","search",term.clone(),"--limit","3","--refresh","off","--format","json"]
+    let out=try {std.sys.Process.run_status(cmd)?} catch {_=>return .None}
+    if out.timed_out || out.status!=.Code(0u8) {return .None}
+    comparison_hits(out.stdout,expected,phase)
+}
+
+fn context_parity(exe:str,home:str) -> u8 needs {ContextAccess,std.sys.Fs,std.sys.Process,std.sys.Stdio} {
+    let setup=context_probe(exe,home)
+    if !setup.existing || !setup.bundled {return 2}
+    try {
+        let (pid,serial)=std.sys.Fs.temp_seed("ctx-check")
+        let root="/private/tmp/sc-${pid}-${serial}"
+        std.sys.Fs.create_dir_mode(root,448u32)?
+        defer {let _=try std.sys.Fs.remove_tree(root)}
+        let a=context_cli(home)
+        let folder=std.path.parent(exe)?
+        let b="${folder}/ctx-blood"
+        let left="${root}/a"
+        let right="${root}/b"
+        for (bin,dir) in [(a.clone(),left.clone()),(b.clone(),right.clone())] {
+            std.sys.Fs.create_dir_mode(dir,448u32)?
+            let cmd=comparison_command(bin,dir)
+            cmd.args=["--data-root","${dir}/db","index","mode","manual"]
+            let out=std.sys.Process.run_status(cmd)?
+            if out.timed_out || out.status!=.Code(0u8) {std.sys.Stdio.eprintln("Manual index setup failed.");return 3}
+        }
+        let file="${root}/history.jsonl"
+        let passed=0u64
+        let rendered=0u64
+        let terms=["workflow","parser","ui","lantern","absentmarker","cobalt","compass","holiday","café","東京"]
+        let total=terms.len()*3
+        let host_total=0u64
+        for phase in 0..3u64 {
+            std.sys.Fs.write_atomic(file,std.bytes.of_str(context_fixture(phase)))?
+            if !comparison_pair(comparison_import(a,left,file),comparison_import(b,right,file)) {
+                std.sys.Stdio.eprintln("Import failed at phase ${phase}.");return 4
+            }
+            for term in terms {
+                let reference=comparison_query(a,left,term,term,phase)
+                let candidate=comparison_query(b,right,term,term,phase)
+                if reference.is_some() && reference==candidate {passed+=1}
+                else {std.sys.Stdio.eprintln("Mismatch phase=${phase} query=${term} reference_valid=${reference.is_some()} candidate_valid=${candidate.is_some()}")}
+                // The host accepts printable ASCII input. "holiday" exercises
+                // the same Unicode snippet through its approved argument path.
+                if term=="café" || term=="東京" {continue}
+                host_total+=1
+                let original=comparison_plain(a,left,term)
+                let replacement=comparison_plain(b,right,term)
+                if original.is_some() && original==replacement {rendered+=1}
+                else {std.sys.Stdio.eprintln("Host text mismatch phase=${phase} query=${term}")}
+            }
+        }
+        // Deliberately diverge the roots only after the shared-input checks.
+        let west="${root}/west.jsonl"
+        let east="${root}/east.jsonl"
+        let base=context_fixture(3)
+        std.sys.Fs.write_atomic(west,std.bytes.of_str(base.replace("parser","westmarker")))?
+        std.sys.Fs.write_atomic(east,std.bytes.of_str(base.replace("parser","eastmarker")))?
+        if !comparison_pair(comparison_import(a,left,west),comparison_import(b,right,east)) {
+            std.sys.Stdio.eprintln("Isolation import failed.");return 4
+        }
+        let isolated=0u64
+        if comparison_isolated(a,left,"westmarker","eastmarker") {isolated+=1}
+        if comparison_isolated(b,right,"eastmarker","westmarker") {isolated+=1}
+        std.sys.Stdio.eprintln("Synthetic CTX parity: ${passed}/${total} ordered results, ${rendered}/${host_total} host text matches, ${isolated}/2 isolated roots. Search route unchanged.")
+        if passed==total && rendered==host_total && isolated==2 {0u8} else {5u8}
+    } catch {_=>6u8}
+}
+
+fn comparison_isolated(bin:str,dir:str,own:str,foreign:str) -> bool needs {std.sys.Process} {
+    let .Some(local)=comparison_query(bin,dir,own,own,3) else {return false}
+    if local.len()!=1 || local[0].contains(foreign) {return false}
+    if comparison_query(bin,dir,foreign,"absentmarker",3).is_none() {return false}
+    let .Some(hit)=comparison_plain(bin,dir,own) else {return false}
+    let .Some(miss)=comparison_plain(bin,dir,foreign) else {return false}
+    hit.contains(own) && !hit.contains(foreign) && miss.starts_with("No results for ${foreign}\n") && !miss.contains(own)
+}
+
+// Use the same argument list as host_reviewed_command. Ignore only executable
+// spelling in the fixture's generated CLI suggestions, never run a suggestion.
+fn comparison_plain(bin:str,dir:str,term:str) -> Option<str> needs {std.sys.Process} {
+    let cmd=comparison_command(bin,dir)
+    let .Some(host)=host_reviewed_command(dir,"ctx_search",term) else {return .None}
+    cmd.args=host.args.clone()
+    let out=try {std.sys.Process.run_status(cmd)?} catch {_=>return .None}
+    if out.timed_out || out.status!=.Code(0u8) || out.stdout.trim().is_empty() ||
+        out.stdout.len()>4000 || !detail_text_valid(out.stdout) {return .None}
+    if term=="holiday" && !out.stdout.contains("café 東京") {return .None}
+    .Some(comparison_hint(bin,out.stdout))
+}
+
+fn comparison_hint(bin:str,raw:str) -> str {
+    let result=raw.clone()
+    for name in [bin.clone(),"'${bin}'"] {
+        result=result.replace("\n     ${name} show ","\n     ctx show ")
+        result=result.replace("\n  ${name} search ","\n  ctx search ")
+    }
+    move result
+}

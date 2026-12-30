@@ -1,0 +1,170 @@
+namespace substrate
+
+test "connect product sign-in lets the keyboard choose the next action at six widths" {
+    for size in [(550.0f32,460.0f32),(680.0f32,460.0f32),(790.0f32,460.0f32),(880.0f32,460.0f32),
+        (1000.0f32,460.0f32),(1120.0f32,460.0f32),(880.0f32,620.0f32),(1120.0f32,740.0f32)] {
+        let (width,height) = size
+        let s = bot_test_state()
+        let original = std.json.encode(s.desk)
+        let scene = ui.Scene.open<Msg>(1024,width,height)
+        scene.prefer(.Instant)
+        let page = bot_page()
+        let providers = page.child("providers")
+        let connect = providers.child("detail").child("actions").child("connect")
+        let close = page.child("bot-title").child("end")
+        let controls = page.child("bot-input").child("buttons")
+        let start = controls.child("start")
+        frame(mut scene,s)
+        assert click(mut scene,mut s,provider_button()) && click(mut scene,mut s,connect)
+        assert bot_visible(s) && s.bot.stage == .Connecting && scene.focused() == close
+        assert scene.rect_of(bot_field()).is_none() && scene.rect_of(start).is_none()
+        assert inside_output(scene,page,controls.child("stop"))
+        event(mut scene,mut s,.Commit {text:"not a live draft"})
+        assert s.bot.draft.is_empty() && s.bot.requests == 0
+        let checked = ChatWire {phase:.Checked}
+        bot_progress(mut s.bot,checked)
+        s.service_token += 1
+        scene.invalidate()
+        frame(mut scene,s)
+        assert s.bot.account_checked && s.bot.stage == .Checked && !s.bot.opened && !s.bot.open_requested
+        assert scene.focused() == close && scene.rect_of(bot_field()).is_none()
+        for id in [start,page.child("check").child("privacy"),page.child("check").child("explain"),close] {
+            assert inside_output(scene,page,id)
+        }
+        assert native_label(scene,start) == "Start chat" && native_label(scene,page.child("check").child("explain")).contains("Kata")
+        event(mut scene,mut s,.Key {key:.Tab})
+        assert scene.focused() == start
+        event(mut scene,mut s,.Key {key:.Enter})
+        assert s.bot.stage == .Starting && s.bot.requests == 0 && !s.bot.open_requested
+        assert scene.rect_of(start).is_none() && scene.rect_of(bot_field()).is_none()
+        assert scene.focused() == close && inside_output(scene,page,controls.child("stop"))
+        event(mut scene,mut s,.Key {key:.Escape})
+        assert s.bot.at.is_none() && scene.focused() == provider_button() && std.json.encode(s.desk) == original
+    }
+}
+
+test "connect product startup alerts keep delivery and provider recovery visible" {
+    for size in [(550.0f32,460.0f32),(680.0f32,460.0f32),(790.0f32,460.0f32),(880.0f32,460.0f32),
+        (1000.0f32,460.0f32),(1120.0f32,460.0f32),(880.0f32,620.0f32),(1120.0f32,740.0f32)] {
+        let (width,height) = size
+        for name in ["workspace","account-error","start-error","chat-error","signed-out"] {
+            let s = bot_view_fixture(name)
+            let scene = ui.Scene.open<Msg>(1024,width,height)
+            scene.prefer(.Instant)
+            frame(mut scene,s)
+            let page = bot_page()
+            let card = page.child("check")
+            let actions = page.child("bot-input").child("buttons")
+            let providers = actions.child("providers")
+            assert bot_visible(s) && s.bot.stage == .Failed && s.bot.requests == 0
+            assert inside_output(scene,page,card.child("heading")) && inside_output(scene,page,card.child("issue"))
+            assert inside_output(scene,page,providers) && inside_output(scene,page,actions.child("status"))
+            assert scene.rect_of(bot_field()).is_none() && scene.rect_of(actions.child("send")).is_none()
+            assert scene.rect_of(actions.child("start")).is_none() && native_label(scene,card.child("issue")) == bot_issue(s.bot)
+            assert inside_output(scene,page,card.child("delivery"))
+            assert native_label(scene,card.child("delivery")) == "No message was sent."
+            assert scene.rect_of(card.child("role")).is_some() == s.bot.open_requested
+            assert click(mut scene,mut s,providers)
+            assert s.service == .Some(.Codex) && !bot_watching(s.bot) && s.bot.at.is_none()
+            assert scene.focused() == page.child("providers").child("choices").child("codex")
+            let sample = page.child("providers").child("detail").child("actions").child("sample")
+            assert click(mut scene,mut s,sample)
+            assert s.bot.route == .Preview && s.bot.stage == .Connecting && s.bot.requests == 0
+        }
+    }
+}
+
+test "connect product hidden host checks account opens chat focuses and sends through local peer only" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let s = bot_test_state()
+        let original = std.json.encode(s.desk)
+        let runner = ui.app.Runner.open_headless<ui.app.Main,Msg>(.Scale1x)
+        defer runner.close()
+        runner.set_idle_wait_ms(0)
+        let pool = Vec.new<BotWorker>()
+        defer bot_shutdown(move pool)
+        let panel = bot_page().child("providers").child("detail")
+        let controls = bot_page().child("bot-input").child("buttons")
+        assert runner.next(mut s,shell,draw,on) && host_press(mut runner,provider_button())
+        assert runner.next(mut s,shell,draw,on) && host_press(mut runner,panel.child("actions").child("connect"))
+        assert runner.next(mut s,shell,draw,on) && s.bot.stage == .Connecting
+        assert connect_fixture(mut pool,s.bot,exe,"sample")
+        let pid = pool[0].child.pid()
+        assert connect_pump_to(mut pool[0],mut s,.Checked)
+        let before = s.service_token
+        assert pool[0].wire.phase == .Checked && pool[0].wire.thread.is_empty() && !s.bot.open_requested
+        runner.invalidate(ui.app.MAIN)
+        assert runner.next(mut s,shell,draw,on)
+        assert history_host_focused(mut runner,bot_page().child("bot-title").child("end"))
+        assert host_press(mut runner,controls.child("start")) && runner.next(mut s,shell,draw,on)
+        assert s.bot.stage == .Starting && s.bot.requests == 0 && s.bot.action_stamp != before
+        assert connect_pump_to(mut pool[0],mut s,.Ready) && s.bot.open_requested && s.bot.opened
+        assert s.bot.focus_draft && pool[0].wire.thread == "thr_chat_fixture"
+        assert s.bot.draft.is_empty() && s.bot.lines.is_empty() && s.bot.requests == 0
+        runner.invalidate(ui.app.MAIN)
+        assert runner.next(mut s,shell,draw,on)
+        assert runner.send(mut s,ui.app.MAIN,.Pulse,on) && runner.next(mut s,shell,draw,on)
+        assert history_host_focused(mut runner,bot_field()) && !s.bot.focus_draft
+        let at = current(s.desk)
+        let token = s.service_token
+        assert runner.send(mut s,ui.app.MAIN,.Bot(at,before,.Draft("stale")),on)
+        assert s.bot.draft.is_empty()
+        assert runner.send(mut s,ui.app.MAIN,.Bot(at,token,.Draft("A local fixture")),on)
+        assert runner.next(mut s,shell,draw,on) && s.bot.requests == 0
+        assert host_press(mut runner,controls.child("send")) && runner.next(mut s,shell,draw,on)
+        assert s.bot.stage == .Queued && s.bot.requests == 0
+        assert connect_pump_to(mut pool[0],mut s,.Completed)
+        assert s.bot.requests == 1 && s.bot.completions == 1 && s.bot.deltas == 2
+        assert s.bot.lines.len() == 2 && s.bot.lines[0].body == "A local fixture"
+        assert s.bot.lines[1].author == "Kata" && s.bot.lines[1].body.contains("A local fixture")
+        assert std.json.encode(s.desk) == original && !s.bot.uncertain
+        assert bot_reap(mut pool) && reaped(pid)
+    }
+}
+
+test "connect product closing a confirmed check cannot open a thread or touch the note" {
+    provide { std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let s = connect_regression_state()
+        let original = std.json.encode(s.desk)
+        let pool = Vec.new<BotWorker>()
+        defer bot_shutdown(move pool)
+        assert connect_fixture(mut pool,s.bot,exe,"sample")
+        assert connect_pump_to(mut pool[0],mut s,.Checked)
+        let pid = pool[0].child.pid()
+        let at = current(s.desk)
+        let old = s.service_token
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s,.Escape,mut cmds)
+        on(mut s,.Bot(at,old,.StartChat),mut cmds)
+        assert !bot_watching(s.bot) && pool[0].wire.phase == .Checked
+        bot_step(mut pool,mut s,"",BotAccess {})
+        assert pool.is_empty() && reaped(pid)
+        assert s.bot.at.is_none() && std.json.encode(s.desk) == original && !s.bot.open_requested
+    }
+}
+
+test "connect captures all simulated account states identify the offline layout" {
+    for kind in BOT_VIEWS {
+        let s = bot_view_fixture(kind)
+        if s.bot.route != .Codex { continue }
+        let scene = ui.Scene.open<Msg>(1024,550.0,460.0)
+        frame(mut scene,s)
+        let notice = bot_page().child("notice")
+        assert inside_output(scene,bot_page(),notice)
+        assert native_label(scene,notice) == "Layout sample only. No account is connected."
+        assert s.bot.requests == 0 && s.bot.lines.is_empty()
+    }
+}
+
+test "connect captures confirmed thread never asks to start again" {
+    let s = bot_view_fixture("ready")
+    let session = s.bot.session
+    let scene = ui.Scene.open<Msg>(1024,550.0,460.0)
+    frame(mut scene,s)
+    let heading = bot_page().child("bot-lines-${session}-0").child("greeting")
+    assert inside_output(scene,bot_page(),heading)
+    assert native_label(scene,heading) == "Your chat with Kata is ready"
+    assert scene.rect_of(bot_field()).is_some() && !bot_can_send(s.bot)
+}

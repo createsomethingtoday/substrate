@@ -1,0 +1,55 @@
+namespace substrate
+
+// Native comment verification owns hold conclusions; ticket status and unrelated
+// comment tasks remain distinct. Process line and sentence boundaries so a
+// model-authored hold task cannot consume the next checklist entry.
+fn wf120_hold_manual_checks(text: str, hc: WfHoldCheck) -> str {
+    let kept = ""
+    let clean = text.replace("No owner hold note was found in the verified live comments.", "").replace("Owner hold note is present; stop until the owner clears the hold.", "").replace("Live owner hold-note check is unverified; verify live comments before any Phase 5 disposition.", "")
+    for line in clean.split("\n") {
+        let out_line = ""
+        for sentence in line.split(". ") {
+            for fragment in sentence.split("; ") {
+                let lower = std.text.ascii_lower_str(fragment)
+                let ticket_record = lower.contains("zd status") || lower.contains("zendesk url") || lower.contains("ticket status")
+                let owner_claim = lower.contains("owner hold") || lower.contains("hold note") || lower.contains("hold-note") || lower.contains("verify the hold")
+                let flag_claim = lower.contains("hold_note_verified") || lower.contains("has_hold_note")
+                let part = fragment.clone()
+                if owner_claim {
+                    if lower.contains("get_ticket_thread") || lower.contains("ticket status") {
+                        part = "Verify ticket status independently via get_ticket_thread or get_version"
+                    } else { continue }
+                } else if flag_claim {
+                    if ticket_record {
+                        part = part.replace(", hold_note_verified=false","").replace(", hold_note_verified=true","").replace(", has_hold_note=false","").replace(", has_hold_note=true","")
+                        if wf_eval_any(std.text.ascii_lower_str(part),["hold_note_verified","has_hold_note"]) { part = "Verify ticket status independently via get_ticket_thread or get_version" }
+                    } else { continue }
+                }
+                if part.trim().is_empty() { continue }
+                if !out_line.is_empty() { out_line = "${out_line}. " }
+                out_line = "${out_line}${part}"
+            }
+        }
+        if !out_line.is_empty() && !task_digits(out_line.trim(),3) {
+            if !kept.is_empty() { kept = "${kept}\n" }
+            kept = "${kept}${out_line}"
+        }
+    }
+    let status = if !hc.verified {
+        "Live owner hold-note check is unverified; verify live comments before any Phase 5 disposition."
+    } else if hc.has_hold {
+        "Owner hold note is present; stop until the owner clears the hold."
+    } else {
+        ""
+    }
+    if status.is_empty() { return kept }
+    if kept.is_empty() { return status }
+    "${kept}\n${status}"
+}
+
+fn wf120_apply_hold(mut item: WfReviewCase, hc: WfHoldCheck) {
+    item.hold_note_verified = hc.verified
+    // A failed refresh never clears a previously detected hold.
+    if hc.verified { item.has_hold_note = hc.has_hold }
+    item.manual_checks = wf120_hold_manual_checks(item.manual_checks, hc)
+}

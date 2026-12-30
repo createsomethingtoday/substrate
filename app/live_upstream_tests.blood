@@ -1,0 +1,51 @@
+namespace substrate
+
+test "live upstream monitors the catalog tree and usage reader without replacing the 89 original contracts" {
+    provide { std.sys.Host } {
+        let core = std.json.decode<std.json.Value>(std.sys.Fs.read_text("contracts.json")?)?
+        let extra = std.json.decode<std.json.Value>(std.sys.Fs.read_text("fixtures/orca-connection.json")?)?
+        let text = std.sys.Fs.read_text("fixtures/orca-live.json")?
+        let live = std.json.decode<std.json.Value>(text)?
+        assert live_roots_ok(live)
+        for rev in [UP_BASE,UP_MAIN,UP_FORK,UP_NEW] {
+            let before = up_contract(core,rev,extra)?
+            let merged = live_up_contract(core,rev,extra,live)?
+            let .Object {keys,..} = merged else { assert false; return }
+            let .Object {keys:original,..} = before else { assert false; return }
+            assert keys.len() == 91 && original.len() == 89 && unique_object_tree(merged)
+            for key in std.buf.view_of(original) { assert up_field(before,key)? == up_field(merged,key)? }
+            for path in LIVE_ROOTS {
+                assert !rpc_has(before,path) && up_oid(rpc_text(merged,path))
+                let changed = rpc_text(merged,path) != rpc_text(up_field(live,UP_BASE)?,path)
+                assert changed == (rev == UP_NEW && path == LIVE_ROOTS[0])
+            }
+        }
+        for bad in ["null","{}",text.replace(UP_BASE,UP_NEW),text.replace(UP_NEW,"unknown"),
+            text.replace(LIVE_ROOTS[0],LIVE_ROOTS[1]),text.replace(LIVE_ROOTS[1],"../unexpected"),
+            text.replace("4d181b4824ae3b705f0d996fbc742de11236b5e6","not-an-object")] {
+            assert text != bad && !live_roots_ok(std.json.decode<std.json.Value>(bad)?)
+        }
+    }
+}
+
+test "live upstream catalog behavior does not authorize a custom provider or incomplete ChatGPT account" {
+    for pair in [(r#"{"account":null,"requiresOpenaiAuth":false}"#,LiveCatalog.Custom),
+        (r#"{"account":null,"requiresOpenaiAuth":true}"#,.SignedOut),
+        (r#"{"account":{"type":"apiKey"},"requiresOpenaiAuth":true}"#,.ApiKey),
+        (r#"{"account":{"type":"chatgpt"},"requiresOpenaiAuth":false}"#,.Custom),
+        (r#"{"account":{"type":"chatgpt"},"requiresOpenaiAuth":true}"#,.ChatGPT),
+        (r#"{"account":null}"#,.Unknown),(r#"{"account":{},"account":null}"#,.Unknown),("[]",.Unknown)] {
+        let (raw,kind) = pair
+        assert live_catalog(std.json.decode<std.json.Value>(raw)?) == kind
+        let w = ChatWire {phase:.Account}
+        assert chat_wire_frame(mut w,"{\"id\":2,\"result\":${raw}}").is_empty()
+        assert w.phase == .Failed && w.thread.is_empty() && w.requests == 0
+        assert chat_wire_open(mut w,"local/kata").is_none()
+    }
+    for row in [("-32601",LiveCatalog.Unknown),("-32603",.RpcError),("-32001",.RpcError),("-32600",.RpcError)] {
+        let (code,expected) = row
+        let w = ChatWire {phase:.Account}
+        assert chat_wire_frame(mut w,"{\"id\":2,\"error\":{\"code\":${code},\"message\":\"opaque\"}}").is_empty()
+        assert w.catalog == expected && w.phase == .Failed && !w.signed_out
+    }
+}

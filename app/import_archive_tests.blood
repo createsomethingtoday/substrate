@@ -1,0 +1,43 @@
+namespace substrate
+
+fn import_test_archive(extra: str, kind: u8) -> Vec<u8> {
+    let tar: Vec<u8> = []
+    import_test_entry(mut tar,"dev.orca.bot-sharing/manifest.json","{}",48u8)
+    import_test_entry(mut tar,IMPORT_BOT,"{}",48u8)
+    import_test_entry(mut tar,extra,"synthetic café\n",kind)
+    for _ in 0u64..1024 { tar.push(0u8) }
+    import_test_gzip(tar)
+}
+
+test "import archive retains both manifests and UTF8" {
+    let data = import_test_archive("SOUL.md",48u8)
+    let .Some(files) = import_archive(data) else { assert(false); return }
+    assert(files.len() == 3)
+    assert(files[0].path == "dev.orca.bot-sharing/manifest.json")
+    assert(files[1].path == IMPORT_BOT)
+    assert(files[2].text == "synthetic café\n")
+}
+
+test "import archive rejects traversal absolute duplicate and link paths" {
+    for path in ["../escape","/escape","a/../escape","a\\escape","C:escape","a//b",IMPORT_BOT] {
+        assert(import_archive(import_test_archive(path,48u8)).is_none())
+    }
+    for kind in [49u8,50,53,120] { assert(import_archive(import_test_archive("SOUL.md",kind)).is_none()) }
+}
+
+test "import archive rejects damaged gzip and truncated data" {
+    let data = import_test_archive("SOUL.md",48u8)
+    data[data.len() - 8] = data[data.len() - 8] ^ 1u8
+    assert(import_archive(data).is_none())
+    assert(import_archive([]).is_none())
+    assert(import_archive([31u8,139,8]).is_none())
+}
+
+test "import archive rejects binary text" {
+    assert(import_archive(import_test_archive("SOUL.md",48u8)).is_some())
+    let tar: Vec<u8> = []
+    import_test_entry(mut tar,"dev.orca.bot-sharing/manifest.json","{}",48u8)
+    import_test_entry(mut tar,IMPORT_BOT,"\0",48u8)
+    for _ in 0u64..1024 { tar.push(0u8) }
+    assert(import_archive(import_test_gzip(tar)).is_none())
+}

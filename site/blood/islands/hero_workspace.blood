@@ -1,0 +1,781 @@
+/// Island 1: Live Interactive Substrate Blood 137 Desktop Workspace (`hero-workspace`).
+/// Compiles to freestanding zero-import wasm32-unknown-unknown and hydrates SSR DOM in place.
+namespace substrate_islands
+
+@derive(Copy, Eq, Show, Default, web.Wire)
+pub enum AppMode {
+    @std.Default(default)
+    Chat
+    Terminal
+    Spaces
+    Automations
+    Migrate
+    Settings
+}
+
+@derive(Copy, Eq, Show, Default, web.Wire)
+pub enum SpaceId {
+    @std.Default(default)
+    CreateSomething
+    HalfDozen
+    Webflow
+}
+
+@derive(Copy, Eq, Show, Default, web.Wire)
+pub enum BotId {
+    @std.Default(default)
+    Canon
+    Flick
+    Nib
+    Loupe
+}
+
+@derive(Copy, Eq, Show, Default, web.Wire)
+pub enum EffortLevel {
+    Low
+    @std.Default(default)
+    Medium
+    High
+    ExtraHigh
+}
+
+@derive(Copy, Eq, Show, Default, web.Wire)
+pub enum SchedPreset {
+    Hourly
+    @std.Default(default)
+    WeekdaysNine
+    DailyEight
+    WeeklyMon
+}
+
+@derive(Copy, Eq, Show, Default, web.Wire)
+pub enum PopoverKind {
+    @std.Default(default)
+    Closed
+    Mentions
+    Skills
+    ModelPicker
+}
+
+@derive(Eq, Show, web.Wire)
+pub struct ChatTurn {
+    pub id: u64
+    pub author: str
+    pub is_user: bool
+    pub text: str
+    pub meta: str
+}
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct HeroState {
+    pub mode: AppMode = .Chat
+    pub space: SpaceId = .CreateSomething
+    pub bot: BotId = .Canon
+    pub filter: str = ""
+    pub draft: str = ""
+    pub popover: PopoverKind = .Closed
+    pub model_is_claude: bool = false
+    pub effort: EffortLevel = .Medium
+    pub terminal_open: bool = true
+    pub terminal_cmd: str = "blood test -k openbot"
+    pub terminal_run_count: u32 = 1u32
+    pub sched_preset: SchedPreset = .WeekdaysNine
+    pub sched_enabled: bool = false
+    pub migrate_openbot: bool = false
+    pub migrate_to_space: bool = true
+    pub migrate_applied: bool = false
+    pub settings_shortcuts: bool = false
+    pub pref_antiflash: bool = true
+    pub pref_autoroute: bool = true
+    pub pref_mem_confirm: bool = true
+    pub turns: Vec<ChatTurn> = []
+    pub next_turn_id: u64 = 10u64
+    pub patches: u32 = 0u32
+}
+
+pub enum HeroMsg {
+    SetMode(AppMode)
+    SetSpace(SpaceId)
+    SelectBot(BotId)
+    SetFilter(str)
+    SetDraft(str)
+    TogglePopover(PopoverKind)
+    InsertSnippet(str)
+    SetModelClaude(bool)
+    SetEffort(EffortLevel)
+    SendDraft
+    ToggleTerminal
+    RunTermChip(str)
+    ClearTerminal
+    SetSched(SchedPreset)
+    ToggleSchedEnabled
+    SetMigrateSource(bool)
+    SetMigrateDest(bool)
+    ApplyMigratePreview
+    SetSettingsTab(bool)
+    TogglePrefAntiflash
+    TogglePrefAutoroute
+    TogglePrefMemConfirm
+}
+
+priv fn bot_name(b: BotId) -> str {
+    match b {
+        .Canon => "Canon",
+        .Flick => "Flick",
+        .Nib => "Nib",
+        .Loupe => "Loupe",
+    }
+}
+
+priv fn bot_avatar(b: BotId) -> str {
+    match b {
+        .Canon => "/brand/canon-128.png",
+        .Flick => "/brand/flick-128.png",
+        .Nib => "/brand/nib-128.png",
+        .Loupe => "/brand/loupe-128.png",
+    }
+}
+
+priv fn bot_role(space: SpaceId, b: BotId) -> str {
+    match space {
+        .CreateSomething => match b {
+            .Canon => "Architecture · Blood core",
+            .Flick => "Motion · Visual polish",
+            .Nib => "Editorial · Docs & copy",
+            .Loupe => "Critique · Release gate",
+        },
+        .HalfDozen => match b {
+            .Canon => "HD Steward · Space lead",
+            .Flick => "Deck · Brand & layout",
+            .Nib => "Editorial · Client briefs",
+            .Loupe => "Audit · QA & receipts",
+        },
+        .Webflow => match b {
+            .Canon => "Preflight · Template review",
+            .Flick => "Tally · Queue telemetry",
+            .Nib => "Kata · Rubric specialist",
+            .Loupe => "Relay · Read-only Hub",
+        },
+    }
+}
+
+priv fn space_badge(sp: SpaceId) -> str {
+    match sp {
+        .CreateSomething => "CS",
+        .HalfDozen => "HD",
+        .Webflow => "WF",
+    }
+}
+
+priv fn space_label(sp: SpaceId) -> str {
+    match sp {
+        .CreateSomething => "Create Something",
+        .HalfDozen => "Half Dozen",
+        .Webflow => "Webflow Marketplace",
+    }
+}
+
+priv fn effort_label(e: EffortLevel) -> str {
+    match e {
+        .Low => "Low",
+        .Medium => "Medium",
+        .High => "High",
+        .ExtraHigh => "Extra high",
+    }
+}
+
+priv fn to_lower_ascii(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c >= 65u8 && c <= 90u8 {
+            b.push_byte(c + 32u8)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    try { std.bytes.Bytes.into_str(move b)? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn ascii_lower_contains(hay: str, needle: str) -> bool {
+    if needle.is_empty() { return true }
+    let h = to_lower_ascii(hay)
+    let n = to_lower_ascii(needle)
+    h.contains(n)
+}
+
+priv fn seeded_turns() -> Vec<ChatTurn> {
+    [
+        ChatTurn {
+            id: 1u64,
+            author: "You",
+            is_user: true,
+            text: "Verify the Build 138 (Blood v0.0.26) suite and check git status before signing.",
+            meta: "23:18 · gpt-6.3-astra · medium",
+        },
+        ChatTurn {
+            id: 2u64,
+            author: "Canon",
+            is_user: false,
+            text: "All 1,572 native Blood v0.0.26 tests passed. Clean Switch Boundary, visual schedule picker, and @ mentions are green with 0 regressions.",
+            meta: "Worked for 4s · 0 MB Electron · macOS Metal",
+        },
+    ]
+}
+
+pub fn hero_init(move _p: web.Empty) -> HeroState {
+    HeroState {
+        mode: .Chat,
+        space: .CreateSomething,
+        bot: .Canon,
+        filter: "",
+        draft: "",
+        popover: .Closed,
+        model_is_claude: false,
+        effort: .Medium,
+        terminal_open: true,
+        terminal_cmd: "blood test -k openbot",
+        terminal_run_count: 1u32,
+        sched_preset: .WeekdaysNine,
+        sched_enabled: false,
+        migrate_openbot: false,
+        migrate_to_space: true,
+        migrate_applied: false,
+        settings_shortcuts: false,
+        pref_antiflash: true,
+        pref_autoroute: true,
+        pref_mem_confirm: true,
+        turns: seeded_turns(),
+        next_turn_id: 10u64,
+        patches: 0u32,
+    }
+}
+
+priv fn reply_for(bot: BotId, space: SpaceId, prompt: str, is_claude: bool, effort: EffortLevel) -> str {
+    let model = if is_claude { "claude-opus-4-6" } else { "gpt-6.3-astra" }
+    let eff = effort_label(effort)
+    let sp = space_label(space)
+    match bot {
+        .Canon => "Staged in ${sp} (${model} · ${eff}). Checked workspace-v1.json and verified zero leaked credentials for: \"${prompt}\".",
+        .Flick => "Rendered Metal capture diff in ${sp} (${model} · ${eff}). Typography and 900ms anti-flash drawer metrics hold at 0px overflow for: \"${prompt}\".",
+        .Nib => "Drafted clean Markdown & llms.txt updates in ${sp} (${model} · ${eff}) with zero em dashes for: \"${prompt}\".",
+        .Loupe => "Independent release gate in ${sp} (${model} · ${eff}): 0 P0 findings, SHA-256 receipt verified, ready for sign-off on: \"${prompt}\".",
+    }
+}
+
+pub fn hero_on(mut s: HeroState, move msg: HeroMsg, mut _cmds: web.Cmds<HeroMsg>) {
+    s.patches += 1u32
+    match move msg {
+        .SetMode(m) => {
+            s.mode = m
+            s.popover = .Closed
+        },
+        .SetSpace(sp) => {
+            s.space = sp
+            s.popover = .Closed
+            if sp == .Webflow {
+                s.model_is_claude = true
+            }
+        },
+        .SelectBot(b) => {
+            s.bot = b
+            s.mode = .Chat
+            s.popover = .Closed
+        },
+        .SetFilter(txt) => { s.filter = move txt },
+        .SetDraft(txt) => {
+            if txt.ends_with("@") {
+                s.popover = .Mentions
+            } else if txt == "/" || txt.ends_with(" /") {
+                s.popover = .Skills
+            }
+            s.draft = move txt
+        },
+        .TogglePopover(p) => {
+            s.popover = if s.popover == p { .Closed } else { p }
+        },
+        .InsertSnippet(snip) => {
+            if s.draft.is_empty() {
+                s.draft = move snip
+            } else {
+                s.draft = "${s.draft} ${snip}"
+            }
+            s.popover = .Closed
+        },
+        .SetModelClaude(c) => {
+            s.model_is_claude = c
+            s.popover = .Closed
+        },
+        .SetEffort(e) => {
+            s.effort = e
+        },
+        .SendDraft => {
+            let trimmed = s.draft.trim()
+            if !trimmed.is_empty() {
+                let uid = s.next_turn_id
+                let rid = uid + 1u64
+                s.next_turn_id = uid + 2u64
+                let model = if s.model_is_claude { "claude-opus-4-6" } else { "gpt-6.3-astra" }
+                let eff = effort_label(s.effort)
+                s.turns.push(ChatTurn {
+                    id: uid,
+                    author: "You",
+                    is_user: true,
+                    text: trimmed.clone(),
+                    meta: "Just now · ${model} · ${eff}",
+                })
+                s.turns.push(ChatTurn {
+                    id: rid,
+                    author: bot_name(s.bot),
+                    is_user: false,
+                    text: reply_for(s.bot, s.space, trimmed, s.model_is_claude, s.effort),
+                    meta: "Live Blood WASM turn · Worked for 1.4s",
+                })
+                if s.turns.len() > 6u64 {
+                    let keep: Vec<ChatTurn> = []
+                    let start = s.turns.len() - 6u64
+                    for i in start..s.turns.len() {
+                        keep.push(s.turns[i].clone())
+                    }
+                    s.turns = move keep
+                }
+                s.draft = ""
+                s.popover = .Closed
+            }
+        },
+        .ToggleTerminal => { s.terminal_open = !s.terminal_open },
+        .RunTermChip(cmd) => {
+            s.terminal_cmd = move cmd
+            s.terminal_run_count += 1u32
+            s.terminal_open = true
+        },
+        .ClearTerminal => {
+            s.terminal_cmd = ""
+            s.terminal_run_count = 0u32
+        },
+        .SetSched(p) => { s.sched_preset = p },
+        .ToggleSchedEnabled => { s.sched_enabled = !s.sched_enabled },
+        .SetMigrateSource(ob) => {
+            s.migrate_openbot = ob
+            s.migrate_applied = false
+        },
+        .SetMigrateDest(to_sp) => {
+            s.migrate_to_space = to_sp
+            s.migrate_applied = false
+        },
+        .ApplyMigratePreview => { s.migrate_applied = true },
+        .SetSettingsTab(sc) => { s.settings_shortcuts = sc },
+        .TogglePrefAntiflash => { s.pref_antiflash = !s.pref_antiflash },
+        .TogglePrefAutoroute => { s.pref_autoroute = !s.pref_autoroute },
+        .TogglePrefMemConfirm => { s.pref_mem_confirm = !s.pref_mem_confirm },
+    }
+}
+
+priv fn draw_scenario_pill(active: AppMode, target: AppMode, key: str, label: str, mut v: web.View<HeroMsg>) {
+    let cls = if active == target { "sim-pill is-active" } else { "sim-pill" }
+    v.button(key, label, .SetMode(target), class: cls)
+}
+
+priv fn draw_bot_row(s: HeroState, b: BotId, key: str, status: str, mut v: web.View<HeroMsg>) {
+    let name = bot_name(b)
+    let role = bot_role(s.space, b)
+    if !ascii_lower_contains(name, s.filter) && !ascii_lower_contains(role, s.filter) {
+        return
+    }
+    let is_sel = s.bot == b && s.mode == .Chat
+    let cls = if is_sel { "sim-bot-row is-active" } else { "sim-bot-row" }
+    v.el("button", key: key, class: cls) { v =>
+        v.attr("type", "button")
+        v.on_click(.SelectBot(b))
+        v.el("img", class: "sim-bot-avatar") { v =>
+            v.attr("src", bot_avatar(b))
+            v.attr("alt", "")
+            v.attr("width", "26")
+            v.attr("height", "26")
+        }
+        v.div(class: "sim-bot-meta") { v =>
+            v.div(class: "sim-bot-top") { v =>
+                v.span(class: "sim-bot-name") { v => v.text(name) }
+                v.span(class: "sim-bot-dot") { v => v.text(status) }
+            }
+            v.span(class: "sim-bot-role") { v => v.text(role) }
+        }
+    }
+}
+
+priv fn draw_terminal_body(cmd: str, count: u32, mut v: web.View<HeroMsg>) {
+    v.div(class: "sim-term-lines") { v =>
+        if cmd.is_empty() {
+            v.div(class: "sim-term-dim") { v => v.text("Personal zsh cleared (⌘K) · Local only · Closing or switching chats ends this shell.") }
+        } else if cmd == "git status -sb" {
+            v.div(class: "sim-term-prompt") { v => v.text("$ git status -sb") }
+            v.div(class: "sim-term-ok") { v => v.text("## main...origin/main") }
+            v.div(class: "sim-term-cyan") { v => v.text(" M blood/islands/hero_workspace.blood") }
+            v.div(class: "sim-term-dim") { v => v.text("exit 0 · 18ms (24-bit Metal ANSI)") }
+        } else if cmd == "git diff --stat" {
+            v.div(class: "sim-term-prompt") { v => v.text("$ git diff --stat") }
+            v.div(class: "sim-term-cyan") { v => v.text(" 24 files changed, 1,184 insertions(+), 212 deletions(-)") }
+            v.div(class: "sim-term-ok") { v => v.text(" Clean Switch Boundary · 0 regressions") }
+        } else if cmd == "blood check" {
+            v.div(class: "sim-term-prompt") { v => v.text("$ blood check") }
+            v.div(class: "sim-term-ok") { v => v.text("ok: check (0 errors · caps: [] verified · Blood 0.0.26)") }
+        } else {
+            v.div(class: "sim-term-prompt") { v => v.text("$ ${cmd}") }
+            v.div(class: "sim-term-dim") { v => v.text("Compiling substrate (Build 138 · Blood v0.0.26 Metal)...") }
+            v.div(class: "sim-term-ok") { v => v.text("✓ openbot mid-turn follow-up queue (8 msgs)") }
+            v.div(class: "sim-term-ok") { v => v.text("✓ openbot @ mention + / skill shared cursor") }
+            v.div(class: "sim-term-ok") { v => v.text("✓ 1,572/1,572 native Blood tests passed (run #${count})") }
+        }
+    }
+}
+
+priv fn draw_chat_stage(s: HeroState, mut v: web.View<HeroMsg>) {
+    let model_lbl = if s.model_is_claude { "claude-opus-4-6" } else { "gpt-6.3-astra" }
+    let eff_lbl = effort_label(s.effort)
+    v.div(class: "sim-stage-head") { v =>
+        v.div(class: "sim-stage-bot") { v =>
+            v.el("img", class: "sim-head-avatar") { v =>
+                v.attr("src", bot_avatar(s.bot))
+                v.attr("alt", "")
+                v.attr("width", "24")
+                v.attr("height", "24")
+            }
+            v.span(class: "sim-head-name") { v => v.text(bot_name(s.bot)) }
+            v.span(class: "sim-head-sub") { v => v.text("${model_lbl} · ${eff_lbl}") }
+        }
+        v.div(class: "sim-stage-actions") { v =>
+            let term_lbl = if s.terminal_open { "Hide shell" } else { "Open shell" }
+            v.button("tog-term", term_lbl, .ToggleTerminal, class: "sim-mini-btn")
+            v.button("open-set", "⌘,", .SetMode(.Settings), class: "sim-mini-btn sim-mono")
+        }
+    }
+
+    v.div(class: "sim-transcript") { v =>
+        for i in 0..s.turns.len() {
+            let t = s.turns[i]
+            let row_cls = if t.is_user { "sim-msg sim-msg-user" } else { "sim-msg sim-msg-bot" }
+            let row_key = "turn-${t.id}"
+            v.div(key: row_key, class: row_cls) { v =>
+                v.div(class: "sim-msg-head") { v =>
+                    v.span(class: "sim-msg-author") { v => v.text(t.author) }
+                    v.span(class: "sim-msg-meta") { v => v.text(t.meta) }
+                }
+                v.p(class: "sim-msg-body") { v => v.text(t.text) }
+            }
+        }
+
+        // Skill-derived starter prompt cards (populate draft, never auto-send)
+        v.div(class: "sim-starters") { v =>
+            v.button("st-1", "Audit Build 138 release", .InsertSnippet("Audit Build 138 (Blood v0.0.26) notarization receipt and verify all 1,572 native tests."), class: "sim-starter-chip")
+            v.button("st-2", "@Flick check Metal diff", .InsertSnippet("@Flick inspect compact 550x460 and 1440x900 typography diffs."), class: "sim-starter-chip")
+            v.button("st-3", "/migrate-scan Orca", .InsertSnippet("/migrate-scan --source orca --group \"Half Dozen\""), class: "sim-starter-chip")
+        }
+
+        if s.terminal_open {
+            v.div(class: "sim-docked-term") { v =>
+                v.div(class: "sim-term-bar") { v =>
+                    v.span(class: "sim-term-title") { v => v.text("Agent shell · 900ms anti-flash · 24-bit Metal") }
+                    v.div(class: "sim-term-chips") { v =>
+                        v.button("tc-git", "git status -sb", .RunTermChip("git status -sb"), class: "sim-chip-btn")
+                        v.button("tc-chk", "blood check", .RunTermChip("blood check"), class: "sim-chip-btn")
+                        v.button("tc-tst", "blood test", .RunTermChip("blood test -k openbot"), class: "sim-chip-btn")
+                        v.button("tc-clr", "Clear", .ClearTerminal, class: "sim-chip-btn")
+                    }
+                }
+                draw_terminal_body(s.terminal_cmd, s.terminal_run_count, mut v)
+            }
+        }
+    }
+
+    // Popovers: @ Mentions, / Skills, or Inline Model & Effort Picker
+    if s.popover == .Mentions {
+        v.div(class: "sim-popover") { v =>
+            v.span(class: "sim-pop-title") { v => v.text("Mention teammate (@ · ↑/↓/Tab/Enter)") }
+            v.div(class: "sim-pop-row") { v =>
+                v.button("m-canon", "@Canon", .InsertSnippet("@Canon"), class: "sim-pop-btn")
+                v.button("m-flick", "@Flick", .InsertSnippet("@Flick"), class: "sim-pop-btn")
+                v.button("m-nib", "@Nib", .InsertSnippet("@Nib"), class: "sim-pop-btn")
+                v.button("m-loupe", "@Loupe", .InsertSnippet("@Loupe"), class: "sim-pop-btn")
+            }
+        }
+    } else if s.popover == .Skills {
+        v.div(class: "sim-popover") { v =>
+            v.span(class: "sim-pop-title") { v => v.text("Slash skills (/ · inserts directive into draft)") }
+            v.div(class: "sim-pop-row") { v =>
+                v.button("sk-1", "/blood-check", .InsertSnippet("/blood-check"), class: "sim-pop-btn")
+                v.button("sk-2", "/review-pr", .InsertSnippet("/review-pr"), class: "sim-pop-btn")
+                v.button("sk-3", "/migrate-scan", .InsertSnippet("/migrate-scan"), class: "sim-pop-btn")
+                v.button("sk-4", "/release-gate", .InsertSnippet("/release-gate"), class: "sim-pop-btn")
+            }
+        }
+    } else if s.popover == .ModelPicker {
+        v.div(class: "sim-popover") { v =>
+            v.span(class: "sim-pop-title") { v => v.text("Model & reasoning effort (⇧ ↑/↓ anytime)") }
+            v.div(class: "sim-pop-row") { v =>
+                let c1 = if !s.model_is_claude { "sim-pop-btn is-active" } else { "sim-pop-btn" }
+                let c2 = if s.model_is_claude { "sim-pop-btn is-active" } else { "sim-pop-btn" }
+                v.button("md-astra", "gpt-6.3-astra", .SetModelClaude(false), class: c1)
+                v.button("md-claude", "claude-opus-4-6", .SetModelClaude(true), class: c2)
+            }
+            v.div(class: "sim-pop-row") { v =>
+                v.button("ef-lo", "Low", .SetEffort(.Low), class: if s.effort == .Low { "sim-pop-btn is-active" } else { "sim-pop-btn" })
+                v.button("ef-md", "Medium", .SetEffort(.Medium), class: if s.effort == .Medium { "sim-pop-btn is-active" } else { "sim-pop-btn" })
+                v.button("ef-hi", "High", .SetEffort(.High), class: if s.effort == .High { "sim-pop-btn is-active" } else { "sim-pop-btn" })
+                v.button("ef-xh", "Extra high", .SetEffort(.ExtraHigh), class: if s.effort == .ExtraHigh { "sim-pop-btn is-active" } else { "sim-pop-btn" })
+            }
+        }
+    }
+
+    // Interactive Composer
+    let comp_label = "Message ${bot_name(s.bot)}"
+    let comp_ph = "Message ${bot_name(s.bot)} (type @ for bots, / for skills, or click a starter)..."
+    v.div(class: "sim-composer") { v =>
+        v.div(class: "sim-composer-row") { v =>
+            v.field("draft", comp_label, s.draft,
+                class: "sim-input",
+                placeholder: comp_ph,
+                bare: true,
+            ) { move txt => .SetDraft(move txt) }
+            v.button("send-btn", "Send", .SendDraft, class: "sim-send-btn")
+        }
+        v.div(class: "sim-composer-bar") { v =>
+            v.div(class: "sim-composer-tools") { v =>
+                v.button("btn-at", "@ Mention", .TogglePopover(.Mentions), class: "sim-tool-btn")
+                v.button("btn-sl", "/ Skill", .TogglePopover(.Skills), class: "sim-tool-btn")
+                v.button("btn-md", "${model_lbl} · ${eff_lbl} ▾", .TogglePopover(.ModelPicker), class: "sim-tool-btn sim-mono")
+            }
+            v.span(class: "sim-composer-hint") { v => v.text("⌘↵ send · mid-turn queue up to 8") }
+        }
+    }
+}
+
+priv fn draw_terminal_stage(s: HeroState, mut v: web.View<HeroMsg>) {
+    v.div(class: "sim-pane-pad") { v =>
+        v.div(class: "sim-pane-head") { v =>
+            v.h3 { v => v.text("Personal 24-bit Metal Terminal (zsh)") }
+            v.p { v => v.text("16-color, 256-color, and 24-bit truecolor SGR spans rendered on Metal. Quick commands run locally and stay blocked during agent turns.") }
+        }
+        v.div(class: "sim-full-term") { v =>
+            v.div(class: "sim-term-bar") { v =>
+                v.span(class: "sim-term-title") { v => v.text("zsh · Local only · 24-bit truecolor") }
+                v.div(class: "sim-term-chips") { v =>
+                    v.button("ft-1", "git status -sb", .RunTermChip("git status -sb"), class: "sim-chip-btn")
+                    v.button("ft-2", "git diff --stat", .RunTermChip("git diff --stat"), class: "sim-chip-btn")
+                    v.button("ft-3", "blood check", .RunTermChip("blood check"), class: "sim-chip-btn")
+                    v.button("ft-4", "blood test", .RunTermChip("blood test -k openbot"), class: "sim-chip-btn")
+                    v.button("ft-clr", "Clear (⌘K)", .ClearTerminal, class: "sim-chip-btn")
+                }
+            }
+            draw_terminal_body(s.terminal_cmd, s.terminal_run_count, mut v)
+        }
+    }
+}
+
+priv struct SpaceCardSpec {
+    target: SpaceId
+    key: str
+    badge: str
+    title: str
+    meta: str
+    path: str
+}
+
+priv fn draw_spaces_stage(s: HeroState, mut v: web.View<HeroMsg>) {
+    v.div(class: "sim-pane-pad") { v =>
+        v.div(class: "sim-pane-head") { v =>
+            v.h3 { v => v.text("Isolated Business Spaces & Clean Switch Boundary") }
+            v.p { v => v.text("Each Space mounts its own isolated state/ directory (workspace-v1.json, workspace-memory-v1.json, drafts, and SKILL.md bodies). Click any Space to switch live.") }
+        }
+        v.div(class: "sim-space-grid") { v =>
+            draw_space_card(s.space, SpaceCardSpec { target: .CreateSomething, key: "sp-cs", badge: "CS", title: "Create Something", meta: "Codex · Auto lowest-usage", path: "~/Library/Application Support/Substrate Blood/.substrate-blood" }, mut v)
+            draw_space_card(s.space, SpaceCardSpec { target: .HalfDozen, key: "sp-hd", badge: "HD", title: "Half Dozen", meta: "Migrated Orca Space · SHA-256 verified", path: "~/Library/Application Support/Substrate Blood Spaces/half-dozen/state" }, mut v)
+            draw_space_card(s.space, SpaceCardSpec { target: .Webflow, key: "sp-wf", badge: "WF", title: "Webflow Marketplace", meta: "Claude Space · Read-only Hub", path: "~/Library/Application Support/Substrate Blood Spaces/webflow/state" }, mut v)
+        }
+    }
+}
+
+priv fn draw_space_card(active: SpaceId, spec: SpaceCardSpec, mut v: web.View<HeroMsg>) {
+    let cls = if active == spec.target { "sim-space-card is-active" } else { "sim-space-card" }
+    v.div(key: spec.key, class: cls) { v =>
+        v.div(class: "sim-space-top") { v =>
+            v.span(class: "sim-space-badge") { v => v.text(spec.badge) }
+            v.span(class: "sim-space-title") { v => v.text(spec.title) }
+        }
+        v.p(class: "sim-space-meta") { v => v.text(spec.meta) }
+        v.code(class: "sim-space-path") { v => v.text(spec.path) }
+        let btn_lbl = if active == spec.target { "Active Space" } else { "Open workspace" }
+        v.button("${spec.key}-btn", btn_lbl, .SetSpace(spec.target), class: if active == spec.target { "sim-mini-btn is-active" } else { "sim-mini-btn" })
+    }
+}
+
+priv fn draw_automations_stage(s: HeroState, mut v: web.View<HeroMsg>) {
+    let (sentence, cron, next_run) = match s.sched_preset {
+        .Hourly => ("Runs every hour on the hour in America/Chicago", "0 * * * *", "Next run in 28m"),
+        .WeekdaysNine => ("Runs Monday through Friday at 9:00 AM", "0 9 * * 1-5", "Next run in 9h 24m"),
+        .DailyEight => ("Runs every day at 8:00 AM", "0 8 * * *", "Next run in 8h 24m"),
+        .WeeklyMon => ("Runs every Monday at 9:00 AM", "0 9 * * 1", "Next run in 6d 9h"),
+    }
+    v.div(class: "sim-pane-pad") { v =>
+        v.div(class: "sim-pane-head") { v =>
+            v.h3 { v => v.text("Visual Automation Schedule Picker (⇧⌘A)") }
+            v.p { v => v.text("Create, edit, or delete recurring codex, claude, or script_only jobs with one-click presets. Imported Orca and OpenBot routines always start paused.") }
+        }
+        v.div(class: "sim-auto-card") { v =>
+            v.div(class: "sim-auto-presets") { v =>
+                v.button("ap-1", "Hourly", .SetSched(.Hourly), class: if s.sched_preset == .Hourly { "sim-chip-btn is-active" } else { "sim-chip-btn" })
+                v.button("ap-2", "Weekdays 9:00", .SetSched(.WeekdaysNine), class: if s.sched_preset == .WeekdaysNine { "sim-chip-btn is-active" } else { "sim-chip-btn" })
+                v.button("ap-3", "Daily 8:00", .SetSched(.DailyEight), class: if s.sched_preset == .DailyEight { "sim-chip-btn is-active" } else { "sim-chip-btn" })
+                v.button("ap-4", "Weekly Mon", .SetSched(.WeeklyMon), class: if s.sched_preset == .WeeklyMon { "sim-chip-btn is-active" } else { "sim-chip-btn" })
+            }
+            v.div(class: "sim-auto-readout") { v =>
+                v.el("strong") { v => v.text(sentence) }
+                v.div(class: "sim-auto-meta") { v =>
+                    v.code(class: "sim-mono") { v => v.text(cron) }
+                    v.span { v => v.text(next_run) }
+                    v.span { v => v.text("Last run: 14s · exit 0") }
+                }
+            }
+            v.div(class: "sim-auto-foot") { v =>
+                let st_lbl = if s.sched_enabled { "Status: Active · Click to pause" } else { "Status: Paused (safe default) · Click to enable" }
+                v.button("ap-tog", st_lbl, .ToggleSchedEnabled, class: if s.sched_enabled { "sim-mini-btn is-active" } else { "sim-mini-btn" })
+            }
+        }
+    }
+}
+
+priv fn draw_migrate_stage(s: HeroState, mut v: web.View<HeroMsg>) {
+    let src_name = if s.migrate_openbot { "CopilotKit/OpenBot (openbot.db + ~/OpenBot)" } else { "Orca.dev (orca-dev-business-suggestions · Half Dozen)" }
+    let dst_name = if s.migrate_to_space { "New isolated Business Space (Half Dozen)" } else { "My workspace (local-bots-v1.json)" }
+    v.div(class: "sim-pane-pad") { v =>
+        v.div(class: "sim-pane-head") { v =>
+            v.h3 { v => v.text("Read-Only Migration Studio (Orca.dev & OpenBot)") }
+            v.p { v => v.text("Zero source writes (mode=ro&immutable=1). Zero credentials copied. Atomic SHA-256 receipts with scoped one-click rollback.") }
+        }
+        v.div(class: "sim-mig-controls") { v =>
+            v.button("mg-orca", "Source: Orca.dev", .SetMigrateSource(false), class: if !s.migrate_openbot { "sim-chip-btn is-active" } else { "sim-chip-btn" })
+            v.button("mg-ob", "Source: OpenBot", .SetMigrateSource(true), class: if s.migrate_openbot { "sim-chip-btn is-active" } else { "sim-chip-btn" })
+            v.button("mg-sp", "Dest: New Space", .SetMigrateDest(true), class: if s.migrate_to_space { "sim-chip-btn is-active" } else { "sim-chip-btn" })
+            v.button("mg-ws", "Dest: My workspace", .SetMigrateDest(false), class: if !s.migrate_to_space { "sim-chip-btn is-active" } else { "sim-chip-btn" })
+        }
+        v.div(class: "sim-mig-plan") { v =>
+            v.div(class: "sim-mig-row") { v => v.span { v => v.text("Scanning (read-only)") }; v.code { v => v.text(src_name) } }
+            v.div(class: "sim-mig-row") { v => v.span { v => v.text("Destination") }; v.code { v => v.text(dst_name) } }
+            v.div(class: "sim-mig-row") { v => v.span { v => v.text("Items staged") }; v.code { v => v.text("6 bots · 9 SKILL.md · 4 paused routines · 5 memory rules") } }
+            v.div(class: "sim-mig-row sim-mig-warn") { v => v.span { v => v.text("Excluded secret keys (0 copied)") }; v.code { v => v.text("LINEAR_API_KEY, STRIPE_API_KEY, Authorization") } }
+        }
+        v.div(class: "sim-auto-foot") { v =>
+            v.button("mg-apply", if s.migrate_applied { "Verified receipt written · Rollback ready" } else { "Simulate SHA-256 receipt" }, .ApplyMigratePreview, class: if s.migrate_applied { "sim-mini-btn is-active" } else { "sim-send-btn" })
+            if s.migrate_applied {
+                v.code(class: "sim-mono sim-receipt-hash") { v => v.text("sha256:9f3a81c4...e71b · --migrate-rollback ready") }
+            }
+        }
+    }
+}
+
+priv fn draw_settings_stage(s: HeroState, mut v: web.View<HeroMsg>) {
+    v.div(class: "sim-pane-pad") { v =>
+        v.div(class: "sim-pane-head") { v =>
+            v.h3 { v => v.text("Unified Settings & Keyboard Shortcuts (⌘, / ⌘/)") }
+            v.div(class: "sim-mig-controls") { v =>
+                v.button("st-pref", "Preferences & Guardrails (⌘,)", .SetSettingsTab(false), class: if !s.settings_shortcuts { "sim-chip-btn is-active" } else { "sim-chip-btn" })
+                v.button("st-keys", "Shortcuts Grid (⌘/)", .SetSettingsTab(true), class: if s.settings_shortcuts { "sim-chip-btn is-active" } else { "sim-chip-btn" })
+            }
+        }
+        if !s.settings_shortcuts {
+            v.div(class: "sim-pref-list") { v =>
+                v.button("pf-1", if s.pref_antiflash { "ON · 900ms anti-flash terminal grace window" } else { "OFF · 900ms anti-flash terminal grace window" }, .TogglePrefAntiflash, class: if s.pref_antiflash { "sim-pref-row is-on" } else { "sim-pref-row" })
+                v.button("pf-2", if s.pref_autoroute { "ON · Auto lowest-usage multi-account Codex routing" } else { "OFF · Auto lowest-usage multi-account Codex routing" }, .TogglePrefAutoroute, class: if s.pref_autoroute { "sim-pref-row is-on" } else { "sim-pref-row" })
+                v.button("pf-3", if s.pref_mem_confirm { "ON · Require foreground confirmation on save_memory" } else { "OFF · Require foreground confirmation on save_memory" }, .TogglePrefMemConfirm, class: if s.pref_mem_confirm { "sim-pref-row is-on" } else { "sim-pref-row" })
+                v.div(class: "sim-safety-card") { v =>
+                    v.el("strong") { v => v.text("Immutable safety floor") }
+                    v.p { v => v.text("Keychain secrets never enter model tool arguments. Migration never mutates source apps. Stop command withholds partial shell output.") }
+                }
+            }
+        } else {
+            v.div(class: "sim-keys-grid") { v =>
+                v.div(class: "sim-key-item") { v => v.span { v => v.text("Command palette") }; v.code { v => v.text("⇧⌘P") } }
+                v.div(class: "sim-key-item") { v => v.span { v => v.text("Search workspace") }; v.code { v => v.text("⇧⌘F") } }
+                v.div(class: "sim-key-item") { v => v.span { v => v.text("Find in active chat") }; v.code { v => v.text("⌥⌘F") } }
+                v.div(class: "sim-key-item") { v => v.span { v => v.text("Activity inbox / tabs") }; v.code { v => v.text("⇧⌘I · ⌘1-4") } }
+                v.div(class: "sim-key-item") { v => v.span { v => v.text("Automations") }; v.code { v => v.text("⇧⌘A") } }
+                v.div(class: "sim-key-item") { v => v.span { v => v.text("Reopen closed chat") }; v.code { v => v.text("⇧⌘T") } }
+                v.div(class: "sim-key-item") { v => v.span { v => v.text("Preferences / Shortcuts") }; v.code { v => v.text("⌘, · ⌘/") } }
+                v.div(class: "sim-key-item") { v => v.span { v => v.text("Side chat / context") }; v.code { v => v.text("⌘J · ⌘K") } }
+            }
+        }
+    }
+}
+
+pub fn hero_draw(s: HeroState, mut v: web.View<HeroMsg>) {
+    v.div(class: "hero-sim-shell") { v =>
+        // Top scenario pill bar (Orca-inspired, driven 100% by Blood WASM)
+        v.div(class: "sim-pills-bar", role: "tablist", label: "Interactive Blood workspace modes") { v =>
+            draw_scenario_pill(s.mode, .Chat, "p-chat", "Live workspace", mut v)
+            draw_scenario_pill(s.mode, .Terminal, "p-term", "24-bit terminal", mut v)
+            draw_scenario_pill(s.mode, .Spaces, "p-spaces", "Business Spaces", mut v)
+            draw_scenario_pill(s.mode, .Automations, "p-auto", "Automations", mut v)
+            draw_scenario_pill(s.mode, .Migrate, "p-mig", "Migration Studio", mut v)
+            draw_scenario_pill(s.mode, .Settings, "p-set", "Settings (⌘,)", mut v)
+        }
+
+        // Native macOS Desktop Window Frame
+        v.div(class: "sim-window") { v =>
+            v.div(class: "sim-titlebar") { v =>
+                v.div(class: "sim-traffic") { v =>
+                    v.span(class: "sim-dot-r") { _ => }
+                    v.span(class: "sim-dot-y") { _ => }
+                    v.span(class: "sim-dot-g") { _ => }
+                }
+                v.div(class: "sim-tabs-strip") { v =>
+                    v.button("tb-chat", "Bots", .SetMode(.Chat), class: if s.mode == .Chat { "sim-win-tab is-active" } else { "sim-win-tab" })
+                    v.button("tb-sp", "[${space_badge(s.space)}] ${space_label(s.space)} ▾", .SetMode(.Spaces), class: if s.mode == .Spaces { "sim-win-tab is-active" } else { "sim-win-tab" })
+                    v.button("tb-auto", "Automations", .SetMode(.Automations), class: if s.mode == .Automations { "sim-win-tab is-active" } else { "sim-win-tab" })
+                }
+                v.span(class: "sim-wasm-pill") { v =>
+                    v.text("Blood 0.0.26 WASM · ${s.patches} patches")
+                }
+            }
+
+            v.div(class: "sim-body") { v =>
+                // Unified Sidebar
+                v.aside(class: "sim-sidebar") { v =>
+                    v.div(class: "sim-space-head") { v =>
+                        v.span(class: "sim-space-badge") { v => v.text(space_badge(s.space)) }
+                        v.span(class: "sim-space-name") { v => v.text(space_label(s.space)) }
+                    }
+                    v.field("bot-filter", "Search bots and chats", s.filter,
+                        class: "sim-search",
+                        placeholder: "Search bots (⌘F)...",
+                        bare: true,
+                    ) { move txt => .SetFilter(move txt) }
+                    v.div(class: "sim-bot-list") { v =>
+                        draw_bot_row(s, .Canon, "b-canon", "Active", mut v)
+                        draw_bot_row(s, .Flick, "b-flick", "1 skill", mut v)
+                        draw_bot_row(s, .Nib, "b-nib", "Ready", mut v)
+                        draw_bot_row(s, .Loupe, "b-loupe", "Gate", mut v)
+                    }
+                    v.div(class: "sim-side-foot") { v =>
+                        v.button("sf-mig", "Migrate Orca / OpenBot", .SetMode(.Migrate), class: if s.mode == .Migrate { "sim-side-link is-active" } else { "sim-side-link" })
+                        v.button("sf-set", "Settings & Shortcuts (⌘,)", .SetMode(.Settings), class: if s.mode == .Settings { "sim-side-link is-active" } else { "sim-side-link" })
+                    }
+                }
+
+                // Active Stage
+                v.div(class: "sim-main") { v =>
+                    match s.mode {
+                        .Chat => draw_chat_stage(s, mut v),
+                        .Terminal => draw_terminal_stage(s, mut v),
+                        .Spaces => draw_spaces_stage(s, mut v),
+                        .Automations => draw_automations_stage(s, mut v),
+                        .Migrate => draw_migrate_stage(s, mut v),
+                        .Settings => draw_settings_stage(s, mut v),
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn hero_workspace_part() -> web.Part<HeroState, HeroMsg, web.Empty> {
+    web.Part.from("hero-workspace", hero_init, hero_draw, hero_on)
+}

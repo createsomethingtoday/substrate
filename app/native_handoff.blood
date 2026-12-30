@@ -1,0 +1,73 @@
+namespace substrate
+
+// Every ancestor is checked without resolving links. No path from a manifest
+// may escape the fixed sibling, and no provider or process capability is used.
+fn handoff_read(root: str, rel: str, bound: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if !(std.sys.Fs.lstat(root)?.kind is .Dir) { fail std.Malformed { at: 0 } }
+    let parts = rel.split("/")
+    if parts.len() == 0 || parts.len() > 17 { fail std.Malformed { at: 0 } }
+    let path = root.clone()
+    let index = 0u64
+    for part in parts {
+        if !inv_leaf(part) { fail std.Malformed { at: 0 } }
+        path.push("/${part}")
+        index += 1
+        if index < parts.len() && !(std.sys.Fs.lstat(path)?.kind is .Dir) { fail std.Malformed { at: 0 } }
+    }
+    std.sys.Fs.read_regular_bounded_nofollow(path,bound)?
+}
+
+fn compare_native() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let prior = "../substrate-blood-native"
+    try {
+        if !(std.sys.Fs.lstat("..")?.kind is .Dir) { return 2u8 }
+        let local_frames = inv_files(true)?
+        let matched_frames: Vec<str> = []
+        for row in [
+            ("sources.sha256","0ff2c882f819dd2fe7d3ad14c85b3ec8e29d9038247800704be62797b009f00a",171u64),
+            ("frames.sha256","ebf18835394f96bf7868a8db69707c56696de1ed3818e934c3a3d73520474a0c",281u64),
+            ("views.sha256","531176f9b2f6fbfa42a68edd6e56000c12586e216e440aa7f70da06bd589605f",51u64)
+        ] {
+            let (name,pin,expected) = row
+            let raw = handoff_read(prior,"evidence/native/${name}",1048576)?.to_str()?
+            if output_digest(raw) != pin { return 1u8 }
+            if name != "sources.sha256" {
+                let saved = handoff_read(".","evidence/history/${name}",1048576)?.to_str()?
+                if saved != raw { return 1u8 }
+            }
+            if !raw.ends_with("\n") { return 2u8 }
+            let seen: Vec<str> = []
+            let png = 0u64
+            let bgra = 0u64
+            for line in raw.split("\n") {
+                if line.is_empty() { continue }
+                let cols = line.split("  ")
+                if cols.len() != 2 || !sub_digest(cols[0]) || seen.contains(cols[1]) || seen.len() >= expected { return 2u8 }
+                seen.push(cols[1].clone())
+                let bytes = handoff_read(prior,cols[1],67108864)?
+                if std.enc.hex_str_in(std.crypto.sha256(bytes.view_of()),.Lower) != cols[0] { return 1u8 }
+                if name == "frames.sha256" {
+                    if !cols[1].starts_with(".blood/review/") || !inv_frame(cols[1]) || !local_frames.contains(cols[1]) { return 2u8 }
+                    let ours = handoff_read(".",cols[1],67108864)?
+                    if ours.len() != bytes.len() || std.crypto.sha256(ours.view_of()) != std.crypto.sha256(bytes.view_of()) { return 1u8 }
+                    matched_frames.push(cols[1].clone())
+                    if cols[1].ends_with(".png") { png += 1 }
+                    if cols[1].ends_with(".bgra") { bgra += 1 }
+                }
+                if name == "views.sha256" && (!cols[1].starts_with("evidence/native/views/") || !cols[1].ends_with(".png")) { return 2u8 }
+            }
+            if seen.len() != expected || (name == "frames.sha256" && (png != 45 || bgra != 236)) { return 2u8 }
+        }
+        if matched_frames.len() != local_frames.len() { return 1u8 }
+        for name in ["account-test.json","send-guard.json","sources.sha256"] {
+            let old = handoff_read(prior,"evidence/native/approved-once/${name}",1048576)?.to_str()?
+            let saved = handoff_read(".","evidence/history/${name}",1048576)?.to_str()?
+            if old != saved { return 1u8 }
+        }
+        up_print("Matched 171 frozen sources, 281 review fixtures (236 raw, 45 PNG), 51 views, and 5 history artifacts.")?
+        0u8
+    } catch { _ => {
+        std.sys.Stdio.eprintln("Invalid or missing native handoff input.")
+        2u8
+    } }
+}

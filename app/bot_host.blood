@@ -1,0 +1,60 @@
+namespace substrate
+
+// Exercise the desktop event loop and OS window inbox with no visible window
+// and without posting anything to the user's system input queue.
+fn post(mut runner: ui.app.Runner<ui.app.Main, Msg>, kind: u32, mods: u32, a: i32, b: i32) -> bool needs { ui.WindowHost } {
+    let lease = runner.take_slot(0)
+    if move lease is .Some(slot) {
+        defer runner.restore_slot(0, move slot)
+        return slot.sh.post_event(kind, mods, a, b)
+    }
+    false
+}
+
+// Post only into this runner. No macOS input injection or Accessibility grant.
+fn host_press(mut runner: ui.app.Runner<ui.app.Main, Msg>, id: ui.Id) -> bool needs { ui.WindowHost } {
+    let lo = (id.bits & 0xffffffffu64).to_u32().to_i32()
+    let hi = (id.bits >> 32).to_u32().to_i32()
+    post(mut runner, ui.engine.EV_A11Y_ACTION, ui.engine.A11Y_ACT_PRESS, lo, hi)
+}
+
+fn native_label(scene: ui.Scene<Msg>, id: ui.Id) -> str {
+    let nodes = Vec.new<ui.engine.A11yNode>()
+    let removed = Vec.new<u64>()
+    let bytes = Vec.new<u8>()
+    let _ = scene.a11y.pack_full(mut nodes,mut removed,mut bytes)
+    for n in nodes {
+        if n.id == id.bits {
+            let begin = n.label_at.to_u64()
+            let end = begin+n.label_len.to_u64()
+            if end > bytes.len() { return "" }
+            return try { std.text.from_utf8_slice(bytes.items.slice_u8(begin,end))? } catch { _ => "" }
+        }
+    }
+    ""
+}
+
+
+fn bot_reply_visible(s: State) -> bool {
+    if !bot_visible(s) || s.bot.lines.len() != 2 { return false }
+    let scene = ui.Scene.open<Msg>(1024,1120.0,740.0)
+    scene.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(s,mut sh,ui.OutlineText {},review_draw)
+    let list = bot_page().child("bot-lines-${s.bot.session}-2")
+    let line = list.child("reply-2").child("answer")
+    let .Some(r) = scene.rect_of(line) else { return false }
+    r.w > 0.0 && r.h > 0.0 && r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= 1120.0 && r.y + r.h <= 740.0 &&
+        native_label(scene,bot_page().child("bot-title").child("route")) == bot_source(s.bot) &&
+        native_label(scene,bot_page().child("bot-input").child("buttons").child("status")) == bot_status(s.bot) &&
+        native_label(scene,line) == PLAN_MATCH && native_label(scene,list.child("post-1").child("bubble").child("note")) == BOT_CHECK_TEXT
+}
+
+fn history_host_focused(mut runner: ui.app.Runner<ui.app.Main,Msg>, id: ui.Id) -> bool {
+    let lease = runner.take_slot(0)
+    if move lease is .Some(slot) {
+        defer runner.restore_slot(0,move slot)
+        return slot.session.scene.focused() == id
+    }
+    false
+}

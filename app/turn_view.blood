@@ -1,0 +1,139 @@
+namespace substrate
+
+fn turn_metrics(t: Turn, p: Playback, mut v: ui.View<Msg>) {
+    let text = if p.usage_unknown { "Context size unavailable" } else { "" }
+    if p.usage is .Some(u) { text = "Context · ${u.used} of ${u.window} tokens" }
+    if p.retries > 0 {
+        if !text.is_empty() { text.push("   ·   ") }
+        text.push(if p.retries == 1 { "1 retry" } else { "${p.retries} retries" })
+    }
+    if t.link is .Some(link) {
+        let caption = "Turn ${link.number}"
+        if link.reviewed { caption.push(" · Nothing was resent.") }
+        if link.refusals > 0 {
+            caption.push(" · Writer released")
+            if p.usage.is_some() { text = text.replace("Context · ", "") }
+        }
+        if !text.is_empty() { caption.push(" · ${text}") }
+        text = move caption
+    }
+    if !text.is_empty() {
+        v.text_box("codex-usage", text, .Fill, .Hug, label_style(mut v, 12.5, MUTED, false))
+    }
+}
+
+fn tool_view(s: State, mut v: ui.View<Msg>, request: Packet, compact: bool) {
+    let at = current(s.desk)
+    let space = s.desk.spaces[at.space]
+    let c = space.chats[at.chat]
+    let heading = label_style(mut v, 17.0, INK, true)
+    let quiet = label_style(mut v, 13.0, MUTED, false)
+    let body = label_style(mut v, 15.0, BODY, false)
+    let button = action_style(mut v, WASH, INK, 13.0, true)
+    let card = ob_card_style(mut v, OB_CARD_SURFACE, 10.0)
+    let allow = bot_primary(mut v)
+    let pad = if compact { 3.0 } else { 16.0 }
+    v.row("approval-head", ui.Box { align: .Center, gap: 7.0, pad: ui.Insets.xy(pad, 0.0) }) { mut v =>
+        v.system_symbol("lock", "lock.shield", 22.0, 16.0, 1, .Color(rgb(OB_WARNING_FG)))
+        v.decorative()
+        v.text("title", "Tool approval", heading)
+        v.space()
+        v.button_styled("stop-${request.run}", "Stop", action_style(mut v, CHROME, MUTED, 12.5, false), .Stop(at, request.run.clone()))
+        v.describe(0u8, "Stop this run without creating an item (Escape)")
+    }
+    v.scroll("approval-${request.run}", ui.Box { h: .Fill, gap: 14.0, pad: ui.Insets.xy(pad, 5.0) }) { mut v =>
+        let agent = provider_name(c.turns[c.turns.len() - 1].provider)
+        v.text_box("explain", "${agent} wants to add one item.", .Fill, .Hug, body)
+        v.col("card", ui.Box { style: card, gap: 9.0, pad: ui.Insets.all(14.0) }) { mut v =>
+            v.text("tool", "Items  /  Add item", label_style(mut v, 12.5, MUTED, true))
+            v.text_box("value", request.text, .Fill, .Hug, heading)
+            v.text_box("target", "${host_name(space.entry.key)} · ${space.entry.name} · ${c.title}", .Fill, .Hug, quiet)
+        }
+        v.text_box("scope", "Only this request can use your approval. It expires after five minutes.", .Fill, .Hug, quiet)
+    }
+    // Distinct keys bind focus and any deferred accessibility action to one
+    // exact run. No global Enter shortcut or preselected affirmative action.
+    v.row("approval-actions-${request.run}", ui.Box { align: .Center, gap: 10.0, justify: .End, pad: ui.Insets.xy(pad, 2.0) }) { mut v =>
+        v.button_styled("deny", "Deny", button, .Decide(request.clone(), false))
+        v.describe(0u8, "Decline this request without creating an item")
+        v.button_styled("allow", "Allow once", allow, .Decide(request.clone(), true))
+        v.describe(if s.save_failed { ui.DISABLED } else { 0u8 }, "Create one local item in ${space.entry.name}")
+    }
+}
+
+fn event_title(kind: PacketType) -> str {
+    match kind {
+        .Start => "Started"
+        .Usage => "Context updated"
+        .UsageUnknown => "Context size unavailable"
+        .Retry => "Retrying"
+        .ContextLimit => "Context limit"
+        .StopRequest => "Stop requested"
+        .StopAccepted => "Stop request received"
+        .Stopped => "Stop confirmed"
+        .Delta => "Text received"
+        .Tool => "Item requested"
+        .Allow => "Allowed once"
+        .Deny => "Denied"
+        .Done => "Stream ended"
+        .Fail => "Provider error"
+    }
+}
+
+fn log_view(c: Chat, mut v: ui.View<Msg>, cursor: LogCursor, compact: bool) {
+    let t = c.turns[cursor.turn]
+    let event = t.events[cursor.frame]
+    let .Some(p) = replay_frame(t, cursor.frame) else { return }
+    let final = cursor.frame + 1 == t.events.len()
+    let label = label_style(mut v, 12.5, MUTED, true)
+    let heading = label_style(mut v, 16.0, INK, true)
+    let body = label_style(mut v, 14.5, BODY, false)
+    let action = action_style(mut v, WASH, INK, 12.5, true)
+    let quiet = action_style(mut v, CHROME, MUTED, 12.5, false)
+    let pad = if compact { 2.0 } else { 14.0 }
+    v.key(.Escape, ui.Mods {}, .Dismiss)
+    v.row("log-top", ui.Box { gap: 5.0, align: .Center, pad: ui.Insets.xy(pad, 0.0) }) { mut v =>
+        v.text("title", "Run ${cursor.turn + 1} of ${c.turns.len()}", heading)
+        if cursor.turn > 0 {
+            icon_button(mut v, "earlier", "Previous run", "chevron.left", 24.0, false, .Log(cursor.turn - 1))
+        }
+        if cursor.turn + 1 < c.turns.len() && c.turns[cursor.turn + 1].end != .Active {
+            icon_button(mut v, "later", "Next run", "chevron.right", 24.0, false, .Log(cursor.turn + 1))
+        }
+        v.space()
+        v.button_styled("back", "Back to chat", quiet, .Dismiss)
+    }
+    v.scroll("replay-${cursor.turn}-${cursor.frame}", ui.Box { h: .Fill, gap: 12.0, pad: ui.Insets.xy(pad, 5.0) }) { mut v =>
+        v.text("source", "${provider_name(t.provider)}  ·  Read-only replay", label)
+        v.text_box("prompt", t.events[0].text, .Fill, .Hug, body)
+        separator(mut v, "rule", false)
+        let status = if final { turn_status(t) } else { event_title(event.kind) }
+        v.text("event", status, heading)
+        if !p.text.is_empty() { v.text_box("text", p.text.trim(), .Fill, .Hug, body) }
+        if t.provider == .Codex { turn_metrics(t, p, mut v) }
+        if final && review_required(t) && t.link is .Some(link) {
+            let note = if link.reviewed { "Reviewed. This turn was not retried." }
+                else { "Return to chat to continue without sending this prompt again." }
+            v.text_box("delivery", note, .Fill, .Hug, body)
+        }
+        if p.request is .Some(request) {
+            let receipt = if p.decision is .Some(decision) {
+                if decision.kind == .Allow { "Allowed once · One item created" } else { "Denied · No item created" }
+            } else if final || p.stopping { "No decision · No item created" } else { "Waiting for approval" }
+            v.text_box("permission", receipt, .Fill, .Hug, label)
+            v.text_box("tool", "Add item  ·  ${request.text}", .Fill, .Hug, body)
+        }
+    }
+    v.row("playback", ui.Box { align: .Center, gap: 5.0, pad: ui.Insets.xy(pad, 2.0) }) { mut v =>
+        v.text("position", "Event ${cursor.frame + 1} of ${t.events.len()}", label)
+        v.space()
+        if cursor.frame > 0 {
+            icon_button(mut v, "first", "First event", "backward.end.fill", 25.0, false, .Frame(0))
+            v.button_styled("prev", "Previous", quiet, .Frame(cursor.frame - 1))
+        }
+        if !final {
+            v.button_styled("next", "Next", action, .Frame(cursor.frame + 1))
+            icon_button(mut v, "last", "Last event", "forward.end.fill", 25.0, false, .Frame(t.events.len() - 1))
+        }
+    }
+}

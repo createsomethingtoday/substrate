@@ -1,0 +1,67 @@
+namespace substrate
+
+struct CanonRead {key:str,viewer:str,binding:str}
+
+fn canon_key_valid(key:str) -> bool {
+    if !key.starts_with("CRE-") || key.len() < 5 || key.len() > 16 {return false}
+    let digits = key[4..key.len()]
+    if digits.starts_with("0") {return false}
+    for c in digits.chars() {if c < 48 || c > 57 {return false}}
+    true
+}
+
+fn canon_source_eligible(bot:FleetBot) -> bool {
+    bot.name == "Canon" && bot.agent == "codex" && profile_eligible(bot,"linear")
+}
+
+// Revalidate the complete first page before projecting a key. Titles and UUIDs
+// remain transport-local; a conservative SOUL substring match skips known work.
+fn canon_issue_projection(bot:FleetBot,bytes:Vec<u8>,display:str) -> Option<str> {
+    if !canon_source_eligible(bot) {return .None}
+    let choices = preview_choices("linear",bytes,display)
+    for choice in choices {
+        let parts = choice.label.split(" · ")
+        if parts.is_empty() {continue}
+        let key = parts[0]
+        if canon_key_valid(key) && !bot.soul.contains(key) {return .Some(key.clone())}
+    }
+    .None
+}
+
+// Explicit caller-owned read. Fixed identity then assigned first-page requests,
+// no detail request, persistence, retries, provider output or identifiers logged.
+fn canon_issue_key(bot:FleetBot) -> Option<CanonRead> needs {std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Env,std.sys.Stdio} {
+    if !canon_source_eligible(bot) {return .None}
+    let .Some(token) = std.sys.Env.var("LINEAR_API_KEY") else {return .None}
+    if !profile_token_valid("linear",token) {return .None}
+    let pool = Vec.new<SlackProbe>()
+    let viewer = ""
+    defer {for p in move pool {slack_close(move p)}}
+    try {
+        if !(std.sys.Fs.lstat("/usr/bin/curl")?.kind is .File) {return .None}
+        std.sys.Stdio.eprintln("Canon Linear preflight verified.")
+        for stage in 0..2 {
+            let cmd = if stage == 0 {profile_command("linear")} else {titles_command("linear")}
+            if !profile_pipe(mut pool,bot,"linear",token,cmd,stage == 1) {return .None}
+            loop {
+                if slack_poll(mut pool[0]) is .Some(result) {
+                    if result.is_empty() {return .None}
+                    if stage == 1 {
+                        let key = canon_issue_projection(bot,pool[0].data,result)
+                        slack_close(pool.swap_remove(0)?)
+                        std.sys.Stdio.eprintln("Canon Linear assigned issue first page verified.")
+                        let .Some(key) = key else {return .None}
+                        return .Some(CanonRead {key,viewer:viewer.clone(),binding:output_digest(token)})
+                    }
+                    if !profile_uuid(result) {return .None}
+                    viewer = result.clone()
+                    slack_close(pool.swap_remove(0)?)
+                    std.sys.Stdio.eprintln("Canon Linear viewer verified.")
+                    break
+                }
+                std.sys.Clock.sleep(std.time.millis(12))
+            }
+        }
+        .None
+    } catch {_ => .None}
+}

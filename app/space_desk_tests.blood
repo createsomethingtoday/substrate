@@ -1,0 +1,70 @@
+namespace substrate
+
+test "spaces Webflow draft survives reopening and cannot cross owners or overwrite another writer" {
+    provide {std.sys.Host} {
+        let root=sub_scratch()?
+        defer {let _=try std.sys.Fs.remove_tree(root)}
+        let a=SpaceDesk {loading:true}
+        space_draft(mut a,root,"swatch")
+        assert a.ready && a.value.is_empty()
+        let stale=a.clone()
+        a.dirty=true
+        a.value="Only Swatch"
+        space_draft(mut a,root,"socket")
+        assert a.dirty && !std.sys.Fs.exists("${root}/draft-socket")?
+        space_draft(mut a,root,"swatch")
+        assert !a.dirty
+        stale.value="Conflict"
+        stale.dirty=true
+        space_draft(mut stale,root,"swatch")
+        assert stale.dirty
+        let b=SpaceDesk {loading:true}
+        space_draft(mut b,root,"socket")
+        assert b.ready && b.value.is_empty()
+        let again=SpaceDesk {loading:true}
+        space_draft(mut again,root,"swatch")
+        assert again.ready && again.value=="Only Swatch"
+        let invalid=SpaceDesk {loading:true}
+        space_draft(mut invalid,root,"../oops")
+        assert !invalid.ready
+    }
+}
+
+test "spaces image and draft actions are bound to the selected business" {
+    provide {std.sys.Host,ui.WindowHost} {
+        let s=space_view_fixture()
+        s.spaces[0].id="create-something"
+        let m=SpaceProfile {id:"swatch",name:"Swatch · Template Reviewer",model:"claude-fable-5-2",skills:[],connectors:[],role:"# Swatch\n\nReview templates for clarity and accessibility.\n\n## Responsibilities\n\n- Check layout and navigation\n- Report issues with evidence"}
+        s.spaces.push(SpaceOverview {id:"webflow",name:"Webflow Marketplace",members:[m]})
+        let cmds=ui.Cmds.new<Msg>()
+        on(mut s,.Spaces,mut cmds)
+        on(mut s,.Space(1),mut cmds)
+        on(mut s,.SpaceOp("create-something",.Picture),mut cmds)
+        assert !s.studio_space.image
+        on(mut s,.SpaceOp("webflow",.Picture),mut cmds)
+        assert s.studio_space.image
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        assert capture(s,"plan/guide-canon-logo",550,460)
+        on(mut s,.Escape,mut cmds)
+        on(mut s,.SpaceOp("webflow",.Open(0)),mut cmds)
+        assert s.studio_space.loading && s.studio_space.busy
+        let root=sub_scratch()?
+        defer {let _=try std.sys.Fs.remove_tree(root)}
+        space_draft(mut s.studio_space,root,"swatch")
+        on(mut s,.SpaceOp("webflow",.Edit("socket","Wrong")),mut cmds)
+        assert s.studio_space.value.is_empty()
+        on(mut s,.SpaceOp("webflow",.Edit("swatch","Review the template")),mut cmds)
+        assert s.studio_space.dirty
+        assert capture(s,"plan/guide-canon-draft",550,460)
+        on(mut s,.Escape,mut cmds)
+        on(mut s,.Space(0),mut cmds)
+        assert s.space_index==1 && s.studio_space.dirty && s.spaces_open
+        on(mut s,.SpaceOp("webflow",.Save),mut cmds)
+        assert s.studio_space.busy
+        space_draft(mut s.studio_space,root,"swatch")
+        on(mut s,.Escape,mut cmds)
+        on(mut s,.Space(0),mut cmds)
+        on(mut s,.SpaceOp("create-something",.Open(1)),mut cmds)
+        assert !s.spaces_open && s.desk.active==1 && s.fleet_tab==4 && s.bot.requests==0
+    }
+}

@@ -1,0 +1,155 @@
+namespace substrate
+
+@derive(std.Json)
+struct TrialSwarm {
+    phase:str="open"
+    parallel:u64=0
+    sending:u64=0
+    accepted:Vec<TeamNote>=[]
+    notes:Vec<TeamNote>=[]
+    answer:str=""
+    parent_requests:u64=0
+    parent_completions:u64=0
+    clean:bool=false
+    elapsed_ms:u64=0
+}
+
+fn trial_swarm_state() -> State {
+    let bots=Vec.new<FleetBot>()
+    for pair in [("Canon","Credit all three specialist labels verbatim and choose the clearest one."),("Flick","Your exact button label is Try again."),("Nib","Your exact button label is Retry."),("Loupe","Your exact button label is Retry upload.")] {
+        let (name,role)=pair
+        let id="trial-${std.text.ascii_lower_str(name)}"
+        bots.push(FleetBot {id:id.clone(),folder:id.clone(),name:name.clone(),agent:"codex",avatar:"",paused:false,skills:[],connectors:[],
+            soul:"You are ${name}. ${role} This is a private synthetic copy exercise. Answer directly in plain text. Never call tools, search, use memory, or take actions."})
+    }
+    let s=fleet_state(bots)
+    s.fleet_chat_enabled=true
+    s.autonomous=true
+    s.ctx_default=true
+    s.instant_ink=true
+    let cmds=ui.Cmds.new<Msg>()
+    fleet_action(mut s,.Pick(0),mut cmds)
+    fleet_action(mut s,.Tab(4),mut cmds)
+    fleet_action(mut s,.OpenChat(s.service_token,s.desk.active),mut cmds)
+    move s
+}
+
+fn trial_swarm_queue(mut s:State) -> bool {
+    if !team_picker_eligible(s) || s.bot.requests!=0 {return false}
+    for i in 1u64..4u64 {fleet_probe_action(mut s,.Team(.TogglePick(i)))}
+    if s.bot.team_picks.len()!=3 {return false}
+    fleet_probe_action(mut s,.Draft("Private copy trial for a failed file upload. Each specialist: reply with only your assigned button label, exactly as written in your role, without punctuation. Canon: write one plain line per specialist in the exact format Name: Label. No bullets, Markdown or punctuation after the label. Then recommend one in a separate sentence. Use supplied text only. Never call tools or perform actions."))
+    fleet_probe_action(mut s,.Submit(s.bot.revision))
+    s.bot.stage==.Queued && s.bot.consultation.waiting && s.bot.requests==0
+}
+
+fn trial_swarm_run(mut s:State,mut parents:Vec<BotWorker>,mut kids:Vec<BotWorker>,exe:str,mut r:TrialSwarm) -> bool
+    needs {std.sys.Clock,std.sys.Process,std.sys.Fs,std.sys.Env,std.sys.Stdio} {
+    let start=bot_begin()
+    if !bot_target(s) || s.bot.stage!=.Connecting || s.memory.saving || !s.memory.host {return false}
+    let access=BotAccess {desktop:true}
+    bot_step(mut parents,mut s,exe,access)
+    if parents.len()!=1 {return false}
+    let batch=TeamBatch {}
+    while bot_left(start)>12_000_000_000 {
+        // Pump protocol only. Never execute a host request from a model.
+        bot_pump(mut parents[0],mut s,access)
+        if !s.bot.read_request.is_empty() || parents[0].wire.tool.called || s.bot.stage==.Failed || s.bot.stage==.Cancelled || s.bot.requests>1 {return false}
+        if s.bot.stage==.Ready {
+            if r.phase!="open" || !trial_swarm_queue(mut s) {return false}
+            r.phase="dispatch"
+        }
+        if r.phase=="dispatch" {
+            if !consultation_ready(s,parents[0]) || parents[0].turn_written {return false}
+            if parents[0].pending.is_empty() {
+                team_step(mut batch,mut kids,mut parents,mut s,exe,true)
+                r.parallel=kids.len()
+                if kids.len()!=3 || batch.jobs.len()!=3 || !batch.queued.is_empty() {return false}
+                std.sys.Stdio.eprintln("Three live specialists launched. Coordinator held.")
+                r.phase="workers"
+            }
+        } else if r.phase=="workers" {
+            if s.bot.requests!=0 || parents[0].turn_written {return false}
+            // Poll the actual children. Disable local context lookup and graph persistence.
+            let busy=team_poll(mut batch,mut kids,mut s,false)
+            let active=0u64
+            for i in 0..3 {
+                let b=batch.jobs[i].child
+                if b.stage==.Sending {active+=1}
+                if batch.jobs[i].slot!=.Some(i) || !b.read_request.is_empty() || kids[i].wire.tool.called {return false}
+            }
+            r.sending=std.num.max(r.sending,active)
+            if !busy {
+                for i in 0..3 {
+                    let b=batch.jobs[i].child
+                    if !team_bound(batch.jobs[i],s) || team_result(batch.jobs[i]).is_empty() || b.requests!=1 || b.completions!=1 ||
+                       !b.started || !b.acknowledged || b.retry_cause!=.None || b.issue!=.None || kids[i].wire.requests!=1 || kids[i].wire.phase!=.Complete {return false}
+                    if !trial_label(b.name,b.lines[1].body) {return false}
+                    r.accepted.push(TeamNote {name:b.name.clone(),body:b.lines[1].body.clone()})
+                }
+                team_step(mut batch,mut kids,mut parents,mut s,exe,false)
+                r.notes=s.bot.consultation.notes.clone()
+                if !kids.is_empty() || s.bot.consultation.waiting || s.bot.consultation.report.is_empty() || r.notes!=r.accepted || s.notice=="Teammate cleanup failed." {return false}
+                std.sys.Stdio.eprintln("Three verified notes handed to coordinator.")
+                r.phase="synthesis"
+            }
+        } else if s.bot.stage==.Completed {
+            if r.phase!="synthesis" || s.bot.lines.len()!=2 || !s.bot.started || !s.bot.acknowledged || s.bot.uncertain || s.bot.issue!=.None ||
+                s.bot.requests!=1 || s.bot.completions!=1 || s.bot.retry_cause!=.None || parents[0].wire.phase!=.Complete || parents[0].wire.requests!=1 {return false}
+            if s.bot.lines[1].body.len()>1200 || !trial_credits(s.bot.lines[1].body) {return false}
+            r.answer=s.bot.lines[1].body.clone()
+            r.phase="drain"
+            if !bot_drain(mut parents[0],mut s.bot,start) {return false}
+            r.phase="complete"
+            return true
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+fn trial_label(name:str,body:str) -> bool {
+    let label=body.trim()
+    body.len()<=64 && ((name=="Flick" && label=="Try again") ||
+        (name=="Nib" && label=="Retry") || (name=="Loupe" && label=="Retry upload"))
+}
+
+fn trial_credits(answer:str) -> bool {
+    for pair in [("Flick","Try again"),("Nib","Retry"),("Loupe","Retry upload")] {
+        let (name,label)=pair
+        let found=false
+        for line in answer.split("\n") {
+            if line.trim()=="${name}: ${label}" {found=true}
+        }
+        if !found {return false}
+    }
+    true
+}
+
+fn trial_swarm(exe:str,out:str) -> u8 needs {std.sys.Clock,std.sys.Process,std.sys.Fs,std.sys.Env,std.sys.Stdio} {
+    if !sub_write_once(out,"swarm-reserved.json","{\"attempt\":1}\n") {
+        std.sys.Stdio.eprintln("Cannot reserve this trial. No swarm was started.")
+        return 3
+    }
+    let start=std.sys.Clock.now()
+    let r=TrialSwarm {}
+    let s=trial_swarm_state()
+    let parents=Vec.new<BotWorker>()
+    let kids=Vec.new<BotWorker>()
+    defer bot_shutdown(move parents)
+    defer bot_shutdown(move kids)
+    let ok=trial_swarm_run(mut s,mut parents,mut kids,exe,mut r)
+    r.parent_requests=s.bot.requests
+    r.parent_completions=s.bot.completions
+    r.clean=s.notice!="Teammate cleanup failed."
+    while !kids.is_empty() {if !bot_reap(mut kids) {r.clean=false}}
+    while !parents.is_empty() {if !bot_reap(mut parents) {r.clean=false}}
+    r.elapsed_ms=(std.sys.Clock.now()-start)/1000000
+    std.sys.Stdio.eprintln("Phase ${r.phase}, issue ${std.json.encode(s.bot.issue)}")
+    let saved=sub_write_once(out,"swarm-result.json","${std.json.encode(r)}\n")
+    if !saved {std.sys.Stdio.eprintln("Cannot record swarm result. Do not retry automatically.")}
+    if !r.clean {return 4}
+    if !saved || !ok {return 3}
+    if r.sending!=3 {return 1}
+    0u8
+}

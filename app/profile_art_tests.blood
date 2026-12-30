@@ -1,0 +1,95 @@
+namespace substrate
+
+const PROFILE_ART_TEST_ID:str="custom-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+const PROFILE_ART_OTHER_ID:str="custom-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+test "profile art roundtrip center crops wide and tall generated fixtures and isolates stable ids" {
+    provide {std.sys.Host} {
+        let (pid,seed)=std.sys.Fs.temp_seed("profile-art")
+        let relative=".blood/profile-art-${pid}-${seed}"
+        std.sys.Fs.create_dir_mode(relative,448u32)?
+        defer {let _=try std.sys.Fs.remove_tree(relative)}
+        let root=std.sys.Fs.resolve(relative)?
+        assert profile_art_load(root,PROFILE_ART_TEST_ID).is_none()
+        for tall in [false,true] {
+            let w=if tall {2u32} else {6u32}
+            let h=if tall {6u32} else {2u32}
+            let pixels:Vec<u8>=[]
+            for y in 0..h.to_u64() {for x in 0..w.to_u64() {
+                let center=if tall {y>=2 && y<4} else {x>=2 && x<4}
+                pixels.push(if center {19u8} else {250u8})
+                pixels.push(if center {72u8} else {0u8})
+                pixels.push(if center {113u8} else {0u8})
+                pixels.push(255u8)
+            }}
+            let png=image.png_encode(image.Image {w,h,pixels:move pixels})?
+            let .Some(path)=creative_store(root,std.enc.base64_str(png.view_of(),.Standard)) else {assert false;return}
+            assert profile_art_save(root,PROFILE_ART_TEST_ID,path)
+            let .Some(saved)=profile_art_load(root,PROFILE_ART_TEST_ID) else {assert false;return}
+            assert saved.len()==36864
+            for i in 0..9216u64 {assert saved[i*4]==19u8 && saved[i*4+1]==72u8 && saved[i*4+2]==113u8 && saved[i*4+3]==255u8}
+            assert profile_art_load(root,PROFILE_ART_OTHER_ID).is_none()
+        }
+        assert archive_directory("${root}/${PROFILE_ART_FOLDER}")
+        assert profile_art_load(relative,PROFILE_ART_TEST_ID).is_none()
+    }
+}
+
+test "profile art rejects malformed digests bytes redirects and foreign paths without replacing saved art" {
+    provide {std.sys.Host} {
+        let (pid,seed)=std.sys.Fs.temp_seed("profile-art-reject")
+        let relative=".blood/profile-art-reject-${pid}-${seed}"
+        std.sys.Fs.create_dir_mode(relative,448u32)?
+        defer {let _=try std.sys.Fs.remove_tree(relative)}
+        let root=std.sys.Fs.resolve(relative)?
+        let .Some(path)=creative_store(root,CREATIVE_TEST_PNG) else {assert false;return}
+        assert profile_art_save(root,PROFILE_ART_TEST_ID,path)
+        let before=profile_art_load(root,PROFILE_ART_TEST_ID)
+        for id in ["","custom-../x","custom-a","imported-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"] {
+            assert !profile_art_save(root,id,path) && profile_art_load(root,id).is_none()
+        }
+        for bad in ["https://example.test/a.png","${root}/images/../a.png","${path}.png",path.replace("/images/","/foreign/")] {
+            assert !profile_art_save(root,PROFILE_ART_TEST_ID,bad)
+        }
+        std.sys.Fs.write_atomic(path,b"malformed")?
+        assert !profile_art_save(root,PROFILE_ART_TEST_ID,path)
+        assert profile_art_load(root,PROFILE_ART_TEST_ID)==before
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.symlink("${root}/${PROFILE_ART_FOLDER}/${PROFILE_ART_TEST_ID}.rgba",path)?
+        assert !profile_art_save(root,PROFILE_ART_TEST_ID,path)
+        let target="${root}/${PROFILE_ART_FOLDER}/${PROFILE_ART_OTHER_ID}.rgba"
+        std.sys.Fs.symlink("${root}/missing",target)?
+        assert !profile_art_save(root,PROFILE_ART_OTHER_ID,path)
+        assert profile_art_load(root,PROFILE_ART_OTHER_ID).is_none()
+        std.sys.Fs.remove(target)?
+        std.sys.Fs.write_atomic(target,b"short")?
+        assert profile_art_load(root,PROFILE_ART_OTHER_ID).is_none()
+        std.sys.Fs.remove_tree("${root}/${PROFILE_ART_FOLDER}")?
+        std.sys.Fs.symlink(root,"${root}/${PROFILE_ART_FOLDER}")?
+        assert profile_art_load(root,PROFILE_ART_TEST_ID).is_none()
+    }
+}
+
+test "profile art local pixels use the stable store and reject wrong sizes and redirected targets" {
+    provide {std.sys.Host} {
+        let (pid,seed)=std.sys.Fs.temp_seed("profile-art-pixels")
+        let relative=".blood/profile-art-pixels-${pid}-${seed}"
+        std.sys.Fs.create_dir_mode(relative,448u32)?
+        defer {let _=try std.sys.Fs.remove_tree(relative)}
+        let root=std.sys.Fs.resolve(relative)?
+        let pixels:Vec<u8>=[]
+        for _ in 0..9216u64 {pixels.push(21u8);pixels.push(42u8);pixels.push(63u8);pixels.push(255u8)}
+        assert !profile_art_pixels(root,PROFILE_ART_TEST_ID,b"short")
+        assert !profile_art_pixels(root,"custom-../escape",pixels.view_of())
+        assert profile_art_pixels(root,PROFILE_ART_TEST_ID,pixels.view_of())
+        assert profile_art_load(root,PROFILE_ART_TEST_ID)==.Some(pixels.clone())
+        assert profile_art_load(root,PROFILE_ART_OTHER_ID).is_none()
+        let target="${root}/${PROFILE_ART_FOLDER}/${PROFILE_ART_OTHER_ID}.rgba"
+        std.sys.Fs.symlink("${root}/missing",target)?
+        assert !profile_art_pixels(root,PROFILE_ART_OTHER_ID,pixels.view_of())
+        assert profile_art_load(root,PROFILE_ART_OTHER_ID).is_none()
+        pixels[0]=100u8
+        assert profile_art_pixels(root,PROFILE_ART_TEST_ID,pixels.view_of())
+        assert profile_art_load(root,PROFILE_ART_TEST_ID)==.Some(pixels.clone())
+    }
+}

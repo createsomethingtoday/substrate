@@ -1,0 +1,129 @@
+namespace substrate
+
+// Fixed GET contracts only. No discovery, pagination, tool execution or writes.
+// Official references verified 2026-12-25:
+// docs.stripe.com/api/accounts/retrieve; docs.stripe.com/api/products/list
+// docs.dev.runwayml.com/openapi.json (organization and model_catalog)
+// resend.com/docs/api-reference/domains/list-domains
+// developers.cloudflare.com/api/user/tokens/methods/verify/
+// developers.cloudflare.com/api/accounts/methods/list/
+// docs.composio.dev/reference/v3/api-reference/connected-accounts/getConnectedAccounts
+fn ext_provider(key:str) -> bool {
+    key == "stripe" || key == "runway" || key == "resend" || key == "cloudflare" || key == "composio"
+}
+
+fn ext_url(key:str,listing:bool) -> str {
+    if key == "stripe" {return if listing {"https://api.stripe.com/v1/products?limit=10"} else {"https://api.stripe.com/v1/account"}}
+    if key == "runway" {return if listing {"https://api.dev.runwayml.com/v1/model_catalog"} else {"https://api.dev.runwayml.com/v1/organization"}}
+    if key == "resend" {return "https://api.resend.com/domains?limit=10"}
+    if key == "cloudflare" {return if listing {"https://api.cloudflare.com/client/v4/accounts?per_page=10"} else {"https://api.cloudflare.com/client/v4/user/tokens/verify"}}
+    if key == "composio" {return "https://backend.composio.dev/api/v3/connected_accounts?limit=10"}
+    ""
+}
+
+fn ext_header(key:str,token:str) -> str {
+    if !ext_provider(key) || token.len() < 20 || token.len() > 512 {return ""}
+    if key == "stripe" && !(token.starts_with("sk_test_") || token.starts_with("sk_live_") || token.starts_with("rk_test_") || token.starts_with("rk_live_")) {return ""}
+    if key == "resend" && !token.starts_with("re_") {return ""}
+    // Narrow ASCII alphabet rejects quotes, backslashes, controls and curl
+    // config injection. Credentials belong exclusively in transport stdin.
+    for c in token.chars() {
+        if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 95 || c == 46) {return ""}
+    }
+    if key == "composio" {return "header = \"x-api-key: ${token}\"\n"}
+    let auth = "header = \"Authorization: Bearer ${token}\"\n"
+    if key == "runway" {return "${auth}header = \"X-Runway-Version: 2024-11-06\"\n"}
+    auth.clone()
+}
+
+fn ext_title(key:str) -> str {
+    if key == "stripe" {return "Product names"}
+    if key == "runway" {return "Model names (up to 10)"}
+    if key == "resend" {return "Domain names"}
+    if key == "cloudflare" {return "Account names"}
+    if key == "composio" {return "Connected toolkit names"}
+    ""
+}
+
+fn ext_id(value:str) -> bool {
+    if value.is_empty() || value.len() > 128 {return false}
+    for c in value.chars() {
+        if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 95 || c == 46) {return false}
+    }
+    true
+}
+
+fn ext_hex_id(value:str) -> bool {
+    if value.len() != 32 {return false}
+    for c in value.chars() {if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) {return false}}
+    true
+}
+
+// Capability labels are deliberately not principal identities. Runway's
+// organization response contains balance/tier/usage, but no organization ID.
+// Resend and Composio expose resource lists here, not a who-am-I endpoint.
+// Do not expose balances, credentials, emails, resource IDs or raw errors.
+fn ext_response(key:str,listing:bool,raw:str) -> Option<str> {
+    if !ext_provider(key) || raw.len() > (if listing || key == "composio" || key == "resend" {131072} else {16384}) || !raw.ends_with("\n200") {return .None}
+    try {
+        let data = std.json.decode<std.json.Value>(raw[0..raw.len()-4])?
+        if !unique_object_tree(data) || !(data is .Object {..}) || rpc_has(data,"error") {return .None}
+        if key == "cloudflare" {
+            let .List {items:errors} = rpc_field(data,"errors") else {return .None}
+            if errors.len() != 0 || rpc_field(data,"success").as_bool() != .Some(true) {return .None}
+        } else if rpc_has(data,"errors") {return .None}
+        if !listing && key == "stripe" {
+            let id = rpc_text(data,"id")
+            if rpc_text(data,"object") != "account" || !id.starts_with("acct_") || id.len() <= 5 || !ext_id(id) {return .None}
+            return .Some(id.clone())
+        }
+        if !listing && key == "cloudflare" {
+            let result = rpc_field(data,"result")
+            let id = rpc_text(result,"id")
+            if !ext_hex_id(id) || rpc_text(result,"status") != "active" {return .None}
+            return .Some(id.clone())
+        }
+        if !listing && key == "runway" {
+            let tier = rpc_field(data,"tier")
+            if rpc_field(data,"creditBalance").as_u64().is_none() || rpc_field(tier,"maxMonthlyCreditSpend").as_u64().is_none() ||
+                !(rpc_field(tier,"models") is .Object {..}) || !(rpc_field(rpc_field(data,"usage"),"models") is .Object {..}) {return .None}
+            return .Some("Organization read access verified")
+        }
+        let rows = if key == "stripe" || key == "resend" {
+            if rpc_text(data,"object") != "list" || rpc_field(data,"has_more").as_bool().is_none() {return .None}
+            rpc_field(data,"data")
+        } else if key == "cloudflare" {rpc_field(data,"result")}
+        else if key == "composio" {rpc_field(data,"items")}
+        else {
+            if rpc_field(data,"schemaVersion").as_u64() != .Some(1) {return .None}
+            rpc_field(data,"models")
+        }
+        let .List {items} = rows else {return .None}
+        // The catalog has no pagination/limit. Validate every bounded row,
+        // then display its first ten names. Other endpoints request ten rows.
+        if items.len() > (if key == "runway" {256} else {10}) {return .None}
+        let seen:Vec<str> = []
+        let output = ""
+        for i in 0..items.len() {
+            let row = items[i]
+            let id = rpc_text(row,"id")
+            if !(row is .Object {..}) || !ext_id(id) || seen.contains(id) {return .None}
+            seen.push(id.clone())
+            if key == "stripe" && (rpc_text(row,"object") != "product" || !id.starts_with("prod_") || id.len() <= 5) {return .None}
+            if key == "resend" && !profile_uuid(id) {return .None}
+            if key == "cloudflare" && !ext_hex_id(id) {return .None}
+            let name = if key == "composio" {rpc_text(rpc_field(row,"toolkit"),"slug")} else {rpc_text(row,"name")}
+            // Reject multiline, control and bidi text, never trim into validity.
+            if name.is_empty() || name.trim() != name || !mcp_text_safe(name,160) {return .None}
+            if key == "composio" && !ext_id(name) {return .None}
+            if i < 10 {
+                if !output.is_empty() {output.push("\n")}
+                output.push(name)
+            }
+        }
+        if !listing {
+            return .Some(if key == "resend" {"Domains read access verified"} else {"Connected accounts read access verified"})
+        }
+        .Some(move output)
+    } catch {_ => .None}
+}

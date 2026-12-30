@@ -1,0 +1,59 @@
+namespace substrate
+
+const CLAUDE_WIRE_BYTES:u64 = 1048576
+const CLAUDE_REPLY_BYTES:u64 = 262144
+
+fn claude_field(v:std.json.Value,key:str) -> std.json.Value {
+    try {v.get(key)?} catch {_ => .Null}
+}
+
+// Inspect the preserved tree before selecting fields. A result string is
+// opaque text; JSON-looking prose inside it is never interpreted as a tool.
+fn claude_clean_tree(v:std.json.Value,depth:u64 = 0) -> bool {
+    if depth>24 {return false}
+    match v {
+        .Object {keys,values} => {
+            if keys.len()>128 {return false}
+            for i in 0..keys.len() {
+                for j in 0..i {if keys[i]==keys[j] {return false}}
+                let key = keys[i]
+                if key=="error" || key=="errors" || key=="tool_use" || key=="tool_calls" ||
+                    key=="tool_result" || key=="toolUse" || key=="toolCalls" {return false}
+                if key=="type" || key=="stop_reason" || key=="stopReason" {
+                    if values[i].as_str() is .Some(kind) {
+                        if kind=="tool_use" || kind=="tool_result" || kind=="tool_call" {return false}
+                    }
+                }
+                if !claude_clean_tree(values[i],depth+1) {return false}
+            }
+        }
+        .List {items} => {
+            if items.len()>4096 {return false}
+            for item in std.buf.view_of(items) {if !claude_clean_tree(item,depth+1) {return false}}
+        }
+        _ => {}
+    }
+    true
+}
+
+// One CLI --output-format json success envelope, never JSONL or a stream.
+// modelUsage is the CLI's reported identity, not independent provider proof.
+fn claude_reply(raw:str,model:str) -> Option<str> {
+    if raw.is_empty() || raw.len()>CLAUDE_WIRE_BYTES || model.is_empty() || model.len()>160 {return .None}
+    let frame = try {std.json.decode<std.json.Value>(raw)?} catch {_ => return .None}
+    if !(frame is .Object {..}) || !claude_clean_tree(frame) {return .None}
+    if claude_field(frame,"type").as_str()!=.Some("result") ||
+        claude_field(frame,"subtype").as_str()!=.Some("success") ||
+        claude_field(frame,"is_error").as_bool()!=.Some(false) {return .None}
+    let .Some(reply) = claude_field(frame,"result").as_str() else {return .None}
+    if reply.trim().is_empty() || reply.len()>CLAUDE_REPLY_BYTES {return .None}
+    let .Object {keys,values} = claude_field(frame,"modelUsage") else {return .None}
+    // Reject aliases, fallback identities and mixed-model routing.
+    if keys.len()!=1 || keys[0]!=model || !(values[0] is .Object {..}) {return .None}
+    let denials = claude_field(frame,"permission_denials")
+    if !(denials is .Null) {
+        let .List {items} = denials else {return .None}
+        if items.len()!=0 {return .None}
+    }
+    .Some(reply.clone())
+}

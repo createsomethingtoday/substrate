@@ -1,0 +1,128 @@
+namespace substrate
+
+@derive(Eq)
+struct DeviceReview {image:str = "", target:str = ""}
+struct DeviceTexture {key:str = "",handle:ui.ImageId = ui.ImageId.none(),w:f32 = 0.0,h:f32 = 0.0}
+
+fn device_kind(kind:str) -> bool {kind=="mac_screen" || kind=="mac_pointer"}
+
+fn device_point(input:str) -> Option<(u64,u64,bool)> {
+    if input.len()>15 {return .None}
+    try {
+        let action = input.split_once(" ")?
+        let pair = action.after.split_once(",")?
+        let x = std.num.parse_u64(pair.before)?
+        let y = std.num.parse_u64(pair.after)?
+        if x>=4096 || y>=4096 || (input!="click ${x},${y}" && input!="move ${x},${y}") {return .None}
+        .Some((x,y,action.before=="click"))
+    } catch {_ => .None}
+}
+
+fn host_request_valid(kind:str,input:str) -> bool {
+    if kind=="ask_teammate" {return !input.trim().is_empty() && input.len()<=MAX_INPUT}
+    if kind=="save_memory" {return workspace_memory_valid_note(input)}
+    if kind=="browser_open" {return observer_url(input)}
+    if kind=="mac_screen" {return input=="main"}
+    if kind=="mac_pointer" {return device_point(input).is_some()}
+    host_input_valid(kind,input)
+}
+
+// The target is always centered. Pad edges rather than displacing the point.
+// Fingerprint the original pixels before drawing the local-only reticle.
+fn device_crop(frame:DeviceFrame,x:u64,y:u64) -> Option<DeviceReview> {
+    if !device_target_ok(x,y,frame.width,frame.height) || frame.pixels.len()!=frame.width*frame.height*4 {return .None}
+    let pixels = Vec.filled<u8>(321*161*4,255u8)
+    for row in 0..161u64 {
+        for col in 0..321u64 {
+            if row+y<80 || col+x<160 {continue}
+            let a = col+x-160
+            let b = row+y-80
+            if a>=frame.width || b>=frame.height {continue}
+            let src = (b*frame.width+a)*4
+            let dst = (row*321+col)*4
+            for c in 0..4u64 {pixels[dst+c] = frame.pixels[src+c]}
+        }
+    }
+    let digest = std.enc.hex_str_in(std.crypto.sha256(pixels.view_of()),.Lower)
+    for j in 66..95u64 {
+        for i in 146..175u64 {
+            let dx = std.num.max(i,160)-std.num.min(i,160)
+            let dy = std.num.max(j,80)-std.num.min(j,80)
+            let d = dx*dx+dy*dy
+            if d<49 || d>144 {continue}
+            let at = (j*321+i)*4
+            if d<64 || d>121 {
+                for c in 0..3u64 {pixels[at+c]=255}
+            } else {pixels[at]=38;pixels[at+1]=42;pixels[at+2]=235}
+        }
+    }
+    let url = device_encode(DeviceFrame {width:321,height:161,pixels:move pixels})
+    if url.is_empty() {return .None}
+    .Some(DeviceReview {image:url,target:"${frame.width}x${frame.height}:${x},${y}:${digest}"})
+}
+
+fn device_step(mut w:BotWorker,mut b:BotChat) -> bool needs {DeviceNative,std.sys.Fs,std.sys.Process,std.sys.Clock} {
+    if !device_kind(b.host_kind) || b.read_choice!=.Some(true) || !b.host_output.is_empty() {return false}
+    if !host_decision_matches(w,b) || w.wire.tool.channels!=HOST_MARK || !w.jobs.is_empty() ||
+        bot_expired(b,w.since,w.wall,std.sys.Clock.now(),std.sys.Clock.wall().ns) {
+        bot_failed(mut b,.Unsupported)
+        return true
+    }
+    b.read_choice = .None
+    let previous = b.device.clone()
+    b.device = DeviceReview {}
+    if device_capture() is .Some(frame) {
+        if b.host_kind=="mac_screen" {
+            b.device.image = device_encode(frame)
+            b.host_output = if b.device.image.is_empty() {"Image unavailable."}
+                else {"Main display · ${frame.width} × ${frame.height} logical points · origin top left. Scaled JPEG."}
+        } else if device_point(b.host_input) is .Some(point) {
+            let (x,y,click) = point
+            if device_crop(frame,x,y) is .Some(crop) {
+                let pid = device_owner(x,y)
+                let target = "${pid}:${crop.target}"
+                if pid<=0 {b.host_output = "Cannot verify an external app at this point. Check Accessibility permission and keep the target outside Substrate. Nothing posted."}
+                else if previous.target.is_empty() {b.device = DeviceReview {image:crop.image.clone(),target:target.clone()}}
+                else if previous.target!=target || bot_expired(b,w.since,w.wall,std.sys.Clock.now(),std.sys.Clock.wall().ns) {
+                    b.host_output = "Target changed or expired. No event posted."
+                } else if device_mouse(x,y,click,pid) {
+                    b.host_output = "Posted ${b.host_input}. Application effect unconfirmed."
+                } else {b.host_output = "No event posted. Check Accessibility permission and display bounds."}
+            } else {b.host_output = "Target unavailable. No event posted."}
+        }
+    } else {b.host_output = "Capture unavailable. Check Screen Recording permission and the main display. No pointer event posted."}
+    w.wire.tool.device = b.device.clone()
+    w.wire.tool.output = b.host_output.clone()
+    b.read_request = fleet_read_key(w)
+    b.host_phase = .Some(bot_begin())
+    b.focus_read = true
+    true
+}
+
+fn device_ready(s:State,b:BotChat) -> bool {
+    b.device.image.is_empty() || (s.preview_device.key==b.read_request && !s.preview_device.handle.is_none())
+}
+
+fn device_upload(mut win:ui.Window,b:BotChat) -> DeviceTexture needs {ui.WindowHost} {
+    let texture = DeviceTexture {key:b.read_request.clone()}
+    if device_decode(b.device.image) is .Some(img) {
+        texture.handle = win.upload_image(img.pixels.view_of(),img.w.to_u64(),img.h.to_u64())
+        texture.w = img.w.to_f32()
+        texture.h = img.h.to_f32()
+    }
+    move texture
+}
+
+fn device_texture_sync<W: std.Storable>(mut runner:ui.app.Runner<W,Msg>,mut s:State) needs {ui.WindowHost} {
+    if s.preview_device.key.is_empty() && s.bot.device.image.is_empty() && s.aside.chat.device.image.is_empty() {return}
+    let b = if s.aside.shown {s.aside.chat.clone()} else {s.bot.clone()}
+    let key = if b.device.image.is_empty() {""} else {b.read_request.clone()}
+    if key==s.preview_device.key {return}
+    let lease = runner.take_slot(0)
+    if move lease is .Some(slot) {
+        defer runner.restore_slot(0,move slot)
+        if !s.preview_device.handle.is_none() {slot.sh.release_image(s.preview_device.handle)}
+        s.preview_device = if key.is_empty() {DeviceTexture {}} else {device_upload(mut slot.sh,b)}
+        s.refresh = true
+    }
+}

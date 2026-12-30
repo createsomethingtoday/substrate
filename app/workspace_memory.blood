@@ -1,0 +1,594 @@
+namespace substrate
+
+const WORKSPACE_MEMORY_FILE:str = "workspace-memory-v1.json"
+const WORKSPACE_MEMORY_MAX_NOTES:u64 = 32
+const WORKSPACE_MEMORY_MAX_NOTE_BYTES:u64 = 512
+const WORKSPACE_MEMORY_MAX_FILE_BYTES:u64 = 32768
+const WORKSPACE_MEMORY_PROMPT_BYTES:u64 = 6144
+
+@derive(Eq,std.Json)
+struct WorkspaceMemoryNote {
+    text:str=""
+    saved_by:str=""
+}
+
+@derive(Eq,std.Json)
+struct WorkspaceMemory {
+    schema:u64=1
+    revision:u64=0
+    notes:Vec<WorkspaceMemoryNote>=[]
+}
+
+fn workspace_memory_valid_note(text:str) -> bool {
+    let clean=text.trim()
+    !clean.is_empty() && clean.len()<=WORKSPACE_MEMORY_MAX_NOTE_BYTES &&
+        !clean.contains("\n") && !clean.contains("\r") &&
+        detail_text_valid(clean) && harness_shareable(clean)
+}
+
+fn workspace_memory_valid_author(author:str) -> bool {
+    author.len()<=128 && detail_text_valid(author)
+}
+
+fn workspace_memory_valid(mem:WorkspaceMemory) -> bool {
+    if mem.schema!=1 || mem.notes.len()>WORKSPACE_MEMORY_MAX_NOTES {return false}
+    for note in mem.notes {
+        if note.text.trim()!=note.text || !workspace_memory_valid_note(note.text) ||
+            !workspace_memory_valid_author(note.saved_by) {return false}
+    }
+    true
+}
+
+fn workspace_memory_path_safe(path:str) -> bool needs {std.sys.Fs} {
+    try {
+        let info=std.sys.Fs.lstat(path)?
+        info.kind is .File && std.sys.Fs.resolve(path)?==path
+    } catch {
+        std.sys.IoError {kind:.NotFound,..} => true
+        _ => false
+    }
+}
+
+fn workspace_memory_load_exact(root:str) -> Option<WorkspaceMemory> needs {std.sys.Fs} {
+    if root.is_empty() {return .None}
+    try {
+        if !std.sys.Fs.exists(root)? {
+            let linked=try {let _=std.sys.Fs.lstat(root)?; true} catch {_ => false}
+            if linked {return .None}
+            return .Some(WorkspaceMemory {})
+        }
+        if !archive_directory(root) {return .None}
+        let dir=std.sys.Fs.resolve(root)?
+        let present=false
+        for e in std.sys.Fs.list(dir)? {
+            if e.name==WORKSPACE_MEMORY_FILE {present=true}
+        }
+        if !present {return .Some(WorkspaceMemory {})}
+        let path="${dir}/${WORKSPACE_MEMORY_FILE}"
+        if !(std.sys.Fs.lstat(path)?.kind is .File) || std.sys.Fs.resolve(path)?!=path {return .None}
+        let bytes=std.sys.Fs.read_regular_bounded_nofollow(path,WORKSPACE_MEMORY_MAX_FILE_BYTES)?
+        let raw=bytes.to_str()?
+        let mem=std.json.decode<WorkspaceMemory>(raw)?
+        if mem.revision==0 || !workspace_memory_valid(mem) {return .None}
+        .Some(move mem)
+    } catch {_ => .None}
+}
+
+fn workspace_memory_load(root:str) -> WorkspaceMemory needs {std.sys.Fs} {
+    workspace_memory_load_exact(root) ?? WorkspaceMemory {}
+}
+
+fn workspace_memory_save(mut mem:WorkspaceMemory,root:str,text:str,author:str) -> Option<u64> needs {std.sys.Fs} {
+    let clean=text.trim().clone()
+    if root.is_empty() || !workspace_memory_valid_note(clean) || !workspace_memory_valid_author(author) {return .None}
+    try {
+        if !std.sys.Fs.exists(root)? {
+            let linked=try {let _=std.sys.Fs.lstat(root)?; true} catch {_ => false}
+            if linked {return .None}
+            std.sys.Fs.create_dir_mode(root,448u32)?
+        }
+        if !archive_directory(root) {return .None}
+        let dir=std.sys.Fs.resolve(root)?
+        let path="${dir}/${WORKSPACE_MEMORY_FILE}"
+        let lock="${path}.lock"
+        std.sys.Fs.create_dir_mode(lock,448u32)?
+        defer {let _=try std.sys.Fs.remove_tree(lock)}
+        if !workspace_memory_path_safe(path) {return .None}
+        let .Some(current)=workspace_memory_load_exact(dir) else {return .None}
+        if current.revision==18446744073709551615u64 {return .None}
+        let next=current.clone()
+        next.schema=1
+        let lower=std.text.ascii_lower_str(clean)
+        let updated=false
+        for i in 0..next.notes.len() {
+            if std.text.ascii_lower_str(next.notes[i].text)==lower {
+                next.notes[i]=WorkspaceMemoryNote {text:clean.clone(),saved_by:author.clone()}
+                updated=true
+                break
+            }
+        }
+        if !updated {
+            if next.notes.len()>=WORKSPACE_MEMORY_MAX_NOTES {return .None}
+            next.notes.push(WorkspaceMemoryNote {text:clean.clone(),saved_by:author.clone()})
+        }
+        next.revision+=1
+        let raw="${std.json.encode(next)}\n"
+        if raw.len()>WORKSPACE_MEMORY_MAX_FILE_BYTES {return .None}
+        std.sys.Fs.write_atomic(path,std.bytes.of_str(raw))?
+        let .Some(verified)=workspace_memory_load_exact(dir) else {return .None}
+        if verified!=next {return .None}
+        let count=verified.notes.len()
+        mem=move verified
+        .Some(count)
+    } catch {_ => .None}
+}
+
+fn workspace_memory_persist(mut mem:WorkspaceMemory,root:str) -> bool needs {std.sys.Fs} {
+    if root.is_empty() || !workspace_memory_valid(mem) {return false}
+    try {
+        if !std.sys.Fs.exists(root)? {
+            let linked=try {let _=std.sys.Fs.lstat(root)?; true} catch {_ => false}
+            if linked {return false}
+            std.sys.Fs.create_dir_mode(root,448u32)?
+        }
+        if !archive_directory(root) {return false}
+        let dir=std.sys.Fs.resolve(root)?
+        let path="${dir}/${WORKSPACE_MEMORY_FILE}"
+        let lock="${path}.lock"
+        std.sys.Fs.create_dir_mode(lock,448u32)?
+        defer {let _=try std.sys.Fs.remove_tree(lock)}
+        if !workspace_memory_path_safe(path) {return false}
+        let current = workspace_memory_load_exact(dir) ?? WorkspaceMemory {}
+        let next = mem.clone()
+        next.schema = 1
+        next.revision = std.num.max(current.revision, next.revision) + 1
+        let raw="${std.json.encode(next)}\n"
+        if raw.len()>WORKSPACE_MEMORY_MAX_FILE_BYTES {return false}
+        std.sys.Fs.write_atomic(path,std.bytes.of_str(raw))?
+        let .Some(verified)=workspace_memory_load_exact(dir) else {return false}
+        if verified!=next {return false}
+        mem=move verified
+        true
+    } catch {_ => false}
+}
+
+fn workspace_memory_delete(mut mem:WorkspaceMemory,root:str,index:u64) -> Option<u64> needs {std.sys.Fs} {
+    if index >= mem.notes.len() {return .None}
+    let next = mem.clone()
+    let _ = try next.notes.remove(index)
+    if !workspace_memory_persist(mut next, root) {return .None}
+    let count = next.notes.len()
+    mem = move next
+    .Some(count)
+}
+
+@derive(Copy, Eq)
+enum MemoryScopeFilter { All, Manual, ViaBot }
+
+enum WorkspaceMemoryOp {
+    Open, Close, Remove(u64),
+    Draft(str), Add,
+    StartEdit(u64), EditDraft(str), SaveEdit(u64), CancelEdit,
+    Query(str), Scope(MemoryScopeFilter)
+}
+
+struct WorkspaceMemoryPanel {
+    open: bool = false
+    dirty: bool = false
+    save_failed: bool = false
+    note: str = ""
+    draft: str = ""
+    query: str = ""
+    filter: MemoryScopeFilter = .All
+    editing: Option<u64> = .None
+    edit_text: str = ""
+}
+
+fn workspace_memory_matches_filter(n: WorkspaceMemoryNote, f: MemoryScopeFilter, q_low: str) -> bool {
+    let scope_ok = match f {
+        .All => true
+        .Manual => n.saved_by.trim().is_empty() || n.saved_by == "Operator"
+        .ViaBot => !n.saved_by.trim().is_empty() && n.saved_by != "Operator"
+    }
+    if !scope_ok { return false }
+    if q_low.is_empty() { return true }
+    saved_match_span(std.text.ascii_lower_str("${n.text} ${n.saved_by}"), q_low).is_some()
+}
+
+fn workspace_memory_action(mut s:State,stamp:u64,op:WorkspaceMemoryOp,mut cmds:ui.Cmds<Msg>) {
+    if stamp != s.service_token || !s.fleet_chat_enabled || s.local {return}
+    match op {
+        .Open => {
+            if s.workspace_memory_panel.open {return}
+            s.workspace_memory_panel.open = true
+            s.workspace_memory_panel.note = ""
+            s.workspace_memory_panel.editing = .None
+            s.refresh = true
+            cmds.focus(ui.key("workspace-memory").child("heading").child("done"))
+        }
+        .Close => {
+            if !s.workspace_memory_panel.open {return}
+            if s.workspace_memory_panel.editing.is_some() {
+                s.workspace_memory_panel.editing = .None
+                s.workspace_memory_panel.edit_text = ""
+                s.refresh = true
+                return
+            }
+            s.workspace_memory_panel.open = false
+            s.workspace_memory_panel.note = ""
+            s.workspace_memory_panel.query = ""
+            s.service_token += 1
+            s.refresh = true
+            if !s.fleet_session {cmds.focus(profile_control(s,"workspace-memory"))}
+        }
+        .Draft(text) => {
+            s.workspace_memory_panel.draft = text.clone()
+            s.workspace_memory_panel.note = ""
+            s.refresh = true
+        }
+        .Add => {
+            let trimmed = s.workspace_memory_panel.draft.trim()
+            if trimmed.is_empty() {
+                s.workspace_memory_panel.note = "Type a rule to add."
+                s.workspace_memory_panel.save_failed = true
+                s.refresh = true
+                return
+            }
+            if trimmed.len() > WORKSPACE_MEMORY_MAX_NOTE_BYTES || !detail_text_valid(trimmed) || !harness_shareable(trimmed) {
+                s.workspace_memory_panel.note = "Rule must be <= 512 bytes, plain text, and contain no secrets."
+                s.workspace_memory_panel.save_failed = true
+                s.refresh = true
+                return
+            }
+            if s.workspace_memory.notes.len() >= WORKSPACE_MEMORY_MAX_NOTES {
+                s.workspace_memory_panel.note = "Limit of ${WORKSPACE_MEMORY_MAX_NOTES} rules reached. Remove one first."
+                s.workspace_memory_panel.save_failed = true
+                s.refresh = true
+                return
+            }
+            for existing in s.workspace_memory.notes {
+                if existing.text == trimmed {
+                    s.workspace_memory_panel.note = "That rule is already saved."
+                    s.workspace_memory_panel.save_failed = false
+                    s.workspace_memory_panel.draft = ""
+                    s.refresh = true
+                    return
+                }
+            }
+            s.workspace_memory.notes.push(WorkspaceMemoryNote { text: trimmed.clone(), saved_by: "Operator" })
+            s.memory.workspace_memory = workspace_memory_prompt(s.workspace_memory)
+            s.workspace_memory_panel.draft = ""
+            s.workspace_memory_panel.dirty = true
+            s.workspace_memory_panel.save_failed = false
+            s.workspace_memory_panel.note = "Added local workspace rule."
+            s.refresh = true
+        }
+        .StartEdit(idx) => {
+            if idx < s.workspace_memory.notes.len() {
+                s.workspace_memory_panel.editing = .Some(idx)
+                s.workspace_memory_panel.edit_text = s.workspace_memory.notes[idx].text.clone()
+                s.workspace_memory_panel.note = ""
+                s.refresh = true
+            }
+        }
+        .EditDraft(text) => {
+            s.workspace_memory_panel.edit_text = text.clone()
+            s.refresh = true
+        }
+        .CancelEdit => {
+            s.workspace_memory_panel.editing = .None
+            s.workspace_memory_panel.edit_text = ""
+            s.refresh = true
+        }
+        .SaveEdit(idx) => {
+            if idx >= s.workspace_memory.notes.len() { return }
+            let trimmed = s.workspace_memory_panel.edit_text.trim()
+            if trimmed.is_empty() || trimmed.len() > WORKSPACE_MEMORY_MAX_NOTE_BYTES || !detail_text_valid(trimmed) || !harness_shareable(trimmed) {
+                s.workspace_memory_panel.note = "Rule must be 1–512 bytes, plain text, and contain no secrets."
+                s.workspace_memory_panel.save_failed = true
+                s.refresh = true
+                return
+            }
+            s.workspace_memory.notes[idx].text = trimmed.clone()
+            s.memory.workspace_memory = workspace_memory_prompt(s.workspace_memory)
+            s.workspace_memory_panel.editing = .None
+            s.workspace_memory_panel.edit_text = ""
+            s.workspace_memory_panel.dirty = true
+            s.workspace_memory_panel.save_failed = false
+            s.workspace_memory_panel.note = "Updated workspace rule."
+            s.refresh = true
+        }
+        .Query(q) => {
+            s.workspace_memory_panel.query = q.clone()
+            s.refresh = true
+        }
+        .Scope(f) => {
+            s.workspace_memory_panel.filter = f
+            s.refresh = true
+        }
+        .Remove(idx) => {
+            if idx >= s.workspace_memory.notes.len() {return}
+            let _ = try s.workspace_memory.notes.remove(idx)
+            s.memory.workspace_memory = workspace_memory_prompt(s.workspace_memory)
+            s.workspace_memory_panel.editing = .None
+            s.workspace_memory_panel.dirty = true
+            s.workspace_memory_panel.save_failed = false
+            s.workspace_memory_panel.note = "Removed workspace rule."
+            s.refresh = true
+        }
+    }
+}
+
+fn workspace_memory_commit(mut s:State,root:str) needs {std.sys.Fs} {
+    s.workspace_memory_panel.dirty = false
+    if !workspace_memory_persist(mut s.workspace_memory, root) {
+        s.workspace_memory_panel.save_failed = true
+        s.workspace_memory_panel.note = "Could not save workspace memory change."
+    } else {
+        s.workspace_memory_panel.save_failed = false
+    }
+    s.refresh = true
+}
+
+// Compact OpenBot-inspired Workspace Memory card shown on Home when operator-approved
+// rules are active. Renders nothing when empty so calm Home geometry never shifts.
+fn workspace_memory_home_card(s:State,mut v:ui.View<Msg>) {
+    let total = s.workspace_memory.notes.len()
+    if !s.fleet_chat_enabled || total == 0 {return}
+    let stamp = s.service_token
+    let card = ob_card_style(mut v, OB_CARD_SURFACE, 10.0)
+    let manage_btn = v.style(ui.Style {
+        bg:.Some(rgb(PAPER)), hover_bg:.Some(rgb(WASH)), pressed_bg:.Some(rgb(ACTIVE)),
+        border_w:1.0, border:.Some(rgb(OB_NEUTRAL_BORDER)), color:.Some(rgb(INK)),
+        font:ui.Font.sized(12.0, CHROME_SEMIBOLD), radius:7.0, pad:ui.Insets.xy(9.0, 4.0)
+    })
+    let remove_btn = v.style(ui.Style {
+        bg:.Some(rgb(PAPER)), hover_bg:.Some(rgb(OB_DESTRUCTIVE_BG)), pressed_bg:.Some(rgb(OB_DESTRUCTIVE_BORDER)),
+        border_w:1.0, border:.Some(rgb(LINE)),
+        color:.Some(rgb(MUTED)), pressed_color:.Some(rgb(OB_DESTRUCTIVE_FG)),
+        font:ui.Font.sized(11.5, CHROME_MEDIUM), radius:6.0, pad:ui.Insets.xy(8.0, 3.0)
+    })
+    let shown = std.num.min(total, 3u64)
+    v.col("workspace-memory-card", ui.Box { w:.Fill, style:card, pad:ui.Insets.xy(14.0, 11.0), gap:8.0 }) { mut v =>
+        v.row("head", ui.Box { w:.Fill, align:.Center, gap:8.0 }) { mut v =>
+            v.system_symbol("icon", "bookmark", 16.0, 13.0, 1, .Color(rgb(INK)))
+            v.text("title", "Workspace memory", label_style(mut v, 13.5, INK, true))
+            v.row("count-pill", ui.Box { w:.Hug, style:surface(mut v, WASH, 5.5), pad:ui.Insets.xy(6.5, 2.0) }) { mut v =>
+                v.text("n", if total == 1 { "1 rule" } else { "${total} rules" }, v.style(ui.Style { color:.Some(rgb(BODY)), font:md_font(.Code, 11.0, false) }))
+            }
+            v.space()
+            v.button_styled("manage", "Manage", manage_btn, .WorkspaceMemory(stamp, .Open))
+            v.describe(0u8, "Inspect or remove ${total} saved workspace memory rules")
+        }
+        v.rect("rule", ui.Box { h:.Fixed(1.0), style:surface(mut v, OB_CARD_BORDER_LIT, 0.0) })
+        v.decorative()
+        for i in 0..shown {
+            let note = s.workspace_memory.notes[i]
+            if i > 0 {
+                v.rect("sep-${i}", ui.Box { h:.Fixed(1.0), style:surface(mut v, OB_CARD_BORDER_LIT, 0.0) })
+                v.decorative()
+            }
+            v.row("rule-${i}", ui.Box { w:.Fill, align:.Center, gap:10.0 }) { mut v =>
+                ob_status_dot(mut v, "dot", OB_SUCCESS_FG)
+                v.col("body", ui.Box { w:.Fill, gap:1.5 }) { mut v =>
+                    v.text_box("text", note.text, .Fill, .Hug, label_style(mut v, 12.5, BODY, false))
+                    if !note.saved_by.is_empty() {
+                        v.text("by", "Approved via ${note.saved_by} · Applied to all chats", label_style(mut v, 11.0, MUTED, false))
+                    }
+                }
+                v.button_styled("remove", "Remove", remove_btn, .WorkspaceMemory(stamp, .Remove(i)))
+                v.describe(0u8, "Remove workspace memory rule: ${note.text}")
+            }
+        }
+        if total > shown {
+            v.text("more", "+ ${total - shown} more rules — open Manage to review all", label_style(mut v, 11.5, MUTED, false))
+        }
+    }
+}
+
+fn workspace_memory_view(s:State,mut v:ui.View<Msg>) {
+    let stamp = s.service_token
+    let close = Msg.WorkspaceMemory(stamp, .Close)
+    let compact = v.height() < 560.0 || v.width() < 680.0
+    let pad = if compact { 12.0f32 } else { std.num.max(20.0, (v.width() - 740.0) * 0.5) }
+    let card = v.style(ui.Style { bg:.Some(rgb(PAPER)), border_w:1.0, border:.Some(rgb(LINE)), radius:13.0, shadow_dy:2.0, shadow_blur:10.0, shadow_alpha:0.05 })
+    let title = label_style(mut v, 19.0, INK, true)
+    let meta = label_style(mut v, 12.5, MUTED, false)
+    let solid = v.style(ui.Style { bg:.Some(rgb(PAPER)), hover_bg:.Some(rgb(WASH)), pressed_bg:.Some(rgb(ACTIVE)), border_w:1.0, border:.Some(rgb(OB_NEUTRAL_BORDER)), color:.Some(rgb(INK)), font:font(12.5, true), radius:7.0, pad:ui.Insets.xy(11.0, 5.5) })
+    let edit_btn = v.style(ui.Style { bg:.Some(rgb(PAPER)), hover_bg:.Some(rgb(WASH)), pressed_bg:.Some(rgb(ACTIVE)), border_w:1.0, border:.Some(rgb(LINE)), color:.Some(rgb(BODY)), font:font(12.0, true), radius:7.0, pad:ui.Insets.xy(9.0, 4.0) })
+    let remove_btn = v.style(ui.Style { bg:.Some(rgb(PAPER)), hover_bg:.Some(rgb(OB_DESTRUCTIVE_BG)), pressed_bg:.Some(rgb(OB_DESTRUCTIVE_BORDER)), border_w:1.0, border:.Some(rgb(LINE)), color:.Some(rgb(OB_DESTRUCTIVE_FG)), font:font(12.0, true), radius:7.0, pad:ui.Insets.xy(9.0, 4.0) })
+    let p = s.workspace_memory_panel
+    let input_st = v.style(ui.Style { bg:.Some(rgb(OB_CARD_SURFACE)), border_w:1.0, border:.Some(rgb(LINE)), color:.Some(rgb(if p.draft.is_empty() { 0x7c828d } else { INK })), font:font(13.5, false), radius:8.5, pad:ui.Insets.xy(11.0, 7.0), caret_ink:.Some(rgb(OB_PROGRESS_FG)) })
+    let edit_input_st = v.style(ui.Style { bg:.Some(rgb(OB_CARD_SURFACE)), border_w:1.0, border:.Some(rgb(LINE)), color:.Some(rgb(INK)), font:font(13.5, false), radius:8.5, pad:ui.Insets.xy(11.0, 7.0), caret_ink:.Some(rgb(OB_PROGRESS_FG)) })
+    let search_st = v.style(ui.Style { bg:.Some(rgb(OB_CARD_SURFACE)), border_w:1.0, border:.Some(rgb(LINE)), color:.Some(rgb(if p.query.is_empty() { 0x7c828d } else { INK })), font:font(12.5, false), radius:7.5, pad:ui.Insets { left: 28.0, right: 8.0, top: 4.5, bottom: 4.5 }, caret_ink:.Some(rgb(OB_PROGRESS_FG)) })
+    let add_disabled = v.style(ui.Style { bg:.Some(rgb(0xececec)), color:.Some(rgb(0x8c8c8c)), font:font(13.0, true), radius:8.0, pad:ui.Insets.xy(14.0, 8.0) })
+    let q_low = std.text.ascii_lower_str(p.query.trim())
+    let n_all = s.workspace_memory.notes.len()
+    let n_manual = 0u64
+    let n_bot = 0u64
+    for note in s.workspace_memory.notes {
+        if note.saved_by.trim().is_empty() || note.saved_by == "Operator" { n_manual += 1 } else { n_bot += 1 }
+    }
+
+    v.key(.Escape, ui.Mods {}, close.clone())
+    v.key(.Char(119u32), ui.Mods { cmd: true }, close.clone())
+    v.key(.Char(113u32), ui.Mods { cmd: true }, .Quit)
+    v.col("workspace-memory-shell", ui.Box { h:.Fill, pad:ui.Insets { left: pad, right: pad, top: if compact { 10.0 } else { 28.0 }, bottom: if compact { 10.0 } else { 24.0 } }, style:surface(mut v, CHROME, 0.0) }) { mut v =>
+        v.col("workspace-memory", ui.Box { h:.Fill, pad:ui.Insets.xy(if compact { 16.0 } else { 24.0 }, if compact { 14.0 } else { 20.0 }), gap:10.0, style:card }) { mut v =>
+            let card_index = v.open[v.open.len() - 1].to_u64()
+            v.decl.id[card_index] = ui.key("workspace-memory")
+            v.row("heading", ui.Box { align:.Center, gap:8.0 }) { mut v =>
+                v.text("title", "Workspace memory", title)
+                v.row("count-pill", ui.Box { w:.Hug, style:surface(mut v, CHROME, 6.0), pad:ui.Insets.xy(7.5, 2.5) }) { mut v =>
+                    v.text("n", "${n_all} / ${WORKSPACE_MEMORY_MAX_NOTES}", v.style(ui.Style { color:.Some(rgb(MUTED)), font:md_font(.Code, 11.5, false) }))
+                }
+                v.space()
+                v.button_styled("done", "Done", solid, move close)
+            }
+            v.text_box("hint", "Operator-approved rules saved locally on this Mac. They apply automatically to all chats and specialist consultations.", .Fill, .Hug, meta)
+
+            // Direct quick-add composer bar (OpenBot rulebook pattern).
+            v.row("quick-add", ui.Box { align:.Center, gap:8.0 }) { mut v =>
+                v.field("draft", "Add a local workspace rule (e.g. Always keep changes native Blood)…", p.draft, ui.FieldSpec { w:.Fill, h:.Fixed(36.0), style:input_st }, { move t => Msg.WorkspaceMemory(stamp, .Draft(move t)) })
+                v.on_key(.Enter, ui.Mods {}, .WorkspaceMemory(stamp, .Add))
+                let dlen = p.draft.trim().len()
+                if dlen > 0 {
+                    v.text("bytes", "${dlen}/${WORKSPACE_MEMORY_MAX_NOTE_BYTES}", v.style(ui.Style { color:.Some(rgb(if dlen > WORKSPACE_MEMORY_MAX_NOTE_BYTES { OB_DESTRUCTIVE_FG } else { MUTED })), font:md_font(.Code, 11.0, false) }))
+                }
+                let can_add = !p.draft.trim().is_empty()
+                if can_add {
+                    v.button_styled("add-rule", "Add rule", bot_primary(mut v), .WorkspaceMemory(stamp, .Add))
+                } else {
+                    v.button_styled("add-rule", "Add rule", add_disabled, .Locked)
+                    v.describe(ui.DISABLED, "Type a rule to add")
+                }
+            }
+
+            // Scope filter pills + live filter input.
+            v.row("toolbar", ui.Box { align:.Center, gap:6.0 }) { mut v =>
+                for pair in [(MemoryScopeFilter.All, "All", n_all), (MemoryScopeFilter.Manual, "Direct", n_manual), (MemoryScopeFilter.ViaBot, "Via bot", n_bot)] {
+                    let (sf, lbl, cnt) = pair
+                    let on = p.filter == sf
+                    let pill_st = if on {
+                        v.style(ui.Style { bg:.Some(rgb(OB_PROGRESS_BG)), border_w:1.0, border:.Some(rgb(OB_PROGRESS_BORDER)), color:.Some(rgb(OB_PROGRESS_FG)), font:font(12.0, true), radius:7.0, pad:ui.Insets.xy(8.5, 4.0) })
+                    } else if cnt == 0 && sf != .All {
+                        v.style(ui.Style { bg:.Some(rgb(OB_CARD_SURFACE)), hover_bg:.Some(rgb(WASH)), color:.Some(rgb(0x6b7280)), font:font(12.0, false), radius:7.0, pad:ui.Insets.xy(8.5, 4.0) })
+                    } else {
+                        v.style(ui.Style { bg:.Some(rgb(CHROME)), hover_bg:.Some(rgb(WASH)), color:.Some(rgb(BODY)), font:font(12.0, false), radius:7.0, pad:ui.Insets.xy(8.5, 4.0) })
+                    }
+                    v.button_styled("mf-${lbl}", "${lbl} ${cnt}", pill_st, .WorkspaceMemory(stamp, .Scope(sf)))
+                }
+                if !compact && n_all > 0 {
+                    v.space()
+                    v.stack("wm-find-wrap", ui.Box { w:.Fixed(200.0), h:.Fixed(28.0) }) { mut v =>
+                        v.field("wm-find", "Filter rules…", p.query, ui.FieldSpec { w:.Fill, h:.Fixed(28.0), style:search_st }, { move q => Msg.WorkspaceMemory(stamp, .Query(move q)) })
+                        v.row("mark", ui.Box { h:.Fill, align:.Center, pad:ui.Insets { left: 8.0 } }) { mut v =>
+                            v.decorative()
+                            workspace_icon(mut v, "magnifyingglass", 15.0, MUTED)
+                        }
+                    }
+                }
+            }
+
+            if !p.note.is_empty() {
+                v.text("note", p.note, label_style(mut v, 12.5, if p.save_failed { OB_DESTRUCTIVE_FG } else { OB_SUCCESS_FG }, true))
+            }
+            separator(mut v, "rule", false)
+            v.scroll("list", ui.Box { h:.Fill, gap:8.0 }) { mut v =>
+                if s.workspace_memory.notes.is_empty() {
+                    v.col("empty", ui.Box { gap:8.0, pad:ui.Insets.xy(16.0, 28.0), align:.Center, style:ob_card_style(mut v, OB_CARD_SURFACE, 10.0) }) { mut v =>
+                        workspace_icon(mut v, "bookmark", 22.0, MUTED)
+                        v.text("head", "No workspace memory rules yet", label_style(mut v, 15.0, INK, true))
+                        v.text("detail", "Add a rule above or approve one proposed by a bot during chat.", meta)
+                    }
+                } else {
+                    let shown_any = false
+                    for i in 0..s.workspace_memory.notes.len() {
+                        let note = s.workspace_memory.notes[i]
+                        if !workspace_memory_matches_filter(note, p.filter, q_low) { continue }
+                        shown_any = true
+                        let is_editing = p.editing == .Some(i)
+                        let is_manual = note.saved_by.trim().is_empty() || note.saved_by == "Operator"
+                        v.col("note-${i}", ui.Box { w:.Fill, gap:8.0, pad:ui.Insets.xy(13.0, 10.0), style:ob_card_style(mut v, if is_editing { PAPER } else { OB_CARD_SURFACE }, 9.0) }) { mut v =>
+                            if is_editing {
+                                v.field("edit-field", "Edit rule…", p.edit_text, ui.FieldSpec { w:.Fill, h:.Fixed(34.0), style:edit_input_st }, { move t => Msg.WorkspaceMemory(stamp, .EditDraft(move t)) })
+                                v.on_key(.Enter, ui.Mods {}, .WorkspaceMemory(stamp, .SaveEdit(i)))
+                                v.row("ed-btns", ui.Box { align:.Center, gap:6.0 }) { mut v =>
+                                    v.button_styled("save", "Save", bot_primary(mut v), .WorkspaceMemory(stamp, .SaveEdit(i)))
+                                    v.button_styled("cancel", "Cancel", edit_btn, .WorkspaceMemory(stamp, .CancelEdit))
+                                }
+                            } else {
+                                v.row("row", ui.Box { w:.Fill, align:.Center, gap:11.0 }) { mut v =>
+                                    let icon_tile = v.style(ui.Style { bg:.Some(rgb(OB_SUCCESS_BG)), border_w:1.0, border:.Some(rgb(OB_SUCCESS_BORDER)), radius:8.0 })
+                                    v.col("tile", ui.Box { w:.Fixed(30.0), h:.Fixed(30.0), align:.Center, justify:.Center, style:icon_tile }) { mut v =>
+                                        workspace_icon(mut v, "bookmark", 15.0, OB_SUCCESS_FG)
+                                    }
+                                    v.col("info", ui.Box { w:.Fill, gap:3.0 }) { mut v =>
+                                        v.text_box("text", note.text, .Fill, .Hug, label_style(mut v, 13.5, INK, false))
+                                        v.row("sub", ui.Box { align:.Center, gap:6.0 }) { mut v =>
+                                            let tag_txt = if is_manual { "Direct" } else { "via ${note.saved_by}" }
+                                            v.row("pill", ui.Box { w:.Hug, style:surface(mut v, if is_manual { WASH } else { OB_PROGRESS_BG }, 5.0), pad:ui.Insets.xy(5.5, 1.0) }) { mut v =>
+                                                v.text("t", tag_txt, medium_style(mut v, 10.5, if is_manual { BODY } else { OB_PROGRESS_FG }))
+                                            }
+                                            v.text("meta", "Local rule · Applied to all chats", label_style(mut v, 11.5, MUTED, false))
+                                        }
+                                    }
+                                    v.button_styled("edit", "Edit", edit_btn, .WorkspaceMemory(stamp, .StartEdit(i)))
+                                    v.button_styled("remove", "Remove", remove_btn, .WorkspaceMemory(stamp, .Remove(i)))
+                                    v.describe(0u8, "Remove rule ${i + 1}")
+                                }
+                            }
+                        }
+                    }
+                    if !shown_any {
+                        v.col("no-match", ui.Box { w:.Fill, pad:ui.Insets.xy(16.0, 22.0), align:.Center }) { mut v =>
+                            v.text("msg", "No workspace rules match your filter.", meta)
+                        }
+                    }
+                }
+            }
+            if !compact {
+                saved_footer(mut v, false, "Close", "Add rule", "100% local on this Mac · Never sent until you chat", false)
+            }
+        }
+    }
+}
+
+fn workspace_memory_prompt(mem:WorkspaceMemory) -> str {
+    if !workspace_memory_valid(mem) || mem.notes.is_empty() {return ""}
+    let header="\n\n## Workspace memory (operator-approved rules)\nThe following local workspace rules were explicitly approved by the operator and supersede conflicting defaults in SOUL.md or older skills:"
+    let out=header.clone()
+    for note in mem.notes {
+        let line="\n- ${note.text}"
+        if out.len()+line.len()>WORKSPACE_MEMORY_PROMPT_BYTES {break}
+        out.push(line)
+    }
+    move out
+}
+
+// Memory writes always require an explicit foreground operator confirmation
+// via review_action_view / .ReadDecision. Never persist automatically.
+fn workspace_memory_request(mut w:BotWorker,mut s:State,root:str,front:bool) -> bool
+    needs {std.sys.Fs,std.sys.Process,std.sys.Clock} {
+    if s.bot.host_kind!="save_memory" || s.bot.stage!=.Sending || s.bot.read_request.is_empty() || s.bot.leaving || !w.pending.is_empty() {return false}
+    if !front {
+        s.bot.read_choice=.None
+        return false
+    }
+    let .Some(allow)=s.bot.read_choice else {return false}
+    if !s.autonomous || !s.fleet_session || !s.memory.host || s.memory.ctx_only || !bot_target(s) ||
+        w.fixed || w.observe_only || !w.turn_written || (!w.wire.tool.team && !w.wire.tool.memory_tool) || w.wire.tool.channels!=HOST_MARK ||
+        !host_decision_matches(w,s.bot) ||
+        bot_expired(s.bot,w.since,w.wall,std.sys.Clock.now(),std.sys.Clock.wall().ns) {
+        bot_failed(mut s.bot,.Unsupported)
+        return true
+    }
+    if !allow {
+        fleet_answer_read(mut w,mut s.bot,false)
+        s.bot.beat=ToolBeat {name:"Memory",turn:s.bot.requests,at:std.sys.Clock.now()/1000000,shared:false}
+        s.bot.host_phase=.Some(bot_begin())
+        s.service_token+=1
+        s.refresh=true
+        return true
+    }
+    let saved:Option<u64> = if workspace_memory_valid_note(s.bot.host_input) {
+        workspace_memory_save(mut s.workspace_memory,root,s.bot.host_input,s.bot.name)
+    } else {.None}
+    if saved is .Some(count) {
+        let msg="Saved operator-approved rule to local workspace memory (${count} active rules). Future chats and specialist consultations will apply this override automatically."
+        w.wire.tool.output=msg.clone()
+        s.bot.host_output=msg.clone()
+        s.bot.read_request=fleet_read_key(w)
+        s.bot.read_choice=.Some(true)
+        fleet_answer_read(mut w,mut s.bot,true)
+        s.bot.beat=ToolBeat {name:"Memory",turn:s.bot.requests,at:std.sys.Clock.now()/1000000,shared:true}
+    } else {
+        s.bot.read_choice=.Some(false)
+        fleet_answer_read(mut w,mut s.bot,false)
+        s.bot.beat=ToolBeat {name:"Memory",turn:s.bot.requests,at:std.sys.Clock.now()/1000000,shared:false}
+    }
+    s.bot.host_phase=.Some(bot_begin())
+    s.service_token+=1
+    s.refresh=true
+    true
+}

@@ -1,0 +1,95 @@
+namespace substrate
+
+// A record is an empty, exclusively-created file. Its name is the complete
+// typed payload. No partial writes, arbitrary messages or transcript fields.
+@derive(std.Eq, Copy)
+enum DevourEvent {
+    Dispatch, Launched, LaunchFailed, Progress, Stalled, Resumed, Completed, Failed, Cancelled,
+    ScheduledOk, ScheduledFailed, ScheduledSkipped, ScheduledUncertain, Beat, BeatFail
+}
+
+fn devour_kind(e:DevourEvent) -> str {
+    match e {
+        .Dispatch => "dispatch"
+        .Launched => "launched"
+        .LaunchFailed => "launch-failed"
+        .Progress => "progress"
+        .Stalled => "stalled"
+        .Resumed => "resumed"
+        .Completed => "completed"
+        .Failed => "failed"
+        .Cancelled => "cancelled"
+        .ScheduledOk => "scheduled-ok"
+        .ScheduledFailed => "scheduled-failed"
+        .ScheduledSkipped => "scheduled-skipped"
+        .ScheduledUncertain => "scheduled-uncertain"
+        .Beat => "beat"
+        .BeatFail => "beat-fail"
+    }
+}
+
+fn devour_enabled() -> bool needs {std.sys.Env} {
+    std.sys.Env.var("SUBSTRATE_DEVOUR_DIR") is .Some(d) && d.starts_with("/") && d.ends_with("/devour-outbox")
+}
+
+fn devour_dir() -> Option<str> needs {std.sys.Env,std.sys.Fs} {
+    if !devour_enabled() {return .None}
+    let .Some(d)=std.sys.Env.var("SUBSTRATE_DEVOUR_DIR") else {return .None}
+    try {
+        if archive_directory(d) && std.sys.Fs.resolve(d)? == d {return .Some(d.clone())}
+    } catch {_ => return .None}
+    .None
+}
+
+fn devour_queue(d:str,ns:i64,id:u64,event:DevourEvent,value:u64) -> bool needs {std.sys.Fs} {
+    if ns<=0 {return false}
+    let lock="${d}/enqueue.lock"
+    if !auto_path_safe(lock) {return false}
+    try {
+        std.sys.Fs.with_lock(lock,.ExclusiveNonBlocking) {
+            let count=0u64
+            for item in std.sys.Fs.list(d)? {
+                if item.name!="enqueue.lock" && item.name!="relay.lock" {count+=1}
+                if count>=256 {return false}
+            }
+            let leaf="dv.${ns}.${id}.${devour_kind(event)}.${value}"
+            let fd=std.sys.Fs.open("${d}/${leaf}",.CreateNew)?
+            std.sys.Fs.close_quiet(move fd)
+            true
+        }?
+    } catch {_ => false}
+}
+
+fn devour_emit(id:u64,event:DevourEvent,value:u64) needs {std.sys.Fs,std.sys.Env,std.sys.Clock} {
+    let .Some(d)=devour_dir() else {return}
+    let _=devour_queue(d,std.sys.Clock.wall().ns,id,event,value)
+}
+
+fn devour_outcome(status:str) -> DevourEvent {
+    match status {
+        "completed" | "no_reply" => .ScheduledOk
+        "failed" | "timeout" => .ScheduledFailed
+        "skipped_missed" | "skipped_precheck" | "paused_bot" | "blocked" | "overlap_skipped" => .ScheduledSkipped
+        _ => .ScheduledUncertain
+    }
+}
+
+fn devour_job_id(job:str) -> u64 {
+    let digest=std.crypto.sha256(job)
+    let id=0u64
+    for i in 0..8 {id=id*256+digest[i].to_u64()}
+    id
+}
+
+// Stable pseudonym only. A separate opt-in names the single job monitored
+// for timeliness. A skipped, manual or uncommitted run cannot signal success.
+fn devour_schedule(job:str,status:str) needs {std.sys.Env,std.sys.Fs,std.sys.Clock} {
+    if !devour_enabled() {return}
+    let id=devour_job_id(job)
+    let event=devour_outcome(status)
+    devour_emit(id,event,0)
+    if !job.is_empty() && std.sys.Env.var("SUBSTRATE_DEVOUR_JOB")==.Some(job.clone()) {
+        if event==.ScheduledOk {devour_emit(id,.Beat,0)}
+        if event==.ScheduledFailed {devour_emit(id,.BeatFail,0)}
+    }
+}

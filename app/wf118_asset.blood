@@ -1,0 +1,56 @@
+namespace substrate
+
+// A reviewer context is authoritative for exactly one asset-version pair.
+// Store only its asset projection in this MCP process, never raw version fields.
+fn wf118_asset_from_context(raw:str,version:str,expected:str)->str {
+    if !wf_record_id_valid(version) {return ""}
+    let doc=try {std.json.decode<std.json.Value>(raw)?} catch {_=>return ""}
+    if !unique_object_tree(doc) || !wf_hub_envelope_ok(doc) {return ""}
+    let payload=if rpc_has(doc,"structuredContent") {rpc_field(doc,"structuredContent")} else {
+        let .List {items}=rpc_field(doc,"content") else {return ""}
+        if items.len()!=1 {return ""}
+        try {std.json.decode<std.json.Value>(rpc_text(items[0],"text"))?} catch {_=>return ""}
+    }
+    if !unique_object_tree(payload) || !wf_hub_envelope_ok(payload) || rpc_field(payload,"ok").as_bool()!=.Some(true) {return ""}
+    let ctx=rpc_field(rpc_field(payload,"data"),"context")
+    let asset=rpc_field(ctx,"asset")
+    let v=rpc_field(ctx,"version")
+    let id=rpc_text(ctx,"assetId")
+    if !wf_record_id_valid(id) || (!expected.is_empty() && id!=expected) ||
+        rpc_text(ctx,"versionId")!=version || rpc_text(v,"versionId")!=version ||
+        rpc_text(asset,"assetId")!=id || rpc_text(v,"assetId")!=id {return ""}
+    let body="{\"ok\":true,\"data\":{\"source\":\"template_review_get_review_context\",\"version_id\":${std.json.encode(version)},\"version_history_included\":false,\"asset\":${asset.encode()}}}"
+    "{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(body)}}],\"structuredContent\":${body}}"
+}
+
+fn wf118_asset_matches(raw:str,id:str,version:str)->bool {
+    if raw.is_empty() || !wf_record_id_valid(id) {return false}
+    let doc=try {std.json.decode<std.json.Value>(raw)?} catch {_=>return false}
+    let data=rpc_field(rpc_field(doc,"structuredContent"),"data")
+    rpc_text(rpc_field(data,"asset"),"assetId")==id &&
+        (version.is_empty() || rpc_text(data,"version_id")==version)
+}
+
+fn wf118_dispatch(sess:WfHubSession,name:str,raw:str,last:str)->Result<str,str>
+    needs {std.sys.Fs,std.sys.Process,std.sys.Clock} {
+    if name!="template_review_get_asset" {return wf_review_dispatch(sess,name,raw)}
+    if !wf_hub_session_tool_allowed(sess,name) || !sess.token.starts_with("ms_tok_") {return .Err("Asset outside session scope.")}
+    let args=try {std.json.decode<std.json.Value>(raw)?} catch {_=>return .Err("Invalid asset request.")}
+    let id=rpc_text(args,"asset_id")
+    let version=rpc_text(args,"version_id")
+    if !unique_object_tree(args) || !wf_record_id_valid(id) || (rpc_has(args,"version_id") && !wf_record_id_valid(version)) {
+        return .Err("Invalid asset or version ID.")
+    }
+    if version.is_empty() && rpc_has(args,"versions_limit") {return wf_hub_call_proxy(sess,name,raw)}
+    if rpc_has(args,"versions_limit") {return .Err("Review context does not include version history. Omit versions_limit.")}
+    if wf118_asset_matches(last,id,version) {return .Ok(last.clone())}
+    if version.is_empty() {return wf_hub_call_proxy(sess,name,raw)}
+    let request="{\"version_id\":${std.json.encode(version)}}"
+    let response=match wf_hub_call_proxy(sess,"template_review_get_review_context",request) {
+        .Ok(r)=>r
+        .Err(e)=>return .Err(e)
+    }
+    let projected=wf118_asset_from_context(response,version,id)
+    if projected.is_empty() {return .Err("Review context did not verify this asset and version pair.")}
+    .Ok(move projected)
+}

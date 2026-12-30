@@ -1,0 +1,38 @@
+namespace substrate
+
+// Read the pinned sibling as data. Do not launch, import or modify it.
+fn bot_handoff() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let root = "../substrate-blood-diagnostics"
+    try {
+        for row in [
+            ("sources.sha256","8222138ea3afd81c95785d2e556956d6ea69143ebf34ec24d369f41ad4136b79",183u64),
+            ("frames.sha256","ebf18835394f96bf7868a8db69707c56696de1ed3818e934c3a3d73520474a0c",281u64),
+            ("views.sha256","786ef004fc44712dc857e251593d9890067db2c5bef580e89128ef6482ac42e8",54u64)
+        ] {
+            let (name,digest,count) = row
+            let manifest = handoff_read(root,"evidence/native/${name}",1048576)?.to_str()?
+            if output_digest(manifest) != digest || !manifest.ends_with("\n") { return 1u8 }
+            let checked: Vec<str> = []
+            for line in manifest.split("\n") {
+                if line.is_empty() { continue }
+                let cols = line.split("  ")
+                if cols.len() != 2 || !sub_digest(cols[0]) || checked.contains(cols[1]) || checked.len() >= count { return 2u8 }
+                let path = cols[1]
+                let saved = handoff_read(root,path,67108864)?
+                if std.enc.hex_str_in(std.crypto.sha256(saved.view_of()),.Lower) != cols[0] { return 1u8 }
+                if name != "sources.sha256" || path.starts_with("evidence/") || path.starts_with("fixtures/") ||
+                    path == "contracts.json" || path == "package.lock" {
+                    let ours = handoff_read(".",path,67108864)?
+                    if std.enc.hex_str_in(std.crypto.sha256(ours.view_of()),.Lower) != cols[0] {
+                        up_print("Changed input or view ${path}")?
+                        return 1u8
+                    }
+                }
+                checked.push(path.clone())
+            }
+            if checked.len() != count { return 1u8 }
+            up_print("Matched ${count} diagnostic handoff entries in ${name}.")?
+        }
+        0u8
+    } catch { _ => 2u8 }
+}

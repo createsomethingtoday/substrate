@@ -1,0 +1,107 @@
+namespace substrate
+
+// A digest-shaped key is never authority. The in-memory capability comes
+// only from a verified activation record or a disconnected test fixture.
+fn activation_key(key:str) -> bool {
+    key.len() == 73 && key.starts_with("imported/") && sub_digest(key[9..key.len()])
+}
+
+fn activation_valid(a:ActivatedBot) -> bool {
+    sub_digest(a.hash) && a.key == "imported/${a.hash}" &&
+        !a.name.is_empty() && a.name.len() <= 64 && daily_role_valid(a.name) &&
+        !a.role.is_empty() && daily_role_valid(a.role)
+}
+
+fn activation_eligible(s:State,e:Entry) -> bool {
+    let .Some(bot) = roster_identity(s,e.key) else { return s.roster.is_empty() && s.activation.is_none() && bot_eligible(e) }
+    !s.local && !s.activation_review && s.daily_enabled && activation_valid(bot) &&
+        e.kind == .Bot && e.key == bot.key && e.name == bot.name
+}
+
+fn activation_route(b:BotChat) -> bool {
+    if b.fleet_context.is_some() {return fleet_route(b)}
+    let .Some(bot) = b.imported else { return !bot_role(b.key).is_empty() }
+    b.route == .Codex && !b.sample_check && activation_valid(bot) && bot.name == b.name &&
+        b.key == bot.key && b.config.role == bot.role && b.config.agent == .Codex && daily_config_valid(b.config)
+}
+
+fn activation_bound(s:State) -> bool {
+    let identity = roster_identity(s,s.bot.key)
+    s.bot.imported == identity && (if identity.is_some() {activation_route(s.bot)} else {s.roster.is_empty() && s.activation.is_none()})
+}
+
+fn activation_state(bot:ActivatedBot) -> State {
+    let entry = Entry {key:bot.key.clone(),name:bot.name.clone(),summary:"Imported · Local role",color:0x33735c}
+    let space = Space {entry:move entry,chats:[Chat {title:"Home Chat"}]}
+    let config = DailyConfig {role:bot.role.clone()}
+    State {desk:Desk {spaces:[move space]},bot:BotChat {enabled:true},activation:.Some(bot.clone()),
+        daily_enabled:true,preferences:[DailyPreference {key:bot.key.clone(),config:move config}]}
+}
+
+// Restoring a model preference must never alter the reviewed identity or
+// revive a provider session. A stale model requires a fresh catalog check.
+fn activation_restore(bot:ActivatedBot,root:str = STORE_DIR) -> State needs {std.sys.Fs} {
+    let s = activation_state(bot)
+    let config = daily_load(root,bot.key)
+    if config.agent == .Codex && config.role.is_empty() {
+        config.role = bot.role.clone()
+        s.preferences[0].config = move config
+    }
+    move s
+}
+
+fn activation_commit(mut s:State,root:str = IMPORT_HOME,settings:str = STORE_DIR) needs {std.sys.Fs} {
+    if !s.activation_review || !s.activation_pending { return }
+    s.activation_pending = false
+    let .Some(bot) = s.activation.clone() else { return }
+    if !activation_save(bot,root) {
+        s.notice = "Couldn’t activate. Review the package again or reopen an existing activation."
+        return
+    }
+    s = activation_restore(bot,settings)
+}
+
+fn activation_open(hash:str,review:bool) -> u8 needs {DeviceNative,ConnectorPrompt,FleetKeychain,std.os.Libc,std.Unsafe,ui.WindowHost,std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Env,std.sys.Stdio} {
+    if review {
+        let .Some(bot) = activation_candidate(hash) else {
+            std.sys.Stdio.eprintln("Check the staged package. Use a Codex bot with a visible role of up to 240 UTF-16 units.")
+            return 2u8
+        }
+        return desktop_run(State {desk:new_desk(),activation:.Some(move bot),activation_review:true})
+    }
+    let .Some(bot) = activation_load(hash) else {
+        std.sys.Stdio.eprintln("No verified activation. Check the original package and activation record.")
+        return 2u8
+    }
+    desktop_run(activation_restore(bot))
+}
+
+fn activation_connection(mut runner:ui.app.Runner<ui.app.Main,Msg>,mut s:State) -> bool needs {ui.WindowHost} {
+    if s.activation.is_none() || s.activation_review || s.bot.at.is_some() || s.service.is_some() { return false }
+    let control = bot_page().child("providers").child("detail").child("actions").child("connect")
+    runner.next(mut s,shell,draw,on) && host_press(mut runner,provider_button()) &&
+        runner.next(mut s,shell,draw,on) && s.service == .Some(.Codex) && host_press(mut runner,control) &&
+        runner.next(mut s,shell,draw,on) && runner.next(mut s,shell,draw,on) &&
+        bot_target(s) && bot_visible(s) && s.bot.stage == .Connecting && s.bot.session == s.service_token &&
+        !s.bot.account_checked && !s.bot.open_requested && s.bot.requests == 0 &&
+        history_host_focused(mut runner,bot_page().child("bot-title").child("end"))
+}
+
+fn activation_transition(mut s:State,root:str = IMPORT_HOME,settings:str = STORE_DIR) needs {std.sys.Fs} {
+    if !s.activation_requested || !s.package_saved { return }
+    s.activation_requested = false
+    let .Some(p) = s.package_preview.clone() else { return }
+    if p.activated {
+        let .Some(bot) = activation_load(p.sha256,root) else {
+            s.notice = "Saved activation changed. Check the staged files."
+            return
+        }
+        s = activation_restore(bot,settings)
+        return
+    }
+    let .Some(bot) = activation_candidate(p.sha256,root) else {
+        s.notice = "Check the saved copy and role. Use one visible role up to 240 UTF-16 units."
+        return
+    }
+    s = State {desk:new_desk(),activation:.Some(move bot),activation_review:true}
+}

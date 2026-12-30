@@ -1,0 +1,33 @@
+namespace substrate
+
+const IMPORT_SCHEMA_SAMPLE: str = "{\"schemaVersion\":1,\"name\":\"Synthetic bot\",\"purpose\":\"Preview only\",\"agentHint\":\"codex\",\"skills\":[{\"name\":\"review\"}],\"tools\":[{\"id\":\"docs\",\"name\":\"Docs\",\"url\":\"https://example.invalid/mcp\",\"headerNames\":[\"Authorization\"]}],\"connectors\":[{\"kind\":\"github\"}],\"schedules\":[{\"id\":\"daily\",\"name\":\"Daily\",\"prompt\":\"Review\",\"rrule\":\"FREQ=DAILY\",\"results\":\"chat\"}],\"eventSuggestions\":[{\"id\":\"mention\",\"name\":\"Mention\",\"prompt\":\"Read\",\"source\":\"slack\",\"event\":\"mentioned\",\"results\":\"thread\"}],\"memory\":[{\"topic\":\"notes\"}],\"avatar\":{\"image\":\"avatar.png\"}}"
+
+test "import schema projects only inert v1 definition fields" {
+    let .Some(d) = import_definition(IMPORT_SCHEMA_SAMPLE) else { assert false; return }
+    assert d.name == "Synthetic bot" && d.purpose == "Preview only" && d.agent == "codex"
+    assert d.skills == ["review"] && d.memory == ["notes"]
+    assert d.tools == ["Docs"] && d.connectors == ["github"]
+    assert d.schedules == ["Daily"] && d.events == ["Mention"] && d.avatar
+    let mascot = IMPORT_SCHEMA_SAMPLE.replace("\"image\":\"avatar.png\"","\"mascot\":\"A1\",\"color\":\"#aabbcc\",\"outfit\":\"tie\"")
+    let .Some(m) = import_definition(mascot) else { assert false; return }
+    assert !m.avatar
+}
+
+test "import schema rejects unknown malformed duplicate and executable fields" {
+    for raw in ["", "{", "null", "[]", "{}",
+        IMPORT_SCHEMA_SAMPLE.replace("\"schemaVersion\":1","\"schemaVersion\":2"),
+        IMPORT_SCHEMA_SAMPLE.replace("\"schemaVersion\":1","\"schemaVersion\":1,\"schemaVersion\":1"),
+        IMPORT_SCHEMA_SAMPLE.replace("\"purpose\":\"Preview only\"","\"purpose\":null"),
+        IMPORT_SCHEMA_SAMPLE.replace("\"name\":\"review\"","\"name\":\"../escape\""),
+        IMPORT_SCHEMA_SAMPLE.replace("\"name\":\"review\"","\"name\":\"con\""),
+        IMPORT_SCHEMA_SAMPLE.replace("\"name\":\"review\"","\"name\":\"review\",\"command\":\"run\""),
+        IMPORT_SCHEMA_SAMPLE.replace("{\"topic\":\"notes\"}","{\"topic\":\"notes\"},{\"topic\":\"notes\"}"),
+        IMPORT_SCHEMA_SAMPLE.replace("\"id\":\"daily\"","\"id\":\"daily\",\"enabled\":true"),
+        IMPORT_SCHEMA_SAMPLE.replace("\"event\":\"mentioned\"","\"event\":\"unknown\""),
+        IMPORT_SCHEMA_SAMPLE.replace("https://example.invalid/mcp","https://user:secret@example.invalid/mcp"),
+        IMPORT_SCHEMA_SAMPLE.replace("https://example.invalid/mcp","file:///tmp/test"),
+        IMPORT_SCHEMA_SAMPLE.replace("\"image\":\"avatar.png\"","\"image\":\"../avatar.png\""),
+        IMPORT_SCHEMA_SAMPLE.replace("\"agentHint\":\"codex\"","\"agentHint\":\"unknown\""),
+        IMPORT_SCHEMA_SAMPLE.replace("\"headerNames\":[\"Authorization\"]","\"headerNames\":[\"Bad Header\"]")
+    ] { assert import_definition(raw).is_none() }
+}

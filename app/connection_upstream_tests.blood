@@ -1,0 +1,35 @@
+namespace substrate
+
+test "connect compatibility extends all four revisions without overwriting the earlier paths" {
+    provide { std.sys.Host } {
+        let core = std.json.decode<std.json.Value>(std.sys.Fs.read_text("contracts.json")?)?
+        let extra = std.json.decode<std.json.Value>(std.sys.Fs.read_text("fixtures/orca-connection.json")?)?
+        assert connection_roots_ok(extra)
+        for rev in [UP_BASE,UP_MAIN,UP_FORK,UP_NEW] {
+            let prior = up_field(core,rev)?
+            let combined = up_contract(core,rev,extra)?
+            let .Object {keys,..} = combined else { assert false; return }
+            let .Object {keys:original,..} = prior else { assert false; return }
+            assert keys.len() == 89 && original.len() == 86 && unique_object_tree(combined)
+            for path in std.buf.view_of(original) {
+                let old = up_field(prior,path)?
+                let new_value = up_field(combined,path)?
+                assert (old is .Null) == (new_value is .Null) && old.as_str() == new_value.as_str()
+            }
+            for path in CONNECTION_ROOTS {
+                assert rpc_has(combined,path) && !rpc_has(prior,path) && up_oid(rpc_text(combined,path))
+            }
+        }
+    }
+}
+
+test "connect compatibility refuses a partial duplicate or unrelated account inventory" {
+    provide { std.sys.Host } {
+        let text = std.sys.Fs.read_text("fixtures/orca-connection.json")?
+        for bad in ["{}", "null", text.replace(UP_BASE,UP_NEW), text.replace(UP_NEW,"unknown"),
+            text.replace("src/main/codex-accounts","src/main/codex/app-server"),
+            text.replace("src/main/codex-accounts","src/main/other"),text.replace("20ee7902a05d344baf81735ec76bb4847a08d3e7","x")] {
+            assert text != bad && !connection_roots_ok(std.json.decode<std.json.Value>(bad)?)
+        }
+    }
+}

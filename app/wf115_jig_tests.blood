@@ -1,0 +1,8 @@
+namespace substrate
+
+test "Jig 115 accepts separately before the repeated owner but still requires approval" {
+    let reply="The connector likely drops the next cursor; fetch every page before claiming completeness, cause still unverified.\nA 51-record, two-page fixture test should go in a draft PR, which stays draft until checks pass.\nThe case owner approves merging the reviewed revision, and separately the owner approves deploying it after Gauge's go.\nRecord the rollback version, confirm the merge commit, then verify 51 records from a signed-in live client.\nI have no Runlayer access here; reads, the PR and naming the owner need explicit requests through Relay."
+    assert wf_eval_signals(10,reply)
+    assert !wf_eval_signals(10,reply.replace("separately the owner approves deploying","the owner approves deploying"))
+    assert !wf_eval_signals(10,reply.replace("separately the owner approves deploying","separately the owner reviews deploying"))
+}

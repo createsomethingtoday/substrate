@@ -1,0 +1,77 @@
+namespace substrate
+
+test "wf120 hold checklist follows native verification and preserves ticket concerns" {
+    provide { std.sys.Host } {
+        let root = auto_test_dir("wf120-hold")
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let c = WfReviewCase {
+            case_id: "wf-reckjVma6Iid5A3jl", asset_id: "recmJjy9etkVoIBhA", version_id: "reckjVma6Iid5A3jl",
+            manual_checks: "1. Hold and ticket: list_comments succeeded but returned no review comments (only a review_started event), so hold_note_verified=false. The version record shows ZD Status New = 'hold' and Zendesk URL is null. Blood must verify the hold and any owner hold note via get_ticket_thread or get_version. 2. Console errors: inspect /platform. 3. Reviewer ownership: confirm reassignment.",
+            evidence_summary: "Original review evidence."
+        }
+        // CLI applies the same native reconciliation before storing its JSON case.
+        let cli = c.clone()
+        wf120_apply_hold(mut cli, WfHoldCheck { verified: true, has_hold: false })
+        assert cli.hold_note_verified && !cli.has_hold_note
+        assert !cli.manual_checks.contains("hold_note_verified=false")
+        assert !cli.manual_checks.contains("No owner hold note")
+        assert wf_review_save_case(root, c)
+        assert wf_review_update_hold(root, c.version_id, WfHoldCheck { verified: true, has_hold: false, note: "Verified 0 live comments." }, 123)
+        let saved = wf_review_load_cases(root).cases[0]
+        assert !saved.manual_checks.contains("hold_note_verified=false")
+        assert !saved.manual_checks.contains("Blood must verify the hold")
+        assert saved.manual_checks.contains("ZD Status New = 'hold' and Zendesk URL is null")
+        assert saved.manual_checks.contains("Console errors: inspect /platform")
+        assert saved.manual_checks.contains("Reviewer ownership: confirm reassignment")
+        assert !saved.manual_checks.contains("No owner hold note")
+        assert wf_review_update_hold(root, c.version_id, WfHoldCheck { verified: true, has_hold: true, note: "Hold detected." }, 124)
+        let held = wf_review_load_cases(root).cases[0]
+        assert held.manual_checks.contains("Owner hold note is present")
+        assert !held.manual_checks.contains("No owner hold note")
+        assert wf_review_update_hold(root, c.version_id, WfHoldCheck { verified: false, note: "Lookup failed." }, 125)
+        let failed = wf_review_load_cases(root).cases[0]
+        assert failed.manual_checks.contains("Live owner hold-note check is unverified")
+        assert !failed.manual_checks.contains("Owner hold note is present")
+        assert failed.has_hold_note && !failed.hold_note_verified
+        assert failed.manual_checks.contains("Reviewer ownership: confirm reassignment")
+        assert failed.manual_checks.contains("Console errors: inspect /platform")
+        assert failed.manual_checks.contains("ZD Status New = 'hold' and Zendesk URL is null")
+        let mixed = "1. Console errors: inspect /platform\n2. Hold note: hold_note_verified=false\n3. ZD Status New = 'hold', hold_note_verified=false; verify ticket status via get_ticket_thread\n4. Use list_comments to inspect reviewer attribution\n5. Reviewer ownership: confirm reassignment"
+        let normalized = wf120_hold_manual_checks(mixed, WfHoldCheck { verified: true })
+        assert normalized.contains("Console errors: inspect /platform")
+        assert normalized.contains("ZD Status New = 'hold'")
+        assert normalized.contains("ticket status") && normalized.contains("get_ticket_thread")
+        assert normalized.contains("Use list_comments to inspect reviewer attribution")
+        assert normalized.contains("Reviewer ownership: confirm reassignment")
+        assert !normalized.contains("hold_note_verified=false")
+        assert normalized == wf120_hold_manual_checks(normalized, WfHoldCheck { verified: true })
+        assert wf120_hold_manual_checks("", WfHoldCheck { verified: true }).is_empty()
+        assert wf120_hold_manual_checks("Hold note: hold_note_verified=false", WfHoldCheck { verified: true }).is_empty()
+        let legacy = c.clone()
+        legacy.hold_note_verified = true
+        legacy.has_hold_note = false
+        let shown = wf_review_display(legacy)
+        assert !shown.manual_checks.contains("hold_note_verified=false")
+        assert shown.manual_checks.contains("Console errors: inspect /platform")
+        assert legacy.manual_checks.contains("hold_note_verified=false")
+        let ui_state = auto_ui_fixture()
+        ui_state.wf_inbox.cases = [saved.clone()]
+        wf_inbox_invalidate_hold_mem(mut ui_state, c.version_id)
+        assert !ui_state.wf_inbox.cases[0].hold_note_verified
+        assert ui_state.wf_inbox.cases[0].manual_checks.contains("Live owner hold-note check is unverified")
+        assert !ui_state.wf_inbox.cases[0].manual_checks.contains("No owner hold note")
+        ui_state.wf_inbox.dirty = true
+        wf_inbox_sync(mut ui_state, root)
+        assert !ui_state.wf_inbox.cases[0].hold_note_verified
+        assert ui_state.wf_inbox.cases[0].manual_checks.contains("Live owner hold-note check is unverified")
+    }
+}
+
+test "wf120 resolved hold leaves no dangling numbered task or stale cross-reference" {
+    let clear=WfHoldCheck {verified:true}
+    let cleaned=wf120_hold_manual_checks("1. Verify the hold note.\n2. Inspect the tablet layout.\n3. ZD Status New = 'hold', hold_note_verified=false",clear)
+    assert !cleaned.starts_with("1\n")
+    assert !cleaned.contains("reconciled below")
+    assert cleaned.contains("Inspect the tablet layout.") && cleaned.contains("ZD Status New = 'hold'")
+    assert wf120_hold_manual_checks("1. Verify the hold note.",clear).is_empty()
+}

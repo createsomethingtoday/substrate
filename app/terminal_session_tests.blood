@@ -1,0 +1,214 @@
+namespace substrate
+
+fn console_wait(mut c:Console,mut job:HostJob,needle:str) -> bool needs {std.sys.Process,std.sys.Clock} {
+    let until=std.sys.Clock.now()+3000000000
+    while std.sys.Clock.now()<until {
+        console_io(mut c,mut job)
+        if c.output.contains(needle) {return true}
+        if c.ended {return false}
+        std.sys.Clock.sleep(std.time.millis(15))
+    }
+    false
+}
+
+test "interactive terminal real PTY persists state reads stdin interrupts and exits" {
+    provide {std.sys.Host} {
+        let jobs = Vec.new<HostJob>()
+        defer host_shutdown(move jobs)
+        assert console_spawn(mut jobs,"/private/tmp",1)
+        let c = Console {}
+        assert console_wait(mut c,mut jobs[0],"›")
+        c.pending="tty; export A=sample; cd /; read answer; echo $$A\n"
+        assert console_wait(mut c,mut jobs[0],"/dev/ttys")
+        c.pending="hello\n"
+        assert console_wait(mut c,mut jobs[0],"\nsample")
+        c.pending="echo $$answer; pwd; sleep 15\n"
+        assert console_wait(mut c,mut jobs[0],"\nhello\n/\n")
+        c.pending="\u{3}"
+        console_io(mut c,mut jobs[0])
+        std.sys.Clock.sleep(std.time.millis(100))
+        c.pending="echo done-$$A; exit\n"
+        assert console_wait(mut c,mut jobs[0],"done-sample")
+        let _ = console_wait(mut c,mut jobs[0],"never")
+        assert c.ended
+    }
+}
+
+test "interactive terminal controls preserve chat and close the session on switch" {
+    provide {std.sys.Host,ui.WindowHost} {
+        let s=extension_fixture()
+        bot_test_event(mut s,.Draft("Unsent chat"))
+        let scene=ui.Scene.open<Msg>(4096,550.0,460.0)
+        scene.prefer(.Instant)
+        frame(mut scene,s)
+        let page=bot_page()
+        assert capture(s,"plan/console-entry",550,460)
+        assert click(mut scene,mut s,page.child("bot-title").child("shell-open").child("action"))
+        assert s.console.open && scene.focused()==console_key()
+        bot_test_event(mut s,.Console("edit","echo local"))
+        bot_test_event(mut s,.Console("run",""))
+        assert s.console.pending=="echo local\n" && s.bot.draft=="Unsent chat" && s.bot.requests==0
+        s.console.pending=""
+        s.console.output="› pwd\n/private/tmp\n› "
+        assert capture(s,"plan/console-local",550,460)
+        s.console.request="fixture"
+        s.observed_at=340000000
+        s.console.output="Checking the project…\n"
+        s.console.step=3
+        s.console.command="blood check felt"
+        assert capture(s,"plan/console-review",550,460)
+        assert capture(s,"plan/console-review",1120,740)
+        s.console.command="cp swatch.png \"$$SUBSTRATE_PREVIEW\""
+        s.console.output=""
+        assert capture(s,"plan/console-preview",550,460)
+        s.console.pending=""
+        bot_test_event(mut s,.Console("edit","first\nsecond"))
+        bot_test_event(mut s,.Console("run",""))
+        assert s.console.pending.is_empty()
+        bot_test_event(mut s,.Console("close",""))
+        assert s.console.decline && s.console.result.is_empty()
+        let jobs=Vec.new<HostJob>()
+        defer host_shutdown(move jobs)
+        s.console.session+=1
+        console_step(mut s,mut jobs)
+        assert !s.console.open && jobs.is_empty()
+    }
+}
+
+test "interactive terminal bot request runs once and binds the result to the provider call" {
+    provide {std.sys.Host} {
+        if std.sys.Env.var("SUBSTRATE_HOST_PEER")!=.Some("1") {return}
+        for scenario in ["terminal-pty","material-loop"] {
+            let root=sub_scratch()?
+            defer {let _=try std.sys.Fs.remove_tree(root)}
+            let s=fleet_picker_fixture()
+            if scenario=="material-loop" {
+                s.fleet[0].name="Flick"
+                for stage in ["before","after"] {
+                    let pixels=Vec.filled<u8>(96*64*4,255u8)
+                    for i in 0..6144u64 {
+                        pixels[4*i]=if stage=="before" {12u8} else {238u8}
+                        pixels[4*i+1]=39u8
+                        pixels[4*i+2]=if stage=="before" {238u8} else {12u8}
+                    }
+                    assert save_frame_png("${root}/${stage}.png",96,64,pixels)
+                }
+            }
+            s.ctx_default=true
+            s.autonomous=true
+            s.fleet_tab=4
+            let cmds=ui.Cmds.new<Msg>()
+            on(mut s,.Fleet(.Continue),mut cmds)
+            bot_test_event(mut s,.Connect)
+            let pool=Vec.new<BotWorker>()
+            defer bot_shutdown(move pool)
+            let jobs=Vec.new<HostJob>()
+            defer host_shutdown(move jobs)
+            let cmd=bot_fixture_command(std.sys.Fs.resolve(".blood/host-candidate")?,scenario)
+            assert bot_child(mut pool,s.bot,cmd,"")
+            assert daily_wait(mut pool[0],mut s,.Checked)
+            bot_test_event(mut s,.StartChat)
+            assert daily_wait(mut pool[0],mut s,.Ready)
+            if scenario=="material-loop" {assert s.bot.name=="Flick" && s.bot.fleet_context is .Some(c) && c.instructions.contains("canon-felt/README.md")}
+            bot_test_send(mut s,if scenario=="material-loop" {"Build and check a felt material in ${root}"} else {"Print the synthetic local marker on this Mac"})
+            let starts=0u64
+            let until=std.sys.Clock.now()+8000000000
+            while std.sys.Clock.now()<until && !pool.is_empty() && s.bot.stage!=.Completed && s.bot.stage!=.Failed {
+                bot_step(mut pool,mut s,"",BotAccess {desktop:true})
+                if s.console.open && !s.console.started {starts+=1;assert s.console.step==starts}
+                console_step(mut s,mut jobs)
+                std.sys.Clock.sleep(std.time.millis(10))
+            }
+            assert starts==(if scenario=="material-loop" {6u64} else {1u64})
+            assert jobs.is_empty() && !s.console.open
+            assert s.bot.stage==.Completed && s.bot.requests==1 && s.bot.completions==1
+            assert s.bot.beat.name==(if scenario=="material-loop" {"Preview shared"} else {"Terminal"}) && s.bot.beat.shared
+            assert pool[0].wire.tool.done && !pool[0].wire.tool.declined
+        }
+    }
+}
+
+test "interactive terminal split UTF8 controls cleanup and input isolation" {
+    provide {std.sys.Host} {
+        let c=Console {}
+        let bytes=Vec.new<u8>()
+        console_bytes(mut c,mut bytes,[65u8,27,93,53,50,59,88])
+        console_bytes(mut c,mut bytes,[89u8,7,27,91,51,49,109,226,128])
+        console_bytes(mut c,mut bytes,[166u8,66])
+        assert c.output=="A…B"
+        let s=extension_fixture()
+        let jobs=Vec.new<HostJob>()
+        defer host_shutdown(move jobs)
+        bot_test_event(mut s,.Console("open",""))
+        console_step(mut s,mut jobs)
+        assert jobs.len()==1
+        bot_test_event(mut s,.Console("close",""))
+        console_step(mut s,mut jobs)
+        assert jobs.is_empty() && !s.console.open
+    }
+}
+
+test "interactive terminal respects current user exclusions and capability questions" {
+    let s=failed_question()
+    s.bot.host_kind="mac_command"
+    s.bot.host_input="pwd"
+    for text in ["Can you access the terminal?","Do you have shell access?","Explain only","Use CTX only","Don't run anything","Find project context",""] {
+        s.bot.lines[2].body=text.clone()
+        assert !harness_shell_turn(s.bot) && !harness_permits(s.bot,true)
+    }
+    for text in ["What branch am I on?","Check my build","Can you use the terminal to inspect disk space?","Terminal: print the local marker"] {
+        s.bot.lines[2].body=text.clone()
+        assert harness_shell_turn(s.bot)
+    }
+    s.bot.lines[2].author="Canon"
+    assert !harness_shell_turn(s.bot)
+}
+
+test "render preview rejects links and invalid data and composites transparency" {
+    provide {std.sys.Host} {
+        let root=sub_scratch()?
+        defer {let _=try std.sys.Fs.remove_tree(root)}
+        assert render_preview(root).is_empty()
+        let pixels=Vec.filled<u8>(64*64*4,0u8)
+        assert save_frame_png("${root}/fixture.png",64,64,pixels)
+        std.sys.Fs.symlink("${root}/fixture.png","${root}/render.png")?
+        assert render_preview(root).is_empty()
+        let other=sub_scratch()?
+        defer {let _=try std.sys.Fs.remove_tree(other)}
+        std.sys.Fs.write_atomic("${other}/render.png",b"not pixels")?
+        assert render_preview(other).is_empty()
+        assert save_frame_png("${other}/render.png",64,64,pixels)
+        let .Some(decoded)=device_decode(render_preview(other)) else {assert false;return}
+        assert decoded.pixels[0]>245 && decoded.pixels[1]>245 && decoded.pixels[2]>245
+    }
+}
+
+test "render preview binds both prior pixels and prior command" {
+    let w=fleet_tool_fixture()
+    w.tool=FleetTool {provider:"host",channels:HOST_MARK,turn:"v",item:"current"}
+    let url=device_encode(device_sample())
+    assert !url.is_empty()
+    w.tool.commands.push(CtxReceipt {item:"prior",input:"render",digest:output_digest("ok"),preview_digest:output_digest(url)})
+    let raw=ctx_echo("prior","render","ok","mac_command")
+    let image=raw.replace("]}",
+        ",{\"type\":\"inputImage\",\"imageUrl\":${std.json.encode(url)}}]}")
+    for snapshot in [image.clone(),raw,image.replace("render","other"),image.replace("jpeg","other")] {
+        assert fleet_tool_snapshot(w,std.json.decode<std.json.Value>(snapshot)?)==(snapshot==image)
+    }
+}
+
+test "automatic terminal runs Git log without pager input" {
+    provide {std.sys.Host} {
+        let root=sub_scratch()?
+        defer {let _=try std.sys.Fs.remove_tree(root)}
+        let jobs=Vec.new<HostJob>()
+        defer host_shutdown(move jobs)
+        let command="git init -q && git -c user.name=Test -c user.email=test@example.invalid commit -qm Blood --allow-empty && git log --format=%s -15 --grep=Blood -i && echo LOG_FINISHED"
+        assert console_spawn(mut jobs,root,1,command)
+        let c=Console {}
+        assert console_wait(mut c,mut jobs[0],"LOG_FINISHED")
+        assert c.output.contains("Blood\n") && !c.output.contains("Press RETURN")
+        let _=console_wait(mut c,mut jobs[0],"never")
+        assert c.ended
+    }
+}

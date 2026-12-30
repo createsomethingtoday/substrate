@@ -1,0 +1,187 @@
+namespace substrate
+
+// A second source at the internal journal boundary. These intentionally sparse
+// observations are never accepted as thread/turns/list responses. The desktop
+// needs neither a fixture file nor a provider to display the sample.
+fn sparse_sample(thread: str) -> str {
+    let roster = "hist_${thread}_2"
+    let proof = "hist_${thread}_5"
+    let changed = r#""tool":"proof_check","arguments":{"scan":2,"sides":["front","back"]},"status":"completed","success":true,"contentItems":[{"type":"inputText","text":"Friday is printed. The start time is 10 AM."}]"#
+    let timed = r#""tool":"proof_check","arguments":{"note":"/task Check the printed proof","scan":1},"durationMs":620,"contentItems":[{"type":"inputText","text":"The first scan cuts off the footer."}]"#
+    let batch = "{\"threadId\":${std.json.encode(thread)},\"observations\":["
+    batch.push("{\"turnId\":\"${proof}\",\"item\":{\"type\":\"dynamicToolCall\",\"id\":\"i_${proof}_4\",${changed}}},")
+    batch.push("{\"turnId\":\"${roster}\",\"item\":{\"type\":\"dynamicToolCall\",\"id\":\"i_${roster}_2\",\"status\":\"completed\"}},")
+    batch.push("{\"turnId\":\"${proof}\",\"item\":{\"type\":\"dynamicToolCall\",\"id\":\"i_${proof}_2\",${timed}}}]}")
+    move batch
+}
+
+// The two records and the proposed display value live only in the open panel.
+// There is no route from a comparison to a Desk, Packet, vote or write worker.
+struct ComparedResult {
+    turn: str
+    exchange: u64
+    source: u64
+    pair: ResultPair
+}
+
+struct ResultComparison {
+    thread: str
+    rows: Vec<ComparedResult> = []
+    index: u64 = 0
+    fields: bool = false
+    new_record: bool = false
+    timeline: Option<ToolTimeline> = .None
+    output: Option<OutputReview> = .None
+    media: Option<MediaReview> = .None
+}
+
+struct JournalObservation {
+    turn: str
+    call: SparseCall
+}
+
+// Parse the entire batch first. A raw ID can be reused by a different turn
+// of the same thread. Ambiguous keys or extra rows refuse the entire source.
+fn observed_rows(raw: str, thread: str, count: u64) -> Option<Vec<JournalObservation>> {
+    if raw.len() >= WIRE_LIMIT || !wire_identifier(thread) || count == 0 || count > 3 { return .None }
+    let doc = try { std.json.decode<std.json.Value>(raw)? } catch { _ => return .None }
+    if !unique_object_tree(doc) || !history_object_size(doc,2) || rpc_text(doc,"threadId") != thread { return .None }
+    let .List { items } = rpc_field(doc,"observations") else { return .None }
+    if items.len() != count { return .None }
+    let rows = Vec.new<JournalObservation>()
+    for i in 0..items.len() {
+        let item = items[i]
+        let turn = rpc_text(item,"turnId")
+        if !history_object_size(item,2) || !wire_identifier(turn) { return .None }
+        let .Some(call) = sparse_call(rpc_field(item,"item")) else { return .None }
+        for prior in rows {
+            if prior.turn == turn && prior.call.id == call.id { return .None }
+        }
+        rows.push(JournalObservation { turn:move turn, call:move call })
+    }
+    .Some(move rows)
+}
+
+fn observation_for(rows: [JournalObservation], turn: str, exchange: u64, saved: HistoryPart) -> Option<ComparedResult> {
+    for j in 0..rows.len() {
+        if rows[j].turn != turn || rows[j].call.id != saved.id { continue }
+        let .Some(pair) = compare_history_result(saved,rows[j].call) else { return .None }
+        return .Some(ComparedResult { turn:turn.clone(), exchange, source:j+1, pair:move pair })
+    }
+    .None
+}
+
+fn compare_archive(a: Archive, at: Visit, raw: str) -> Option<ResultComparison> {
+    if a.text_only || a.entries.len() != ARCHIVE_COUNT || !valid_archive(a,at) { return .None }
+    let .Some(items) = observed_rows(raw,a.thread,3) else { return .None }
+    // The Launch notes batch must cover all three calls exactly once. Iterate
+    // in saved order, retaining the ordinal in the independent observation.
+    let review = ResultComparison { thread:a.thread.clone() }
+    let first = true
+    for i in 0..a.entries.len() {
+        let e = a.entries[i]
+        for saved in e.middle {
+            if !history_tool(saved) { continue }
+            let .Some(row) = observation_for(items,e.id,i+1,saved) else { return .None }
+            if first && !row.pair.differences.is_empty() {
+                review.index = review.rows.len()
+                first = false
+            }
+            review.rows.push(move row)
+        }
+    }
+    if review.rows.len() != items.len() { return .None }
+    .Some(move review)
+}
+
+fn can_compare(h: HistoryPanel, c: Chat) -> bool {
+    if h.detail.is_some() || h.reader.phase != .Done || active_chat(c) || c.pending > 0 ||
+       !(h.stage == .Restored || (h.stage == .Ready && h.missing == 0)) { return false }
+    let .Some(a) = c.archive else { return false }
+    !a.text_only && a.entries.len() == ARCHIVE_COUNT && a.thread == h.reader.thread
+}
+
+fn open_comparison(mut s: State, at: Visit) {
+    let c = s.desk.spaces[at.space].chats[at.chat]
+    if !can_compare(s.history,c) { return }
+    let .Some(a) = c.archive else { return }
+    // Validate the just-read snapshot independently of the sparse journal.
+    // This is also required immediately after a successful restore.
+    if history_gap(c,at,a.thread,s.history.reader.entries) != .Some(0u64) {
+        fail_history(mut s,.Changed)
+        return
+    }
+    let .Some(check) = compare_archive(a,at,sparse_sample(a.thread)) else {
+        fail_history(mut s,.Shape)
+        return
+    }
+    s.history.comparison = .Some(move check)
+    s.history.token += 1
+    s.refresh = true
+}
+
+fn same_result_source(review: ResultComparison, a: Archive, at: Visit) -> bool {
+    if review.thread != a.thread || review.index >= review.rows.len() { return false }
+    let .Some(origin) = compare_archive(a,at,sparse_sample(a.thread)) else { return false }
+    if origin.rows.len() != review.rows.len() { return false }
+    let row = origin.rows[review.index]
+    let selected = review.rows[review.index]
+    row.source == selected.source && row.turn == selected.turn && row.exchange == selected.exchange &&
+        row.pair.observed.raw == selected.pair.observed.raw &&
+        std.json.encode(row.pair.saved) == std.json.encode(selected.pair.saved)
+}
+
+fn comparison_action(mut s: State, at: Visit, action: HistoryAction) {
+    let c = s.desk.spaces[at.space].chats[at.chat]
+    if !can_compare(s.history,c) { close_history(mut s); return }
+    let .Some(review) = s.history.comparison.clone() else { return }
+    let .Some(a) = c.archive else { close_history(mut s); return }
+    if review.thread != a.thread || !valid_archive(a,at) {
+        fail_history(mut s,.Changed)
+        return
+    }
+    if review.media.is_some() || action is .Media(_) {
+        let prior = selected_media(review)
+        if !media_action(mut review,action,c,a,at,s.history.reader.entries) {
+            fail_history(mut s,.Changed)
+            return
+        }
+        if prior == selected_media(review) { return }
+    } else if review.output.is_some() || action is .LongOutput(_) {
+        if !output_action(mut review,action,c,a,at,s.history.reader.entries) {
+            fail_history(mut s,.Changed)
+            return
+        }
+        if output_location(s.history) == review_location(review) { return }
+    } else if review.timeline.is_some() || action is .Timeline(_) {
+        if !timeline_action(mut review,action,c,a,at,s.history.reader.entries) {
+            fail_history(mut s,.Changed)
+            return
+        }
+        if timeline_index(s.history) == selected_update(review) { return }
+    } else if action == .Back {
+        if !review.fields {
+            s.history.comparison = .None
+            s.history.token += 1
+            s.refresh = true
+            return
+        }
+        review.fields = false
+        review.new_record = false
+    } else if action is .PickResult(prior,target) {
+        if review.fields || prior != review.index || target == prior || target >= review.rows.len() { return }
+        review.index = target
+    } else if action is .Fields(index,show) {
+        if index != review.index || show == review.fields { return }
+        review.fields = show
+        review.new_record = false
+    } else if action is .SourcePage(index,second) {
+        if !review.fields || index != review.index || second == review.new_record { return }
+        review.new_record = second
+    } else { return }
+    // Every visible transition expires the previous controls, including
+    // a round trip that ends on exactly the same result or source page.
+    s.history.token += 1
+    s.history.comparison = .Some(move review)
+    s.refresh = true
+}

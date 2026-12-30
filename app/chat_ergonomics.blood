@@ -1,0 +1,184 @@
+namespace substrate
+
+// Chat ergonomics: keyboard effort stepping, reopening closed chats, and the
+// offscreen "Needs you" pill. State and drawing only; nothing here sends,
+// saves, or starts a process.
+
+// Shift+Up / Shift+Down may only pick an effort the active model advertises.
+fn effort_model(b: BotChat) -> Option<u64> {
+    if !b.catalog.ready || b.catalog.failed { return .None }
+    for i in 0..b.catalog.models.len() {
+        if b.config.model.is_empty() {
+            if b.catalog.models[i].is_default { return .Some(i) }
+        } else if b.catalog.models[i].id == b.config.model { return .Some(i) }
+    }
+    .None
+}
+
+// Canonical low-to-high order. Unknown advertised values stay at the end.
+fn effort_supported_for_bot(b: BotChat) -> Vec<str> {
+    let .Some(ix) = effort_model(b) else { return [] }
+    let out: Vec<str> = []
+    for rank in ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"] {
+        if b.catalog.models[ix].efforts.contains(rank) { out.push(rank.clone()) }
+    }
+    for value in b.catalog.models[ix].efforts {
+        if !out.contains(value) { out.push(value.clone()) }
+    }
+    move out
+}
+
+fn effort_step(b: BotChat, delta: i64) -> Option<DailyConfig> {
+    if delta == 0 || bot_busy(b) || b.config.agent != .Codex { return .None }
+    let .Some(ix) = effort_model(b) else { return .None }
+    let efforts = effort_supported_for_bot(b)
+    let current = if b.config.effort.is_empty() { b.catalog.models[ix].default_effort.clone() } else { b.config.effort.clone() }
+    for i in 0..efforts.len() {
+        if efforts[i] != current { continue }
+        if delta > 0 && i + 1 >= efforts.len() { return .None }
+        if delta < 0 && i == 0 { return .None }
+        let next = if delta > 0 { i + 1 } else { i - 1 }
+        let choice = DailyConfig {
+            agent: .Codex, model: b.catalog.models[ix].id.clone(),
+            effort: efforts[next].clone(), role: b.config.role.clone()
+        }
+        if !daily_config_valid(choice) { return .None }
+        return .Some(move choice)
+    }
+    .None
+}
+
+// Wrap-around effort cycle for clicking the composer effort/model pill.
+fn effort_cycle(b: BotChat) -> Option<DailyConfig> {
+    if bot_busy(b) || b.config.agent != .Codex { return .None }
+    let .Some(ix) = effort_model(b) else { return .None }
+    let efforts = effort_supported_for_bot(b)
+    if efforts.len() < 2 { return .None }
+    let current = if b.config.effort.is_empty() { b.catalog.models[ix].default_effort.clone() } else { b.config.effort.clone() }
+    for i in 0..efforts.len() {
+        if efforts[i] != current { continue }
+        let next = (i + 1) % efforts.len()
+        let choice = DailyConfig {
+            agent: .Codex, model: b.catalog.models[ix].id.clone(),
+            effort: efforts[next].clone(), role: b.config.role.clone()
+        }
+        if !daily_config_valid(choice) { return .None }
+        return .Some(move choice)
+    }
+    .None
+}
+
+fn effort_step_label(effort: str) -> str {
+    let name = match effort {
+        "" => "Default"
+        "none" => "None"
+        "minimal" => "Minimal"
+        "low" => "Low"
+        "medium" => "Medium"
+        "high" => "High"
+        "xhigh" => "Extra high"
+        "max" => "Max"
+        "ultra" => "Ultra"
+        _ => return "Reasoning: ${effort}"
+    }
+    "Reasoning: ${name}"
+}
+
+// Reopen closed chats (Command-Shift-T). Memory only: navigation metadata and
+// a draft that passed the credential check. Never a transcript.
+const CLOSED_CHAT_MAX: u64 = 12
+
+@derive(Eq)
+struct ClosedChatEntry {
+    bot_id: str
+    bot_name: str
+    space: u64
+    draft: str = ""
+    saved_chat_id: str = ""
+    missing_thread: bool = false
+    closed_at_ns: u64 = 0
+}
+
+struct ClosedChatStack { entries: Vec<ClosedChatEntry> = [] }
+
+fn closed_chat_record(mut stack: ClosedChatStack, bot_id: str, bot_name: str, space: u64, draft: str, saved_chat_id: str, now_ns: u64, missing_thread: bool = false) {
+    if !inv_leaf(bot_id) || draft.len() > MAX_INPUT { return }
+    // A draft with a credential marker or secret-bearing URL is dropped whole, not redacted.
+    let safe = if task_text_shareable(draft) { draft.clone() } else { "" }
+    let kept_missing = missing_thread && !safe.is_empty()
+    let count = stack.entries.len()
+    if count > 0 && stack.entries[count - 1].bot_id == bot_id &&
+        stack.entries[count - 1].saved_chat_id == saved_chat_id && stack.entries[count - 1].draft == safe &&
+        stack.entries[count - 1].missing_thread == kept_missing {
+        stack.entries[count - 1].bot_name = bot_name.clone()
+        stack.entries[count - 1].space = space
+        stack.entries[count - 1].closed_at_ns = now_ns
+        return
+    }
+    while stack.entries.len() >= CLOSED_CHAT_MAX { let _ = try stack.entries.remove(0) }
+    stack.entries.push(ClosedChatEntry {
+        bot_id: bot_id.clone(), bot_name: bot_name.clone(), space: space,
+        draft: move safe, saved_chat_id: saved_chat_id.clone(), missing_thread: kept_missing, closed_at_ns: now_ns
+    })
+}
+
+fn closed_chat_pop(mut stack: ClosedChatStack) -> Option<ClosedChatEntry> {
+    try { .Some(stack.entries.pop()?) } catch { _ => .None }
+}
+
+// Resolve by stable bot id. The saved space index can be stale after a roster
+// change, so it is never used here.
+fn closed_chat_find_bot(entry: ClosedChatEntry, fleet: Vec<FleetBot>) -> Option<u64> {
+    for i in 0..fleet.len() {
+        if fleet[i].id == entry.bot_id && !fleet[i].paused { return .Some(i) }
+    }
+    .None
+}
+
+fn closed_chat_can_reopen(stack: ClosedChatStack, fleet: Vec<FleetBot>) -> bool {
+    let i = stack.entries.len()
+    while i > 0 {
+        i -= 1
+        if closed_chat_find_bot(stack.entries[i], fleet).is_some() { return true }
+    }
+    false
+}
+
+// A waiting card or failed turn sits at the latest page. Say so while the
+// reader is on an older page.
+@derive(Eq)
+struct OffscreenNeedsYou {
+    visible: bool = false
+    label: str = ""
+    detail: str = ""
+    urgent: bool = false
+}
+
+fn offscreen_needs_you(b: BotChat, page: u64, autonomous: bool) -> OffscreenNeedsYou {
+    if page == 0 { return OffscreenNeedsYou {} }
+    // A request with a recorded choice no longer waits for the reader.
+    let detail = if !b.read_request.is_empty() && b.read_choice.is_none() && (!autonomous || b.host_kind == "save_memory") {
+        "Pending approval waiting below"
+    } else if b.stage == .Failed && b.uncertain {
+        "Unconfirmed turn below"
+    } else if b.stage == .Failed {
+        "Failed turn below"
+    } else {
+        return OffscreenNeedsYou {}
+    }
+    OffscreenNeedsYou { visible: true, label: "Needs you", detail: detail.clone(), urgent: true }
+}
+
+// Draw only while an older page is shown. The pill sits beside the jump button.
+fn jump_latest_bar(mut v: ui.View<Msg>, offscreen: OffscreenNeedsYou, move on_latest: Msg, move on_needs_you: Msg) {
+    let link = action_style(mut v, WASH, MUTED, 12.0, false)
+    let pill = action_style(mut v, if offscreen.urgent { NEEDS_YOU_BG } else { WASH }, if offscreen.urgent { NEEDS_YOU_FG } else { LINK }, 12.0, true)
+    v.row("jump-latest", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        v.button_styled("latest", "Jump to latest", link, move on_latest)
+        v.describe(0u8, "Jump to the latest messages")
+        if offscreen.visible {
+            v.button_styled("needs-you", offscreen.label, pill, move on_needs_you)
+            v.describe(0u8, "${offscreen.detail}. Jump to latest to review.")
+        }
+    }
+}

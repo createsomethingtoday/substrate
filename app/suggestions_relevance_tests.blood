@@ -1,0 +1,101 @@
+namespace substrate
+
+test "suggestions relevance suppresses non-code team replies even with unrelated repository hits" {
+    let turbo = TurbopufferResult {hits:[TurbopufferHit {path:"packages/turbopuffer/README.md",citation:"packages/turbopuffer/README.md",snippet:"repository context search"}]}
+    for prompt in ["@Flick @Nib @Loupe each give one short label for the retry button; Canon credit each.", "Write a UX brief for a long rejected message: preserve the draft, explain why it was rejected, and offer a clear retry button."] {
+        let req = SuggestRequest {bot_name:"Canon",user_prompt:prompt.clone(),assistant_reply:"Flick: Try again. Nib: Retry. Loupe: Try once more. Recommended: Try again."}
+        assert suggest_build_items(req,"retry button label","none",[],turbo,[]).is_empty()
+    }
+}
+
+test "suggestions relevance preserves explicit context and grounded repository work" {
+    let turbo = TurbopufferResult {hits:[TurbopufferHit {path:"scripts/decide.test.mjs",citation:"scripts/decide.test.mjs",snippet:"Orca constraints"}]}
+    let req = SuggestRequest {user_prompt:"Verify scripts/decide.test.mjs and Orca constraints",assistant_reply:"Verification is blocked."}
+    assert !suggest_build_items(req,"Orca constraints","none",[],turbo,[]).is_empty()
+    let ctx = SuggestionSource {kind:"blood_ctx",label:"Blood CTX",citation:"session-retry",excerpt:"Earlier retry label decision"}
+    let explicit = SuggestRequest {user_prompt:"Use CTX for context on our retry label decision.",assistant_reply:"Try again."}
+    assert !suggest_build_items(explicit,"retry label","Blood CTX",[ctx],TurbopufferResult {},[]).is_empty()
+}
+
+test "suggestions relevance excludes unrelated secondary repository citations for explicit files" {
+    let req = SuggestRequest {user_prompt:"Review team_first.blood for duplicate mentions",assistant_reply:"Check duplicate mention handling."}
+    let turbo = TurbopufferResult {hits:[
+        TurbopufferHit {path:"packages/unrelated/README.md",citation:"unrelated",snippet:"Unrelated"},
+        TurbopufferHit {path:"experiments/substrate-blood-fleet-chat/team_first.blood",citation:"matched",snippet:"Duplicate mentions"},
+        TurbopufferHit {path:"packages/other/README.md",citation:"other",snippet:"Other"}
+    ]}
+    let items = suggest_build_items(req,"duplicate mentions","none",[],turbo,[])
+    assert items.len() == 1 && items[0].text.contains("team_first.blood")
+    assert items[0].sources.len() == 1 && items[0].sources[0].citation == "matched"
+    let ctx = SuggestionSource {kind:"blood_ctx",label:"Blood CTX",citation:"session-retry",excerpt:"Prior retry label"}
+    let noncode = SuggestRequest {user_prompt:"Choose a retry label",assistant_reply:"Try again"}
+    let continuity = suggest_build_items(noncode,"retry label","Blood CTX",[ctx],turbo,[])
+    assert continuity.len() == 1 && continuity[0].sources.len() == 1 && continuity[0].sources[0].kind == "blood_ctx"
+}
+
+test "suggestions relevance skips automatic retrieval once per non-code turn" {
+    provide { std.sys.Host } {
+        let s = team_picker_ready_fixture()
+        s.bot.stage = .Completed
+        s.bot.requests = 1
+        s.bot.completions = 1
+        s.bot.lines = [Line {id:1,body:"@Flick @Nib @Loupe each give one short label for retry button; Canon credit each."},Line {id:2,author:"Canon",body:"Try again."}]
+        let root = auto_test_dir("suggest-relevance")
+        defer {let _ = try std.sys.Fs.remove_tree(root)}
+        let jobs: Vec<HostJob> = []
+        defer host_shutdown(move jobs)
+        suggest_step(mut jobs,mut s,"/does-not-run",root)
+        assert jobs.is_empty() && s.bot.suggestions.requested && !s.bot.suggestions.loading
+        assert s.bot.suggestions.session == s.bot.session && s.bot.suggestions.turn == s.bot.completions
+        suggest_step(mut jobs,mut s,"/does-not-run",root)
+        assert jobs.is_empty() && s.bot.suggestions.requested
+        let resp = suggest_generate("/does-not-run","/does-not-read",SuggestRequest {user_prompt:"Write a UX brief for a rejected long message",assistant_reply:"Preserve the draft and offer Try again."})
+        assert resp.items.is_empty() && resp.query.is_empty() && resp.turbo_ns.is_empty()
+    }
+}
+
+test "suggestions relevance rejects incidental slashes implementation prose and unrelated technical hits" {
+    for user in ["Write a UI/UX brief with yes/no options for 12/27/2026", "Describe the implementation approach for a rejected-message UX brief"] {
+        assert !suggest_repository_turn(SuggestRequest {user_prompt:user.clone(),assistant_reply:"Try again."})
+    }
+    let req = SuggestRequest {user_prompt:"Review repository retry deduplication",assistant_reply:"Check retry deduplication constraints"}
+    let hits = TurbopufferResult {hits:[TurbopufferHit {path:"docs/billing.md",citation:"billing",snippet:"Invoices and receipts"}]}
+    let items = suggest_build_items(req,"retry deduplication","none",[],hits,[])
+    for item in items { for source in item.sources {assert source.kind != "turbopuffer"} }
+}
+
+test "suggestions relevance resists repeated sample filler and filters every history source" {
+    let prompt = ""
+    for i in 1..23u64 { prompt.push("Sample ${i} tests whether the latest answer stays visible in a lengthy conversation. ") }
+    prompt.push("Return only this path: docs/THREE_TIER_FRAMEWORK.md")
+    let req = SuggestRequest {user_prompt:prompt,assistant_reply:"docs/THREE_TIER_FRAMEWORK.md"}
+    let query = suggest_extract_query(req.user_prompt,req.assistant_reply,"")
+    assert query == "docs/THREE_TIER_FRAMEWORK.md"
+    let unrelated = SuggestionSource {kind:"blood_ctx",label:"Blood CTX",citation:"visual-history",excerpt:"Sample comparisons keep the latest answer visible in a lengthy conversation."}
+    let relevant = SuggestionSource {kind:"blood_ctx",label:"Blood CTX",citation:"framework-history",excerpt:"Previous decision for docs/THREE_TIER_FRAMEWORK.md: Database Automation Judgment."}
+    let turbo = TurbopufferResult {hits:[TurbopufferHit {path:"docs/THREE_TIER_FRAMEWORK.md",citation:"framework",snippet:"Database Automation Judgment"}]}
+    let items = suggest_build_items(req,query,"Blood CTX",[unrelated.clone(),relevant],turbo,[unrelated])
+    assert !items.is_empty()
+    let found = false
+    for item in items { for source in item.sources {
+        assert source.citation != "visual-history"
+        if source.citation == "framework-history" { found = true }
+    } }
+    assert found
+}
+
+test "suggestions relevance rejects unrelated secondary context but retains topical continuity" {
+    let req = SuggestRequest {user_prompt:"Use CTX for our retry label decision",assistant_reply:"Try again"}
+    let unrelated = SuggestionSource {kind:"blood_ctx",label:"Blood CTX",citation:"billing",excerpt:"Invoices and account receipts"}
+    let relevant = SuggestionSource {kind:"blood_ctx",label:"Blood CTX",citation:"retry",excerpt:"Our retry label was Try again"}
+    let items = suggest_build_items(req,"retry label","Blood CTX",[unrelated.clone(),relevant],TurbopufferResult {},[unrelated])
+    assert items.len() == 1 && items[0].sources.len() == 1 && items[0].sources[0].citation == "retry"
+}
+
+test "suggestions relevance requires a complete file path, not a similarly named backup" {
+    let path="docs/THREE_TIER_FRAMEWORK.md"
+    let backup=SuggestionSource {kind:"local_ctx",label:"CTX",citation:"old",excerpt:"Keep docs/THREE_TIER_FRAMEWORK.md.bak for comparison."}
+    let current=SuggestionSource {kind:"local_ctx",label:"CTX",citation:"current",excerpt:"See /repo/docs/THREE_TIER_FRAMEWORK.md:24."}
+    let selected=suggest_history_sources(path,[backup,current])
+    assert selected.len()==1 && selected[0].citation=="current"
+}

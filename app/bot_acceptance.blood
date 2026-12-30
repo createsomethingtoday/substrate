@@ -1,0 +1,131 @@
+namespace substrate
+
+// Frozen record shape for readback and the synthetic desktop exercise.
+// No signed-in test or writer for the earlier reservation remains.
+// Inspecting it never opens a process or restores a connection.
+@derive(std.Json)
+struct BotReceipt {
+    schema: u64 = 1
+    source: str
+    guard_sha256: str
+    began: str
+    ended: str
+    account_checked: bool
+    thread_opened: bool
+    turn_requests: u64
+    turn_accepted: bool
+    turn_started: bool
+    text_deltas: u64
+    advisory_count: u64
+    exact_text: bool
+    visible_in_chat: bool
+    completed: bool
+    clean_exit: bool
+    cleaned_up: bool
+    issue: BotIssue
+    retry_cause: BotIssue = .None
+    verified: bool
+    tool_replies: u64 = 0
+    automatic_retry: bool = false
+}
+
+struct BotResult {
+    pressed: bool = false
+    exact: bool = false
+    visible: bool = false
+    clean_exit: bool = false
+    cleaned: bool = false
+    complete: bool = false
+    issue: BotIssue = .None
+}
+
+// After the only turn, consume the final pipe contents before checking the
+// exit. A late failure or incomplete frame cannot be counted as a success.
+fn bot_drain(mut w: BotWorker, mut b: BotChat, budget: BotBudget) -> bool needs { std.sys.Process, std.sys.Clock } {
+    w.child.close_stdin()
+    let left = bot_left(budget)
+    if left <= 8_000_000_000 { return false }
+    let until = std.sys.Clock.now() + std.num.min(3_000_000_000u64,left-8_000_000_000)
+    let bytes = std.bytes.Bytes.new()
+    try {
+        loop {
+            let now = std.sys.Clock.now()
+            if now >= until { return false }
+            bytes.clear()
+            if w.child.read_stdout_within(mut bytes,until-now)? == 0 { break }
+            bot_consume(mut w,mut b,bytes.view_of())
+            if w.wire.phase != .Complete || b.stage != .Completed { return false }
+        }
+        let now = std.sys.Clock.now()
+        if now >= until || !w.pending.is_empty() { return false }
+        w.child.wait_within(until-now)? == .Some(.Code(0u8))
+    } catch { _ => false }
+}
+
+fn bot_run_check(mut s: State, access: BotAccess, exe: str, mut pool: Vec<BotWorker>, mut result: BotResult)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, ui.WindowHost } {
+    let .Some(budget) = access.budget else { result.issue = .Deadline; return }
+    let runner = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
+    defer runner.close()
+    runner.set_idle_wait_ms(0)
+    if !runner.next(mut s,shell,draw,on) || !host_press(mut runner,provider_button()) ||
+        !runner.next(mut s,shell,draw,on) || s.service != .Some(.Codex) { return }
+    let controls = bot_page().child("providers").child("detail").child("actions")
+    if access.desktop { return }
+    let control = "sample"
+    if !host_press(mut runner,controls.child(control)) || !runner.next(mut s,shell,draw,on) { return }
+    let at = current(s.desk)
+    if s.bot.stage != .Connecting || s.bot.key != "local/kata" || s.bot.route != .Preview { return }
+    while bot_left(budget) > 18_000_000_000 {
+        bot_step(mut pool,mut s,exe,access)
+        if s.refresh { runner.invalidate(ui.app.MAIN); s.refresh = false }
+        if !runner.next(mut s,shell,draw,on) || !bot_visible(s) || current(s.desk) != at { return }
+        if s.bot.stage == .Ready {
+            if result.pressed || !s.bot.account_checked || !s.bot.opened || s.bot.requests != 0 { return }
+            let stamp = s.service_token
+            if !runner.send(mut s,ui.app.MAIN,.Bot(at,stamp,.Draft(BOT_CHECK_TEXT)),on) ||
+                !runner.next(mut s,shell,draw,on) || s.bot.draft != BOT_CHECK_TEXT { return }
+            result.pressed = true
+            if !host_press(mut runner,bot_page().child("bot-input").child("buttons").child("send")) ||
+                !runner.next(mut s,shell,draw,on) || s.bot.stage != .Queued { return }
+        }
+        if s.bot.stage == .Completed {
+            result.complete = s.bot.completions == 1 && s.bot.acknowledged && s.bot.started
+            result.exact = s.bot.lines.len() == 2 && s.bot.lines[0].body == BOT_CHECK_TEXT &&
+                s.bot.lines[1].author == "Kata" && s.bot.lines[1].body == PLAN_MATCH
+            result.visible = result.exact && bot_reply_visible(s)
+            if pool.len() != 1 || pool[0].wire.phase != .Complete || pool[0].wire.requests != 1 { return }
+            // The synthetic exercise must finish the process before reporting success.
+            result.clean_exit = bot_drain(mut pool[0],mut s.bot,budget)
+            if !result.clean_exit { result.issue = if s.bot.issue == .None { .Transport } else { s.bot.issue } }
+            return
+        }
+        if s.bot.stage == .Failed || s.bot.stage == .Cancelled { result.issue = s.bot.issue; return }
+        std.sys.Clock.sleep(std.time.millis(12))
+    }
+    result.issue = .Deadline
+}
+
+fn bot_exercise(access: BotAccess, exe: str) -> BotReceipt
+    needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, ui.WindowHost } {
+    let budget = match access.budget { .Some(b) => b, .None => bot_begin() }
+    let bounded = BotAccess {budget:.Some(budget),desktop:false,scenario:access.scenario.clone()}
+    let began = bot_stamp()
+    let s = State {desk:new_desk(),bot:BotChat {enabled:true}}
+    new_chat(mut s.desk)
+    let old_desk = std.json.encode(s.desk)
+    let pool = Vec.new<BotWorker>()
+    defer bot_shutdown(move pool)
+    let result = BotResult {}
+    bot_run_check(mut s,bounded,exe,mut pool,mut result)
+    result.cleaned = bot_reap(mut pool) && pool.is_empty() && s.bot.issue != .Cleanup
+    if bot_left(budget) == 0 { result.issue = .Deadline }
+    let b = s.bot
+    let verified = result.pressed && result.cleaned && result.clean_exit && result.complete && result.exact && result.visible &&
+        result.issue == .None && b.stage == .Completed && b.requests == 1 && b.account_checked && b.opened &&
+        b.draft.is_empty() && !b.uncertain && old_desk == std.json.encode(s.desk) && !s.dirty
+    BotReceipt {source:"Synthetic",guard_sha256:"",began,ended:bot_stamp(),account_checked:b.account_checked,
+        thread_opened:b.opened,turn_requests:b.requests,turn_accepted:b.acknowledged,turn_started:b.started,
+        text_deltas:b.deltas,advisory_count:b.warnings,exact_text:result.exact,visible_in_chat:result.visible,completed:result.complete,
+        clean_exit:result.clean_exit,cleaned_up:result.cleaned,issue:result.issue,retry_cause:b.retry_cause,verified}
+}

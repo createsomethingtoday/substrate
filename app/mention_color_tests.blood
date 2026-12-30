@@ -1,0 +1,49 @@
+namespace substrate
+
+test "bot mentions show distinct named accents in the compact and wide composer" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for width in [550u64,1120u64] {
+            let h=if width==550 {460u64} else {740u64}
+            let s=team_picker_ready_fixture()
+            s.instant_ink=true
+            s.bot.stage=.Completed
+            s.bot.requests=1
+            s.bot.completions=1
+            s.bot.lines=[Line {id:1,body:"@Flick @Nib @Loupe Choose a short label for retrying a message."},Line {id:2,parent:1,author:"Canon",body:"All three chose Try again."}]
+            s.bot.draft="@Loupe @Flick @Nib Check the wording."
+            let win=ui.Window.open(width.to_f32(),h.to_f32(),"Mentions",.Light,.Headless {scale:.Scale1x})
+            defer win.close()
+            assert win.font(ui.FACE_USER,std.sys.Fs.resolve("fonts/OpenMono-Regular.ttf")?,0u8)
+            assert win.font(ui.FACE_USER+1u8,std.sys.Fs.resolve("fonts/OpenMono-Bold.ttf")?,0u8)
+            let scene=ui.Scene.open<Msg>(4096,width.to_f32(),h.to_f32())
+            scene.prefer(.Instant)
+            s.portraits=cook_workspace_faces(s,mut win)
+            let frame=scene.step_host_with(s,mut win,review_draw)
+            let _=win.flush_offscreen(scene.slab.v.decl.bytes.view_of(),frame,false)
+            assert team_scroll_save(win,".blood/plan/mentions-${width}.png",width,h)
+            let strip=bot_page().child("bot-input").child("mentions")
+            let .Some(field)=scene.rect_of(bot_field()) else {assert false;return}
+            for i in 0..3u64 {
+                let .Some(tag)=scene.rect_of(strip.child("mention-${i}")) else {assert false;return}
+                assert tag.y+tag.h<=field.y && tag.x>=0.0 && tag.x+tag.w<=width.to_f32()
+            }
+        }
+    }
+}
+
+test "mention colors match canonical names and ignore email unknown and ambiguous tokens" {
+    let s=team_picker_ready_fixture()
+    s.bot.draft="@Flick, @FLICK! reader@example.com @missing @Loupe"
+    assert draft_mentions(s).len()==2
+    assert mention_ink(s,"@FLICK!")==.Some(bot_name_ink("Flick"))
+    assert mention_ink(s,"@missing").is_none() && mention_ink(s,"reader@example.com").is_none()
+    let colors:Vec<u32>=[]
+    for name in ["Flick","Nib","Loupe","Canon","Splice","Folio","Bobbin","Scout","Pennant","Spline"] {
+        let ink=bot_name_ink(name)
+        assert !colors.contains(ink)
+        colors.push(ink)
+    }
+    s.fleet[0].name="Loupe"
+    assert mention_ink(s,"@Loupe").is_none()
+}

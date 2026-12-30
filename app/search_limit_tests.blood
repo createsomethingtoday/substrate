@@ -1,0 +1,42 @@
+namespace substrate
+
+test "Canon Auto answers a second search with a bound refusal without losing the turn" {
+    for kind in ["ctx_search","turbopuffer_search"] {
+        let w=fleet_tool_fixture()
+        w.tool=FleetTool {provider:"host",channels:HOST_MARK}
+        let _=chat_wire_frame(mut w,ctx_start("a","project",kind))
+        assert ctx_settle(mut w,901,"a","project","one",kind)
+        let _=chat_wire_frame(mut w,ctx_start("b","release",kind))
+        assert w.phase==.Streaming && w.tool.item=="b"
+        let call="{\"id\":902,\"method\":\"item/tool/call\",\"params\":{\"threadId\":\"t\",\"turnId\":\"v\",\"callId\":\"b\",\"tool\":${std.json.encode(kind)},\"arguments\":{\"input\":\"release\"}}}"
+        let replay=w.clone()
+        let _=chat_wire_frame(mut replay,call.replace("902","901"))
+        assert replay.phase==.Failed
+        let writes=chat_wire_frame(mut w,call)
+        assert writes.len()==1 && writes[0].contains("\"success\":false") && writes[0].contains("Search limit reached")
+        assert w.tool.output.is_empty() && w.tool.declined
+        let echo=ctx_echo("b","release","Search limit reached. This search did not run. Explain the limit and answer from available evidence. Do not call more tools.",kind).replace("\"success\":true","\"success\":false").replace("completed","failed")
+        let done="{\"method\":\"item/completed\",\"params\":{\"threadId\":\"t\",\"turnId\":\"v\",\"item\":${echo}}}"
+        let forged=w.clone()
+        let _=chat_wire_frame(mut forged,done.replace("Search limit","Wrong limit"))
+        assert forged.phase==.Failed && forged.fault==.Tool
+        let _=chat_wire_frame(mut w,done)
+        assert w.phase==.Streaming && fleet_tool_settled(w)
+        let snapshot=std.json.decode<std.json.Value>("{\"items\":[${ctx_echo("a","project","one",kind)},${echo}]}")?
+        assert chat_snapshot(w,snapshot)==.None
+        let _=chat_wire_frame(mut w,ctx_start("c","pwd","mac_command"))
+        assert w.phase==.Failed && w.fault==.Tool
+    }
+}
+
+test "Canon Auto search limit stays visible with the reply" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let s=bot_view_fixture("completed")
+        s.bot.search_limit_note="CTX search limit reached. The extra search did not run."
+        for size in [(550u64,460u64),(1120u64,740u64)] {
+            let (w,h)=size
+            assert capture(s,"plan/search-limit",w,h,true)
+        }
+    }
+}

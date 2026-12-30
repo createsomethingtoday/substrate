@@ -1,0 +1,58 @@
+namespace substrate
+
+test "automatic everyday bot and worker offer context device and image without mode selection" {
+    provide {std.sys.Host,ui.WindowHost} {
+        let s = fleet_picker_fixture()
+        s.ctx_default = true
+        s.autonomous = true
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s,.Fleet(.Tab(4)),mut cmds)
+        assert capture(s,"plan/automatic",550,460)
+        assert capture(s,"plan/automatic",1120,740)
+        on(mut s,.Fleet(.Continue),mut cmds)
+        assert s.memory.host && !s.memory.ctx_only && s.fleet_session
+        bot_test_event(mut s,.Connect)
+        assert bot_target(s)
+        s.bot.stage = .Ready
+        s.bot.opened = true
+        s.bot.account_checked = true
+        s.bot.draft = "Create an infographic"
+        parallel_act(mut s,.Show)
+        parallel_act(mut s,.Delegate)
+        assert worker_bound(s)
+        for chat in [s.bot.clone(),s.aside.chat.clone()] {
+            let b = chat.clone()
+            b.opened = false
+            b.account_checked = true
+            b.stage = .Starting
+            b.catalog.ready = true
+            let wire = ChatWire {phase:.Checked}
+            let .Some(open) = fleet_launch_open(mut wire,b) else {assert false;return}
+            assert wire.creative && wire.tool.channels==HOST_MARK
+            if chat.fleet_context is .Some(c) {assert open.contains("[[glide]]")==(!c.worker)}
+            assert open.contains("image_generation") && open.contains("ctx_search") && open.contains("mac_pointer") && open.contains("turbopuffer_search")
+            assert open.contains("\"isolatedDynamicTools\":true")
+        }
+    }
+}
+
+test "automatic image activity follows provider events with reduced motion and stop" {
+    provide {ui.WindowHost,std.sys.Host} {
+        let s = parallel_fixture()
+        s.autonomous = true
+        let wire = ChatWire {creative:true,phase:.Streaming,image_item:"generation"}
+        bot_progress(mut s.bot,wire)
+        assert s.bot.generating && tool_pending(s.bot)
+        let scene = ui.Scene.open<Msg>(4096,550.0,460.0)
+        scene.prefer(.Instant)
+        s.instant_ink = true
+        tool_motion_step(mut s,1400)
+        frame(mut scene,s)
+        let page = bot_page()
+        assert native_label(scene,page.child("tool-activity").child("tool-working"))=="Creating image…"
+        assert inside_output(scene,page,page.child("bot-input").child("buttons").child("stop"))
+        assert capture(s,"plan/automatic-image",550,460)
+        s.bot.stage = .Stopping
+        assert !tool_pending(s.bot)
+    }
+}

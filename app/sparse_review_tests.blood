@@ -1,0 +1,64 @@
+namespace substrate
+
+// Seed and reopen a disposable desk through the same compiled history peer as
+// the app. Every frame comes from the Headless Metal capture helper.
+test "native frames for sparse result inspection and reopening a complete archive" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let pool = Vec.new<Worker>()
+        defer shutdown(move pool)
+        let (pid,seed) = std.sys.Fs.temp_seed("sparse-review")
+        let root = ".blood/sparse-review-${pid}-${seed}"
+        std.sys.Fs.create_dir_mode(root,448u32)?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let s = State { desk:new_desk(),local:true }
+        toggle_group(mut s.desk,"local/client")
+        toggle_group(mut s.desk,"local/ops")
+        open_space(mut s.desk,"local/bobbin")
+        assert open_history_sample(mut s.desk)
+        let at = current(s.desk)
+        assert read_history(mut pool,mut s,exe)
+        let read = s.history.token
+        history_action(mut s,at,read,.Restore)
+        pump_once(mut pool,mut s,exe,root)
+        assert s.history.stage == .Restored && capture(s,"sparse-restored",550,460)
+        let file = "${root}/desk.json"
+        let original = std.sys.Fs.read_text(file)?
+        let .Some(desk) = load_desk(root) else { assert false; return }
+        s = State { desk:move desk,local:true }
+        assert read_history(mut pool,mut s,exe) && s.history.missing == 0
+        for size in [(550u64,460u64),(880u64,540u64),(1120u64,740u64)] {
+            let (w,h) = size
+            assert capture(s,"sparse-entry",w,h)
+            let open = s.history.token
+            history_action(mut s,at,open,.Compare)
+            assert comparing(s,2) && capture(s,"sparse-difference",w,h)
+            history_input(mut s,.Fields(2,true))
+            assert comparing(s,2,true) && capture(s,"sparse-sources",w,h)
+            if w < 1000 {
+                history_input(mut s,.SourcePage(2,true))
+                assert capture(s,"sparse-new-record",w,h)
+            }
+            history_input(mut s,.Back)
+            history_input(mut s,.PickResult(2,0))
+            assert comparing(s,0) && capture(s,"sparse-retained",w,h)
+            if w == 1120 {
+                history_input(mut s,.Fields(0,true))
+                assert comparing(s,0,true) && capture(s,"sparse-omissions",w,h)
+                history_input(mut s,.Back)
+            }
+            history_input(mut s,.PickResult(0,1))
+            assert comparing(s,1) && capture(s,"sparse-matched",w,h)
+            if w == 1120 || w == 550 {
+                history_input(mut s,.Fields(1,true))
+                if w == 550 { history_input(mut s,.SourcePage(1,true)) }
+                assert comparing(s,1,true) && capture(s,"sparse-timing",w,h)
+                history_input(mut s,.Back)
+            }
+            history_input(mut s,.Back)
+            assert s.history.comparison.is_none() && s.history.stage == .Ready
+            assert !s.dirty && pool.is_empty() && std.json.encode(s.desk) == original
+            assert std.sys.Fs.read_text(file)? == original
+        }
+    }
+}

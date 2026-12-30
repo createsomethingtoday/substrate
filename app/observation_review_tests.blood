@@ -1,0 +1,54 @@
+namespace substrate
+
+// Exercise a nondefault owner on disk, then capture every reachable step
+// from the reopened comparison. capture() uses a Headless Metal surface.
+test "native frames for timeline review of every sample update after reopening" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let pool = Vec.new<Worker>()
+        defer shutdown(move pool)
+        let (pid,seed) = std.sys.Fs.temp_seed("timeline-review")
+        let root = ".blood/timeline-review-${pid}-${seed}"
+        std.sys.Fs.create_dir_mode(root,448u32)?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let s = State { desk:new_desk(),local:true }
+        toggle_group(mut s.desk,"local/client")
+        toggle_group(mut s.desk,"local/ops")
+        open_space(mut s.desk,"local/bobbin")
+        assert open_history_sample(mut s.desk)
+        let at = current(s.desk)
+        assert archive_thread(at) != "thr_archive_0_2" && read_history(mut pool,mut s,exe)
+        history_input(mut s,.Restore)
+        pump_once(mut pool,mut s,exe,root)
+        assert s.history.stage == .Restored
+        let file = "${root}/desk.json"
+        let saved = std.sys.Fs.read_text(file)?
+        let .Some(desk) = load_desk(root) else { assert false; return }
+        s = State { desk:move desk,local:true }
+        assert read_history(mut pool,mut s,exe) && s.history.missing == 0
+        history_input(mut s,.Compare)
+        let names = ["roster","scan-1","scan-2"]
+        let counts = [6u64,5u64,4u64]
+        let prior = 2u64
+        for i in 0..3u64 {
+            history_input(mut s,.PickResult(prior,i))
+            history_input(mut s,.Timeline(i))
+            let last = counts[i]-1
+            assert viewing_update(s,i,last)
+            let cursor = last
+            for j in 0..counts[i] {
+                history_input(mut s,.Moment(i,cursor,j))
+                assert viewing_update(s,i,j)
+                for size in [(550u64,460u64),(880u64,540u64),(1120u64,740u64)] {
+                    let (w,h) = size
+                    assert capture(s,"timeline-${names[i]}-${j+1}",w,h)
+                }
+                cursor = j
+            }
+            history_input(mut s,.Back)
+            assert comparing(s,i) && timeline_index(s.history).is_none()
+            assert !s.dirty && pool.is_empty() && std.json.encode(s.desk) == saved && std.sys.Fs.read_text(file)? == saved
+            prior = i
+        }
+    }
+}

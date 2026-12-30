@@ -1,0 +1,121 @@
+namespace substrate
+
+// Sibling per-bot archive storing verified specialist contributions by (chat_id, turn).
+// Keeps fleet-chats-*.json strictly unchanged across v1/v2 schemas.
+const TEAM_ARCHIVE_RECORDS:u64 = 128
+const TEAM_ARCHIVE_BYTES:u64 = 2097152
+
+@derive(Eq,std.Json)
+struct SavedTeamRecord {
+    chat_id:str
+    turn:u64
+    notes:Vec<TeamNote>
+}
+
+@derive(std.Json)
+struct TeamArchive {
+    schema:u64 = 1
+    key:str = ""
+    revision:u64 = 0
+    records:Vec<SavedTeamRecord> = []
+}
+
+fn team_archive_leaf(key:str) -> str { "fleet-team-${key[6..]}.json" }
+
+fn team_archive_valid(a:TeamArchive) -> bool {
+    if a.schema!=1 || !archive_key(a.key) || a.records.len()>TEAM_ARCHIVE_RECORDS {return false}
+    let seen:Vec<str> = []
+    for r in a.records {
+        if !sub_digest(r.chat_id) || r.turn==0 || r.turn>FLEET_ARCHIVE_LINES/2 ||
+            r.notes.is_empty() || r.notes.len()>TEAM_MAX_SPECIALISTS {return false}
+        let slot="${r.chat_id}/${r.turn}"
+        if seen.contains(slot) {return false}
+        seen.push(move slot)
+        for note in r.notes {
+            if note.name.trim().is_empty() || note.name.len()>128 || note.body.len()>8192 {return false}
+            if !note.body.is_empty() && !harness_shareable(note.body) {return false}
+        }
+    }
+    true
+}
+
+fn team_archive_load(root:str,key:str) -> Option<TeamArchive> needs {std.sys.Fs} {
+    if !archive_key(key) {return .None}
+    try {
+        if !std.sys.Fs.exists(root)? {
+            let linked=try {let _=std.sys.Fs.lstat(root)?; true} catch {_ => false}
+            if linked {return .None}
+            return .Some(TeamArchive {key:key.clone()})
+        }
+        if !archive_directory(root) {return .None}
+        let leaf=team_archive_leaf(key)
+        let present=false
+        for e in std.sys.Fs.list(root)? {if e.name==leaf {present=true}}
+        if !present {return .Some(TeamArchive {key:key.clone()})}
+        let bytes=std.sys.Fs.read_regular_bounded_nofollow("${root}/${leaf}",TEAM_ARCHIVE_BYTES)?
+        let raw=bytes.to_str()?
+        let a=std.json.decode<TeamArchive>(raw)?
+        if a.schema!=1 || a.revision==0 || a.key!=key || !team_archive_valid(a) {return .None}
+        if raw!="${std.json.encode(a)}\n" {return .None}
+        .Some(move a)
+    } catch {_ => .None}
+}
+
+fn team_archive_save(root:str,key:str,mut archive:TeamArchive) -> bool needs {std.sys.Fs} {
+    if !archive_key(key) || (!archive.key.is_empty() && archive.key!=key) || archive.revision==18446744073709551615u64 {return false}
+    let next=archive.clone()
+    next.schema=1
+    next.key=key.clone()
+    next.revision+=1
+    if !team_archive_valid(next) {return false}
+    let raw="${std.json.encode(next)}\n"
+    if raw.len()>TEAM_ARCHIVE_BYTES {return false}
+    try {
+        if !std.sys.Fs.exists(root)? {std.sys.Fs.create_dir_mode(root,448u32)?}
+        if !archive_directory(root) {return false}
+        let lock="${root}/${team_archive_leaf(key)}.lock"
+        std.sys.Fs.create_dir_mode(lock,448u32)?
+        defer {let _=try std.sys.Fs.remove_tree(lock)}
+        let .Some(current)=team_archive_load(root,key) else {return false}
+        if current.revision!=archive.revision {return false}
+        std.sys.Fs.write_atomic("${root}/${team_archive_leaf(key)}",std.bytes.of_str(raw))?
+        archive.key=key.clone()
+        archive.schema=1
+        archive.revision=next.revision
+        true
+    } catch {_ => false}
+}
+
+fn team_archive_upsert(root:str,key:str,chat_id:str,turn:u64,notes:Vec<TeamNote>) -> bool needs {std.sys.Fs} {
+    if !archive_key(key) || !sub_digest(chat_id) || turn==0 || turn>FLEET_ARCHIVE_LINES/2 || notes.is_empty() || notes.len()>TEAM_MAX_SPECIALISTS {return false}
+    let .Some(archive)=team_archive_load(root,key) else {return false}
+    let records:Vec<SavedTeamRecord> = [SavedTeamRecord {chat_id:chat_id.clone(),turn,notes:notes.clone()}]
+    for r in archive.records {
+        if r.chat_id==chat_id && r.turn==turn {continue}
+        records.push(r.clone())
+        if records.len()>=TEAM_ARCHIVE_RECORDS {break}
+    }
+    archive.records=move records
+    team_archive_save(root,key,mut archive)
+}
+
+fn team_archive_prune_chat(root:str,key:str,chat_id:str) -> bool needs {std.sys.Fs} {
+    if !archive_key(key) || !sub_digest(chat_id) {return false}
+    let .Some(archive)=team_archive_load(root,key) else {return false}
+    let records:Vec<SavedTeamRecord> = []
+    let changed=false
+    for r in archive.records {
+        if r.chat_id==chat_id {changed=true;continue}
+        records.push(r.clone())
+    }
+    if !changed {return true}
+    archive.records=move records
+    team_archive_save(root,key,mut archive)
+}
+
+fn team_archive_notes_for(a:TeamArchive,chat_id:str,turn:u64) -> Vec<TeamNote> {
+    for r in a.records {
+        if r.chat_id==chat_id && r.turn==turn {return r.notes.clone()}
+    }
+    []
+}

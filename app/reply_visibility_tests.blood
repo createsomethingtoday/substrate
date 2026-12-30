@@ -1,0 +1,101 @@
+namespace substrate
+
+// Retain the native scene through a completed turn and a later composer resize.
+// Trial reference: Blood77-desktop-trial/file-result.jpg and file-scrolled.jpg.
+test "completed path reply stays visible after prior turns and delayed suggestion wide" {
+    provide {std.sys.Host,ui.WindowHost} {reply_visibility_regression(1120,740,"wide")?}
+}
+
+test "completed path reply stays visible after prior turns and delayed suggestion compact" {
+    provide {std.sys.Host,ui.WindowHost} {reply_visibility_regression(550,460,"compact")?}
+}
+
+test "completed path reply normal compact positive control" {
+    provide {std.sys.Host,ui.WindowHost} {reply_visibility_regression(550,460,"compact-normal")?}
+}
+
+fn reply_visibility_regression(w:u64,h:u64,label:str) needs {std.sys.Host,ui.WindowHost} fails {std.sys.IoError} {
+    std.sys.Fs.make_dir_all(".blood/plan")?
+    let s=team_picker_ready_fixture()
+    s.instant_ink=true
+    s.bot.stage=.Completed
+    s.bot.requests=2
+    s.bot.completions=2
+    s.bot.draft=""
+    s.bot.lines=[
+        Line {id:1,body:"Say hello in one sentence."},
+        Line {id:2,parent:1,author:"Canon",body:"Hello. Ready when you are."},
+        Line {id:3,body:"@Flick @Nib @Loupe Each give one short label for the retry button. Canon, credit each and choose one. Private text only."},
+        Line {id:4,parent:3,author:"Canon",body:"- Flick: Try again\n- Nib: Try again\n- Loupe: Try again\n\n**Canon’s choice: Try again** — unanimous, clear, and familiar."}]
+    let win=ui.Window.open(w.to_f32(),h.to_f32(),"Blood reply visibility regression",.Light,.Headless {scale:.Scale1x})
+    defer win.close()
+    assert win.is_open()
+    assert win.font(ui.FACE_USER,std.sys.Fs.resolve("fonts/OpenMono-Regular.ttf")?,0u8)
+    assert win.font(ui.FACE_USER+1u8,std.sys.Fs.resolve("fonts/OpenMono-Bold.ttf")?,0u8)
+    let scene=ui.Scene.open<Msg>(4096,w.to_f32(),h.to_f32())
+    scene.prefer(.Instant)
+    s.portraits=cook_workspace_faces(s,mut win)
+    let initial=scene.step_host_with(s,mut win,review_draw)
+    let _=win.flush_offscreen(scene.slab.v.decl.bytes.view_of(),initial,false)
+    assert team_scroll_save(win,".blood/plan/reply-visibility-${label}-before.png",w,h)
+    let prompt="Repeat only this repository path exactly, without tools or file changes: docs/THREE_TIER_FRAMEWORK.md"
+    // Compact exercises a taller latest user turn; pagination otherwise drops the prior turn.
+    if w<600 && label!="compact-normal" {prompt="Repeat only this repository path exactly, without tools or file changes. Keep the reply to the path itself. Do not explain the repository, run tools, inspect files, add bullets, or alter the path. This is a private text-only readback check.\n\nAcceptance criteria:\n1. Reply with exactly one path.\n2. Preserve the capital letters.\n3. Preserve underscores.\n4. Preserve the extension.\n5. Use no Markdown.\n6. Use no tools.\n\nPath: docs/THREE_TIER_FRAMEWORK.md"}
+    bot_test_send(mut s,prompt)
+    assert s.bot.stage==.Queued
+    // The transport appends the accepted user line before bot_progress consumes replies.
+    s.bot.lines.push(Line {id:5,body:s.bot.draft.clone()})
+    s.bot.draft=""
+    s.bot.requests+=1
+    s.bot.stage=.Sending
+    scene.invalidate()
+    let pending=scene.step_host_with(s,mut win,review_draw)
+    let _=win.flush_offscreen(scene.slab.v.decl.bytes.view_of(),pending,false)
+    let reply="docs/THREE_TIER_FRAMEWORK.md"
+    bot_progress(mut s.bot,ChatWire {phase:.Complete,requests:s.bot.requests,accepted:true,started:true,message:"reply-file",text:reply.clone()})
+    assert s.bot.stage==.Completed && s.bot.lines[5].body==reply
+    scene.invalidate()
+    let completed=scene.step_host_with(s,mut win,review_draw)
+    if s.page==0 && reveal_latest_reply(mut s.bot,mut scene) {completed=scene.step_host_with(s,mut win,review_draw)}
+    let _=win.flush_offscreen(scene.slab.v.decl.bytes.view_of(),completed,false)
+    assert team_scroll_save(win,".blood/plan/reply-visibility-${label}-completed.png",w,h)
+    let viewport=bot_page().child(transcript_scroll_key(s.bot,6))
+    let answer=viewport.child("reply-6").child("answer")
+    let completed_visible=team_scroll_text_visible(scene,viewport,answer)
+    s.bot.suggestions=BotSuggestionState {session:s.bot.session,turn:s.bot.completions,requested:true,loading:true}
+    scene.invalidate()
+    let loading=scene.step_host_with(s,mut win,review_draw)
+    if reveal_latest_reply(mut s.bot,mut scene) {loading=scene.step_host_with(s,mut win,review_draw)}
+    let _=win.flush_offscreen(scene.slab.v.decl.bytes.view_of(),loading,false)
+    assert team_scroll_save(win,".blood/plan/reply-visibility-${label}-loading.png",w,h)
+    let .Some(loading_view)=scene.rect_of(viewport) else {assert false;return}
+    let .Some(loading_bar)=scene.rect_of(viewport.child("actions-6")) else {assert false;return}
+    assert loading_bar.y+loading_bar.h<=loading_view.y+loading_view.h
+    let req=SuggestRequest {bot_name:"Canon",user_prompt:prompt.clone(),assistant_reply:reply.clone()}
+    let query=suggest_extract_query(prompt,reply,"Canon")
+    let path="docs/THREE_TIER_FRAMEWORK.md"
+    let turbo=TurbopufferResult {hits:[TurbopufferHit {path:path.clone(),citation:path.clone(),snippet:"Database Automation Judgment"}]}
+    let items=suggest_build_items(req,query,"none",[],turbo,[])
+    s.bot.suggestions=BotSuggestionState {session:s.bot.session,turn:s.bot.completions,items}
+    scene.invalidate()
+    let suggested=scene.step_host_with(s,mut win,review_draw)
+    if s.page==0 && reveal_latest_reply(mut s.bot,mut scene) {suggested=scene.step_host_with(s,mut win,review_draw)}
+    let _=win.flush_offscreen(scene.slab.v.decl.bytes.view_of(),suggested,false)
+    assert team_scroll_save(win,".blood/plan/reply-visibility-${label}-after-suggestion.png",w,h)
+    assert scene.rect_of(bot_page().child("bot-input").child("suggestion")).is_some()
+    assert completed_visible
+    assert team_scroll_text_visible(scene,viewport,answer)
+    let .Some(view)=scene.rect_of(viewport) else {assert false;return}
+    let .Some(text)=scene.rect_of(answer) else {assert false;return}
+    let .Some(bar)=scene.rect_of(viewport.child("actions-6")) else {assert false;return}
+    assert text.y>=view.y && text.y+text.h<=view.y+view.h
+    assert scene.a11y.speak(answer).contains(reply)
+    assert !s.bot.reveal.pending
+    assert bar.y+bar.h<=view.y+view.h
+    if label=="compact-normal" {
+        assert scene.scroll_of(viewport)==0.0
+        let note=viewport.child("post-5").child("bubble").child("note")
+        assert scene.rect_of(note.child("row-1")).is_some() && scene.a11y.speak(note).contains(prompt)
+    }
+}
+

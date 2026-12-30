@@ -1,0 +1,46 @@
+namespace substrate
+
+test "worker review rejects stale controls and changed tasks or role" {
+    let s = parallel_fixture()
+    parallel_act(mut s,.Show)
+    let old = s.aside.epoch
+    parallel_act(mut s,.Delegate)
+    assert worker_bound(s) && turn_limit(s.aside.chat) == 1
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s,.Aside(s.bot.session,old,.Check),mut cmds)
+    assert s.aside.chat.stage == .Closed
+    s.aside.chat.draft = "Different"
+    parallel_act(mut s,.Check)
+    assert s.aside.chat.stage == .Closed
+    s.aside.chat.draft = s.aside.task.clone()
+    s.fleet[0].soul = "Changed role"
+    assert !worker_bound(s)
+    parallel_act(mut s,.Check)
+    assert s.aside.chat.stage == .Closed
+}
+
+test "worker scopes stay isolated and queued cancellation forgets the submission" {
+    let s = parallel_fixture()
+    parallel_act(mut s,.Show)
+    parallel_act(mut s,.Delegate)
+    let .Some(c) = s.aside.chat.fleet_context else {assert false;return}
+    assert worker_valid(c) && !c.quick && c.worker
+    let copy = c.clone()
+    copy.history = "Private"
+    assert !worker_valid(copy)
+    copy.history = ""
+    copy.channels = "Snapshot"
+    assert !worker_valid(copy)
+    copy.channels = ""
+    copy.worker = false
+    assert task_pin(copy) != task_pin(c)
+    s.aside.chat.stage = .Ready
+    s.aside.chat.opened = true
+    let rev = s.aside.chat.revision
+    parallel_act(mut s,.Send(rev))
+    assert s.aside.chat.submitted_task.is_some()
+    parallel_act(mut s,.Stop)
+    parallel_act(mut s,.Send(rev))
+    assert s.aside.chat.stage == .Ready && s.aside.chat.submitted_task.is_none()
+    assert s.bot.draft == "Main draft" && s.bot.stage == .Sending
+}

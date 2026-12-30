@@ -1,0 +1,98 @@
+namespace substrate
+
+// Synthetic local chats only. These tests dispatch UI messages but never run
+// bot_step, launch a worker, or call a provider.
+fn graph_follow_fixture() -> State {
+    let s=fleet_picker_fixture()
+    s.fleet_tab=4
+    s.autonomous=true
+    s.ctx_default=true
+    history_meter_session(mut s)
+    history_meter_turn(mut s,0)
+    s.bot.lines[0].body="Review the launch checklist."
+    s.bot.lines[1].body="Scout checked the checklist. Review the recorded contribution below."
+    s.bot.draft="Keep this parent draft."
+    s.bot.graph_key=graph_conversation_key(s)
+    s.bot.thread_graph=graph_build_consultation(ThreadGraph {},s.bot.graph_key,s.bot,[
+        TeamNote {name:"Scout",body:"The checklist needs an explicit owner for final review."}],12)
+    s.bot.graph_loaded=true
+    s.bot.graph_open=true
+    move s
+}
+
+test "graph follow rendered click parks parent and opens an editable unsent specialist draft" {
+    provide {ui.WindowHost,std.sys.Host} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for size in [(1120u64,900u64),(550u64,460u64)] {
+            let (w,h)=size
+            let s=graph_follow_fixture()
+            let original=s.bot.session
+            let parent_key=s.bot.key.clone()
+            let parent_requests=s.bot.requests
+            let parent_graph=s.bot.thread_graph.clone()
+            assert graph_history_visible(s) && tab_switchable(s)
+            let .Some(target)=graph_follow_target(s,0) else {assert false;return}
+            assert s.fleet[target].name=="Scout"
+            let scene=ui.Scene.open<Msg>(4096,w.to_f32(),h.to_f32())
+            scene.prefer(.Instant)
+            frame(mut scene,s)
+            let card=bot_page().child("bot-lines-${original}-2").child("graph-history")
+            let follow=card.child("node-0").child("follow")
+            assert scene.rect_of(follow).is_some()
+            if w==550 {event(mut scene,mut s,.Wheel {x:395.0,y:180.0,dy:900.0})}
+            assert capture(s,"plan/follow-origin",w,h,w==550)
+            assert click(mut scene,mut s,follow)
+            assert s.fleet_session && s.desk.active==target && s.bot.name=="Scout"
+            assert s.bot.stage==.Connecting && s.bot.at==.Some(current(s.desk)) && bot_target(s)
+            assert s.bot.requests==0 && s.bot.completions==0 && s.bot.lines.is_empty()
+            assert s.memory.draft.contains("The checklist needs an explicit owner for final review.")
+            assert s.parked.len()==1 && s.parked[0].bot.session==original
+            assert s.parked[0].bot.key==parent_key && s.parked[0].bot.draft=="Keep this parent draft."
+            assert s.parked[0].bot.requests==parent_requests && s.parked[0].bot.thread_graph==parent_graph
+            let specialist=s.bot.session
+            // Simulate the transport's ready acknowledgment, without transport.
+            s.bot.stage=.Ready
+            s.bot.opened=true
+            fleet_transfer_draft(mut s)
+            assert s.bot.draft.contains("The checklist needs an explicit owner")
+            scene.invalidate();frame(mut scene,s)
+            let source=bot_page().child("bot-lines-${specialist}-0").child("follow-source")
+            assert native_label(scene,source.child("excerpt"))=="The checklist needs an explicit owner for final review."
+            assert capture(s,"plan/follow-draft",w,h)
+            assert click(mut scene,mut s,bot_field())
+            event(mut scene,mut s,.Commit {text:" Please check the owner."})
+            assert s.bot.draft.contains("Please check the owner.") && s.bot.requests==0
+            let edited=s.bot.draft.clone()
+            if w==550 {assert click(mut scene,mut s,source.child("header").child("parent"))}
+            else {assert click(mut scene,mut s,ui.key("root").child("tabs").child("tab-${original}"))}
+            assert s.bot.session==original && s.bot.key==parent_key
+            assert s.bot.draft=="Keep this parent draft." && s.bot.requests==parent_requests
+            assert s.bot.thread_graph==parent_graph && s.parked.len()==1
+            assert s.parked[0].bot.session==specialist && s.parked[0].bot.draft==edited
+            assert s.parked[0].bot.requests==0 && scene.focused()==bot_field()
+        }
+    }
+}
+
+test "graph follow rejects stale contribution pins and unavailable specialists without changing chats" {
+    let s=graph_follow_fixture()
+    let original=s.bot.session
+    let requests=s.bot.requests
+    let pin=graph_follow_pin(s,0)
+    assert !pin.is_empty() && graph_follow_target(s,0).is_some()
+    s.bot.thread_graph.revision+=1
+    bot_test_event(mut s,.GraphFollow(0,pin.clone()))
+    assert s.bot.session==original && s.parked.is_empty() && s.bot.requests==requests
+    assert s.bot.draft=="Keep this parent draft."
+    let .Some(target)=graph_follow_target(s,0) else {assert false;return}
+    let current_pin=graph_follow_pin(s,0)
+    s.fleet[target].paused=true
+    assert graph_follow_target(s,0).is_none()
+    bot_test_event(mut s,.GraphFollow(0,current_pin.clone()))
+    assert s.bot.session==original && s.parked.is_empty() && s.bot.requests==requests
+    s.fleet[target].paused=false
+    s.bot.thread_graph.nodes[0].status="unavailable"
+    assert graph_follow_target(s,0).is_none()
+    bot_test_event(mut s,.GraphFollow(0,graph_follow_pin(s,0)))
+    assert s.bot.session==original && s.parked.is_empty() && s.bot.draft=="Keep this parent draft."
+}

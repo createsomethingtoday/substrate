@@ -1,0 +1,42 @@
+namespace substrate
+
+test "profile access binds owner route and generation without losing draft" {
+    provide {std.sys.Host,ui.WindowHost} {
+        if std.sys.Env.var("SUBSTRATE_PORTABLE_REVIEW")!=.Some("1") {return}
+        let .Some(home)=sub_user_home() else {assert false;return}
+        let s=starter_fleet()
+        portable_spaces(mut s,home)
+        s.spaces_open=true
+        s.space_index=1
+        let cmds=ui.Cmds.new<Msg>()
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for i in 0..s.spaces[1].members.len() {
+            let m=s.spaces[1].members[i].clone()
+            if m.folder!="relay-marketplace-coordinator" {continue}
+            s.studio_space=SpaceDesk {member:.Some(i),dirty:true,value:"Private draft"}
+            on(mut s,.SpaceOp("webflow",.Grant(m.id.clone(),"","open",0)),mut cmds)
+            assert s.studio_space.grants.open
+            for route in wf_services(m) {
+                if wf_vault_address(m,route).is_none() {continue}
+                let gen=s.claude_generation;on(mut s,.SpaceOp("webflow",.Grant(m.id.clone(),route.clone(),"select",gen)),mut cmds)
+                assert s.studio_space.grants.service==route
+                assert capture(s,"plan/grant-relay",550,460)
+                assert capture(s,"plan/grant-relay",1120,740)
+                let stamp=s.claude_generation
+                on(mut s,.SpaceOp("webflow",.Grant(m.id.clone(),route.clone(),"remove",0)),mut cmds)
+                on(mut s,.SpaceOp("webflow",.Grant("wrong",route.clone(),"remove",stamp)),mut cmds)
+                on(mut s,.SpaceOp("webflow",.Grant(m.id.clone(),"invalid","remove",stamp)),mut cmds)
+                assert !s.studio_space.busy
+                on(mut s,.SpaceOp("webflow",.Grant(m.id.clone(),route.clone(),"status",stamp)),mut cmds)
+                assert s.studio_space.busy
+                on(mut s,.Escape,mut cmds)
+                assert s.studio_space.grants.open
+                s.studio_space.busy=false
+                on(mut s,.Escape,mut cmds)
+                assert !s.studio_space.grants.open && s.studio_space.dirty && s.studio_space.value=="Private draft"
+                return
+            }
+        }
+        assert false
+    }
+}

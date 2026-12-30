@@ -1,0 +1,407 @@
+namespace substrate
+
+fn team_note_summary(notes:Vec<TeamNote>) -> str {
+    let verified:Vec<str> = []
+    let missing=0u64
+    for note in notes {
+        if note.body.is_empty() {missing+=1}
+        else {verified.push(note.name.clone())}
+    }
+    if verified.is_empty() {
+        return if missing==1 {"No verified reply · 1 unavailable"} else {"No verified replies · ${missing} unavailable"}
+    }
+    if notes.len()>3 {
+        return if missing==0 {"${verified.len()} replied"} else {"${verified.len()} replied · ${missing} unavailable"}
+    }
+    let names=std.text.join(verified,", ")
+    if missing==0 {"${names} · ${verified.len()} verified"}
+    else {"${names} · ${missing} unavailable"}
+}
+
+fn team_progress_parts(entry:str) -> (str,str) {
+    let parts=entry.split(" · ")
+    if parts.len()>=2 {(parts[0].clone(),parts[1].clone())} else {(entry.clone(),"")}
+}
+
+fn team_progress_wave(entry:str) -> str {
+    let parts=entry.split(" · ")
+    if parts.len()>=3 {parts[2].clone()} else {""}
+}
+
+fn team_status_label(mut v:ui.View<Msg>,key:str,label:str,fg:u32) {
+    v.text(key,label,label_style(mut v,12.0,fg,true))
+}
+
+// Lives in the transcript scroll: complete contributions remain
+// readable without a nested scroll or a fixed-height panel stealing chat space.
+fn team_review_view(s:State,mut v:ui.View<Msg>,small:bool,room:f32) {
+    let c=s.bot.consultation
+    if !c.waiting && c.notes.is_empty() {return}
+    let quiet=label_style(mut v,12.5,MUTED,false)
+    let body=label_style(mut v,if small {13.5} else {14.25},BODY,false)
+    let heading=label_style(mut v,13.0,INK,true)
+    let compact=small || room<560.0
+    let card=ob_card_style(mut v,OB_CARD_SURFACE,11.0)
+    let row_card=ob_card_style(mut v,PAPER,8.0)
+    let row_quiet=v.style(ui.Style {bg:.Some(rgb(CHROME)),radius:8.0})
+    let row_done=ob_card_style(mut v,WASH,8.0)
+    let row_focus=v.style(ui.Style {bg:.Some(rgb(PAPER)),radius:8.0,border_w:1.0,border:.Some(rgb(0xc7dafc))})
+    let hollow_dot=v.style(ui.Style {bg:.Some(rgb(PAPER)),border_w:1.25,border:.Some(rgb(0xb4bfce)),radius:3.0})
+    let toggle=v.style(ui.Style {
+        bg:.Some(rgb(PAPER)),color:.Some(rgb(INK)),hover_bg:.Some(rgb(WASH)),
+        pressed_bg:.Some(rgb(ACTIVE)),pressed_color:.Some(rgb(INK)),
+        border_w:1.0,border:.Some(rgb(LINE)),font:font(12.5,true),radius:7.0,pad:ui.Insets.xy(10.0,5.0)
+    })
+    v.col("team-review",ui.Box {w:.Fill,gap:if compact {4.0} else {5.0},pad:ui.Insets.xy(if compact {10.0} else {12.0},if compact {6.0} else {9.0}),style:card}) {mut v =>
+        graph_badge_view(s,mut v,compact)
+        if c.waiting {
+            let ready=0u64
+            for item in c.progress {
+                let (_,status)=team_progress_parts(item)
+                if status=="Replied" {ready+=1}
+            }
+            v.row("waiting-head",ui.Box {w:.Fill,align:.Center,gap:8.0}) {mut v =>
+                v.text("heading","Team · Gathering perspectives",heading)
+                if c.waves>1 && room>=400.0 {
+                    v.text("wave","Wave ${c.wave+1} of ${c.waves}",label_style(mut v,11.5,LINK,true))
+                }
+                if room>=320.0 && !c.progress.is_empty() {
+                    v.space()
+                    v.text("count","${ready}/${c.progress.len()} ready",quiet)
+                }
+            }
+            team_topology_stage(s,mut v,small,room)
+            let queued_hidden=0u64
+            for i in 0..c.progress.len() {
+                let (name,status)=team_progress_parts(c.progress[i])
+                let wave_tag=team_progress_wave(c.progress[i])
+                let is_queued=status=="Queued"
+                if room<560.0 && is_queued {queued_hidden+=1;continue}
+                let active=status=="Working" || status=="Searching CTX"
+                let ctx_on=status=="Searching CTX"
+                let replied=status=="Replied"
+                let failed=status=="Unavailable" || status=="Unverified"
+                let fg=if replied {TOPO_EMERALD} else if failed {ALERT} else if ctx_on {TOPO_OCHRE} else if active {LINK} else {MUTED}
+                let pulse=if active && !s.instant_ink {tool_wave(s.tool_ms,i)} else {0.0f32}
+                let dot_color=if active {motion_mix(if ctx_on {0xe5b878} else {0x8bb2ea},fg,0.45+0.55*pulse)} else {rgb(fg)}
+                let r_style=if is_queued {row_quiet} else if c.wave>0 && replied {row_done} else if c.wave>0 && active {row_focus} else {row_card}
+                v.row("progress-${i}",ui.Box {w:.Fill,align:.Center,gap:7.0,pad:ui.Insets.xy(if compact {8.0} else {9.0},4.0),style:r_style}) {mut v =>
+                    if is_queued {
+                        v.rect("dot",ui.Box {w:.Fixed(6.0),h:.Fixed(6.0),style:hollow_dot})
+                    } else {
+                        v.rect("dot",ui.Box {w:.Fixed(6.0),h:.Fixed(6.0),style:v.style(ui.Style {bg:.Some(dot_color),radius:3.0})})
+                    }
+                    v.decorative()
+                    if clip_origin_index(s,name) is .Some(idx) {
+                        fleet_face(s,mut v,idx,if compact {16.0} else {18.0})
+                    } else {
+                        chat_badge(mut v,if compact {16.0} else {18.0})
+                    }
+                    v.text("name",name,label_style(mut v,if compact {12.0} else {12.5},if is_queued {MUTED} else {bot_name_ink(name)},!is_queued))
+                    if graph_is_critic(s.bot,name) {
+                        v.row("critic-tag",ui.Box {w:.Hug,h:.Hug,pad:ui.Insets.xy(6.0,1.5),style:surface(mut v,OB_WARNING_BG,5.0)}) {mut v =>
+                            v.text("cl","Critic",label_style(mut v,10.5,OB_WARNING_FG,true))
+                        }
+                    }
+                    if !wave_tag.is_empty() && room>=360.0 {
+                        v.text("wave-tag",wave_tag,label_style(mut v,11.0,MUTED,false))
+                    }
+                    v.space()
+                    if !status.is_empty() {team_status_label(mut v,"status",status,fg)}
+                }
+            }
+            if queued_hidden>0 {
+                v.text_box("next","${queued_hidden} queued · Wave ${c.wave+2}",.Fill,.Hug,label_style(mut v,11.0,MUTED,false))
+            } else {
+                v.text_box("next","${s.bot.name} will bring the replies together here.",.Fill,.Hug,label_style(mut v,11.5,MUTED,false))
+            }
+        }
+        if !c.notes.is_empty() {
+            let synthesizing=!c.waiting && (s.bot.stage==.Sending || s.bot.stage==.Queued)
+            let title=if synthesizing {"Team contributions · ${s.bot.name} is synthesizing…"} else {"Team contributions"}
+            let summary=team_note_summary(c.notes)
+            let action_label=if c.expanded {"Hide contributions"} else {"View contributions · ${c.notes.len()}"}
+            let action_hint=if c.expanded {"Collapse individual team replies. The combined answer stays in this chat."} else {"Expand complete individual team replies, including unavailable contributions."}
+            let blocked=s.bot.picker.open || s.bot.leaving || s.branch.mode!=.Closed
+            let disabled_toggle=v.style(ui.Style {
+                bg:.Some(rgb(WASH)),color:.Some(rgb(MUTED)),
+                border_w:1.0,border:.Some(rgb(0xe4e4e7)),font:font(12.5,true),radius:7.0,pad:ui.Insets.xy(10.0,5.5)
+            })
+            let button_style=if blocked {disabled_toggle} else {toggle}
+            let button_msg:Msg=if blocked {.Locked} else {.Bot(current(s.desk),s.service_token,.ToggleTeam)}
+            if small || room<480.0 {
+                v.col("header",ui.Box {w:.Fill,gap:6.0}) {mut v =>
+                    v.text_box("heading",title,.Fill,.Hug,heading)
+                    v.text_box("summary",summary,.Fill,.Hug,quiet)
+                    v.button_styled("contributions",action_label,button_style,button_msg)
+                    v.describe(if blocked {ui.DISABLED} else {0u8},action_hint)
+                }
+            } else {
+                v.row("header",ui.Box {w:.Fill,align:.Center,gap:10.0}) {mut v =>
+                    v.col("meta",ui.Box {w:.Fill,gap:2.0}) {mut v =>
+                        v.text_box("heading",title,.Fill,.Hug,heading)
+                        v.text_box("summary",summary,.Fill,.Hug,quiet)
+                    }
+                    v.button_styled("contributions",action_label,button_style,button_msg)
+                    v.describe(if blocked {ui.DISABLED} else {0u8},action_hint)
+                }
+            }
+            if synthesizing {
+                let trace_statuses:[u8;6] = [TOPO_QUEUED;6]
+                let trace_n=std.num.min(c.notes.len(),TEAM_MAX_SPECIALISTS)
+                for i in 0..trace_n {
+                    trace_statuses[i]=if c.notes[i].body.is_empty() {TOPO_FAILED} else {TOPO_REPLIED}
+                }
+                let trace_w=std.num.max(80.0,room-24.0)
+                let still=s.instant_ink || v.springs.pref != .Full
+                v.canvas("trace",ui.Size {w:trace_w,h:7.0},|mut ctx,_| {
+                    draw_team_trace_bar(mut ctx,trace_w,7.0,trace_n,trace_statuses,synthesizing,still)
+                })
+            }
+            let pill_idle=v.style(ui.Style {
+                bg:.Some(rgb(PAPER)),color:.Some(rgb(INK)),hover_bg:.Some(rgb(WASH)),
+                pressed_bg:.Some(rgb(ACTIVE)),border_w:1.0,border:.Some(rgb(0xdbe1ea)),
+                font:font(11.5,true),radius:6.0,pad:ui.Insets.xy(9.0,4.5)
+            })
+            let pill_active=v.style(ui.Style {
+                bg:.Some(rgb(0xe8f0ff)),color:.Some(rgb(LINK)),hover_bg:.Some(rgb(0xd9e6ff)),
+                pressed_bg:.Some(rgb(0xc8dcff)),border_w:1.0,border:.Some(rgb(0x7ba7e8)),
+                font:font(11.5,true),radius:6.0,pad:ui.Insets.xy(9.0,4.5)
+            })
+            let pill_miss=v.style(ui.Style {
+                bg:.Some(rgb(0xfff4f2)),color:.Some(rgb(ALERT)),hover_bg:.Some(rgb(0xfee7e4)),
+                pressed_bg:.Some(rgb(0xfad5d0)),border_w:1.0,border:.Some(rgb(0xf0c9c6)),
+                font:font(11.5,true),radius:6.0,pad:ui.Insets.xy(9.0,4.5)
+            })
+            v.row("filters",ui.Box {w:.Fill,gap:5.0}) {mut v =>
+                if c.expanded && c.focus_note>=0 {
+                    let all_msg:Msg=if blocked {.Locked} else {.Bot(current(s.desk),s.service_token,.Team(.FocusNote(-1)))}
+                    v.button_styled("all","All · ${c.notes.len()}",pill_idle,all_msg)
+                    v.describe(if blocked {ui.DISABLED} else {0u8},"Show all teammate replies")
+                }
+                for i in 0..c.notes.len() {
+                    let note=c.notes[i]
+                    let ok=!note.body.is_empty()
+                    let chosen=c.expanded && c.focus_note==i.to_i64()
+                    let p_style=if chosen {pill_active} else if !ok {pill_miss} else {pill_idle}
+                    let p_label=if chosen {"✓ ${note.name}"} else {note.name.clone()}
+                    let p_msg:Msg=if blocked {.Locked} else {.Bot(current(s.desk),s.service_token,.Team(.FocusNote(i.to_i64())))}
+                    v.button_styled("pill-${i}",p_label,p_style,p_msg)
+                    v.describe(if blocked {ui.DISABLED} else if chosen {ui.SELECTED} else {0u8},if ok {"Focus ${note.name}'s reply"} else {"${note.name} returned no verified reply"})
+                }
+            }
+            if c.expanded {
+                let note_width=std.num.max(120.0,room-36.0)
+                let shown_note=0u64
+                for i in 0..c.notes.len() {
+                    if c.focus_note>=0 && c.focus_note.to_u64()!=i {continue}
+                    let note=c.notes[i]
+                    let ok=!note.body.is_empty()
+                    v.col("note-${i}",ui.Box {w:.Fill,gap:5.0,pad:ui.Insets.xy(12.0,10.0),style:row_card}) {mut v =>
+                        v.row("head",ui.Box {w:.Fill,align:.Center,gap:8.0}) {mut v =>
+                            if clip_origin_index(s,note.name) is .Some(idx) {
+                                fleet_face(s,mut v,idx,20.0)
+                            }
+                            v.text("name",note.name,label_style(mut v,13.0,bot_name_ink(note.name),true))
+                            if graph_note_is_critic(s.bot,note.name) {
+                                v.row("critic-pill",ui.Box {w:.Hug,h:.Hug,pad:ui.Insets.xy(6.0,2.0),style:surface(mut v,0xfff3e5,5.0)}) {mut v =>
+                                    v.text("cl","Critic",label_style(mut v,10.5,0x87511c,true))
+                                }
+                            }
+                            v.space()
+                            team_status_label(mut v,"status",if ok {"Verified"} else {"Unavailable"},if ok {TOPO_EMERALD} else {ALERT})
+                        }
+                        if !ok {v.text_box("unavailable","No verified reply.",.Fill,.Hug,quiet)}
+                        else {markdown_answer(mut v,note.body,note_width,if small {13.5} else {14.0},body)}
+                    }
+                    shown_note+=1
+                }
+            }
+        }
+    }
+}
+
+fn team_picks_strip(s:State,mut v:ui.View<Msg>,at:Visit,stamp:u64,small:bool) {
+    let b=s.bot
+    if b.team_picks.is_empty() || b.stage==.Failed || b.stage==.Cancelled || b.stage==.Closed {return}
+    let quiet=label_style(mut v,12.0,MUTED,true)
+    let chip=action_style(mut v,0xeef4ff,LINK,12.0,true)
+    let critic_chip=action_style(mut v,0xfff3e5,0x87511c,12.0,true)
+    let clear=action_style(mut v,CHROME,MUTED,12.0,false)
+    let busy=bot_busy(b)
+    let fixed_chip=v.style(ui.Style {bg:.Some(rgb(0xeef4ff)),color:.Some(rgb(LINK)),font:font(12.0,true),radius:6.0,pad:ui.Insets.xy(8.0,4.0)})
+    graph_badge_view(s,mut v,small)
+    v.row("team-picks",ui.Box {w:.Fill,align:.Center,gap:6.0}) {mut v =>
+        v.text("label",if b.group_name.is_empty() {"Team"} else {"Group"},quiet)
+        for pick_key in b.team_picks {
+            for i in 0..s.fleet.len() {
+                if "fleet/${s.fleet[i].id}"!=pick_key {continue}
+                let name=s.fleet[i].name.clone()
+                let is_c=graph_is_critic(b,name)
+                if busy {
+                    v.text("pick-${i}",if is_c {"${name} · Critic"} else {name},fixed_chip)
+                } else {
+                    v.button_styled("pick-${i}",if is_c {"${name} · Critic ×"} else {"${name} ×"},if is_c {critic_chip} else {chip},.Bot(at,stamp,.Team(.TogglePick(i))))
+                    v.describe(0u8,"Remove ${name} from team consultation")
+                }
+                break
+            }
+        }
+        v.space()
+        if !busy {
+            v.button_styled("clear",if small {"Clear"} else {"Clear team"},clear,.Bot(at,stamp,.Team(.Clear)))
+            v.describe(0u8,"Clear selected teammates")
+        }
+    }
+}
+
+fn team_picker_tray(s:State,mut v:ui.View<Msg>,at:Visit,stamp:u64,small:bool,width:f32) {
+    let b=s.bot
+    if !b.team_open || !team_picker_eligible(s) {return}
+    let quiet=label_style(mut v,12.0,MUTED,false)
+    let heading=label_style(mut v,13.0,INK,true)
+    let tray=v.style(ui.Style {bg:.Some(rgb(CHROME)),radius:10.0,border_w:1.0,border:.Some(rgb(0xe4e4e7))})
+    let row_card=v.style(ui.Style {bg:.Some(rgb(PAPER)),radius:8.0,border_w:1.0,border:.Some(rgb(0xe4e4e7))})
+    let done=v.style(ui.Style {
+        bg:.Some(rgb(PAPER)),color:.Some(rgb(INK)),hover_bg:.Some(rgb(WASH)),
+        pressed_bg:.Some(rgb(ACTIVE)),border_w:1.0,border:.Some(rgb(LINE)),
+        font:font(12.0,true),radius:6.0,pad:ui.Insets.xy(10.0,4.0)
+    })
+    let add=v.style(ui.Style {
+        bg:.Some(rgb(PAPER)),color:.Some(rgb(INK)),hover_bg:.Some(rgb(WASH)),
+        pressed_bg:.Some(rgb(ACTIVE)),border_w:1.0,border:.Some(rgb(LINE)),
+        font:font(12.0,true),radius:6.0,pad:ui.Insets.xy(9.0,3.0)
+    })
+    let picked=v.style(ui.Style {
+        bg:.Some(rgb(0xeef4ff)),color:.Some(rgb(LINK)),hover_bg:.Some(rgb(0xdfebff)),
+        pressed_bg:.Some(rgb(0xcaddff)),border_w:1.0,border:.Some(rgb(0x8bb2ea)),
+        font:font(12.0,true),radius:6.0,pad:ui.Insets.xy(9.0,3.0)
+    })
+    let disabled=v.style(ui.Style {
+        bg:.Some(rgb(WASH)),color:.Some(rgb(MUTED)),
+        border_w:1.0,border:.Some(rgb(0xe4e4e7)),
+        font:font(12.0,true),radius:6.0,pad:ui.Insets.xy(9.0,3.0)
+    })
+    let full=b.team_picks.len()>=TEAM_MAX_SPECIALISTS
+    let eligible_count=0u64
+    for i in 0..s.fleet.len() {
+        if team_member_eligible(s,i) {eligible_count+=1}
+    }
+    let visible_rows=if small {3u64} else {6u64}
+    let more_rows=eligible_count>visible_rows
+    v.col("team-picker",ui.Box {w:.Fill,gap:if small {4.0} else {5.0},pad:ui.Insets.xy(10.0,if small {6.0} else {7.0}),style:tray}) {mut v =>
+        v.row("head",ui.Box {w:.Fill,align:.Center,gap:8.0}) {mut v =>
+            v.text("title",if small {"Consult team"} else {"Consult teammates in parallel"},heading)
+            v.text("count",if more_rows && !small {"${b.team_picks.len()}/${TEAM_MAX_SPECIALISTS} selected · ${eligible_count} available"} else {"${b.team_picks.len()}/${TEAM_MAX_SPECIALISTS} selected"},quiet)
+            v.space()
+            v.button_styled("done","Done",done,.Bot(at,stamp,.Team(.Close)))
+            v.describe(0u8,"Close team picker (Escape)")
+        }
+        let groups=graph_builtin_groups()
+        v.row("groups",ui.Box {w:.Fill,align:.Center,gap:5.0}) {mut v =>
+            if !small {v.text("glabel","Groups",label_style(mut v,11.5,MUTED,true))}
+            for gi in 0..groups.len() {
+                let g=groups[gi]
+                let g_active=b.group_id==g.id
+                let g_label=if small {
+                    if gi==0 {"Editorial"} else if gi==1 {"Engineering"} else {"Client"}
+                } else {g.name.clone()}
+                v.button_styled("group-${gi}",if g_active {"✓ ${g_label}"} else {g_label},if g_active {picked} else {add},.Bot(at,stamp,.Team(.ApplyGroup(gi))))
+                v.describe(if g_active {ui.SELECTED} else {0u8},"${g.name}: ${g.description}")
+            }
+        }
+        if !b.group_rubric.is_empty() && !small {
+            v.text_box("group-rubric","Wave 1 workers → Wave 2 Critic (${b.group_critic}): ${b.group_rubric}",.Fill,.Hug,label_style(mut v,11.5,0x87511c,false))
+        }
+        v.text_box("hint",if small {if b.team_picks.len()>TEAM_WAVE_WIDTH {"2 parallel waves of up to 3. Nothing sends yet."} else {"Parallel read-only CTX before ${b.name} replies. Nothing sends yet."}} else if b.team_picks.len()>TEAM_WAVE_WIDTH {"Up to 6 specialists run in parallel waves of 3 with read-only CTX before ${b.name} replies. Nothing sends until you press Send."} else {"Selected specialists run in parallel (waves of 3) with read-only CTX before ${b.name} replies. Nothing sends until you press Send."},.Fill,.Hug,quiet)
+        v.scroll("members",ui.Box {w:.Fill,h:.Fixed(if small {108.0} else {200.0}),gap:3.5}) {mut v =>
+            let shown=0u64
+            let summary_room=std.num.max(96.0,width-240.0)
+            for i in 0..s.fleet.len() {
+                if !team_member_eligible(s,i) {continue}
+                shown+=1
+                let peer=s.fleet[i]
+                let key="fleet/${peer.id}"
+                let selected=b.team_picks.contains(key)
+                let blocked=full && !selected
+                let msg:Msg=if blocked {.Locked} else {.Bot(at,stamp,.Team(.TogglePick(i)))}
+                v.row("member-${i}",ui.Box {w:.Fill,align:.Center,gap:8.0,pad:ui.Insets.xy(8.0,if small {4.0} else {4.5}),style:row_card}) {mut v =>
+                    if i<s.desk.spaces.len() {fleet_face(s,mut v,i,20.0)}
+                    else {chat_badge(mut v,20.0)}
+                    if small {
+                        v.col("meta",ui.Box {w:.Fill,gap:0.0}) {mut v =>
+                            v.text("name",peer.name,label_style(mut v,12.5,INK,true))
+                            v.text("summary",fit(mut v,branch_bot_summary(peer.soul),summary_room,11.5,false),label_style(mut v,11.5,MUTED,false))
+                        }
+                    } else {
+                        v.row("meta",ui.Box {w:.Fill,align:.Center,gap:10.0}) {mut v =>
+                            v.text("name",peer.name,label_style(mut v,12.5,INK,true))
+                            v.text("summary",fit(mut v,branch_bot_summary(peer.soul),summary_room,12.0,false),label_style(mut v,12.0,MUTED,false))
+                        }
+                    }
+                    v.button_styled("pick",if selected {"✓ Added"} else {"Add"},if selected {picked} else if blocked {disabled} else {add},msg)
+                    v.describe(if blocked {ui.DISABLED} else if selected {ui.SELECTED} else {0u8},if blocked {"Maximum of 6 teammates selected"} else if selected {"Remove ${peer.name}"} else {"Add ${peer.name}"})
+                }
+            }
+            if shown==0 {
+                v.text_box("empty","No other eligible teammates share this profile.",.Fill,.Hug,quiet)
+            }
+        }
+        if more_rows {
+            v.text("scroll-cue","Scroll to see all ${eligible_count} eligible teammates.",quiet)
+        }
+    }
+}
+
+fn saved_team_notes_view(s:State,mut v:ui.View<Msg>,key:str,turn:u64,notes:Vec<TeamNote>) {
+    if notes.is_empty() {return}
+    let expanded=s.memory.saved_team_turn==turn
+    let quiet=label_style(mut v,12.5,MUTED,false)
+    let body=label_style(mut v,13.5,BODY,false)
+    let heading=label_style(mut v,13.0,INK,true)
+    let card=v.style(ui.Style {bg:.Some(rgb(CHROME)),radius:10.0,border_w:1.0,border:.Some(rgb(0xe4e4e7))})
+    let row_card=v.style(ui.Style {bg:.Some(rgb(PAPER)),radius:8.0,border_w:1.0,border:.Some(rgb(0xe4e4e7))})
+    let toggle=v.style(ui.Style {
+        bg:.Some(rgb(PAPER)),color:.Some(rgb(INK)),hover_bg:.Some(rgb(WASH)),
+        pressed_bg:.Some(rgb(ACTIVE)),pressed_color:.Some(rgb(INK)),
+        border_w:1.0,border:.Some(rgb(LINE)),font:font(12.0,true),radius:7.0,pad:ui.Insets.xy(9.0,5.0)
+    })
+    let summary=team_note_summary(notes)
+    let action_label=if expanded {"Hide contributions"} else {"View contributions · ${notes.len()}"}
+    let room=std.num.max(180.0,v.width()-72.0)
+    let action_hint=if expanded {"Collapse saved teammate replies"} else {"Expand saved teammate replies"}
+    v.col("saved-team-${turn}",ui.Box {w:.Fill,gap:8.0,pad:ui.Insets.xy(12.0,10.0),style:card}) {mut v =>
+        if room<480.0 {
+            v.col("header",ui.Box {w:.Fill,gap:6.0}) {mut v =>
+                v.text_box("heading","Team contributions",.Fill,.Hug,heading)
+                v.text_box("summary",summary,.Fill,.Hug,quiet)
+                v.button_styled("contributions",action_label,toggle,.Fleet(.Memory(key.clone(),.ToggleTeamNotes(turn))))
+                v.describe(0u8,action_hint)
+            }
+        } else {
+            v.row("header",ui.Box {w:.Fill,align:.Center,gap:8.0}) {mut v =>
+                v.col("meta",ui.Box {w:.Fill,gap:2.0}) {mut v =>
+                    v.text_box("heading","Team contributions",.Fill,.Hug,heading)
+                    v.text_box("summary",summary,.Fill,.Hug,quiet)
+                }
+                v.button_styled("contributions",action_label,toggle,.Fleet(.Memory(key.clone(),.ToggleTeamNotes(turn))))
+                v.describe(0u8,action_hint)
+            }
+        }
+        if expanded {
+            for i in 0..notes.len() {
+                let note=notes[i]
+                let ok=!note.body.is_empty()
+                v.col("note-${i}",ui.Box {w:.Fill,gap:5.0,pad:ui.Insets.xy(10.0,9.0),style:row_card}) {mut v =>
+                    v.row("head",ui.Box {w:.Fill,align:.Center,gap:8.0}) {mut v =>
+                        v.text("name",note.name,label_style(mut v,13.0,bot_name_ink(note.name),true))
+                        v.space()
+                        team_status_label(mut v,"status",if ok {"Verified"} else {"Unavailable"},if ok {0x11654c} else {ALERT})
+                    }
+                    if !ok {v.text_box("unavailable","No verified reply.",.Fill,.Hug,quiet)}
+                    else {markdown_answer(mut v,note.body,room,13.5,body)}
+                }
+            }
+        }
+    }
+}

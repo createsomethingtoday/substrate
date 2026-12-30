@@ -1,0 +1,85 @@
+namespace substrate
+
+// Synthetic, offscreen-only sequence. Frame numbers are zero based at 30 fps.
+test "workspace cook motion" {
+    provide {ui.WindowHost,std.sys.Host} {
+        if std.sys.Env.var("SUBSTRATE_MOTION_MOVIE") != .Some("1") {return}
+        for path in [".blood",".blood/plan"] {
+            std.sys.Fs.make_dir_all(path)?
+            assert std.sys.Fs.lstat(path)?.kind is .Dir
+        }
+        let win = ui.Window.open(550.0,460.0,"Workspace review",.Light,.Headless {scale:.Scale1x})
+        defer win.close()
+        assert win.is_open()
+        assert win.font(ui.FACE_USER,std.sys.Fs.resolve("fonts/OpenMono-Regular.ttf")?,0u8)
+        assert win.font(ui.FACE_USER+1u8,std.sys.Fs.resolve("fonts/OpenMono-Bold.ttf")?,0u8)
+        let scene = ui.Scene.open<Msg>(4096,550.0,460.0)
+        scene.prefer(.Full)
+        let prior = inbox_fixture()
+        prior.sidebar = false
+        prior.parked[0].bot.draft = "Draft one · café"
+        prior.parked[3].bot.draft = "Draft two"
+        let s = fleet_picker_fixture()
+        s.recovery.enabled = true
+        s.recovery.previous = restore_snapshot(prior,0)
+        s.sidebar = false
+        s.inbox.open = true
+        s.portraits = cook_workspace_faces(s,mut win)
+        assert restore_left(s) == 4
+        let review = ui.key("inbox").child("list").child("recovery").child("restore-1").child("review")
+        let cmds = ui.Cmds.new<Msg>()
+        let pixels = Vec.filled<u8>(550u64*460*4,0u8)
+        for i in 0..40u64 {
+            scene.input_with(mut s,.Tick {now_ns:(i+1)*1000000000/30},review_draw,dispatch)
+            if i == 3 {motion_hover(mut scene,mut s,review)}
+            if i == 13 {scene.input_with(mut s,.Move {x:4.0,y:4.0},review_draw,dispatch)}
+            if i == 20 {on(mut s,.Inbox(s.service_token,.Filter(.Attention)),mut cmds)}
+            if i == 30 {on(mut s,.Inbox(s.service_token,.Filter(.All)),mut cmds)}
+            scene.invalidate()
+            let kind = scene.step_host_with(s,mut win,review_draw)
+            let _ = win.flush_offscreen(scene.slab.v.decl.bytes.view_of(),kind,false)
+            let size = win.pixel_size()
+            assert size.w.to_u64() == 550 && size.h.to_u64() == 460
+            let wrote = {
+                let dst:[u8] = std.buf.slice_u8_mut(mut pixels.items,0u64,size.byte_len())
+                win.read_pixels(mut dst)
+            }
+            assert wrote == pixels.len()
+            let prefix = if i < 10 {"00"} else {"0"}
+            std.sys.Fs.write_atomic(".blood/plan/workspace-motion-${prefix}${i}.bgra",pixels.view_of())?
+        }
+        assert s.inbox.filter == .All && s.inbox.open && !s.fleet_session
+    }
+}
+
+test "workspace cook filter indicator stays inside selected control on every reversal" {
+    for pref in [ui.MotionPref.Full,.Reduced,.Instant] {
+        let s = inbox_fixture()
+        s.inbox.open = true
+        let scene = ui.Scene.open<Msg>(4096,550.0,460.0)
+        scene.prefer(pref)
+        let root = ui.key("inbox")
+        let track = root.child("rule").child("track").child("ink")
+        interaction_frame(mut scene,mut s,1)
+        let target = root.child("filters").child("Working")
+        let initial = scene.rect_of(target)
+        let ms = 2u64
+        for pair in [(InboxFilter.Working,"Working"),(.All,"All"),(.Attention,"Needs you")] {
+            let (f,label) = pair
+            s.inbox.filter = f
+            scene.invalidate()
+            for i in 0..5 {
+                interaction_frame(mut scene,mut s,ms)
+                let .Some(tab) = scene.rect_of(root.child("filters").child(label)) else {assert false;return}
+                let .Some(mark) = scene.rect_of(track) else {assert false;return}
+                assert mark.x >= tab.x && mark.x+mark.w <= tab.x+tab.w
+                assert scene.rect_of(target) == initial
+                if pref != .Full {assert mark.x == tab.x+8.0}
+                ms += 16
+            }
+        }
+        interaction_frame(mut scene,mut s,1300)
+        interaction_frame(mut scene,mut s,1400)
+        assert !scene.wants_frame_now()
+    }
+}

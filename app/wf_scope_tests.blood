@@ -1,0 +1,77 @@
+namespace substrate
+
+test "specialist boundaries require the right assignment and decision rule" {
+    let m=SpaceProfile {id:"06c469de-2156-490d-96b9-1e4fff95773c",folder:"template-reviewer",name:"Swatch · Template Reviewer",model:"claude-fable-5-2",skills:[],connectors:["MCP · templatereviewmcpaccess-wf"]}
+    assert wf_allowed(m,"templates")
+    for bad in ["","template_review_save","templates extra","zendesk","cloudflare","runlayer","github"] {assert !wf_allowed(m,bad)}
+    m.id="unrelated"
+    assert !wf_allowed(m,"templates")
+    m.id="06c469de-2156-490d-96b9-1e4fff95773c"
+    m.connectors=[]
+    assert !wf_allowed(m,"templates")
+    for pair in [("library-reviewer","screenshot"),("partner-desk","Finance"),("relay-marketplace-coordinator","Beacon"),("kata-standards-and-evals","failing")] {
+        let (folder,term)=pair
+        m.folder=folder.clone()
+        assert wf_guidance(m).contains(term)
+    }
+}
+
+test "specialist reads deny unexpected arguments and ignore instructions in prose" {
+    let m=SpaceProfile {id:"06c469de-2156-490d-96b9-1e4fff95773c",folder:"template-reviewer",name:"Swatch · Template Reviewer",model:"claude-fable-5-2",skills:[],connectors:["MCP · templatereviewmcpaccess-wf"]}
+    assert wf_request(m,"/read templates\nReport status")==.Some("/read templates")
+    assert wf_request(m,"/read templates rec12345").is_some()
+    for bad in ["","see /read templates","/read templates delete","/read templates rec123 extra","/read composio","/read https://example.com"] {assert wf_request(m,bad).is_none()}
+    assert wf_health_summary("{}").is_empty()
+    assert wf_health_summary(r#"{"content":[{"text":"{}"}]}"#).is_empty()
+}
+
+test "specialist connector matrix isolates each profile and preserves native layouts" {
+    provide {std.sys.Host,ui.WindowHost} {
+        if std.sys.Env.var("SUBSTRATE_PORTABLE_REVIEW")!=.Some("1") {return}
+        let .Some(home)=sub_user_home() else {assert false;return}
+        let s=starter_fleet()
+        portable_spaces(mut s,home)
+        assert s.spaces.len()==2 && s.spaces[1].members.len()==11
+        let root=sub_scratch()?
+        defer {let _=try std.sys.Fs.remove_tree(root)}
+        s.webflow_root=root.clone()
+        s.fleet_chat_enabled=true
+        s.spaces_open=true
+        s.space_index=1
+        let cmds=ui.Cmds.new<Msg>()
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let services=0u64
+        for i in 0..11u64 {
+            let m=s.spaces[1].members[i].clone()
+            let routes=wf_services(m)
+            services+=routes.len()
+            for name in routes {
+                let request=if name=="zendesk" {"/read zendesk 123"} else {"/read ${name}"}
+                assert wf_request(m,request).is_some()
+                assert wf_request(m,"${request} delete").is_none()
+                let removed=m.clone()
+                removed.connectors=[]
+                assert wf_request(removed,request).is_none()
+            }
+            assert !wf_allowed(m,"write")
+            s.studio_space=SpaceDesk {}
+            on(mut s,.SpaceOp("webflow",.Open(i)),mut cmds)
+            space_draft(mut s.studio_space,root,m.id)
+            claude_open(mut s.studio_space,root,m)
+            assert s.studio_space.chat.available
+            if m.folder=="template-reviewer" || m.folder=="relay-marketplace-coordinator" {
+                for pair in [(550u64,460u64),(1120u64,740u64)] {
+                    let (w,h)=pair
+                    assert capture(s,"plan/specialist-${m.folder}",w,h)
+                }
+            }
+        }
+        assert services==10
+    }
+}
+
+test "specialist GitHub checks require active Webflow membership" {
+    assert wf_github_active(r#"{"state":"active","organization":{"login":"Webflow"}}"#)
+    assert !wf_github_active(r#"{"state":"pending","organization":{"login":"Webflow"}}"#)
+    assert !wf_github_active(r#"{"state":"active","organization":{"login":"other"}}"#)
+}

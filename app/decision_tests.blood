@@ -1,0 +1,69 @@
+namespace substrate
+
+test "a saved item from before question support still loads as an ordinary task" {
+    let task = std.json.decode<Item>("{\"owner\":\"local/kata\",\"chat\":0,\"body\":\"Example\",\"done\":false}")?
+    assert !task.question && task.answer.is_empty()
+    assert task.reason.is_empty() && task.options.is_empty()
+}
+
+fn sample_question(mut d: Desk) {
+    draft(mut d, "/ask Which layout should we review? | Compact | Check the smallest window first | Desktop")
+    let _ = submit(mut d)
+    finish_pending(mut d)
+}
+
+test "choice drafts survive reopening and only explicit save adds an answer" {
+    let d = new_desk()
+    open_space(mut d, "local/bobbin")
+    new_chat(mut d)
+    sample_question(mut d)
+    let s = State { desk: move d, panel: .Items }
+    let cmds = ui.Cmds.new<Msg>()
+    assert s.desk.items.len() == 1 && s.desk.items[0].options.len() == 2
+    assert waiting_count(s.desk) == 1
+    assert s.desk.items[0].answer.is_empty()
+    open_space(mut s.desk, "runtime:lab/bobbin")
+    on(mut s, .Check(0), mut cmds)
+    assert !s.desk.items[0].done
+    on(mut s, .Answer(0, "stray answer"), mut cmds)
+    assert s.desk.items[0].answer.is_empty()
+    on(mut s, .Accept, mut cmds)
+    assert s.review == .Some(0u64) && s.desk.spaces[s.desk.active].entry.key == "local/bobbin"
+    on(mut s, .Record(0), mut cmds)
+    assert !s.notice.is_empty() && waiting_count(s.desk) == 1
+    on(mut s, .Answer(0, "Compact"), mut cmds)
+    on(mut s, .Dismiss, mut cmds)
+    assert !s.desk.items[0].done
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir(STORE_DIR)?
+        assert save_desk(s.desk)
+        let .Some(back) = load_desk() else { assert false; return }
+        assert back.items[0].answer == "Compact" && !back.items[0].done
+        s.desk = move back
+    }
+    on(mut s, .Accept, mut cmds)
+    on(mut s, .Answer(0, "/task this is an answer only"), mut cmds)
+    on(mut s, .Record(0), mut cmds)
+    on(mut s, .Record(0), mut cmds)
+    finish_pending(mut s.desk)
+    assert s.desk.items.len() == 1 && s.desk.items[0].done
+    assert waiting_count(s.desk) == 0 && valid_desk(s.desk)
+    let chat = s.desk.spaces[s.desk.active].chats[1]
+    assert chat.lines.len() == 3
+    assert chat.lines[2].body.contains("/task this is an answer only")
+}
+
+test "invalid choices and duplicate labels are refused without an item" {
+    let d = new_desk()
+    for body in ["", "Test? | A", "Test? | A | why | A", "Test? | A | | B", "Test? | A | why | B | C | D | E | F | G | H | I"] {
+        let _ = ask(mut d, "local/kata", 0, body)
+        assert d.items.is_empty()
+    }
+    draft(mut d, "/task Regular item")
+    assert submit(mut d) == .Started
+    finish_pending(mut d)
+    let _ = ask(mut d, "local/kata", 0, "What would you change?")
+    let s = State { desk: move d, panel: .Items }
+    assert choices(s)[0].item == .Some(1u64)
+    assert s.desk.items[1].options.is_empty() && valid_desk(s.desk)
+}

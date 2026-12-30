@@ -1,0 +1,154 @@
+namespace substrate
+
+const TUNNEL_MAX_PATH:u64 = 103
+const TUNNEL_MAX_REQ_BYTES:u64 = 16384
+const TUNNEL_MAX_REPLY_BYTES:u64 = 65536
+const TUNNEL_TIMEOUT_NS:u64 = 2000000000
+
+fn tunnel_safe_space(id:str) -> bool {
+    if id.is_empty() || id.len() > 64 {return false}
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        let lower = c >= 97 && c <= 122
+        let digit = c >= 48 && c <= 57
+        let dash = c == 45
+        if i == 0 {
+            if !lower && !digit {return false}
+        } else if !lower && !digit && !dash {return false}
+    }
+    true
+}
+
+fn tunnel_parent_dir(path:str) -> Option<str> {
+    if path.is_empty() || !path.starts_with("/") {return .None}
+    let last:u64 = 0
+    let found = false
+    for i in 0..path.len() {
+        if path.byte(i) == 47 {last = i;found = true}
+    }
+    if !found || last == 0 {return .None}
+    .Some(path[0..last].clone())
+}
+
+// Fail-closed validation: absolute path <= 103 bytes, no control chars or '..',
+// parent dir is a real 0700 directory owned by current euid (no symlinks), and
+// socket entry is S_IFSOCK with 0600 permissions owned by current euid.
+fn tunnel_socket_safe(path:str) -> bool needs {std.sys.Fs,std.os.Libc} {
+    if path.is_empty() || path.len() > TUNNEL_MAX_PATH || !path.starts_with("/") {return false}
+    for c in path.chars() {if c <= 32 || c == 127 {return false}}
+    if path.contains("/../") || path.ends_with("/..") || path.contains("//") {return false}
+    let .Some(parent) = tunnel_parent_dir(path) else {return false}
+    try {
+        let me = std.os.current_euid()
+        if me.is_none() {return false}
+        let dir_info = std.sys.Fs.lstat(parent)?
+        if !(dir_info.kind is .Dir) || (dir_info.mode & 511u16) != 448u16 {return false}
+        if std.sys.Fs.resolve(parent)? != parent {return false}
+        if me != .Some(std.sys.stat_uid(std.os.lstat(parent)?)) {return false}
+        let sock_info = std.sys.Fs.lstat(path)?
+        if !(sock_info.kind is .Other) || (sock_info.mode & 61440u16) != 49152u16 {return false}
+        if (sock_info.mode & 63u16) != 0u16 {return false}
+        if me != .Some(std.sys.stat_uid(std.os.lstat(path)?)) {return false}
+        true
+    } catch {_ => false}
+}
+
+fn tunnel_decode_reply(raw:str,req_id:str) -> Option<std.json.Value> {
+    if raw.is_empty() || raw.len() > TUNNEL_MAX_REPLY_BYTES {return .None}
+    let doc = try {std.json.decode<std.json.Value>(raw)?} catch {_ => return .None}
+    if !unique_object_tree(doc) || !(doc is .Object {..}) {return .None}
+    if rpc_text(doc,"jsonrpc") != "2.0" || rpc_text(doc,"id") != req_id {return .None}
+    if rpc_has(doc,"error") || !rpc_has(doc,"result") {return .None}
+    .Some(move doc)
+}
+
+fn tunnel_rpc_call(socket_path:str,req_id:str,method:str,params_json:str) -> Option<str>
+    needs {std.sys.Fs,std.os.Libc,std.sys.Net,std.sys.Clock} {
+    if !tunnel_socket_safe(socket_path) {return .None}
+    let encoded_id = std.json.encode(req_id)
+    let encoded_method = std.json.encode(method)
+    let wire = "{\"jsonrpc\":\"2.0\",\"id\":${encoded_id},\"method\":${encoded_method},\"params\":${params_json}}\n"
+    if wire.len() > TUNNEL_MAX_REQ_BYTES {return .None}
+    try {
+        let sock = std.os.unix_connect(socket_path)?
+        defer std.sys.Net.close_quiet(move sock)
+        if std.os.current_euid() != .Some(std.os.unix_peer(sock)?.uid()) {return .None}
+        std.sys.Net.send(sock,std.bytes.of_str(wire))?
+        std.sys.Net.set_nonblocking(sock,true)?
+        let deadline = std.sys.Clock.now().saturating_add(TUNNEL_TIMEOUT_NS)
+        let bytes = std.bytes.Bytes.new()
+        while bytes.len() < TUNNEL_MAX_REPLY_BYTES && std.sys.Clock.now() < deadline {
+            let count = try {std.sys.Net.recv_upto(sock,mut bytes,1)?} catch {
+                err => {
+                    if err.kind != .WouldBlock {return .None}
+                    std.sys.Clock.sleep(std.time.millis(10))
+                    continue
+                },
+            }
+            if count == 0 {return .None}
+            let n = bytes.len()
+            if n > 0 && bytes.byte(n-1) == 10 {
+                let line = std.text.from_utf8_slice(bytes.view_of()[0..n-1])?
+                let .Some(_) = tunnel_decode_reply(line,req_id) else {return .None}
+                return .Some(line.clone())
+            }
+        }
+        .None
+    } catch {_ => .None}
+}
+
+fn tunnel_out(line:str) -> u8 needs {std.sys.Stdio} {
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${line}\n"))
+    0u8
+}
+
+fn tunnel_command(args:Vec<str>) -> u8
+    needs {std.sys.Fs,std.os.Libc,std.sys.Net,std.sys.Clock,std.sys.Stdio} {
+    if args.len() == 2 && args[0] == "--tunnel-status" {
+        let .Some(raw) = tunnel_rpc_call(args[1],"blood-status-1","status.get","{}") else {
+            std.sys.Stdio.eprintln("tunnel status unavailable")
+            return 2u8
+        }
+        let .Some(doc) = tunnel_decode_reply(raw,"blood-status-1") else {return 2u8}
+        let res = rpc_field(doc,"result")
+        let host_id = rpc_text(res,"hostId")
+        let host_label = rpc_text(res,"hostLabel")
+        let rpc_ver = match rpc_field(res,"rpcVersion").as_i64() {.Some(v) => v,.None => 0}
+        let epoch = match rpc_field(res,"leaseEpoch").as_i64() {.Some(v) => v,.None => 0}
+        if host_id.is_empty() || rpc_ver <= 0 {return 2u8}
+        return tunnel_out("host=${host_id} label=${host_label} rpc=${rpc_ver} epoch=${epoch}")
+    }
+    if args.len() == 2 && args[0] == "--tunnel-spaces" {
+        let .Some(raw) = tunnel_rpc_call(args[1],"blood-spaces-1","spaces.list","{}") else {
+            std.sys.Stdio.eprintln("tunnel spaces unavailable")
+            return 2u8
+        }
+        let .Some(doc) = tunnel_decode_reply(raw,"blood-spaces-1") else {return 2u8}
+        let .List {items:entries} = rpc_field(doc,"result") else {return 2u8}
+        let ids:Vec<str> = []
+        for i in 0..entries.len() {
+            let entry = entries[i]
+            let sid = rpc_text(entry,"spaceId")
+            if !sid.is_empty() {ids.push(sid.clone())}
+        }
+        return tunnel_out(std.text.join(ids,","))
+    }
+    if args.len() == 3 && args[0] == "--tunnel-handoff" {
+        if !tunnel_safe_space(args[2]) {
+            std.sys.Stdio.eprintln("invalid space id")
+            return 2u8
+        }
+        let encoded_space = std.json.encode(args[2])
+        let params = "{\"spaceId\":${encoded_space}}"
+        let .Some(raw) = tunnel_rpc_call(args[1],"blood-handoff-1","handoff.transfer",params) else {
+            std.sys.Stdio.eprintln("tunnel handoff rejected or unavailable")
+            return 2u8
+        }
+        let .Some(doc) = tunnel_decode_reply(raw,"blood-handoff-1") else {return 2u8}
+        let res = rpc_field(doc,"result")
+        if rpc_field(res,"accepted").as_bool() != .Some(true) {return 2u8}
+        return tunnel_out("handoff accepted space=${args[2]}")
+    }
+    std.sys.Stdio.eprintln("Use --tunnel-status <sock>, --tunnel-spaces <sock>, or --tunnel-handoff <sock> <space-id>.")
+    2u8
+}

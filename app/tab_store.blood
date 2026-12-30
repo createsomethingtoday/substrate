@@ -1,0 +1,62 @@
+namespace substrate
+
+// Only ordered archive references survive restart. Resolve them against
+// the current fleet and saved chats before displaying a restored tab.
+@derive(std.Json)
+struct TabRef { key:str, id:str }
+@derive(std.Json)
+struct TabShelf { refs:Vec<TabRef> = [], revision:u64 = 0 }
+
+const TAB_SHELF_LEAF:str = "conversation-tabs.json"
+const TAB_SHELF_BYTES:u64 = 2048
+
+fn tab_shelf_valid(shelf:TabShelf) -> bool {
+    if shelf.refs.len() > 4 {return false}
+    let seen:Vec<str> = []
+    for item in shelf.refs {
+        if !archive_key(item.key) || !sub_digest(item.id) {return false}
+        let pair = "${item.key}/${item.id}"
+        if seen.contains(pair) {return false}
+        seen.push(move pair)
+    }
+    true
+}
+
+fn tab_shelf_load(root:str) -> Option<TabShelf> needs {std.sys.Fs} {
+    try {
+        if !std.sys.Fs.exists(root)? {
+            let linked = try {let _ = std.sys.Fs.lstat(root)?; true} catch {_ => false}
+            if linked {return .None}
+            return .Some(TabShelf {})
+        }
+        if !archive_directory(root) {return .None}
+        let present = false
+        for e in std.sys.Fs.list(root)? {if e.name == TAB_SHELF_LEAF {present = true}}
+        if !present {return .Some(TabShelf {})}
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow("${root}/${TAB_SHELF_LEAF}",TAB_SHELF_BYTES)?
+        let raw = bytes.to_str()?
+        let shelf = std.json.decode<TabShelf>(raw)?
+        if shelf.revision == 0 || !tab_shelf_valid(shelf) || raw != "${std.json.encode(shelf)}\n" {return .None}
+        .Some(move shelf)
+    } catch {_ => .None}
+}
+
+fn tab_shelf_save(root:str,mut shelf:TabShelf) -> bool needs {std.sys.Fs} {
+    if !tab_shelf_valid(shelf) || shelf.revision == 18446744073709551615u64 {return false}
+    let next = shelf.clone()
+    next.revision += 1
+    let raw = "${std.json.encode(next)}\n"
+    if raw.len() > TAB_SHELF_BYTES {return false}
+    try {
+        if !std.sys.Fs.exists(root)? {std.sys.Fs.create_dir_mode(root,448u32)?}
+        if !archive_directory(root) {return false}
+        let lock = "${root}/${TAB_SHELF_LEAF}.lock"
+        std.sys.Fs.create_dir_mode(lock,448u32)?
+        defer {let _ = try std.sys.Fs.remove_tree(lock)}
+        let .Some(current) = tab_shelf_load(root) else {return false}
+        if current.revision != shelf.revision {return false}
+        std.sys.Fs.write_atomic("${root}/${TAB_SHELF_LEAF}",std.bytes.of_str(raw))?
+        shelf.revision = next.revision
+        true
+    } catch {_ => false}
+}

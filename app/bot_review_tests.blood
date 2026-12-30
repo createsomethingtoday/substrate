@@ -1,0 +1,131 @@
+namespace substrate
+
+// These are static offscreen examples. There is no provider process in the
+// capture path. Successful replies always carry the Offline sample label.
+fn bot_view_fixture(which: str) -> State {
+    let s = bot_test_state()
+    let at = current(s.desk)
+    s.saved_probe = .TurnError
+    if which == "desk" { draft(mut s.desk,""); return move s }
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s,.Service(at,0,.Open),mut cmds)
+    if which == "chooser" { return move s }
+    if which == "records" {
+        s.saved_chat = .NotSent
+        bot_test_event(mut s,.Records)
+        return move s
+    }
+    if which == "checked" || which == "opening" || which == "workspace" ||
+        which == "account-error" || which == "start-error" || which == "chat-error" {
+        bot_test_event(mut s,.Connect)
+        if which == "checked" || which == "opening" {
+            s.bot.stage = .Checked
+            s.bot.account_checked = true
+            if which == "opening" {
+                bot_test_event(mut s,.StartChat)
+                s.bot.stage = .Opening
+                s.bot.open_requested = true
+            }
+        } else {
+            let w = ChatWire {phase:.Account}
+            if which == "start-error" { w.phase = .Initialize }
+            if which == "chat-error" {
+                w.phase = .Opening
+                s.bot.account_checked = true
+                s.bot.open_requested = true
+                s.bot.stage = .Opening
+            }
+            let raw = match which {
+                "start-error" => r#"{"id":1,"error":{"code":-32001,"message":"busy"}}"#
+                "chat-error" => r#"{"id":3,"error":{"code":-32603,"message":"synthetic"}}"#
+                "workspace" => r#"{"id":2,"error":{"code":-32603,"message":"workspace routing discovery timed out"}}"#
+                _ => r#"{"id":2,"error":{"code":-32603,"message":"synthetic"}}"#
+            }
+            let _ = chat_wire_frame(mut w,raw)
+            bot_progress(mut s.bot,w)
+        }
+        s.notice = "Layout sample only. No account is connected."
+        return move s
+    }
+    if which == "connecting" || which == "signed-out" || which == "ready" {
+        bot_test_event(mut s,.Connect)
+        if which == "signed-out" { bot_failed(mut s.bot,.SignIn) }
+        if which == "ready" {
+            s.bot.stage = .Ready
+            s.bot.account_checked = true
+            s.bot.opened = true
+        }
+        s.notice = "Layout sample only. No account is connected."
+        return move s
+    }
+    bot_test_event(mut s,.Preview)
+    s.bot.stage = .Ready
+    s.bot.opened = true
+    let message = "What should we check before sharing the draft?"
+    if which == "sample" { bot_test_event(mut s,.Draft("Is this ready to share?")); return move s }
+    s.bot.lines.push(Line {id:1,body:message.clone()})
+    s.bot.requests = 1
+    s.bot.acknowledged = true
+    s.bot.started = true
+    s.bot.stage = .Sending
+    s.bot.uncertain = true
+    let first = "Sample reply — you wrote"
+    let partial = which == "replying" || which == "uncertain" || which == "stopping" || which == "cancelled"
+    let body = if partial { first.clone() } else { "${first}: ${std.json.encode(message)}" }
+    s.bot.lines.push(Line {id:2,parent:1,author:"Kata",body})
+    if which == "replying" { return move s }
+    if which == "stopping" { s.bot.stage = .Stopping; return move s }
+    if which == "cancelled" {
+        s.bot.stage = .Cancelled
+        s.bot.uncertain = false
+        s.bot.draft = "Keep this for later."
+        return move s
+    }
+    if which == "uncertain" { bot_failed(mut s.bot,.Transport); return move s }
+    s.bot.completions = 1
+    s.bot.uncertain = false
+    s.bot.stage = .Completed
+    if which == "end" { bot_test_event(mut s,.Leave) }
+    move s
+}
+
+test "bot chat offscreen references use the real provider panel and composer at three sizes" {
+    provide { ui.WindowHost, std.sys.Host } {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        assert std.sys.Fs.lstat(".blood")?.kind is .Dir
+        assert std.sys.Fs.lstat(".blood/plan")?.kind is .Dir
+        for kind in BOT_VIEWS {
+            let s = bot_view_fixture(kind)
+            if kind != "desk" && kind != "chooser" && kind != "records" { assert bot_visible(s) }
+            if s.bot.route == .Codex { assert s.bot.requests == 0 && s.bot.lines.is_empty() }
+            for size in [(550u64,460u64),(880u64,540u64),(1120u64,740u64)] {
+                let (w,h) = size
+                assert capture(s,"plan/bot-${kind}",w,h)
+            }
+        }
+    }
+}
+
+test "bot chat fixture layouts expose accurate status and no cross-provider success" {
+    for name in ["connecting","signed-out","ready","replying","stopping","cancelled","completed","uncertain"] {
+        let s = bot_view_fixture(name)
+        let scene = ui.Scene.open<Msg>(1024,550.0,460.0)
+        frame(mut scene,s)
+        let panel = bot_page()
+        let input = panel.child("bot-input").child("buttons")
+        assert inside_output(scene,panel,input.child("status"))
+        assert native_label(scene,input.child("status")) == bot_status(s.bot)
+        if name == "signed-out" || name == "uncertain" || name == "stopping" || name == "cancelled" {
+            assert scene.rect_of(input.child("send")).is_none()
+        }
+        if name == "replying" || name == "connecting" { assert inside_output(scene,panel,input.child("stop")) }
+        if name == "ready" {
+            assert native_label(scene,panel.child("notice")).contains("Layout sample only")
+            assert native_label(scene,input.child("send")) == "Send" && !bot_can_send(s.bot)
+        }
+        if name == "completed" {
+            assert native_label(scene,panel.child("bot-title").child("route")) == "Offline sample"
+            assert inside_output(scene,panel,input.child("send"))
+        }
+    }
+}

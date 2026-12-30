@@ -1,0 +1,401 @@
+namespace substrate
+
+// End-to-end integration and regression tests for Build 117 Orca parity updates
+// (including all Loop 1 Review A, B, and C findings).
+
+test "b117 dynamic claude_model accepts newly released models and rejects unsafe ids" {
+    assert claude_model("claude-opus-5-6")
+    assert claude_model("claude-sonnet-5-6")
+    assert claude_model("claude-haiku-5-5")
+    assert claude_model("claude-opus-5-5")
+    assert claude_model("claude-fable-5-2")
+    assert claude_model("claude-sonnet-5-5")
+    assert claude_model("claude-opus-4-6-20260301")
+    assert !claude_model("")
+    assert !claude_model("opus")
+    assert !claude_model("--model")
+    assert !claude_model("claude-sonnet-5-5 --dangerously-skip-permissions")
+}
+
+test "b117 bot controls disable workers without breaking save_memory and fail closed on corrupt file" {
+    provide {std.sys.Host} {
+        let root = sub_scratch()?
+        defer {let _ = try std.sys.Fs.remove_tree(root)}
+        let s = fleet_picker_fixture()
+        s.autonomous = true
+        s.memory.host = true
+        let bot_id = s.fleet[0].id.clone()
+        let cmds = ui.Cmds.new<Msg>()
+        // Disable worker agents and task tracking for bot 0
+        on(mut s,.BotControls(s.service_token,.SetBotWorkers(bot_id.clone(),.Some(false))),mut cmds)
+        on(mut s,.BotControls(s.service_token,.SetBotTracking(bot_id.clone(),.Some(false))),mut cmds)
+        let flags = bot_controls_effective(s.bot_controls,bot_id)
+        assert !flags.use_worker_agents && !flags.track_tasks_and_questions
+        // FleetContext keeps memory_tool=true while team=false
+        let ctx = FleetContext {
+            team: false,
+            memory_tool: true,
+            controls: flags,
+            provider: "host",
+            key: "fleet/${bot_id}",
+            name: s.fleet[0].name.clone(),
+            instructions: "You are ${s.fleet[0].name}.",
+            checksum: output_digest("You are ${s.fleet[0].name}."),
+            channels: HOST_MARK
+        }
+        let pin1 = task_pin(ctx)
+        let ctx_default = FleetContext {
+            team: false,
+            memory_tool: true,
+            controls: BotControlFlags {},
+            provider: "host",
+            key: "fleet/${bot_id}",
+            name: s.fleet[0].name.clone(),
+            instructions: "You are ${s.fleet[0].name}.",
+            checksum: output_digest("You are ${s.fleet[0].name}."),
+            channels: HOST_MARK
+        }
+        // task_pin covers controls flags
+        assert pin1 != task_pin(ctx_default)
+        let b = BotChat {
+            enabled: true, route: .Codex, key: "fleet/${bot_id}", name: s.fleet[0].name.clone(),
+            stage: .Starting, account_checked: true, fleet_context: .Some(ctx)
+        }
+        let wire = ChatWire { phase: .Checked }
+        let .Some(line) = fleet_launch_open(mut wire,b) else {assert false;return}
+        assert !wire.tool.team && wire.tool.memory_tool
+        assert !line.contains("ask_teammate")
+        assert line.contains("save_memory")
+        assert line.contains("Direct reply mode")
+        // Manual side-worker delegation is also gated off
+        assert !worker_permitted(s)
+        // Corrupt controls file fails closed (both flags false)
+        std.sys.Fs.write_atomic("${root}/${BOT_CONTROLS_LEAF}",std.bytes.of_str("{corrupt\n"))?
+        let broken = BotControlsState {}
+        bot_controls_restore(mut broken,root)
+        assert !broken.loaded && broken.load_failed
+        let safe = bot_controls_effective(broken,bot_id)
+        assert !safe.use_worker_agents && !safe.track_tasks_and_questions
+    }
+}
+
+test "b117 apfs case-equivalent alias fails closed on all three stores" {
+    provide {std.sys.Host} {
+        let root = sub_scratch()?
+        defer {let _ = try std.sys.Fs.remove_tree(root)}
+        std.sys.Fs.write_atomic("${root}/BOT-CONTROLS-V1.JSON",std.bytes.of_str("{\"revision\":1}\n"))?
+        assert bot_controls_load(root).is_none()
+        let next_ctrl = BotControlsFile {revision:1}
+        assert !bot_controls_save(root,0,next_ctrl)
+        std.sys.Fs.write_atomic("${root}/ORCA-SIDEBAR-V1.JSON",std.bytes.of_str("{\"revision\":1}\n"))?
+        assert sidebar_prefs_load(root).is_none()
+        let next_side = SidebarPrefsFile {revision:1}
+        assert !sidebar_prefs_save(root,0,next_side)
+        std.sys.Fs.write_atomic("${root}/CLAUDE-MODELS-V1.JSON",std.bytes.of_str("{\"revision\":1}\n"))?
+        assert claude_models_load(root).is_none()
+        let cat = ClaudeModelCatalog {models:claude_builtin_models()}
+        assert !claude_models_save(root,mut cat)
+    }
+}
+
+test "b117 shared credential screening rejects secret urls in notes, quick start, and closed chats" {
+    assert !task_text_shareable("Check https://user:fixture@example.test/path")
+    assert !task_text_shareable("Open https://example.test/?token=fixture")
+    assert !task_text_shareable("Encoded https://example.test/?%74oken=fixture")
+    assert !task_text_shareable("Leak sk-synthetic-fixture")
+    assert task_text_shareable("Check https://github.com/stablyai/orca/pull/92499 please")
+    let f0 = fleet_picker_fixture().fleet[0].clone()
+    let fleet: Vec<FleetBot> = [move f0]
+    assert !quick_start_ready("https://example.test/?%74oken=fixture",0,fleet)
+    assert !quick_start_ready("sk-synthetic-fixture",0,fleet)
+    let stack = ClosedChatStack {}
+    closed_chat_record(mut stack,fleet[0].id,fleet[0].name,0,"https://user:pass@example.test/p","",10)
+    assert stack.entries.len() == 1 && stack.entries[0].draft.is_empty()
+    // Percent-encoded UTF-8 Linear slug is accepted cleanly
+    let .Some(parsed) = task_parse_ref("https://linear.app/acme/issue/ENG-12/caf%C3%A9") else {assert false;return}
+    assert parsed.provider == .Linear && parsed.key == "ENG-12" && parsed.url == "https://linear.app/acme/issue/ENG-12"
+}
+
+test "b117 end and clear discards private draft while normal reopen protects existing setup draft" {
+    let s = usage_fixture()
+    s.bot.draft = "Private unsent text"
+    s.bot.leaving = true
+    s.memory.saving = false
+    let at = current(s.desk)
+    let cmds = ui.Cmds.new<Msg>()
+    // Confirm End and clear (.Discard)
+    on(mut s,.Bot(at,s.service_token,.Discard),mut cmds)
+    assert !s.fleet_session
+    assert s.closed_chats.entries.len() == 1
+    assert s.closed_chats.entries[0].draft.is_empty()
+    // Now test reopen guard: existing setup draft must NOT be overwritten
+    let s2 = fleet_picker_fixture()
+    let b1 = s2.fleet[1].id.clone()
+    let n1 = s2.fleet[1].name.clone()
+    closed_chat_record(mut s2.closed_chats,b1,n1,1,"Recovered draft","",100,true)
+    s2.memory.draft = "Existing unsent setup draft"
+    on(mut s2,.ReopenClosed(s2.service_token),mut cmds)
+    assert s2.memory.draft == "Existing unsent setup draft"
+    assert s2.closed_chats.entries.len() == 1
+    // Once existing draft is cleared, reopen restores draft + missing_thread flag
+    s2.memory.draft = ""
+    on(mut s2,.ReopenClosed(s2.service_token),mut cmds)
+    assert s2.desk.active == 1 && s2.fleet_tab == 4
+    assert s2.memory.draft == "Recovered draft"
+    assert s2.memory.missing_thread
+    assert s2.memory.draft_origin == "Reopened draft · Edit after connecting"
+    assert !s2.fleet_session && s2.bot.requests == 0
+}
+
+test "b117 real keyboard event steps reasoning effort without bumping token or breaking wrapped draft" {
+    let s = usage_fixture()
+    s.bot.stage = .Ready
+    s.bot.draft = "One line"
+    s.bot.catalog = DailyCatalog {
+        ready: true,
+        models: [DailyModel {
+            id: "gpt-6.3-astra",
+            label: "GPT-6.3 Astra",
+            default_effort: "medium",
+            efforts: ["low","medium","high","xhigh"],
+            is_default: true
+        }]
+    }
+    s.bot.config = DailyConfig {agent:.Codex,model:"gpt-6.3-astra",effort:"medium"}
+    let scene = ui.Scene.open<Msg>(4096,900.0,640.0)
+    scene.prefer(.Instant)
+    frame(mut scene,s)
+    assert click(mut scene,mut s,bot_field())
+    let token_before = s.service_token
+    // Real Shift+Up key event on single-line draft
+    event(mut scene,mut s,.Key {key:.Up,mods:ui.Mods {shift:true}})
+    assert s.bot.config.effort == "high"
+    assert s.bot.effort_feedback == "Reasoning: High"
+    assert s.service_token == token_before
+    // Real Cmd+Opt+Up works even on wrapped multi-line draft
+    s.bot.draft = "Line one\nLine two\nLine three"
+    frame(mut scene,s)
+    event(mut scene,mut s,.Key {key:.Up,mods:ui.Mods {cmd:true,opt:true}})
+    assert s.bot.config.effort == "xhigh"
+    assert s.bot.effort_feedback == "Reasoning: Extra high"
+    // Clamped at maximum shows clear boundary feedback
+    event(mut scene,mut s,.Key {key:.Up,mods:ui.Mods {cmd:true,opt:true}})
+    assert s.bot.config.effort == "xhigh" && s.bot.effort_feedback == "Reasoning at maximum"
+}
+
+test "b117 send task preserves inputs on failed staging, defaults to active bot, and fits 550x460" {
+    let s = fleet_picker_fixture()
+    s.desk.active = 1
+    let scene = ui.Scene.open<Msg>(4096,550.0,460.0)
+    scene.prefer(.Instant)
+    let cmds = ui.Cmds.new<Msg>()
+    // Open Send Task while bot 1 is active -> defaults to bot 1 (not 0)
+    on(mut s,.TaskDispatch(s.service_token,s.task_dispatch.epoch,.Open),mut cmds)
+    assert s.task_dispatch.open && s.task_dispatch.bot_index == 1
+    let epoch = s.task_dispatch.epoch
+    on(mut s,.TaskDispatch(s.service_token,epoch,.SetReference("https://github.com/stablyai/orca/pull/92499")),mut cmds)
+    on(mut s,.TaskDispatch(s.service_token,epoch,.SetNote("Check parity.")),mut cmds)
+    // Verify Stage button is on-screen at minimum 550x460 height
+    frame(mut scene,s)
+    let root = ui.key("task-dispatch")
+    assert inside_output(scene,root,root.child("actions").child("stage"))
+    // Simulate downstream staging block (existing setup draft) -> preserves all fields & epoch
+    s.memory.draft = "Keep me"
+    on(mut s,.TaskDispatch(s.service_token,epoch,.Stage),mut cmds)
+    assert s.task_dispatch.open && s.task_dispatch.epoch == epoch
+    assert s.task_dispatch.raw_ref == "https://github.com/stablyai/orca/pull/92499"
+    assert s.task_dispatch.note == "Check parity."
+    assert !s.task_dispatch.error.is_empty()
+    assert s.memory.draft == "Keep me"
+    // Clear existing draft -> Stage succeeds cleanly and focuses Continue
+    s.memory.draft = ""
+    on(mut s,.TaskDispatch(s.service_token,epoch,.Stage),mut cmds)
+    assert !s.task_dispatch.open
+    assert s.desk.active == 1 && s.fleet_tab == 4
+    assert s.memory.draft.contains("[GitHub PR] stablyai/orca#92499")
+    assert s.memory.draft_origin == "Task draft · Edit after connecting"
+    assert !s.fleet_session && s.bot.requests == 0
+}
+
+test "b117 quick start enforces epoch, modal exclusion, and preserves existing drafts" {
+    let s = fleet_picker_fixture()
+    let cmds = ui.Cmds.new<Msg>()
+    // Field events while closed are ignored
+    on(mut s,.OrcaSidebar(s.service_token,.QuickStartDraft("stale")),mut cmds)
+    assert s.orca_sidebar.quick_start_draft.is_empty()
+    on(mut s,.OrcaSidebar(s.service_token,.OpenQuickStart),mut cmds)
+    assert s.orca_sidebar.quick_start_open && s.orca_sidebar.quick_start_epoch == 1
+    // Cannot open Task Dispatch while Quick Start is open
+    on(mut s,.TaskDispatch(s.service_token,s.task_dispatch.epoch,.Open),mut cmds)
+    assert !s.task_dispatch.open
+    // Palette unavailable while Quick Start is open
+    assert !palette_available(s)
+    on(mut s,.OrcaSidebar(s.service_token,.QuickStartDraft("Audit sidebar")),mut cmds)
+    // Stale epoch stage is ignored
+    on(mut s,.QuickStartStage(s.service_token,0),mut cmds)
+    assert s.orca_sidebar.quick_start_open
+    // Valid stage works
+    on(mut s,.QuickStartStage(s.service_token,s.orca_sidebar.quick_start_epoch),mut cmds)
+    assert !s.orca_sidebar.quick_start_open
+    assert s.memory.draft == "Audit sidebar"
+    assert s.memory.draft_origin == "Quick Start draft · Edit after connecting"
+}
+
+test "b117 sidebar preserves local-role search, retries after transient lock, and inbox prioritizes attention" {
+    provide {std.sys.Host} {
+        let root = sub_scratch()?
+        defer {let _ = try std.sys.Fs.remove_tree(root)}
+        let s = fleet_picker_fixture()
+        // Local role search order preserved by sidebar_ordered_bots_from
+        let matches: Vec<u64> = [1, 0]
+        let (p, r) = sidebar_ordered_bots_from(s.fleet,matches,s.orca_sidebar.prefs)
+        assert p.is_empty() && r.len() == 2 && r[0] == 1 && r[1] == 0
+        // Transient lock failure recovers on next edit
+        let st = OrcaSidebarState {}
+        sidebar_prefs_restore(mut st,root)
+        assert st.loaded && !st.load_failed
+        let lock = "${root}/${SIDEBAR_PREFS_LEAF}.lock"
+        std.sys.Fs.create_dir_mode(lock,448u32)?
+        sidebar_apply_pref(mut st,.PinBot("alpha"))
+        sidebar_prefs_commit(mut st,root)
+        assert st.save_failed && st.dirty
+        let _ = try std.sys.Fs.remove_tree(lock)
+        sidebar_apply_pref(mut st,.ToggleUnified)
+        assert !st.save_failed && st.dirty
+        sidebar_prefs_commit(mut st,root)
+        assert !st.save_failed && !st.dirty
+        // Loaded inbox prioritizes Attention over Unread
+        let si = inbox_fixture()
+        si.orca_sidebar.loaded = true
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut si,.Inbox(si.service_token,.Show),mut cmds)
+        assert si.inbox.open && si.inbox.filter == .Attention
+        // Previous workspace (.ShowAll) forces All
+        on(mut si,.Inbox(si.service_token,.Back),mut cmds)
+        on(mut si,.Inbox(si.service_token,.ShowAll),mut cmds)
+        assert si.inbox.open && si.inbox.filter == .All
+    }
+}
+
+test "b117 loop2 regressions: paren url tokens, percent-decoded sk, draft_origin clear, and updates exclusion" {
+    assert !task_text_shareable("See https://example.test/a(b)?token=fixture now")
+    assert !task_text_shareable("See https://example.test/%73k-fixture")
+    // DropDraft clears both draft_origin and missing_thread
+    let s = fleet_picker_fixture()
+    s.fleet_tab = 4
+    s.memory.draft = "Quick note"
+    s.memory.draft_origin = "Quick Start draft · Edit after connecting"
+    s.memory.missing_thread = true
+    let owner = "fleet/${s.fleet[0].id}"
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s,.Fleet(.Memory(owner,.DropDraft)),mut cmds)
+    assert s.memory.draft.is_empty() && s.memory.draft_origin.is_empty() && !s.memory.missing_thread
+    // Update modal cannot open over Quick Start or Task Dispatch
+    s.software.enabled = true
+    on(mut s,.OrcaSidebar(s.service_token,.OpenQuickStart),mut cmds)
+    assert s.orca_sidebar.quick_start_open
+    on(mut s,.Updates(.Show),mut cmds)
+    assert !s.software.open
+    // Pinned session controls win over live global setting changes in worker_permitted
+    let sc = usage_fixture()
+    let pinned_off = FleetContext {
+        controls: BotControlFlags {use_worker_agents:false,track_tasks_and_questions:true},
+        key: sc.bot.key.clone(), name: sc.bot.name.clone(),
+        instructions: "Role", checksum: output_digest("Role")
+    }
+    sc.bot.fleet_context = .Some(move pinned_off)
+    assert !worker_permitted(sc)
+}
+
+test "b117 loop2 saved-chat reopen advances to tab 6 after archive load" {
+    provide {std.sys.Host} {
+        let root = sub_scratch()?
+        defer {let _ = try std.sys.Fs.remove_tree(root)}
+        let s = fleet_picker_fixture()
+        let bot_id = s.fleet[0].id.clone()
+        let key = "fleet/${bot_id}"
+        let chat_id = output_digest("chat-saved-1")
+        let archive = FleetArchive {key:key.clone(),revision:0,chats:[FleetRecordChat {id:chat_id.clone(),lines:[Line {id:1,author:"",body:"Hello"},Line {id:2,parent:1,author:s.fleet[0].name.clone(),body:"Hi"}]}]}
+        assert archive_save(root,key,mut archive)
+        closed_chat_record(mut s.closed_chats,bot_id,s.fleet[0].name,0,"",chat_id.clone(),500)
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s,.ReopenClosed(s.service_token),mut cmds)
+        assert s.fleet_tab == 5 && s.memory.load && s.memory.reopen_chat_id == chat_id
+        memory_disk(mut s,root)
+        assert s.fleet_tab == 6 && s.memory.selected == chat_id && s.memory.reopen_chat_id.is_empty()
+    }
+}
+
+test "b117 loop2 headless containment for pinned bots, unified threads, and offscreen jump bar" {
+    let s = inbox_fixture()
+    s.fleet_tab = 4
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s,.OrcaSidebar(s.service_token,.PinBot(s.fleet[0].id.clone())),mut cmds)
+    on(mut s,.OrcaSidebar(s.service_token,.PinBot(s.fleet[1].id.clone())),mut cmds)
+    on(mut s,.OrcaSidebar(s.service_token,.ToggleUnified),mut cmds)
+    for size in [(550.0f32,460.0f32),(800.0f32,600.0f32),(1120.0f32,740.0f32)] {
+        let (w,h) = size
+        let scene = ui.Scene.open<Msg>(4096,w,h)
+        scene.prefer(.Instant)
+        frame(mut scene,s)
+        let reader = ui.key("fleet").child("reader")
+        let identity = reader.child("identity")
+        assert inside_output(scene,reader,identity)
+        let list = ui.key("fleet").child("roster").child("list")
+        assert scene.rect_of(list.child("pinned-head").child("pinned-toggle")).is_some()
+        let first_sess = s.parked[0].bot.session
+        assert scene.rect_of(list.child("uthread-${first_sess}").child("open")).is_some()
+    }
+    // Offscreen jump-latest bar renders outside transcript when page > 0
+    let sc = usage_fixture()
+    sc.page = 1
+    sc.bot.stage = .Failed
+    let scene2 = ui.Scene.open<Msg>(4096,900.0,640.0)
+    scene2.prefer(.Instant)
+    frame(mut scene2,sc)
+    let jump = bot_page().child("offscreen-jump").child("jump-latest")
+    assert scene2.rect_of(jump.child("latest")).is_some()
+    assert scene2.rect_of(jump.child("needs-you")).is_some()
+}
+
+test "b117 loop3 regressions: resume resets stale missing_thread and sticky unread survives adaptive reopen" {
+    // 1. Resume resets stale missing_thread when resuming a non-recovered saved chat
+    let s = fleet_picker_fixture()
+    let bot_id = s.fleet[0].id.clone()
+    let key = "fleet/${bot_id}"
+    let chat_id = output_digest("chat-resume-clean")
+    s.memory.owner = key.clone()
+    s.memory.archive = FleetArchive {key:key.clone(),revision:1,chats:[FleetRecordChat {id:chat_id.clone(),lines:[Line {id:1,author:"",body:"Q"},Line {id:2,parent:1,author:s.fleet[0].name.clone(),body:"A"}]}]}
+    s.memory.selected = chat_id.clone()
+    s.memory.missing_thread = true
+    s.memory.recovered = .None
+    s.fleet_tab = 6
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s,.Fleet(.Memory(key,.Resume)),mut cmds)
+    assert s.fleet_tab == 4 && !s.memory.missing_thread && s.memory.active == chat_id
+
+    // 2. Sticky Unread survives adaptive default reopen after opening the last unread chat
+    let si = inbox_fixture()
+    // Keep only the single unread parked chat so attention == 0 and unread == 1
+    let only_unread = si.parked[0].clone()
+    si.parked = [move only_unread]
+    let unread_sess = si.parked[0].bot.session
+    si.orca_sidebar.loaded = true
+    assert !si.orca_sidebar.prefs.inbox_initialized
+    // First open chooses .Unread adaptively
+    on(mut si,.Inbox(si.service_token,.Show),mut cmds)
+    assert si.inbox.open && si.inbox.filter == .Unread
+    // Open the single unread chat (clears its unread flag when parked back)
+    on(mut si,.Inbox(si.service_token,.Open(unread_sess)),mut cmds)
+    assert si.fleet_session && si.bot.session == unread_sess
+    assert si.orca_sidebar.inbox_sticky_session == .Some(unread_sess)
+    // Reopen Inbox from the chat (parks chat back with unread == false)
+    on(mut si,.Inbox(si.service_token,.Show),mut cmds)
+    assert si.inbox.open && si.inbox.filter == .Unread
+    assert si.orca_sidebar.inbox_sticky_session == .Some(unread_sess)
+    assert inbox_visible_count(si,.Unread) == 1
+    // Explicit ShowAll still overrides to .All and clears sticky
+    on(mut si,.Inbox(si.service_token,.Back),mut cmds)
+    on(mut si,.Inbox(si.service_token,.ShowAll),mut cmds)
+    assert si.inbox.open && si.inbox.filter == .All && si.orca_sidebar.inbox_sticky_session.is_none()
+}

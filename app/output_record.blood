@@ -1,0 +1,72 @@
+namespace substrate
+
+// Independent, terminal dynamicToolCall text and a separate journal body.
+// The external envelope, aggregate text and retained data have distinct caps.
+// Neither this record nor the source can be used as a peer message.
+const OUTPUT_RECORD_LIMIT: u64 = 3145728
+const OUTPUT_TEXT_LIMIT: u64 = 2097152
+
+@derive(Copy, Eq)
+enum OutputProof { Verified, Running, Conflict, CopyOnly, Complete }
+
+struct OutputReview {
+    saved: OutputPayload
+    proof: OutputProof
+    received: u64
+    observed_digest: str
+    reader: Option<OutputPage> = .None
+}
+
+fn read_payload(v: std.json.Value, running: bool) -> Option<OutputPayload> {
+    if !history_object_size(v,4) { return .None }
+    let .Some(head) = rpc_field(v,"head").as_str() else { return .None }
+    let .Some(bytes) = rpc_field(v,"byteLength").as_u64() else { return .None }
+    let .Some(cut) = rpc_field(v,"truncated").as_bool() else { return .None }
+    if bytes > OUTPUT_TEXT_LIMIT || head.trim().is_empty() || head.len() > OUTPUT_TERMINAL { return .None }
+    let payload = OutputPayload { head:move head, byte_length:bytes, digest:rpc_text(v,"digest"), truncated:cut }
+    if !valid_output(payload,running) { return .None }
+    .Some(move payload)
+}
+
+fn output_proof(saved: OutputPayload, running: bool, text: str) -> OutputProof {
+    if running { return .Running }
+    if saved.truncated && saved.head == text { return .CopyOnly }
+    if !verified_whole(saved,false,text) { return .Conflict }
+    if saved.truncated { .Verified } else { .Complete }
+}
+
+fn read_output(thread: str, row: ComparedResult, raw: str) -> Option<OutputReview> {
+    if raw.len() > OUTPUT_RECORD_LIMIT || !wire_identifier(thread) || !wire_identifier(row.turn) { return .None }
+    let doc = try { std.json.decode<std.json.Value>(raw)? } catch { _ => return .None }
+    if !unique_object_tree(doc) || !history_object_size(doc,4) || rpc_text(doc,"threadId") != thread ||
+       rpc_text(doc,"turnId") != row.turn { return .None }
+    let prior = row.pair.saved
+    if !wire_identifier(prior.id) || !history_tool(prior) || !prior.scope.is_empty() { return .None }
+    let body = rpc_field(doc,"saved")
+    if !history_object_size(body,6) || rpc_text(body,"kind") != "tool-call" || rpc_text(body,"callId") != prior.id ||
+       rpc_text(body,"name") != "dynamic/${prior.tool}" || !rpc_has(body,"input") { return .None }
+    let state = rpc_text(body,"state")
+    let running = state == "running"
+    let outcome = if prior.kind == .Completed { "completed" } else { "failed" }
+    if !running && state != outcome { return .None }
+    let .Some(payload) = read_payload(rpc_field(body,"output"),running) else { return .None }
+    let entry = rpc_field(doc,"item")
+    let .Some(report) = terminal_tool_part(entry,prior.id,OUTPUT_TEXT_LIMIT) else { return .None }
+    if report.kind != prior.kind || report.tool != prior.tool || report.scope != prior.scope ||
+        report.duration_ms != prior.duration_ms { return .None }
+    // This sample uses object arguments only. They remain inert even when
+    // the value is command-shaped. Only the order of object keys may vary.
+    let input = rpc_field(body,"input")
+    let .Object { keys,.. } = input else { return .None }
+    if keys.len() == 0 || !bounded_argument(input) || input.encode().len() > HISTORY_INPUT_BYTES { return .None }
+    let saved_args = try { std.json.decode<std.json.Value>(prior.input_json)? } catch { _ => return .None }
+    if !sparse_json_equal(input,saved_args) || !sparse_json_equal(input,rpc_field(entry,"arguments")) { return .None }
+    let size = report.text.len()-1
+    for fragment in report.text { size += fragment.len() }
+    if size > OUTPUT_TEXT_LIMIT { return .None }
+    let text = std.text.join(report.text,"\n")
+    let proof = output_proof(payload,running,text)
+    // Discard the supplied text, including a verified middle. The reader
+    // can request one page from the original sample after rechecking it.
+    .Some(OutputReview { saved:move payload, proof, received:size, observed_digest:output_digest(text) })
+}

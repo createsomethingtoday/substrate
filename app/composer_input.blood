@@ -1,0 +1,135 @@
+namespace substrate
+
+// Keep native selection and IME state outside saved chat history.
+struct ComposerInput {
+    field:ui.TextField=ui.TextField {}
+    session:u64=0
+    revision:u64=0
+    stamp:u64=0
+    paste:bool=false
+}
+
+fn composer_current(s:State) -> bool {
+    s.composer.session==s.bot.session && s.composer.revision==s.bot.revision && s.composer.stamp==s.service_token &&
+        s.composer.field.value==ui.field_single_line(s.bot.draft)
+}
+
+fn composer_field(s:State) -> ui.TextField {
+    if composer_current(s) {return s.composer.field.clone()}
+    let f=ui.TextField {}
+    f.set(s.bot.draft)
+    move f
+}
+
+fn composer_edit(mut s:State,action:BotAction) {
+    if quick_chat(s.bot) && (bot_busy(s.bot) || s.bot.requests>0) {return}
+    if s.bot.stage==.Queued || bot_before_chat(s.bot) {return}
+    s.viewport.top=.None
+    s.viewport.focused=true
+    let f=composer_field(s)
+    let edited=""
+    if action is .MoveDraft(op) {
+        let sel=f.selection
+        if op is .SelectAll {f.select_all()}
+        if op is .Move {unit,right,extend} {
+            let next=if !extend && !sel.is_empty() && unit is .Grapheme {if right {sel.end()} else {sel.start()}}
+                else {ui.edit_step(f.value,0,f.value.len(),sel.caret,right,unit)}
+            f.select(if extend {sel.anchor} else {next},next)
+        }
+        // Even a move to the previously declared endpoint can change a pointer-local caret.
+        if sel.anchor==f.selection.anchor && sel.caret==f.selection.caret {f.rev+=1}
+        s.composer=ComposerInput {field:move f,session:s.bot.session,revision:s.bot.revision,stamp:s.service_token}
+        return
+    }
+    if action is .FieldEdit(change) {
+        let result=f.apply_change(change)
+        if !(result is .Changed) {
+            s.composer=ComposerInput {field:move f,session:s.bot.session,revision:s.bot.revision,stamp:s.service_token}
+            return
+        }
+        edited=draft_native_edit(s.bot.draft,f.value)
+        // A typed space and a projected newline look identical. Use the exact
+        // replaced range when it agrees with the native edit.
+        let flat=ui.field_single_line(s.bot.draft)
+        let a=change.selection.start()
+        let z=change.selection.end()
+        if a<=z && z<=flat.len() && f.value.len()>=a+flat.len()-z {
+            let end=f.value.len()-(flat.len()-z)
+            if f.value.starts_with(flat[..a]) && f.value.ends_with(flat[z..]) {
+                let left=draft_native_offset(s.bot.draft,a)
+                let right=draft_native_offset(s.bot.draft,z)
+                edited="${s.bot.draft[..left]}${f.value[a..end]}${s.bot.draft[right..]}"
+            }
+        }
+    } else if action is .InsertText(text) {
+        if text.is_empty() {return}
+        let a=draft_native_offset(s.bot.draft,f.selection.start())
+        let z=draft_native_offset(s.bot.draft,f.selection.end())
+        let normal=composer_lines(text)
+        if normal.is_empty() {return}
+        let _=f.paste(normal)
+        edited="${s.bot.draft[..a]}${normal}${s.bot.draft[z..]}"
+    } else if action is .PasteText {
+        s.composer=ComposerInput {field:move f,session:s.bot.session,revision:s.bot.revision,stamp:s.service_token,paste:true}
+        return
+    } else if action is .Draft(value) {
+        edited=draft_native_edit(s.bot.draft,value)
+        f.set(edited)
+    } else {return}
+    s.bot.revision+=1
+    if s.bot.picker.open && edited.contains("[Substrate thread ") {s.bot.clip_note="Close the picker before pasting a thread.";s.refresh=true;return}
+    if thread_paste(mut s,edited) {s.refresh=true;return}
+    s.bot.oversized=edited.len()>MAX_INPUT
+    if s.bot.oversized {s.refresh=true;return}
+    s.bot.consultation.problem=""
+    s.bot.draft=move edited
+    s.composer=ComposerInput {field:move f,session:s.bot.session,revision:s.bot.revision,stamp:s.service_token}
+}
+
+// Match the toolkit's text sanitation while retaining paragraph separators.
+fn composer_lines(text:str) -> str {
+    let out=""
+    let cr=false
+    for c in text.chars() {
+        if c==10 && cr {cr=false;continue}
+        cr=c==13
+        if cr || c==10 || c==0x2028 || c==0x2029 || c==0x85 {out.push("\n")}
+        else if c==9 {out.push(" ")}
+        else if c>=32 && (c<127 || c>=160) {out.push_char(c)}
+    }
+    move out
+}
+
+// Clicks and drags change the scene's selection without a text edit.
+fn composer_selection(mut s:State,scene:ui.Scene<Msg>) {
+    let id=bot_field()
+    if scene.focused()!=id {return}
+    let sel=ui.doc.Selection {}
+    if scene.eph.selection is .Some(r) && r.field==id {
+        sel=ui.doc.Selection {anchor:r.anchor.to_u64(),caret:r.head.to_u64()}
+    } else if scene.eph.caret is .Some(c) && c.field==id {
+        sel=ui.doc.Selection {anchor:c.at.to_u64(),caret:c.at.to_u64()}
+    } else {return}
+    if !composer_current(s) {
+        s.composer=ComposerInput {field:composer_field(s),session:s.bot.session,revision:s.bot.revision,stamp:s.service_token}
+    }
+    let prior=s.composer.field.selection
+    if prior.anchor!=sel.anchor || prior.caret!=sel.caret {s.composer.field.select(sel.anchor,sel.caret)}
+}
+
+fn composer_host<W: std.Storable>(mut s:State,mut runner:ui.app.Runner<W,Msg>) needs {ui.WindowHost} {
+    let paste=s.composer.paste && composer_current(s)
+    s.composer.paste=false
+    let lease=runner.take_slot(0)
+    if move lease is .Some(slot) {
+        defer runner.restore_slot(0,move slot)
+        if slot.session.scene.focused()!=bot_field() {return}
+        composer_selection(mut s,slot.session.scene)
+        if !paste {return}
+        if slot.sh.clipboard_read() is .Some(text) {
+            let cmds=ui.Cmds.new<Msg>()
+            bot_action(mut s,current(s.desk),s.service_token,.InsertText(text.clone()),mut cmds)
+            s.refresh=true
+        }
+    }
+}

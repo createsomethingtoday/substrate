@@ -1,0 +1,102 @@
+namespace substrate
+
+// An app-private helper. Detecting it never selects a reader or opens a store.
+const CONTEXT_SHA:str="af4d7581ce5000597dd433cbc749965c021cb0a844edc3749609a469dc24fd0f"
+
+extern service ContextAccess {
+    fn check(@ptr path:[u8], flags:i32) -> i32 = "access"
+}
+
+struct ContextSetup {
+    existing:bool=false
+    bundled:bool=false
+    blood_active:bool=false
+}
+
+fn context_executable(path:str) -> bool needs {std.sys.Fs,ContextAccess} {
+    try {
+        if !(std.sys.Fs.lstat(path)?.kind is .File) {return false}
+        let bytes:Vec<u8>=[]
+        for byte in std.bytes.of_str(path) {bytes.push(byte)}
+        bytes.push(0u8)
+        ContextAccess.check(bytes,1)==0
+    } catch {_=>false}
+}
+
+fn context_probe(exe:str,home:str) -> ContextSetup needs {std.sys.Fs,ContextAccess} {
+    let result=ContextSetup {}
+    if !home.is_empty() {
+        result.existing=try {context_executable(std.sys.Fs.resolve(context_cli(home))?)} catch {_=>false}
+    }
+    if context_bundled_cli(exe) is .Some(helper) {result.bundled=context_executable(helper)}
+    result.blood_active=result.bundled && context_blood_store(home)
+    result
+}
+
+fn context_summary(c:ContextSetup) -> str {
+    if c.blood_active {
+        let legacy=if c.existing {" Existing CTX is also installed."} else {""}
+        return "Search uses CTX Blood.${legacy} No history is imported."
+    }
+    let current=if c.existing {"Search uses your existing CTX."} else {"Search unavailable. Existing CTX not found."}
+    let helper=if c.bundled {"CTX Blood is included but inactive."} else {"CTX Blood is unavailable."}
+    "${current} ${helper} No history is imported."
+}
+
+// Explicit package qualification only. Never run this from normal startup.
+fn context_smoke(exe:str) -> u8 needs {ContextAccess,std.sys.Fs,std.sys.Process,std.sys.Stdio} {
+    if !context_probe(exe,"").bundled {return 2}
+    try {
+        let bin=std.path.parent(exe)?
+        let contents=std.path.parent(bin)?
+        let sample=std.sys.Fs.read_regular_bounded_nofollow("${contents}/Resources/CTX/examples/basic.jsonl",65536)?
+        if std.enc.hex_str_in(std.crypto.sha256(sample.view_of()),.Lower)!="ec6c5d2cbd963d1dbdaf19f0bc361b681d87d989b58245fb1efb2975bb3423ab" {return 2}
+        let root=sub_scratch()?
+        defer {let _=try std.sys.Fs.remove_tree(root)}
+        std.sys.Fs.write_atomic("${root}/demo.jsonl",sample.view_of())?
+        for search in [false,true] {
+            let cmd=std.sys.command("${bin}/ctx-blood")
+            cmd.cwd=root.clone()
+            cmd.env=.Some(["HOME=${root}","CTX_BLOOD_DATA_ROOT=${root}/history","PATH=/usr/bin:/bin","NO_COLOR=1"])
+            if search {cmd.args=["search","parser","--limit","3","--refresh","off","--format","json"]}
+            else {cmd.args=["import","--input-format","ctx-history-jsonl-v2","--path","${root}/demo.jsonl"]}
+            cmd.stdout=.Capture
+            cmd.stderr=.Capture
+            cmd.timeout_ns=15_000_000_000
+            let out=std.sys.Process.run_status(cmd)?
+            if out.timed_out || out.status!=.Code(0u8) {return 3}
+            if search && (!out.stdout.contains("Add a parser test") || !out.stdout.contains("demo-session")) {return 4}
+        }
+        std.sys.Stdio.eprintln("CTX Blood sample import and search passed in a temporary home.")
+        0u8
+    } catch {_=>2u8}
+}
+
+fn context_verified_blood_cli(exe:str,home:str) -> Option<str> needs {std.sys.Fs} {
+    if !context_blood_store(home) {return .None}
+    context_bundled_cli(exe)
+}
+
+fn context_blood_store(home:str) -> bool needs {std.sys.Fs} {
+    if home.is_empty() {return false}
+    try {
+        let dir="${home}/.ctx-blood"
+        (std.sys.Fs.lstat(dir)?.kind is .Dir) && std.sys.Fs.resolve(dir)?==dir
+    } catch {_=>false}
+}
+
+fn context_bundled_cli(exe:str) -> Option<str> needs {std.sys.Fs} {
+    if !exe.ends_with("/Contents/MacOS/SubstrateBlood") {return .None}
+    try {
+        let folder=std.path.parent(exe)?
+        let helper="${folder}/ctx-blood"
+        let info=std.sys.Fs.lstat(helper)?
+        // 0111 checks execute bits without adding native access effects to worker paths.
+        if !(info.kind is .File) || (info.mode & 73u16)==0 || std.sys.Fs.resolve(helper)?!=helper {return .None}
+        let raw=std.sys.Fs.read_regular_bounded_nofollow(helper,33554432)?
+        if std.enc.hex_str_in(std.crypto.sha256(raw.view_of()),.Lower)!=CONTEXT_SHA {return .None}
+        .Some(move helper)
+    } catch {_=>.None}
+}
+
+fn context_cli(home:str) -> str {"${home}/.local/bin/ctx"}

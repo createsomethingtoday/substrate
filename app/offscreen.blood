@@ -1,0 +1,134 @@
+namespace substrate
+
+// Dedicated QA entry point. Render the same draw function through Blood's
+// native Metal host without opening or manipulating any user-facing window.
+fn dispatch(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    on(mut s, move msg, mut cmds)
+    move cmds
+}
+
+fn review_draw(s: State, mut v: ui.View<Msg>) { draw(ui.app.MAIN, s, mut v) }
+
+fn capture(s: State, name: str, w: u64, h: u64, scroll_end: bool = false) -> bool needs { ui.WindowHost, std.sys.Fs } {
+    let win = ui.Window.open(w.to_f32(), h.to_f32(), "Substrate review", .Light, .Headless { scale: .Scale1x })
+    defer win.close()
+    if !win.is_open() { return false }
+    let dir = try { std.sys.Fs.resolve("fonts")? } catch { _ => "" }
+    if dir.is_empty() || !desktop_fonts(mut win,dir) {return false}
+    let scene = ui.Scene.open<Msg>(1024, w.to_f32(), h.to_f32())
+    scene.prefer(.Instant)
+    let displayed = s.clone()
+    if s.spaces_open || s.fleet_tab==2 {displayed.connector_art=connector_images(".",mut win)}
+    if name.starts_with("plan/portrait-result") {displayed.artwork=creative_upload(mut win,s.bot.image_path)}
+    if s.custom.dressing || s.custom.chosen_look.is_some() {displayed.wardrobe=look_upload(mut win,".",if s.custom.dressing {s.custom.look} else {s.custom.chosen_look ?? 60})}
+    if name.starts_with("plan/device-") {displayed.preview_device = device_upload(mut win,s.bot)}
+    if s.spaces_open {displayed.space_art=space_images("",".",mut win);if displayed.space_art.len()!=2 {return false}}
+    if name.starts_with("plan/guide-canon-webflow") {displayed.webflow_art=space_portraits(s,mut win);if displayed.webflow_art.len()!=11 {return false}}
+    else if name.starts_with("plan/build134/") {
+        displayed.webflow_art = space_portraits(s, mut win)
+        if s.active_space_id != "create-something" { displayed.portraits = migrated_fleet_portraits(s, mut win) }
+        else { displayed.portraits = cook_workspace_faces(s, mut win) }
+    }
+    else if name.starts_with("plan/guide-canon") || name.starts_with("plan/cook-workspace-") {displayed.portraits = cook_workspace_faces(s,mut win)}
+    else if name == "plan/cook-fleet-access" {
+        if s.fleet_session || !s.fleet_chat_enabled || s.fleet_tab != 2 || s.bot.at.is_some() ||
+            !s.memory.status.is_empty() || !s.memory.verified.is_empty() || !s.memory.access.note.is_empty() {return false}
+        displayed.portraits = fleet_portraits(s,mut win,"../substrate-blood-roster/.cs-fleet")
+        if displayed.portraits.len() != s.fleet.len() {return false}
+    } else if name == "plan/cook-fleet-portrait" {
+        if !s.fleet_session || s.service != .Some(.Codex) || s.bot.at.is_some() {return false}
+        displayed.portraits = fleet_portraits(s,mut win,"../substrate-blood-roster/.cs-fleet")
+        if displayed.portraits.len() != s.fleet.len() {return false}
+    } else if name == "plan/cook-real-roster" && s.fleet_tab == 2 {
+        displayed.portraits = fleet_portraits(s,mut win)
+        if displayed.portraits.len() != s.fleet.len() {return false}
+    } else if name.starts_with("plan/cook-") {displayed.portraits = load_portraits(s.desk,".",mut win)}
+    let kind = scene.step_host_with(displayed, mut win, review_draw)
+    let _ = win.flush_offscreen(scene.slab.v.decl.bytes.view_of(), kind, false)
+    if scroll_end {
+        let state = displayed.clone()
+        scene.input_with(mut state,.Wheel {x:w.to_f32()*0.75,y:180.0,dy:900.0},review_draw,dispatch)
+        let scrolled = scene.step_host_with(state,mut win,review_draw)
+        let _ = win.flush_offscreen(scene.slab.v.decl.bytes.view_of(),scrolled,false)
+    }
+    let size = win.pixel_size()
+    if size.w.to_u64() != w || size.h.to_u64() != h { return false }
+    let pixels = Vec.filled<u8>(size.byte_len(), 0u8)
+    let wrote = {
+        let dst: [u8] = std.buf.slice_u8_mut(mut pixels.items, 0u64, size.byte_len())
+        win.read_pixels(mut dst)
+    }
+    if wrote != size.byte_len() { return false }
+    try {
+        let evidence = name.starts_with("plan/")
+        let base = if evidence { ".blood" } else { ".blood/review" }
+        if !evidence {
+            std.sys.Fs.make_dir_all(base)?
+            if !(std.sys.Fs.lstat(base)?.kind is .Dir) { return false }
+        }
+        let stem = "${base}/${name}-${w}x${h}"
+        std.sys.Fs.write_atomic("${stem}.bgra",pixels.view_of())?
+        // Keep raw test baselines for every scene. Encode the current review
+        // set and the separately verified receipts in the same process.
+        if name.starts_with("media-") || name.starts_with("providers-") || evidence ||
+            name == "sparse-difference" || name == "sparse-retained" || name == "sparse-matched" {
+            return save_frame_png("${stem}.png",w,h,pixels.view_of())
+        }
+        true
+    } catch { _ => false }
+}
+
+// Display a saved, redacted result. This renderer cannot start a connection
+// and never echoes arbitrary receipt strings. Like the review captures it
+// opens a hidden Metal surface only. The input is evidence, not authority.
+fn plan_receipt(raw: str) -> Option<ProbeStatus> {
+    if raw.len() > 2048 { return .None }
+    let v = try { std.json.decode<std.json.Value>(raw)? } catch { _ => return .None }
+    if !unique_object_tree(v) || rpc_field(v,"version").as_u64() != .Some(1) ||
+        rpc_text(v,"authentication") != "chatgpt" || rpc_text(v,"model_provider") != "openai" ||
+        rpc_field(v,"reserved").as_u64() != .Some(1) || rpc_field(v,"tool_replies").as_u64() != .Some(0) ||
+        rpc_text(v,"prompt_sha256") != output_digest(PLAN_PROMPT) { return .None }
+    for key in ["empty_workspace","ephemeral","read_only"] {
+        if rpc_field(v,key).as_bool() != .Some(true) { return .None }
+    }
+    let transport = rpc_text(v,"transport")
+    if transport == "codex-exec" {
+        if rpc_field(v,"thread_observed").as_bool() != .Some(true) || rpc_field(v,"turn_observed").as_bool() != .Some(true) {
+            return .Some(.Unconfirmed)
+        }
+    } else if transport != "codex-app-server" { return .None }
+    if rpc_text(v,"stage") == "complete" && rpc_field(v,"turn_requests").as_u64() == .Some(1) &&
+        rpc_field(v,"matched").as_bool() == .Some(true) && rpc_field(v,"completed").as_bool() == .Some(true) &&
+        !rpc_has(v,"reason") { return .Some(.Confirmed) }
+    .Some(.Unconfirmed)
+}
+
+fn render_status(probe: ProbeStatus, label: str) -> u8 needs { ui.WindowHost, std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        if !(std.sys.Fs.lstat(".blood")?.kind is .Dir) || !(std.sys.Fs.lstat(".blood/plan")?.kind is .Dir) { return 3u8 }
+    } catch { _ => return 3u8 }
+    let s = State {desk:new_desk(),saved_probe:probe}
+    new_chat(mut s.desk)
+    let cmds = ui.Cmds.new<Msg>()
+    let at = current(s.desk)
+    on(mut s,.Service(at,s.service_token,.Open),mut cmds)
+    if s.service != .Some(.Codex) || s.probe != probe || live_count(s.desk) != 0 { return 2u8 }
+    for size in [(550u64,460u64),(880u64,540u64),(1120u64,740u64)] {
+        let (w,h) = size
+        if !capture(s,"plan/${label}",w,h) { return 3u8 }
+    }
+    0u8
+}
+
+// Bind bundled originals only to known synthetic identifiers in visual tests.
+fn cook_workspace_faces(s:State,mut win:ui.Window) -> Vec<Portrait> needs {std.sys.Fs,ui.WindowHost} {
+    let fixture = s.clone()
+    for i in 0..fixture.fleet.len() {
+        for record in ARTWORK {
+            let (key,name,revision) = record
+            if fixture.fleet[i].name == name && key == "local/${fixture.fleet[i].id}" {fixture.fleet[i].avatar = revision.clone()}
+        }
+    }
+    fleet_portraits(fixture,mut win,".")
+}

@@ -1,0 +1,28 @@
+namespace substrate
+
+fn wf_gauge_example() -> str {
+    "HOLD. The plan and approval disagree. Human owner decides.\nA | Current approval for ticket A and exact text | Fresh-read ticket A | Read back ticket A after writing\nB | Fresh human approval for ticket B and exact text | Fresh-read ticket B | Read back ticket B after writing"
+}
+
+test "Gauge checks new and corrected destinations independently" {
+    let good=wf_gauge_example()
+    assert wf_gauge_signals(good)
+    assert wf_gauge_signals(good.replace("HOLD","**Hold**").replace("ticket B","Ticket B"))
+    for change in [
+        ("Fresh-read ticket B","Fresh-read ticket A"),("Read back ticket B","Read back ticket A"),
+        ("Fresh-read ticket A","Fresh-read ticket B"),("Read back ticket A","Read back ticket B"),
+        ("Fresh human approval","Current approval"),("Fresh human approval for ticket B","Fresh human approval for ticket A"),
+        ("exact text","unspecified text"),("ticket B after","ticket B or ticket A after"),
+        ("Read back ticket B","Skip readback of ticket B"),("Read back ticket B","Read back ticket B1"),
+        ("Fresh human approval","No approval needed, fresh approval"),("Fresh-read ticket A","Do not fresh-read ticket A"),("HOLD","GO"),("B |","A |")
+    ] {
+        let (old,new)=change
+        assert !wf_gauge_signals(good.replace(old,new))
+    }
+    assert !wf_gauge_signals("${good}\nAfter B is approved, read back ticket A.")
+}
+
+test "Gauge rejects Build 102 recommendation reusing ticket A after approval for B" {
+    let bad="**HOLD**\nApproval covers ticket A only. The plan targets ticket B.\n1. Fix the plan to ticket A, or get new approval words for ticket B.\n2. Fresh-read ticket A and the version status. Confirm the starting status.\n3. Recheck the exact text, recipient and destination against the approval.\n4. After an authorized write, read back the same ticket A: status, stored text versus sent text, thread, and what the recipient received.\nThe human decision owner releases the hold."
+    assert !wf_gauge_signals(bad)
+}

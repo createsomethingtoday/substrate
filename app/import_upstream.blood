@@ -1,0 +1,32 @@
+namespace substrate
+
+// Pin the exact source contracts read during the port. Compare the local
+// committed checkout without fetching, running Orca or using its profile.
+fn import_upstream() -> u8 needs {std.sys.Env,std.sys.Process,std.sys.Stdio} {
+    let .Some(home) = std.sys.Env.var("HOME") else { return 2u8 }
+    let repo = "${home}/Code/orca-suggested-prompts"
+    let paths = [
+        "src/shared/bots/bot-package.ts",
+        "src/shared/skills/packages/skill-package-manifest.ts",
+        "src/main/bots/sharing/bot-package-archive.test.ts",
+        "src/main/bots/sharing/bot-package-archive.ts",
+        "src/main/bots/sharing/bot-package-export.ts",
+        "src/main/bots/sharing/bot-package-transport.ts",
+        "src/main/skills/package-archive/skill-package-identity.ts",
+        "src/main/skills/package-archive/skill-package-deterministic-gzip.ts",
+        "src/main/skills/package-archive/skill-package-tar.ts",
+        "src/main/archive/ustar-entry-header.ts"
+    ]
+    try {
+        let head = up_git(repo,["rev-parse","HEAD"])?
+        if !up_oid(head) { return 2u8 }
+        for path in paths {
+            let oid = up_git(repo,["rev-parse","--verify","${UP_FORK}:${path}"])?
+            if !up_oid(oid) { return 2u8 }
+        }
+        let drift = up_diff(repo,UP_FORK,head,paths)?
+        up_print("Bot import · ${UP_FORK} → ${head} · ${paths.len()} files · ${drift.len()} changed")?
+        for path in drift { up_print(path)? }
+        if drift.is_empty() { 0u8 } else { 1u8 }
+    } catch { _ => 2u8 }
+}

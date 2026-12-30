@@ -1,0 +1,159 @@
+namespace substrate
+
+// Shared protocol shapes and historical validation fixtures. The original
+// standalone fixed-message exchange has no launcher in this package.
+@derive(Copy, Eq) enum PlanMode { Inspect, Preflight, Test }
+const PLAN_INIT: str = r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"substrate_blood","version":"0.1.0"}}}"#
+const PLAN_ACCOUNT: str = r#"{"id":2,"method":"account/read","params":{"refreshToken":false}}"#
+const PLAN_THREAD: str = r#"{"id":3,"method":"thread/start","params":{"modelProvider":"openai","ephemeral":true,"sandbox":"read-only","approvalPolicy":"on-request","developerInstructions":"Reply with text only. Never call tools, inspect files, or use external context."}}"#
+const PLAN_PROMPT: str = "Without using any tools, reply with exactly SUBSTRATE_BLOOD_OK and no other text."
+const PLAN_MATCH: str = "SUBSTRATE_BLOOD_OK"
+
+struct PlanTrial {
+    thread: str = ""
+    turn: str = ""
+    sent: bool = false
+    accepted: bool = false
+    started: bool = false
+    message: str = ""
+    prefix: str = ""
+    matched: bool = false
+    complete: bool = false
+    rejected: bool = false
+}
+
+fn plan_frame(raw: str) -> Option<std.json.Value> {
+    plan_bounded_frame(raw,65536)
+}
+fn plan_bounded_frame(raw:str,limit:u64) -> Option<std.json.Value> {
+    if raw.is_empty() || raw.len() > limit || limit > 196608 {return .None}
+    let frame = try { std.json.decode<std.json.Value>(raw)? } catch { _ => return .None }
+    let .Object { keys, .. } = frame else { return .None }
+    if !unique_object_tree(frame) || rpc_has(frame,"error") { return .None }
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if k == "emittedAtMs" {
+            if rpc_has(frame,"id") || rpc_field(frame,k).as_u64().is_none() { return .None }
+            continue
+        }
+        if k != "id" && k != "result" && k != "method" && k != "params" && k != "jsonrpc" { return .None }
+    }
+    if rpc_has(frame,"jsonrpc") && rpc_text(frame,"jsonrpc") != "2.0" { return .None }
+    if rpc_has(frame,"id") {
+        if rpc_has(frame,"method") || rpc_has(frame,"params") || rpc_field(frame,"id").as_u64().is_none() { return .None }
+        if !(rpc_field(frame,"result") is .Object { .. }) { return .None }
+    } else if rpc_has(frame,"result") || rpc_text(frame,"method").is_empty() { return .None }
+    .Some(move frame)
+}
+
+fn plan_thread(result: std.json.Value) -> Option<str> {
+    let thread = rpc_field(result,"thread")
+    let id = rpc_text(thread,"id")
+    if chat_handle(.Codex,id,.None).is_none() || !single_line(id,160) ||
+        rpc_field(thread,"ephemeral").as_bool() != .Some(true) || !(rpc_field(thread,"path") is .Null) ||
+        rpc_text(thread,"modelProvider") != "openai" || rpc_text(result,"modelProvider") != "openai" ||
+        rpc_text(result,"model").is_empty() || rpc_text(result,"approvalPolicy") != "on-request" { return .None }
+    let .List { items } = rpc_field(thread,"turns") else { return .None }
+    let policy = rpc_field(result,"sandbox")
+    if items.len() != 0 || rpc_text(policy,"type") != "readOnly" ||
+        rpc_field(policy,"networkAccess").as_bool() != .Some(false) { return .None }
+    .Some(move id)
+}
+
+fn plan_request(mut trial: PlanTrial, mode: PlanMode, auth: CodexPlanState, result: std.json.Value) -> Option<str> {
+    if mode != .Test || auth != .ChatGPT || trial.sent || trial.rejected || trial.complete { return .None }
+    let .Some(thread) = plan_thread(result) else { return .None }
+    trial.thread = move thread
+    trial.sent = true
+    .Some("{\"id\":4,\"method\":\"turn/start\",\"params\":{\"threadId\":${std.json.encode(trial.thread)},\"input\":[{\"type\":\"text\",\"text\":${std.json.encode(PLAN_PROMPT)},\"text_elements\":[]}]}}")
+}
+
+// No identity, profile, rate or token data enters the receipt.
+fn plan_info(method: str) -> bool {
+    method == "account/rateLimits/updated" || method == "thread/status/changed" ||
+        method == "thread/tokenUsage/updated" || method == "thread/name/updated" ||
+        method == "configWarning" || method == "warning" || method == "model/availabilityChanged" ||
+        method == "skills/changed" || method == "mcpServer/startupStatus/updated" ||
+        method == "item/reasoning/summaryTextDelta" || method == "item/reasoning/summaryPartAdded" ||
+        method == "item/reasoning/textDelta"
+}
+
+fn plan_item(mut trial: PlanTrial, item: std.json.Value, start: bool) -> bool {
+    let kind = rpc_text(item,"type")
+    if kind == "reasoning" || kind == "userMessage" { return true }
+    if kind != "agentMessage" || trial.matched { return false }
+    let id = rpc_text(item,"id")
+    if !single_line(id,160) { return false }
+    let .Some(text) = rpc_field(item,"text").as_str() else { return false }
+    if start {
+        if !trial.message.is_empty() || !PLAN_MATCH.starts_with(text) { return false }
+        trial.message = move id
+        trial.prefix = move text
+        return true
+    }
+    if trial.message != id || text != PLAN_MATCH || !text.starts_with(trial.prefix) { return false }
+    trial.matched = true
+    true
+}
+
+fn plan_update(mut trial: PlanTrial, frame: std.json.Value) -> bool {
+    if rpc_has(frame,"id") {
+        if trial.accepted || rpc_field(frame,"id").as_u64() != .Some(4) { return false }
+        let turn = rpc_field(rpc_field(frame,"result"),"turn")
+        if rpc_text(turn,"status") != "inProgress" || !codex_bind(mut trial.turn,rpc_text(turn,"id")) { return false }
+        trial.accepted = true
+        return true
+    }
+    let method = rpc_text(frame,"method")
+    let params = rpc_field(frame,"params")
+    if rpc_has(params,"threadId") && rpc_text(params,"threadId") != trial.thread { return false }
+    if rpc_has(params,"turnId") && rpc_text(params,"turnId") != trial.turn { return false }
+    if method == "thread/started" { return rpc_text(rpc_field(params,"thread"),"id") == trial.thread }
+    if plan_info(method) { return true }
+    if rpc_text(params,"threadId") != trial.thread { return false }
+    if method == "turn/started" {
+        let turn = rpc_field(params,"turn")
+        if trial.started || rpc_text(turn,"status") != "inProgress" || !codex_bind(mut trial.turn,rpc_text(turn,"id")) { return false }
+        trial.started = true
+        return true
+    }
+    if !trial.started || !trial.accepted { return false }
+    if method == "turn/completed" {
+        let turn = rpc_field(params,"turn")
+        if !trial.matched || rpc_text(turn,"id") != trial.turn || rpc_text(turn,"status") != "completed" ||
+            !(rpc_field(turn,"error") is .Null) { return false }
+        trial.complete = true
+        return true
+    }
+    if rpc_text(params,"turnId") != trial.turn { return false }
+    if method == "item/started" || method == "item/completed" {
+        return plan_item(mut trial,rpc_field(params,"item"),method == "item/started")
+    }
+    if method == "item/agentMessage/delta" {
+        if trial.message.is_empty() || trial.matched || rpc_text(params,"itemId") != trial.message { return false }
+        let delta = rpc_text(params,"delta")
+        if delta.is_empty() || delta.len() > PLAN_MATCH.len() { return false }
+        trial.prefix.push(delta)
+        return PLAN_MATCH.starts_with(trial.prefix)
+    }
+    false
+}
+
+fn plan_event(mut trial: PlanTrial, raw: str) -> bool {
+    if !trial.sent || trial.complete || trial.rejected { return false }
+    if plan_frame(raw) is .Some(frame) {
+        if plan_update(mut trial,frame) { return true }
+    }
+    trial.rejected = true
+    false
+}
+
+// The transport imposes a wall-clock limit in addition to the frame caps.
+fn plan_line() -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let line = std.bytes.Bytes.new()
+    while line.len() < 65536 {
+        if std.sys.Stdio.read_in_max(mut line,1)? == 0 { fail std.Malformed { at:0 } }
+        if line.byte(line.len()-1) == 10 { return line.to_str()? }
+    }
+    fail std.Malformed { at:65536 }
+}

@@ -1,0 +1,201 @@
+namespace substrate
+
+fn ctx_start(id:str,q:str,kind:str = "ctx_search") -> str {
+    "{\"method\":\"item/started\",\"params\":{\"threadId\":\"t\",\"turnId\":\"v\",\"item\":{\"type\":\"dynamicToolCall\",\"id\":\"${id}\",\"tool\":\"${kind}\",\"arguments\":{\"input\":\"${q}\"},\"status\":\"inProgress\"}}}"
+}
+
+fn ctx_echo(id:str,q:str,out:str,kind:str = "ctx_search") -> str {
+    "{\"type\":\"dynamicToolCall\",\"id\":\"${id}\",\"tool\":\"${kind}\",\"arguments\":{\"input\":\"${q}\"},\"status\":\"completed\",\"success\":true,\"contentItems\":[{\"type\":\"inputText\",\"text\":\"${out}\"}]}"
+}
+
+fn ctx_settle(mut w:ChatWire,req:u64,id:str,q:str,out:str,kind:str = "ctx_search") -> bool {
+    let writes:Vec<str> = []
+    let call = "{\"id\":${req},\"method\":\"item/tool/call\",\"params\":{\"threadId\":\"t\",\"turnId\":\"v\",\"callId\":\"${id}\",\"tool\":\"${kind}\",\"arguments\":{\"input\":\"${q}\"}}}"
+    if !fleet_tool_event(mut w,call,mut writes) {return false}
+    w.tool.output = out.clone()
+    let done = "{\"method\":\"item/completed\",\"params\":{\"threadId\":\"t\",\"turnId\":\"v\",\"item\":${ctx_echo(id,q,out,kind)}}}"
+    fleet_tool_event(mut w,done,mut writes)
+}
+
+test "CTX sequence allows a single fresh follow-up and validates both result echoes" {
+    let w = fleet_tool_fixture()
+    w.tool = FleetTool {provider:"host",channels:CTX_MARK}
+    let writes:Vec<str> = []
+    assert fleet_tool_event(mut w,ctx_start("a","project"),mut writes)
+    assert !fleet_tool_event(mut w,ctx_start("b","release"),mut writes)
+    assert ctx_settle(mut w,901,"a","project","one")
+    for mode in ["denied","empty"] {
+        let other = w.clone()
+        if mode=="denied" {other.tool.declined = true}
+        if mode=="empty" {other.tool.output = ""}
+        assert !fleet_tool_event(mut other,ctx_start("b","release"),mut writes)
+    }
+    assert !fleet_tool_event(mut w,ctx_start("a","release"),mut writes)
+    assert !fleet_tool_event(mut w,ctx_start("b"," project "),mut writes)
+    assert fleet_tool_event(mut w,ctx_start("b","release"),mut writes)
+    assert w.tool.output.is_empty() && !w.tool.called && !w.tool.done && !fleet_tool_settled(w)
+    assert !ctx_settle(mut w,901,"b","release","two")
+    assert ctx_settle(mut w,902,"b","release","two")
+    assert !fleet_tool_event(mut w,ctx_start("c","third"),mut writes)
+    let first = ctx_echo("a","project","one")
+    let second = ctx_echo("b","release","two")
+    for pair in ["${first},${second}","${second},${first}","${first},${first}",ctx_echo("a","project","other"),ctx_echo("a","other","one")] {
+        let snapshot = std.json.decode<std.json.Value>("{\"items\":[${pair}]}")?
+        assert (chat_snapshot(w,snapshot)==.None)==(pair=="${first},${second}")
+    }
+    w.phase = .Complete
+    assert chat_wire_send_bounded(mut w,"next",MAX_INPUT).is_some()
+    assert !fleet_tool_snapshot(w,std.json.decode<std.json.Value>(first)?)
+}
+
+test "CTX follow-up review labels the final search and keeps decline first" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let s = fleet_picker_fixture()
+        let cmds = ui.Cmds.new<Msg>()
+        s.ctx_default = true
+        on(mut s,.Fleet(.Tab(4)),mut cmds)
+        on(mut s,.Fleet(.Continue),mut cmds)
+        bot_test_event(mut s,.Connect)
+        s.bot.opened = true
+        s.bot.account_checked = true
+        s.bot.stage = .Sending
+        s.bot.host_kind = "ctx_search"
+        s.bot.ctx_followup = true
+        s.bot.host_input = "Substrate Blood release checks"
+        s.bot.read_request = "second"
+        for phase in ["search","result"] {
+            if phase=="result" {s.bot.host_output = "Synthetic release note · Native tests passed."}
+            for size in [(550u64,460u64),(1120u64,740u64)] {
+                let (w,h) = size
+                let scene = ui.Scene.open<Msg>(4096,w.to_f32(),h.to_f32())
+                scene.prefer(.Instant)
+                frame(mut scene,s)
+                let page = bot_page()
+                let actions = page.child("read-actions")
+                assert native_label(scene,page.child("read-heading")).contains("follow-up")
+                assert native_label(scene,actions.child("deny"))==(if phase=="search" {"Decline"} else {"Withhold result"})
+                assert inside_output(scene,page,actions.child("allow"))
+                assert capture(s,"plan/ctx-followup-${phase}",w,h)
+            }
+        }
+    }
+}
+
+test "CTX Mac sequence permits one reviewed action only after a shared search" {
+    let w = fleet_tool_fixture()
+    w.tool = FleetTool {provider:"host",channels:HOST_MARK}
+    let writes:Vec<str> = []
+    assert fleet_tool_event(mut w,ctx_start("a","project"),mut writes)
+    let command = ctx_start("b","pwd","mac_command")
+    assert !fleet_tool_event(mut w,command,mut writes)
+    assert ctx_settle(mut w,901,"a","project","one")
+    for mode in ["declined","empty","ctx-only","wrong-turn","prior-command"] {
+        let blocked = w.clone()
+        if mode=="declined" {blocked.tool.declined = true}
+        if mode=="empty" {blocked.tool.output = ""}
+        if mode=="ctx-only" {blocked.tool.channels = CTX_MARK}
+        if mode=="wrong-turn" {blocked.tool.turn = "old"}
+        if mode=="prior-command" {blocked.tool.kind = "mac_command"}
+        assert !fleet_tool_event(mut blocked,command,mut writes)
+    }
+    assert !fleet_tool_event(mut w,ctx_start("b","not-main","mac_screen"),mut writes)
+    assert !fleet_tool_event(mut w,ctx_start("b","click -1,1","mac_pointer"),mut writes)
+    assert !fleet_tool_event(mut w,ctx_start("b","sudo echo blocked","mac_command"),mut writes)
+    assert !fleet_tool_event(mut w,ctx_start("a","pwd","mac_command"),mut writes)
+    for action in [("mac_command","pwd"),("mac_pointer","move 10,20"),("mac_screen","main")] {
+        let (kind,input) = action
+        let mixed = w.clone()
+        assert fleet_tool_event(mut mixed,ctx_start("b",input,kind),mut writes)
+        assert !mixed.tool.called && !mixed.tool.done && mixed.tool.output.is_empty() && mixed.tool.device.image.is_empty()
+        assert !ctx_settle(mut mixed,901,"b",input,"two",kind)
+        assert !ctx_settle(mut mixed,902,"b","changed","two",kind)
+        assert ctx_settle(mut mixed,902,"b",input,"two",kind)
+        assert !fleet_tool_event(mut mixed,ctx_start("c","main","mac_screen"),mut writes)
+        assert !fleet_tool_event(mut mixed,ctx_start("d","more"),mut writes)
+        let first = ctx_echo("a","project","one")
+        let second = ctx_echo("b",input,"two",kind)
+        for pair in ["${first},${second}","${second},${first}",ctx_echo("a","project","forged"),ctx_echo("a","project","one","mac_command")] {
+            let snapshot = std.json.decode<std.json.Value>("{\"items\":[${pair}]}")?
+            assert (chat_snapshot(mixed,snapshot)==.None)==(pair=="${first},${second}")
+        }
+    }
+}
+
+test "CTX Mac review names the proposed action and preserves disclosure warnings" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let s = fleet_picker_fixture()
+        let cmds = ui.Cmds.new<Msg>()
+        s.ctx_default = true
+        on(mut s,.Fleet(.Tab(4)),mut cmds)
+        on(mut s,.Fleet(.Host),mut cmds)
+        on(mut s,.Fleet(.Continue),mut cmds)
+        bot_test_event(mut s,.Connect)
+        s.bot.opened = true
+        s.bot.account_checked = true
+        s.bot.stage = .Sending
+        s.bot.ctx_followup = true
+        s.bot.read_request = "mixed"
+        for phase in ["mac_pointer","mac_screen","mac_command","result"] {
+            s.bot.host_kind = if phase=="result" {"mac_command"} else {phase.clone()}
+            s.bot.host_input = if phase=="mac_pointer" {"move 10,20"} else if phase=="mac_screen" {"main"} else {"pwd"}
+            if phase=="result" {s.bot.host_output = "Exit 0\n/Users/example"}
+            for size in [(550u64,460u64),(1120u64,740u64)] {
+                let (w,h) = size
+                let scene = ui.Scene.open<Msg>(4096,w.to_f32(),h.to_f32())
+                scene.prefer(.Instant)
+                frame(mut scene,s)
+                let page = bot_page()
+                let actions = page.child("read-actions")
+                let heading = native_label(scene,page.child("read-heading"))
+                let warning = native_label(scene,page.child("read-info"))
+                assert !heading.contains("search") && !warning.contains("last search")
+                assert heading.contains(if phase=="result" {"Share the result"} else {"After CTX"})
+                if phase=="mac_command" {assert warning.contains("Full user access") && heading.contains("command")}
+                if phase=="result" {assert warning.contains("cannot undo")}
+                assert native_label(scene,actions.child("allow"))==(if phase=="result" {"Share once"} else if phase=="mac_command" {"Run command"} else if phase=="mac_pointer" {"Preview target"} else {"Capture"})
+                assert inside_output(scene,page,actions.child("allow")) && inside_output(scene,page,actions.child("deny"))
+                assert capture(s,"plan/ctx-mixed-${phase}",w,h)
+                let visited = false
+                for _ in 0..100u64 {
+                    event(mut scene,mut s,.Key {key:.Tab})
+                    if scene.focused()==actions.child("deny") {visited = true}
+                    if scene.focused()==actions.child("allow") {break}
+                }
+                assert visited && scene.focused()==actions.child("allow") && s.bot.read_choice.is_none()
+                event(mut scene,mut s,.Key {key:.Tab,mods:ui.Mods {shift:true}})
+                assert scene.focused()==actions.child("deny") && s.bot.read_choice.is_none()
+            }
+        }
+    }
+}
+
+test "material work verifies ordered command receipts and stops at the boundary" {
+    let w=fleet_tool_fixture()
+    w.tool=FleetTool {provider:"host",channels:HOST_MARK}
+    let writes:Vec<str>=[]
+    assert fleet_tool_event(mut w,ctx_start("ctx","material"),mut writes)
+    assert ctx_settle(mut w,901,"ctx","material","reference")
+    for n in 0..6 {
+        let action=ctx_start("step-${n}","printf ${n}","mac_command")
+        assert fleet_tool_event(mut w,action,mut writes)
+        assert !fleet_tool_event(mut w,ctx_start("overlap","date","mac_command"),mut writes)
+        assert ctx_settle(mut w,902+n,"step-${n}","printf ${n}","out${n}","mac_command")
+        assert !fleet_tool_event(mut w,ctx_start("unauthorized","date","mac_command"),mut writes)
+        w.tool.can_continue=true
+        assert !fleet_tool_event(mut w,ctx_start("repeat","printf 0","mac_command"),mut writes)
+        assert !fleet_tool_event(mut w,ctx_start("change","main","mac_screen"),mut writes)
+    }
+    assert !fleet_tool_event(mut w,ctx_start("seventh","date","mac_command"),mut writes)
+    let a=ctx_echo("step-0","printf 0","out0","mac_command")
+    let b=ctx_echo("step-2","printf 2","out2","mac_command")
+    let last=ctx_echo("step-5","printf 5","out5","mac_command")
+    for pair in ["${a},${b},${last}","${b},${a}","${a},${a}","${last},${b}",ctx_echo("step-0","printf 0","changed","mac_command")] {
+        let snap=std.json.decode<std.json.Value>("{\"items\":[${pair}]}")?
+        assert (chat_snapshot(w,snap)==.None)==(pair=="${a},${b},${last}")
+    }
+    w.phase=.Complete
+    assert chat_wire_send_bounded(mut w,"next",MAX_INPUT).is_some()
+    assert w.tool.commands.is_empty() && !w.tool.can_continue
+}

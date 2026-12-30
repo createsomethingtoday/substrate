@@ -1,0 +1,79 @@
+namespace substrate
+
+test "roster filters keep draft ownership search only local roles and clear empty results" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for size in [(550u64,460u64),(1120u64,740u64)] {
+            let (w,h)=size
+            let root=sub_scratch()?
+            defer {let _=try std.sys.Fs.remove_tree(root)}
+            let s=fleet_picker_fixture()
+            let i=s.fleet.len()
+            let bots:Vec<CustomBot>=[
+                CustomBot {id:"custom-${output_digest("notes")}",name:"Finch",role:"Review field notes.",paused:false},
+                CustomBot {id:"custom-${output_digest("scope")}",name:"Swift",role:"Plan research.",paused:true}
+            ]
+            assert custom_save(root,CustomFile {},CustomFile {revision:1,bots})
+            fleet_enable(mut s,root)
+            s.autonomous=true
+            s.ctx_default=true
+            restore_start(mut s,root)
+            onboarding_start(mut s,root)
+            s.onboarding.open=false
+            s.memory.draft="Preserve me"
+            let scene=ui.Scene.open<Msg>(4096,w.to_f32(),h.to_f32())
+            scene.prefer(.Instant)
+            let nav=ui.key("fleet").child("roster")
+            let filters=nav.child("filters")
+            let list=nav.child("list")
+            let search=profile_control(s,"search")
+            frame(mut scene,s)
+            assert click(mut scene,mut s,filters.child("Local"))
+            let local=roster_matches(s)
+            assert local.len()==2 && local[0]==i+1 && local[1]==i
+            assert capture(s,"plan/roster-local",w,h)
+            assert click(mut scene,mut s,filters.child("Paused"))
+            let paused=roster_matches(s)
+            assert paused.len()==2 && paused[0]==2 && paused[1]==i+1
+            assert capture(s,"plan/roster-paused",w,h)
+            assert click(mut scene,mut s,search)
+            event(mut scene,mut s,.Commit {text:"FIELD notes"})
+            assert roster_matches(s).is_empty()
+            assert capture(s,"plan/roster-empty",w,h)
+            assert click(mut scene,mut s,filters.child("All"))
+            let filtered=roster_matches(s)
+            assert filtered.len()==1 && filtered[0]==i
+            assert s.desk.active==0 && s.memory.draft=="Preserve me"
+            assert click(mut scene,mut s,filters.child("Paused"))
+            assert click(mut scene,mut s,list.child("reset"))
+            assert s.roster_filter==.All && s.fleet_query.is_empty() && scene.focused()==search
+            assert s.desk.active==0 && s.memory.draft=="Preserve me" && s.bot.requests==0
+            s.memory.draft=""
+            assert click(mut scene,mut s,filters.child("Paused"))
+            assert click(mut scene,mut s,list.child("bot-${i+1}").child("open"))
+            assert s.desk.active==i+1 && s.fleet[i+1].name=="Swift"
+            let reader=ui.key("fleet").child("reader")
+            let scope=reader.child("identity").child("info").child("scope")
+            assert native_label(scene,scope)=="Paused · Local bot"
+            assert click(mut scene,mut s,ui.key("fleet").child("reader").child("identity").child("edit-bot"))
+            let actions=ui.key("custom").child("actions")
+            let current_status=ui.key("custom").child("header").child("current")
+            assert native_label(scene,current_status)=="Paused"
+            assert capture(s,"plan/roster-paused-edit",w,h)
+            assert click(mut scene,mut s,actions.child("pause"))
+            assert native_label(scene,current_status)=="Paused" && s.fleet[i+1].paused
+            assert native_label(scene,actions.child("save"))=="Save and resume"
+            assert capture(s,"plan/roster-resume",w,h)
+            assert click(mut scene,mut s,actions.child("save"))
+            custom_commit(mut s,root)
+            scene.invalidate();frame(mut scene,s)
+            assert click(mut scene,mut s,reader.child("tabs").child("tab-4"))
+            let save=reader.child("chat-actions").child("save")
+            assert native_label(scene,save)=="Save locally · Off"
+            assert click(mut scene,mut s,save) && s.memory.saving
+            assert native_label(scene,save)=="Save locally · On"
+            assert capture(s,"plan/roster-saving",w,h)
+            assert s.roster_filter==.Local && !s.fleet[i+1].paused && s.desk.active==i+1
+        }
+    }
+}

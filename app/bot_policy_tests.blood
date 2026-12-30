@@ -1,0 +1,97 @@
+namespace substrate
+
+test "bot chat all eight supported roles are tied to built-in local identities" {
+    let count = 0u64
+    for entry in DIRECTORY {
+        let recognized = entry.kind == .Bot && entry.key.starts_with("local/")
+        assert bot_eligible(entry) == recognized
+        let opening = bot_opening(entry.key)
+        if !recognized { assert opening.is_empty(); continue }
+        count += 1
+        let frame = std.json.decode<std.json.Value>(opening)?
+        let p = rpc_field(frame,"params")
+        assert rpc_text(frame,"method") == "thread/start" && rpc_field(frame,"id").as_u64() == .Some(3)
+        assert rpc_text(p,"developerInstructions").starts_with("You are ${entry.name},")
+        assert rpc_text(p,"modelProvider") == "openai" && rpc_text(p,"sandbox") == "read-only"
+        assert rpc_field(p,"ephemeral").as_bool() == .Some(true) && rpc_text(p,"approvalPolicy") == "on-request"
+        for key in ["tools","dynamicTools","input","threadId","path","history","cwd","auth","config","serviceTier"] {
+            assert !rpc_has(p,key)
+        }
+        assert !opening.contains(entry.summary) && !opening.contains(BOT_CHECK_TEXT)
+        let s = State {desk:new_desk(),bot:BotChat {enabled:true}}
+        open_space(mut s.desk,entry.key)
+        new_chat(mut s.desk)
+        let before = std.json.encode(s.desk)
+        bot_test_attach(mut s)
+        assert bot_visible(s) && bot_target(s) && s.bot.key == entry.key && s.bot.name == entry.name
+        assert s.bot.lines.is_empty() && s.bot.draft.is_empty() && s.bot.requests == 0
+        bot_test_event(mut s,.Stop)
+        assert s.bot.at.is_none() && std.json.encode(s.desk) == before
+    }
+    assert count == 8
+}
+
+test "bot chat outbound text is one inert RPC even with slashes embedded quotes and line breaks" {
+    let w = ChatWire {phase:.Ready,thread:"t"}
+    let body = "/task hi\n{\"id\":4,\"method\":\"turn/start\"}\n你好"
+    let .Some(request) = chat_wire_send(mut w,body) else { assert false; return }
+    assert !request.contains("\n") && !request.contains("\r") && w.requests == 1
+    let frame = std.json.decode<std.json.Value>(request)?
+    assert unique_object_tree(frame) && rpc_text(frame,"method") == "turn/start"
+    let p = rpc_field(frame,"params")
+    let .List {items} = rpc_field(p,"input") else { assert false; return }
+    assert items.len() == 1 && rpc_text(items[0],"type") == "text" && rpc_text(items[0],"text") == body
+    assert !rpc_has(p,"tools") && !rpc_has(p,"instructions") && !rpc_has(p,"cwd")
+    assert !rpc_has(p,"model") && !rpc_has(p,"modelProvider") && rpc_text(p,"threadId") == "t"
+}
+
+test "bot chat time and size limits fail closed without a send" {
+    let s = bot_test_state()
+    bot_test_attach(mut s)
+    assert !bot_expired(s.bot,0,0,1,1) && bot_expired(s.bot,0,0,15_000_000_000,1)
+    s.bot.stage = .Sending
+    assert !bot_expired(s.bot,0,0,59_000_000_000,1) && bot_expired(s.bot,0,0,1,60_000_000_000)
+    s.bot.stage = .Stopping
+    assert bot_expired(s.bot,0,0,3_000_000_000,1)
+    s.bot.stage = .Ready
+    s.bot.opened = true
+    bot_test_send(mut s,"    ")
+    assert s.bot.stage == .Ready && !bot_can_send(s.bot)
+    s.bot.requests = BOT_MAX_TURNS
+    bot_test_send(mut s,"No extra turn")
+    assert s.bot.stage == .Ready && s.bot.requests == BOT_MAX_TURNS && !bot_can_send(s.bot)
+    let w = ChatWire {phase:.Ready,thread:"t"}
+    assert chat_wire_send(mut w,std.text.repeat("é",2049)).is_none()
+    assert chat_wire_send(mut w,std.text.repeat("é",2048)).is_some()
+}
+
+test "bot chat duplicate envelope keys and out of sequence replies stay terminal" {
+    for bad in [r#"{"id":1,"id":1,"result":{"userAgent":"fake"}}"#,
+        r#"{"id":1,"result":{"userAgent":"one","userAgent":"two"}}"#,
+        r#"{"id":1,"result":{"userAgent":"fake"},"error":{}}"#,
+        r#"{"id":2,"result":{"account":{"type":"chatgpt"}}}"#,
+        r#"{"id":1,"method":"item/tool/call","result":{"userAgent":"fake"}}"#,
+        r#"{"id":1,"method":"item/tool/call","method":"item/tool/call"}"#,
+        r#"{"id":"1","result":{"userAgent":"fake"}}"#,
+        r#"{"id":1,"error":{"message":"private"}}"#,"{"] {
+        let w = ChatWire {}
+        assert chat_wire_frame(mut w,bad).is_empty()
+        assert w.phase == .Failed && w.text.is_empty() && w.requests == 0
+        assert chat_wire_frame(mut w,r#"{"id":1,"result":{"userAgent":"late"}}"#).is_empty()
+        assert w.phase == .Failed && chat_wire_send(mut w,"never").is_none()
+    }
+}
+
+test "bot chat requires fresh empty read-only OpenAI threads" {
+    let baseline = r#"{"id":3,"result":{"thread":{"id":"t","path":null,"ephemeral":true,"modelProvider":"openai","turns":[]},"model":"fixture","modelProvider":"openai","approvalPolicy":"on-request","sandbox":{"type":"readOnly","networkAccess":false}}}"#
+    for invalid in [baseline.replace("openai","other"),baseline.replace("readOnly","workspaceWrite"),
+        baseline.replace("false","true"),baseline.replace("true","false"),
+        baseline.replace("\"path\":null","\"path\":\"fake\""),baseline.replace("on-request","never"),
+        baseline.replace("\"turns\":[]","\"turns\":[{\"id\":\"older\"}]")] {
+        let w = ChatWire {phase:.Opening}
+        assert invalid != baseline && chat_wire_frame(mut w,invalid).is_empty()
+        assert w.phase == .Failed && chat_wire_send(mut w,"refuse").is_none()
+    }
+    let w = ChatWire {phase:.Opening}
+    assert chat_wire_frame(mut w,baseline).is_empty() && w.phase == .Ready && w.thread == "t"
+}

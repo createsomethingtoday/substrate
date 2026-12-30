@@ -1,0 +1,60 @@
+namespace substrate
+
+test "dressing room decodes all sixty original looks with bounded native pixels" {
+    provide {std.sys.Host} {
+        assert look_read(".",60).is_none()
+        for i in 0..60u64 {assert look_read(".",i).is_some()}
+    }
+}
+
+test "dressing room native actions keep choice local through save and restart" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for (w,h) in [(550u64,460u64),(1120u64,740u64)] {
+            let root=sub_scratch()?
+            defer {let _=try std.sys.Fs.remove_tree(root)}
+            let s=fleet_picker_fixture()
+            fleet_enable(mut s,root)
+            s.autonomous=true
+            s.ctx_default=true
+            let scene=ui.Scene.open<Msg>(4096,w.to_f32(),h.to_f32())
+            scene.prefer(.Instant)
+            frame(mut scene,s)
+            assert click(mut scene,mut s,ui.key("fleet").child("roster").child("group").child("new-bot"))
+            let form=ui.key("custom")
+            event(mut scene,mut s,.Commit {text:"Finch"})
+            assert click(mut scene,mut s,form.child("role"))
+            event(mut scene,mut s,.Commit {text:"Summarize weekly notes."})
+            let dress=form.child("preview").child("identity").child("dress")
+            assert click(mut scene,mut s,dress)
+            let page=ui.key("dressing")
+            let studio=page.child("studio")
+            let play=studio.child("preview").child("play")
+            let choices=studio.child("choices")
+            let use=page.child("actions").child("use")
+            assert scene.focused()==use
+            assert capture(s,"plan/dress-first",w,h)
+            assert click(mut scene,mut s,play.child("surprise"))
+            assert s.custom.look!=0
+            assert click(mut scene,mut s,play.child("undo"))
+            assert s.custom.look==0
+            assert click(mut scene,mut s,choices.child("shape").child("options").child("shape-2"))
+            assert click(mut scene,mut s,choices.child("color").child("first").child("color-1"))
+            assert click(mut scene,mut s,choices.child("accessory").child("second").child("accessory-3"))
+            assert s.custom.look==47
+            assert capture(s,"plan/dress-marine",w,h)
+            let win=ui.Window.open(550.0,460.0,"Look",.Light,.Headless {scale:.Scale1x})
+            defer win.close()
+            s.wardrobe=look_upload(mut win,".",47)
+            assert click(mut scene,mut s,use)
+            assert scene.focused()==dress && s.custom.chosen_look==.Some(47)
+            assert capture(s,"plan/dress-return",w,h)
+            assert click(mut scene,mut s,form.child("actions").child("save"))
+            custom_commit(mut s,root)
+            let fresh=fleet_picker_fixture()
+            fleet_enable(mut fresh,root)
+            assert local_art(fresh,mut win,root,fresh.fleet.len()-1).is_some()
+            assert s.bot.requests==0 && s.art_note.is_empty()
+        }
+    }
+}

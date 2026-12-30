@@ -1,0 +1,55 @@
+namespace substrate
+
+fn art_offer(s:State) -> bool {
+    let i=s.desk.active
+    s.fleet_chat_enabled && s.fleet_tab==4 && !s.local && !s.fleet_session && !s.custom.open &&
+        custom_owned(s,i) && fleet_role_available(s.fleet[i]) && quick_clean(s) && s.bot.draft.is_empty() &&
+        s.bot.at.is_none() && !s.memory.host && !s.memory.ctx_only && !restore_full(s) && s.parked.len()<4
+}
+
+fn portrait_begin(mut s:State,stamp:u64,id:str,mut cmds:ui.Cmds<Msg>) {
+    if stamp!=s.service_token || !art_offer(s) || s.fleet[s.desk.active].id!=id {return}
+    fleet_begin(mut s,mut cmds)
+    if !s.fleet_session {return}
+    let name=s.fleet[s.desk.active].name
+    s.memory.snapshot_provider=CREATIVE
+    s.memory.text_only=false
+    s.memory.draft="Create one square PNG profile portrait for ${name}. A friendly handmade felt robot with a dark stitched face, expressive cream eyes and one small accessory inspired by its job. Center its head and shoulders against warm graphite, soft studio lighting, readable at icon size. No text, letters or logos."
+}
+
+fn can_set_portrait(s:State) -> bool {
+    let b=s.bot
+    s.memory.snapshot_provider==CREATIVE && !s.memory.host && s.fleet_session && !s.aside.shown && !b.leaving && b.stage==.Completed && b.image_line>0 &&
+        !b.image_path.is_empty() && s.artwork.key==b.image_path && !s.artwork.handle.is_none() &&
+        creative_chat(b) && bot_target(s) && custom_owned(s,s.desk.active) &&
+        b.key=="fleet/${s.fleet[s.desk.active].id}"
+}
+
+fn art_apply(mut s:State,root:str) needs {std.sys.Fs} {
+    if s.bot.art_pending.is_empty() {return}
+    let path=s.bot.art_pending.clone()
+    s.bot.art_pending=""
+    if !can_set_portrait(s) || path!=s.bot.image_path {return}
+    let id=s.fleet[s.desk.active].id
+    let dir=try {std.sys.Fs.resolve(root)?} catch {_=>""}
+    s.bot.art_status="Couldn’t save this portrait. The original image is still on your Mac."
+    if profile_art_save(dir,id,path) {
+        s.art_refresh=id.clone()
+        s.bot.art_status="Portrait saved for ${s.bot.name}."
+    }
+    s.refresh=true
+}
+
+fn art_use_view(s:State,mut v:ui.View<Msg>) {
+    if !can_set_portrait(s) {return}
+    let t=s.artwork
+    let edge=if v.height()<600.0 {110.0f32} else {260.0f32}
+    let scale=edge/std.num.max(t.w,t.h)
+    v.image_styled("artwork",ui.Size {w:t.w*scale,h:t.h*scale},t.handle,surface(mut v,CHROME,8.0))
+    v.describe(0u8,"Generated portrait preview")
+    if !s.bot.art_status.is_empty() {v.text_box("portrait-note",s.bot.art_status,.Fill,.Hug,label_style(mut v,13.0,BODY,true))}
+    else {
+        v.button_styled("use-portrait","Use as bot portrait",bot_primary(mut v),.Bot(current(s.desk),s.service_token,.UsePortrait(s.bot.session,s.bot.image_line,s.bot.image_path.clone())))
+        v.describe(0u8,"Replace this local bot’s portrait with a square center crop of the generated image")
+    }
+}

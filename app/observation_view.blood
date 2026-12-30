@@ -1,0 +1,156 @@
+namespace substrate
+
+fn stage_label(stage: ToolStage) -> str {
+    match stage {
+        .Running => "In progress"
+        .Completed => "Completed"
+        .Failed => "Failed"
+        .Interrupted => "Interrupted"
+        .Unverified => "Unverified"
+    }
+}
+
+fn update_title(step: TimelineStep) -> str {
+    match step.effect {
+        .Started => "Call started"
+        .Progress => "Partial output"
+        .Settled => match step.result.stage {
+            .Completed => "Call completed"
+            .Interrupted => "Call interrupted"
+            .Failed => "Call failed"
+            _ => "Outcome unverified"
+        }
+        .Added => if step.update.call.duration_ms.is_some() { "Duration added" } else { "Details added" }
+        .Repeat => "Already recorded"
+        .StatusConflict => if step.update.stage == .Some(ToolStage.Running) { "Earlier status ignored" } else { "Status change ignored" }
+        .OutputConflict => "Output change ignored"
+        .TimingConflict => "Timing change ignored"
+    }
+}
+
+fn update_note(step: TimelineStep) -> str {
+    let final = if step.result.settled_at is .Some(n) { n } else { 0u64 }
+    match step.effect {
+        .Started => "This is recorded input. Nothing runs here."
+        .Progress => "A later update can still change this output."
+        .Settled => if step.result.stage == .Interrupted {
+            "Only this synthetic update reports an interruption."
+        } else { "Later updates can fill in missing details." }
+        .Added => "The result from update ${final} stays the same."
+        .Repeat => if step.result.stage == .Interrupted {
+            "The failure report keeps the earlier interruption."
+        } else if step.update.call.text.is_empty() {
+            "No new output. The earlier result stays in place."
+        } else { "The same report counts as one result." }
+        .StatusConflict => "Update ${final} already closed this call."
+        .OutputConflict => "The text from update ${final} stays in place."
+        .TimingConflict => "The previously recorded timing stays in place."
+    }
+}
+
+fn timeline_card(mut v: ui.View<Msg>, step: TimelineStep, reported: bool, small: bool) {
+    let note = step.update
+    let key = if reported { "reported" } else { "kept" }
+    let name = if !reported { "Kept" } else if note.owner { "Turn" } else { "Reported" }
+    let state: Option<ToolStage> = if reported { note.stage } else { .Some(step.result.stage) }
+    let duration = if reported { note.call.duration_ms } else { step.result.duration_ms }
+    let title = name.clone()
+    if state is .Some(stage) { title.push(" · ${stage_label(stage)}") }
+    if duration is .Some(ms) { title.push(" · ${ms} ms") }
+    let pad: f32 = if small { 8.0 } else { 14.0 }
+    let panel = surface(mut v,CHROME,8.0)
+    let heading = label_style(mut v,if small { 13.0 } else { 14.0 },INK,true)
+    let body = label_style(mut v,if small { 13.5 } else { 15.0 },BODY,false)
+    let quiet = label_style(mut v,if small { 12.5 } else { 13.5 },MUTED,false)
+    v.col(key,ui.Box { w:.Fill,gap:if small { 4.0 } else { 8.0 },pad:ui.Insets.xy(pad,pad),style:panel }) { mut v =>
+        v.text_box("label",title,.Fill,.Hug,heading)
+        if reported {
+            if step.effect == .Started {
+                if note.call.input_json is .Some(input) {
+                    v.text_box("input","Input · ${input}",.Fill,.Hug,body)
+                }
+            } else if note.owner {
+                v.text_box("ending","The turn ended during this call.",.Fill,.Hug,body)
+            } else if note.call.text.is_empty() {
+                let text = if note.explicit_empty { "Empty output list." } else { "No output supplied." }
+                v.text_box("empty",text,.Fill,.Hug,quiet)
+            }
+            for j in 0..note.call.text.len() { v.text_box("output-${j}",note.call.text[j],.Fill,.Hug,body) }
+        } else {
+            if step.result.text.is_empty() {
+                let text = if step.result.stage == .Running { "No output yet." } else { "No recorded output." }
+                v.text_box("empty",text,.Fill,.Hug,quiet)
+            }
+            for j in 0..step.result.text.len() { v.text_box("output-${j}",step.result.text[j],.Fill,.Hug,body) }
+        }
+    }
+}
+
+fn timeline_view(h: HistoryPanel, row: ComparedResult, index: u64, log: ToolTimeline, mut v: ui.View<Msg>, compact: bool, searching: bool) {
+    let small = compact || v.height() < 600.0
+    let gap: f32 = if small { 6.0 } else { 13.0 }
+    let link = action_style(mut v,WASH,INK,12.5,true)
+    let quiet = label_style(mut v,if small { 12.5 } else { 13.0 },MUTED,false)
+    let i = log.index
+    let total = log.steps.len()
+    let step = log.steps[i]
+    let previous = if i > 0 { i-1 } else { i }
+    let next = if i+1 < total { i+1 } else { i }
+    if !searching {
+        if previous != i { v.key(.PageUp,ui.Mods {},.History(h.at,h.token,.Moment(index,i,previous))) }
+        if next != i { v.key(.PageDown,ui.Mods {},.History(h.at,h.token,.Moment(index,i,next))) }
+    }
+    v.row("heading",ui.Box {align:.Center,gap:4.0}) { mut v =>
+        v.text("title","Tool timeline",label_style(mut v,if small { 16.5 } else { 19.0 },INK,true))
+        v.space()
+        v.button_styled("return","Back to results",link,.History(h.at,h.token,.Back))
+        v.describe(0u8,"Back to results (Escape)")
+    }
+    v.row("identity",ui.Box {align:.Center,gap:5.0}) { mut v =>
+        v.text("scope","${result_name(row)} · Read-only sample",quiet)
+        v.space()
+        v.text("position","Update ${i+1} of ${total}",quiet)
+    }
+    let idle = action_style(mut v,CHROME,MUTED,12.5,false)
+    let picked = v.style(ui.Style {
+        bg:.Some(rgb(INK)),color:.Some(rgb(PAPER)),hover_bg:.Some(rgb(0x374858)),
+        pressed_bg:.Some(rgb(0x4b6078)),radius:6.0,font:font(13.0,true)
+    })
+    let regular = action_style(mut v,CHROME,LINK,13.0,true)
+    let size: f32 = if small { 26.0 } else { 30.0 }
+    v.row("steps",ui.Box {align:.Center,gap:if small { 4.0 } else { 6.0 }}) { mut v =>
+        v.button_styled("previous","Previous",if i == previous { idle } else { link },.History(h.at,h.token,.Moment(index,i,previous)))
+        v.describe(if i == previous { ui.DISABLED } else { 0u8 },"Previous update (Page Up)")
+        v.space()
+        // The three checked sample series have four to six steps. Keep
+        // longer bounded sequences navigable with a sliding strip too.
+        let start = 0u64
+        if total > 6 && i > 2 { start = if i+3 < total { i-2 } else { total-6 } }
+        for j in start..total {
+            if j >= start+6 { break }
+            let style = if j == i { picked } else { regular }
+            v.button_box("pick-${j}","${j+1}",.Fixed(size),.Fixed(size),style,.History(h.at,h.token,.Moment(index,i,j)))
+            v.describe(if j == i { ui.SELECTED } else { 0u8 },"Update ${j+1} of ${total}. ${update_title(log.steps[j])}")
+        }
+        v.space()
+        v.button_styled("next","Next",if i == next { idle } else { link },.History(h.at,h.token,.Moment(index,i,next)))
+        v.describe(if i == next { ui.DISABLED } else { 0u8 },"Next update (Page Down)")
+    }
+    separator(mut v,"rule",false)
+    let conflict = step.effect == .OutputConflict || step.effect == .StatusConflict || step.effect == .TimingConflict
+    let title = label_style(mut v,if small { 14.0 } else { 16.0 },if conflict { ALERT } else { INK },true)
+    let wide = !small && v.width() >= 1000.0
+    v.scroll("moment-${i}",ui.Box { h:.Fill,gap }) { mut v =>
+        v.text_box("title",update_title(step),.Fill,.Hug,title)
+        if wide {
+            v.row("pair",ui.Box {gap:12.0}) { mut v =>
+                timeline_card(mut v,step,true,false)
+                timeline_card(mut v,step,false,false)
+            }
+        } else {
+            timeline_card(mut v,step,true,small)
+            timeline_card(mut v,step,false,small)
+        }
+        v.text_box("explain",update_note(step),.Fill,.Hug,quiet)
+    }
+}

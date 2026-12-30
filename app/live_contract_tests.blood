@@ -1,0 +1,47 @@
+namespace substrate
+
+// Compatibility checks also run unchanged on the isolated predecessor.
+test "live baseline pinned nullable ChatGPT email requires no identity collection" {
+    let raw = r#"{"id":2,"result":{"account":{"type":"chatgpt","email":null,"planType":"plus","workspaceName":null},"requiresOpenaiAuth":true}}"#
+    assert codex_plan_state(raw,2) == .Some(.ChatGPT)
+    let w = ChatWire {phase:.Account}
+    assert chat_wire_frame(mut w,raw).is_empty()
+    assert w.phase == .Checked && w.thread.is_empty() && w.requests == 0
+    for bad in [raw.replace("\"email\":null,",""),raw.replace("\"email\":null","\"email\":12"),
+        raw.replace("\"plus\"","null"),raw.replace("true","false"),raw.replace("chatgpt","other")] {
+        assert codex_plan_state(bad,2).is_none()
+    }
+    assert codex_plan_state(r#"{"id":2,"result":{"account":null,"requiresOpenaiAuth":false}}"#,2).is_none()
+}
+
+test "live baseline conflicting new thread notice cannot authorize a role or turn" {
+    for extra in [r#""ephemeral":false"#,r#""path":"/fixture/path""#,r#""turns":[{"id":"past"}]"#,
+        r#""modelProvider":"other""#] {
+        let w = ChatWire {phase:.Opening}
+        let raw = "{\"method\":\"thread/started\",\"params\":{\"thread\":{\"id\":\"fixture\",${extra}}}}"
+        assert chat_wire_frame(mut w,raw).is_empty()
+        assert w.phase == .Failed && w.thread.is_empty() && w.requests == 0
+    }
+}
+
+test "live baseline a matching commentary or partial answer alone cannot prove final delivery" {
+    for phase in ["commentary","partial_answer","unknown"] {
+        let w = ChatWire {phase:.Streaming,thread:"t",turn:"v",accepted:true,started:true}
+        let first = r#"{"method":"item/started","params":{"threadId":"t","turnId":"v","item":{"type":"agentMessage","id":"m","text":""}}}"#
+        let last = "{\"method\":\"item/completed\",\"params\":{\"threadId\":\"t\",\"turnId\":\"v\",\"item\":{\"type\":\"agentMessage\",\"id\":\"m\",\"phase\":${std.json.encode(phase)},\"text\":\"SUBSTRATE_BLOOD_OK\"}}}"
+        assert chat_wire_frame(mut w,first).is_empty() && chat_wire_frame(mut w,last).is_empty()
+        assert chat_wire_frame(mut w,r#"{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"v","status":"completed","error":null}}}"#).is_empty()
+        assert w.phase != .Complete
+    }
+}
+
+test "live baseline malformed notices cannot advance the conversation" {
+    for raw in [r#"{"method":"warning","params":[]}"#,r#"{"method":"configWarning","params":"private"}"#,
+        r#"{"method":"account/rateLimits/updated","params":false}"#] {
+        for phase in [ChatWirePhase.Initialize,.Account,.Checked,.Opening,.Streaming,.Complete] {
+            let w = ChatWire {phase}
+            assert chat_wire_frame(mut w,raw).is_empty()
+            assert w.phase == .Failed && w.fault == .Protocol && w.warnings == 0
+        }
+    }
+}

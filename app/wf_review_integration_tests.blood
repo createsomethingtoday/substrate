@@ -1,0 +1,55 @@
+namespace substrate
+
+test "Legacy Minuete case cannot arm unsupported creator feedback" {
+    let raw=r#"{"asset_id":"recmJjy9etkVoIBhA","version_id":"reckjVma6Iid5A3jl","starting_status":"🆕Ready for Review","recommendation":"changes-requested","draft_feedback":"1. Remove the keyword list from the listing.","hold_note_verified":true,"designer_status":"ok","rubric_coverage":"published_site_plus_ego_designer"}"#
+    let c=try {std.json.decode<WfReviewCase>(raw)?} catch {_=>WfReviewCase {}}
+    assert c.version_id=="reckjVma6Iid5A3jl"
+    assert !wf_review_evaluate_gate(c,.RequestChanges).allowed
+}
+
+test "Changing evidence invalidates an armed decision" {
+    let c=evidence_case109()
+    let before=wf_case_binding_digest(c,.RequestChanges)
+    c.confirmed_findings=""
+    assert before!=wf_case_binding_digest(c,.RequestChanges)
+}
+
+test "Prior Designer claims never survive a partial or unavailable check" {
+    let item=WfReviewCase {designer_status:"ok",designer_artifacts:["old.png"],designer_summary:"Old success",rubric_coverage:"published_site_plus_ego_designer",recommendation:"approve",validation_complete:true}
+    let old=wf_review_display(item)
+    assert old.designer_status=="unverified" && old.designer_artifacts.is_empty()
+    assert old.recommendation=="manual-review"
+    wf_review_attach(mut item,WfDesignerReport {status:"partial",read_only_confirmed:true})
+    assert item.designer_status=="partial" && item.designer_artifacts.is_empty()
+    assert item.rubric_coverage=="designer_pending" && !wf_review_evidence_allows(item,.Approve)
+}
+
+test "The actual Swatch prompt distinguishes private edits from required corrections" {
+    let prompt=wf_review_triage_prompt("reckjVma6Iid5A3jl")
+    for key in ["manual-review","editorial_suggestions","confirmed_findings","buyer impact","template_review_run_published_site_sandbox","manual_checks"] {assert prompt.contains(key)}
+}
+
+test "Approval needs a direct matching current validator receipt" {
+    let url="https://minuete-128.webflow.io/"
+    let raw=r#"{"structuredContent":{"ok":true,"data":{"validation":{"publishedUrl":"https://minuete-128.webflow.io/","submissionGate":{"status":"current","result":{"score":100,"totalErrors":0,"passed":true}}}}}}"#
+    assert wf_current_submission(raw,url)
+    assert !wf_current_submission(raw.replace("current","stale"),url)
+    assert !wf_current_submission(raw.replace("100","99"),url)
+    assert !wf_current_submission(raw,"https://another.webflow.io/")
+}
+
+test "A manual review can have no creator feedback without bypassing credential checks" {
+    let c=WfReviewCase {recommendation:"manual-review",evidence_summary:"Checked the published site."}
+    assert wf_review_safe_text(c)
+    c.manual_checks="Authorization: example"
+    assert !wf_review_safe_text(c)
+    c.manual_checks=""
+    c.editorial_suggestions="Bearer example"
+    assert !wf_review_safe_text(c)
+    c.editorial_suggestions=""
+    c.confirmed_findings="api_key=example"
+    assert !wf_review_safe_text(c)
+    c.confirmed_findings=""
+    c.draft_feedback="password=example"
+    assert !wf_review_safe_text(c)
+}

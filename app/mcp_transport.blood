@@ -1,0 +1,91 @@
+namespace substrate
+
+// The OS supplies TLS. Only the Blood adapter chooses endpoints, credentials,
+// request shape, output fields and size limits. No saved command is executed.
+fn mcp_get(key:str,listing:bool) -> std.sys.Command {
+    let cmd = std.sys.command("/usr/bin/curl")
+    let chrome = key == "chrome-devtools"
+    let url = if chrome {"http://127.0.0.1:9222/json/list"} else {ext_url(key,listing)}
+    let scheme = if chrome {"=http"} else {"=https"}
+    cmd.args = ["-q","--config","-","--silent","--fail","--proto",scheme,"--proxy","","--noproxy","*",
+        "--connect-timeout","3","--max-time","6","--max-filesize","131072","--max-redirs","0",
+        "--write-out","\n%{http_code}","--request","GET",url]
+    cmd.env = .Some(["HOME=/var/empty","PATH=/usr/bin:/bin","LC_ALL=C"])
+    cmd.cwd = "/"
+    cmd.timeout_ns = FLEET_SLACK_LIMIT
+    move cmd
+}
+
+// Keep the transport in the MCP worker's process group for cancellation.
+fn mcp_remote_read(key:str,token:str) -> Option<str> needs {std.sys.Process,std.sys.Clock} {
+    let chrome = key == "chrome-devtools"
+    let header = if chrome {""} else {ext_header(key,token)}
+    if !chrome && (!ext_provider(key) || header.is_empty()) {return .None}
+    try {
+        let child = std.sys.spawn_io(mcp_get(key,true),std.sys.SpawnOptions {stdin:.Pipe,stdout:.Capture,stderr:.Null,own_group:false,reset_sigpipe:true})?
+        defer child.abort()
+        if !chrome {child.write_all(std.bytes.of_str(header))?}
+        child.close_stdin()
+        let data = Vec.new<u8>()
+        let started = std.sys.Clock.now()
+        loop {
+            let now = std.sys.Clock.now()
+            if now < started || now-started >= FLEET_SLACK_LIMIT {return .None}
+            let chunk = std.bytes.Bytes.new()
+            let count = child.read_stdout_within(mut chunk,FLEET_SLACK_LIMIT-(now-started))?
+            if count == 0 {break}
+            if count > 131072-data.len() {return .None}
+            for b in chunk.view_of() {data.push(b)}
+        }
+        if child.wait_within(100000000)? != .Some(.Code(0u8)) {return .None}
+        let raw = std.text.from_utf8(data)?
+        if chrome {return mcp_pages(raw)}
+        ext_response(key,true,raw)
+    } catch {_ => .None}
+}
+
+fn grant_token_matches(m:FleetMemory,key:str,token:str) -> bool {
+    profile_token_valid(key,token) && m.access.provider == key && m.snapshot_provider == key &&
+        !m.access.token_binding.is_empty() && m.access.token_binding == output_digest(token)
+}
+
+fn mcp_account_pending(s:State) -> bool {
+    ext_provider(s.memory.access.provider) && s.memory.access.pending == .Some(.List)
+}
+
+// An authenticated read can only follow Add/Check on this bot and slot.
+// Bootstrap over a private pipe, outside tool arguments and MCP discovery.
+fn mcp_account_step(mut pool:Vec<McpWorker>,mut s:State,exe:str,home:str)
+    needs {std.sys.Process,std.sys.Clock,std.sys.Fs,std.os.Libc,FleetKeychain,std.Unsafe} {
+    let key = s.memory.access.provider.clone()
+    let owner = s.memory.access.owner.clone()
+    let slot = s.memory.access.pending_slot
+    let valid = mcp_account_pending(s) && grant_valid(s,key,owner) && slot == 1 &&
+        s.memory.access.snapshot_slot == slot && s.memory.snapshot_provider == key &&
+        !s.memory.verified.is_empty() && !s.memory.access.token_binding.is_empty()
+    if !pool.is_empty() && (!valid || pool[0].generation != s.mcp_generation || pool[0].owner != owner || pool[0].provider != key) {
+        mcp_stop(mut pool)
+    }
+    if !valid {
+        if mcp_account_pending(s) {s.memory.access.pending = .None}
+        return
+    }
+    if pool.is_empty() {
+        let token = vault_slot_read(owner,key,slot) ?? ""
+        if !grant_token_matches(s.memory,key,token) {
+            grant_reset_snapshot(mut s.memory)
+            s.memory.access.note = "Check this account again before reading."
+        } else {
+            let cmd = mcp_command(exe,key,s.fleet[s.desk.active],home)
+            if cmd is .Some(command) && mcp_start(mut pool,command,s.mcp_generation,owner,key,"",token) {return}
+            s.memory.access.note = "Could not start the local MCP worker."
+        }
+    } else {
+        let .Some(text) = mcp_poll(mut pool[0],FLEET_SLACK_LIMIT) else {return}
+        mcp_stop(mut pool)
+        let note = grant_finish(mut s,.List,text,false,"")
+        s.memory.access.note = move note
+    }
+    s.memory.access.pending = .None
+    s.refresh = true
+}

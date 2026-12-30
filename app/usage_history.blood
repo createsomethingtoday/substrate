@@ -1,0 +1,141 @@
+namespace substrate
+
+// Codex totals already include earlier requests in the same provider thread.
+// The first saved turn is a local thread boundary, independent of provider IDs.
+fn saved_usage(b:BotChat,prior:u64) -> Option<UsageStamp> {
+    if b.route != .Codex || b.usage_turn == 0 || b.usage_turn != b.completions {return .None}
+    let .Some(total) = b.usage.total else {return .None}
+    if total == 0 || total > 1000000000000u64 {return .None}
+    .Some(UsageStamp {first:prior+1,turn:prior+b.usage_turn,total})
+}
+
+struct UsageRollup {
+    tokens:u64 = 0
+    covered:u64 = 0
+    turns:u64 = 0
+    chats:u64 = 0
+}
+struct UsageRow {index:u64,counts:UsageRollup}
+struct UsageHistory {
+    open:bool = false
+    loading:bool = false
+    cursor:u64 = 0
+    failed:u64 = 0
+    all:UsageRollup = UsageRollup {}
+    rows:Vec<UsageRow> = []
+}
+
+fn usage_add_chat(mut counts:UsageRollup,c:FleetRecordChat) {
+    counts.chats += 1
+    counts.turns += c.lines.len()/2
+    for m in c.meters {
+        counts.tokens += m.total
+        counts.covered += m.turn-m.first+1
+    }
+}
+
+fn usage_coverage(c:UsageRollup) -> str {
+    if c.turns == 1 {return if c.covered == 1 {"1 turn measured"} else {"1 turn · No reading"}}
+    "${c.covered} of ${c.turns} turns measured"
+}
+
+fn usage_saved_label(counts:UsageRollup) -> str {
+    if counts.covered == 0 {return "No token reading"}
+    let label = "${usage_count(counts.tokens)} tokens"
+    if counts.covered == counts.turns {return move label}
+    "${label} · ${counts.covered} of ${counts.turns} turns measured"
+}
+
+fn usage_chat_row(mut v:ui.View<Msg>,c:FleetRecordChat,key:str) {
+    let counts = UsageRollup {}
+    usage_add_chat(mut counts,c)
+    v.text_box(key,usage_saved_label(counts),.Fill,.Hug,label_style(mut v,13.0,MUTED,false))
+}
+
+// Scan only on explicit request, one archive per desktop step. No message,
+// thread ID, title or provider credentials are retained in this overview.
+fn usage_history_step(mut s:State,root:str) needs {std.sys.Fs} {
+    if !s.totals.open || !s.totals.loading || s.fleet_session || !s.fleet_chat_enabled {return}
+    let i = s.totals.cursor
+    s.refresh = true
+    if i >= s.fleet.len() || i >= s.desk.spaces.len() || i >= MAX_SPACES {s.totals.loading = false;return}
+    let key = "fleet/${s.fleet[i].id}"
+    s.totals.cursor += 1
+    s.totals.loading = s.totals.cursor < s.fleet.len()
+    if key != s.desk.spaces[i].entry.key {s.totals.failed += 1;return}
+    let .Some(a) = archive_load(root,key) else {s.totals.failed += 1;return}
+    if a.chats.is_empty() {return}
+    let counts = UsageRollup {}
+    for c in a.chats {
+        usage_add_chat(mut counts,c)
+        usage_add_chat(mut s.totals.all,c)
+    }
+    let at = s.totals.rows.len()
+    for n in 0..s.totals.rows.len() {
+        if s.totals.rows[n].counts.tokens < counts.tokens {at = n;break}
+    }
+    let _ = try s.totals.rows.insert(at,UsageRow {index:i,counts:move counts})
+}
+
+fn usage_history_view(s:State,mut v:ui.View<Msg>,small:bool) {
+    let t = s.totals
+    let title = label_style(mut v,if small {18.0} else {23.0},INK,true)
+    let meta = label_style(mut v,13.0,MUTED,false)
+    let value = label_style(mut v,14.0,INK,true)
+    let action = action_style(mut v,WASH,INK,13.0,true)
+    v.row("heading",ui.Box {align:.Center,gap:10.0}) {mut v =>
+        v.text("title","Token usage",title)
+        v.space()
+        if !t.loading {v.button_styled("reload","Refresh",action,.Fleet(.ReloadTotals))}
+        v.button_styled("done","Done",action,.Fleet(.Totals))
+    }
+    v.scroll("history",ui.Box {h:.Fill,gap:14.0}) {mut v =>
+        let all = t.all
+        let summary = if t.loading {"Reading ${t.cursor} of ${s.fleet.len()} bots…"}
+            else if all.covered == 0 {"No readings yet"} else {"${usage_count(all.tokens)} tokens"}
+        v.col("summary",ui.Box {style:surface(mut v,CHROME,12.0),gap:5.0,pad:ui.Insets.xy(15.0,13.0)}) {mut v =>
+            v.text("source","Saved on this Mac",meta)
+            v.text_box("tokens",summary,.Fill,.Hug,label_style(mut v,if small {20.0} else {27.0},INK,true))
+            if all.chats > 0 {
+                v.text_box("coverage","${all.chats} ${if all.chats == 1 {"saved chat"} else {"saved chats"}} · ${usage_coverage(all)}",.Fill,.Hug,meta)
+            }
+            if t.failed > 0 {
+                v.text_box("error","Partial results · ${t.failed} unreadable bot archives",.Fill,.Hug,label_style(mut v,13.0,ALERT,true))
+            }
+        }
+        if !t.loading && t.rows.is_empty() {
+            v.text_box("empty","Choose Save locally before starting a chat. Completed turns with Codex readings appear here.",.Fill,.Hug,meta)
+        }
+        let sweep = v.spring("bars",if t.loading {0.0} else {1.0},motion.SETTLE)
+        let ordinal = 0u64
+        for row in t.rows {
+            let delay = std.num.min(ordinal,6u64).to_f32()*0.055
+            let fill = std.num.max(0.0,(sweep-delay)/(1.0-delay))
+            ordinal += 1
+            let n = row.index
+            let count = row.counts
+            v.row("bot-${n}",ui.Box {gap:10.0,align:.Center}) {mut v =>
+                fleet_face(s,mut v,n,32.0)
+                v.col("data",ui.Box {w:.Fill,gap:5.0}) {mut v =>
+                    v.row("numbers",ui.Box {align:.Center}) {mut v =>
+                        let label = if count.covered > 0 {usage_count(count.tokens)} else {"—"}
+                        v.text("name",fit(mut v,s.fleet[n].name,if small {95.0} else {215.0},14.0,true),value)
+                        v.space()
+                        v.text("tokens",label,value)
+                    }
+                    if all.tokens > 0 {
+                        let share = count.tokens.to_f32()/all.tokens.to_f32()
+                        let w = v.width() - (if small {330.0} else {458.0})
+                        v.stack("bar",ui.Box {w:.Fixed(w),h:.Fixed(4.0),style:surface(mut v,WASH,2.0)}) {mut v =>
+                            if share > 0.0 && fill > 0.0 {v.rect("used",ui.Box {w:.Fixed(std.num.max(2.0,w*share*fill)),h:.Fill,style:surface(mut v,LINK,2.0)})}
+                        }
+                    }
+                    v.text("coverage",usage_coverage(count),meta)
+                }
+                v.button_styled("chats","Chats",action,.Fleet(.UsageChats(n)))
+                v.describe(0u8,"Open saved chats for ${s.fleet[n].name}")
+            }
+        }
+        v.text_box("scope","Codex thread totals from saved conversations. Temporary chats and missing readings are excluded. Deleting a chat removes its usage.",.Fill,.Hug,meta)
+    }
+}

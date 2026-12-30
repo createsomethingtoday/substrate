@@ -1,0 +1,78 @@
+namespace substrate
+
+// Numeric lifecycle state only. Never retain names, briefs, output, or tool input.
+struct DevourTeam {
+    outbox:str=""
+    id:u64=0
+    changed:u64=0
+    emitted:u64=0
+    stage:BotStage=.Connecting
+    revision:u64=0
+    bytes:u64=0
+    stalled:bool=false
+    terminal:bool=false
+}
+
+fn devour_team_observe(mut d:DevourTeam,now:u64,stage:BotStage,revision:u64,bytes:u64) -> Option<DevourEvent> {
+    if d.id==0 || d.terminal {return .None}
+    if stage==.Completed || stage==.Failed || stage==.Cancelled || stage==.Closed {
+        d.terminal=true
+        return .Some(if stage==.Completed {.Completed} else if stage==.Failed {.Failed} else {.Cancelled})
+    }
+    if stage!=d.stage || revision!=d.revision || bytes!=d.bytes {
+        d.stage=stage
+        d.revision=revision
+        d.bytes=bytes
+        d.changed=now
+        if d.stalled {d.stalled=false;d.emitted=now;return .Some(.Resumed)}
+        if now>=d.emitted && now-d.emitted>=1_000_000_000 {d.emitted=now;return .Some(.Progress)}
+    } else if !d.stalled && now>=d.changed && now-d.changed>=30_000_000_000 {
+        d.stalled=true
+        return .Some(.Stalled)
+    }
+    .None
+}
+
+fn devour_team_start(mut d:DevourTeam,previous:u64=0,monitor:DevourPanel=DevourPanel {}) needs {std.sys.Fs,std.sys.Env,std.sys.Clock} {
+    if monitor.desktop && (!monitor.active || monitor.outbox.is_empty()) {return}
+    if !monitor.desktop && !devour_enabled() {return}
+    let now=std.sys.Clock.now()
+    // Preserve uniqueness if the wall clock has coarse resolution or steps backward.
+    let wall=std.sys.Clock.wall().ns
+    if wall<=0 {return}
+    let id=wall.to_u64()
+    if id<=previous {id=previous+1}
+    d=DevourTeam {id,changed:now,emitted:now,outbox:if monitor.desktop {monitor.outbox.clone()} else {""}}
+    devour_team_emit(d,.Dispatch,0)
+}
+
+fn devour_team_launch(mut d:DevourTeam,ok:bool) needs {std.sys.Fs,std.sys.Env,std.sys.Clock} {
+    if d.id==0 || d.terminal {return}
+    devour_team_emit(d,if ok {.Launched} else {.LaunchFailed},0)
+    if !ok {d.terminal=true}
+}
+
+fn devour_team_poll(mut d:DevourTeam,b:BotChat) needs {std.sys.Fs,std.sys.Env,std.sys.Clock} {
+    if d.id==0 {return}
+    let bytes=0u64
+    for line in b.lines {bytes+=line.body.len()}
+    let now=std.sys.Clock.now()
+    if devour_team_observe(mut d,now,b.stage,b.revision,bytes) is .Some(event) {
+        let value=if event==.Stalled {(now-d.changed)/1_000_000_000} else {bytes}
+        devour_team_emit(d,event,value)
+    }
+}
+
+fn devour_team_cancel(mut d:DevourTeam) needs {std.sys.Fs,std.sys.Env,std.sys.Clock} {
+    if d.id==0 || d.terminal {return}
+    d.terminal=true
+    devour_team_emit(d,.Cancelled,0)
+}
+
+// A worker stays bound to its original session. Stopping removes that
+// session's outbox, so later polls cannot spill into a subsequent session.
+fn devour_team_emit(d:DevourTeam,event:DevourEvent,value:u64) needs {std.sys.Fs,std.sys.Env,std.sys.Clock} {
+    if d.outbox.is_empty() {devour_emit(d.id,event,value);return}
+    if !archive_directory(d.outbox) {return}
+    let _=devour_queue(d.outbox,std.sys.Clock.wall().ns,d.id,event,value)
+}

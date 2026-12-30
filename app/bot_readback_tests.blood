@@ -1,0 +1,83 @@
+namespace substrate
+
+test "bot chat readback binds the reservation attempt result and native proof" {
+    let now = std.time.format_rfc3339(std.time.parse_rfc3339("2026-12-24T00:04:00Z")?)
+    let source = output_digest("synthetic source")
+    let proof = BotProof {source_sha256:source.clone(),executable_sha256:output_digest("synthetic binary"),
+        message_sha256:output_digest(BOT_CHECK_TEXT),role_sha256:output_digest(bot_opening("local/kata"))}
+    let plan = "${std.json.encode(proof)}\n"
+    let guard = BotClaim {proof_sha256:output_digest(plan),reserved:now.clone()}
+    let saved = "${std.json.encode(guard)}\n"
+    let sent = BotClaim {proof_sha256:output_digest(saved),reserved:now.clone()}
+    let attempt = "${std.json.encode(sent)}\n"
+    let r = BotReceipt {source:"Subscription",guard_sha256:output_digest(saved),began:now.clone(),ended:now.clone(),
+        account_checked:true,thread_opened:true,turn_requests:1,turn_accepted:true,turn_started:true,
+        text_deltas:2,advisory_count:1,exact_text:true,visible_in_chat:true,completed:true,clean_exit:true,
+        cleaned_up:true,issue:.None,verified:true}
+    let good = "${std.json.encode(r)}\n"
+    assert bot_decode_record(plan,saved,attempt,good,source) == .Confirmed
+    assert bot_decode_record(plan,saved,attempt,good,output_digest("wrong source")) == .Invalid
+    assert bot_decode_record(plan,saved,"",good,source) == .Invalid
+    assert bot_decode_record(plan,attempt,saved,good,source) == .Invalid
+    assert bot_decode_record(plan,saved,attempt.replace("\"attempts\":1","\"attempts\":2"),good,source) == .Invalid
+    assert bot_decode_record(plan,saved,attempt.replace("00:04:00","00:03:59"),good,source) == .Invalid
+    for row in [("schema","1","2"),("turn_requests","1","2"),("tool_replies","0","1"),("automatic_retry","false","true"),
+        ("thread_opened","true","false"),("account_checked","true","false"),("visible_in_chat","true","false"),
+        ("turn_accepted","true","false"),("turn_started","true","false"),("clean_exit","true","false"),
+        ("cleaned_up","true","false"),("exact_text","true","false"),("completed","true","false")] {
+        let (key,was,changed) = row
+        let bad = good.replace("\"${key}\":${was}","\"${key}\":${changed}")
+        assert bad != good && bot_decode_record(plan,saved,attempt,bad,source) == .Invalid
+    }
+    for bad in ["",good.trim(),good.replace("Subscription","Synthetic"),good.replace("{","{\"private\":true,"),
+        good.replace("{","{\"verified\":false,"),good.replace(output_digest(saved),source)] {
+        assert bad != good && bot_decode_record(plan,saved,attempt,bad,source) == .Invalid
+    }
+    r.verified = false
+    r.issue = .Transport
+    r.clean_exit = false
+    let uncertain = "${std.json.encode(r)}\n"
+    assert bot_decode_record(plan,saved,attempt,uncertain,source) == .Unconfirmed
+    r.turn_requests = 0
+    r.turn_accepted = false
+    r.turn_started = false
+    r.text_deltas = 0
+    r.exact_text = false
+    r.visible_in_chat = false
+    r.completed = false
+    let stopped = "${std.json.encode(r)}\n"
+    assert bot_decode_record(plan,saved,"",stopped,source) == .NotSent
+    assert bot_decode_record(plan,saved,attempt,stopped,source) == .Invalid
+
+    provide { std.sys.Host } {
+        let root = sub_scratch()?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        assert bot_readback(root) == .Missing
+        let folder = "${root}/bot-turn"
+        assert sub_reserve(folder,saved)
+        assert bot_readback(root) == .Invalid
+        assert sub_write_once(root,"sources.sha256","synthetic source")
+        assert sub_write_once(root,"bot-rehearsal.json",plan)
+        assert sub_write_once(folder,"attempt.json",attempt) && sub_write_once(folder,"result.json",good)
+        assert bot_readback(root) == .Confirmed
+        assert !bot_unused_claim(folder,"${root}/bot-rehearsal.json",output_digest(saved))
+        assert sub_write_once(folder,"extra.json","{}")
+        assert bot_readback(root) == .Invalid
+    }
+}
+
+test "bot chat saved results never connect or enable sending" {
+    for value in [BotEvidence.Missing,.Invalid,.NotSent,.Unconfirmed,.Confirmed] {
+        let s = bot_view_fixture("records")
+        s.saved_chat = value
+        let scene = ui.Scene.open<Msg>(1024,550.0,460.0)
+        frame(mut scene,s)
+        let panel = bot_page().child("providers")
+        let label = panel.child("detail").child("record")
+        assert native_label(scene,label) == bot_evidence_label(value)
+        assert inside_output(scene,panel,label) && inside_output(scene,panel,panel.child("records"))
+        assert scene.rect_of(panel.child("detail").child("actions").child("connect")).is_none()
+        bot_test_event(mut s,.Connect)
+        assert s.bot.at.is_none() && s.bot.stage == .Closed && !s.bot.account_checked && s.bot.requests == 0
+    }
+}

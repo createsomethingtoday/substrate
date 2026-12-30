@@ -1,0 +1,112 @@
+namespace substrate
+
+test "account product records distinguish a saved check from a current connection" {
+    for size in [(550.0f32,460.0f32),(679.0f32,460.0f32),(680.0f32,460.0f32),
+        (790.0f32,460.0f32),(880.0f32,460.0f32),(1120.0f32,460.0f32),(1120.0f32,740.0f32)] {
+        let (width,height) = size
+        for kind in [AccountRecordKind.Saved,.Simulation,.Invalid] {
+            for outcome in [AccountOutcome.Confirmed,.WorkspaceTimeout,.WorkspaceDenied,.Protocol,.Cleanup] {
+                let s = bot_view_fixture("records")
+                s.account_record = AccountHistory {kind,outcome,when:"2026-12-24 00:00 UTC"}
+                let prior = std.json.encode(s.desk)
+                let scene = ui.Scene.open<Msg>(1024,width,height)
+                scene.prefer(.Instant)
+                frame(mut scene,s)
+                let page = bot_page()
+                let panel = page.child("providers")
+                let card = panel.child("detail")
+                let controls = card.child("actions")
+                let back = panel.child("records")
+                assert inside_output(scene,page,card) && inside_output(scene,page,back)
+                assert inside_output(scene,card,card.child("record"))
+                assert inside_output(scene,page,panel.child("explain"))
+                assert scene.rect_of(controls.child("connect")).is_none() && scene.rect_of(bot_field()).is_none()
+                let title = native_label(scene,card.child("title"))
+                let text = native_label(scene,card.child("record"))
+                if kind == .Invalid {
+                    assert title.contains("unavailable") && !text.contains("confirmed")
+                    assert scene.rect_of(card.child("stamp")).is_none()
+                } else {
+                    assert text == account_summary(outcome)
+                    assert title.contains(if kind == .Simulation { "Sample" } else { "Saved" })
+                    assert native_label(scene,card.child("stamp")) == "2026-12-24 00:00 UTC"
+                }
+                assert native_label(scene,panel.child("explain")).contains("can’t confirm your current sign-in")
+                assert inside_output(scene,card,card.child("previous"))
+                assert click(mut scene,mut s,back)
+                assert s.service == .Some(.Codex) && !s.bot.review_records && s.bot.at.is_none()
+                assert !bot_watching(s.bot) && scene.focused() == back
+                event(mut scene,mut s,.Key {key:.Escape})
+                assert scene.focused() == provider_button() && std.json.encode(s.desk) == prior
+            }
+        }
+    }
+}
+
+test "account product isolated peer exercises the hidden desktop and closes before recording" {
+    provide { std.sys.Host, ui.WindowHost } {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for name in ["ok","startup-busy","signed-out","workspace-timeout","tool","split-late","bad-exit",
+            "config-changed","account-changed","trailing-tool","refresh"] {
+            let r = account_simulate(name,std.sys.Fs.resolve("substrate")?,name == "ok")
+            assert r.source == .Simulation && r.reservation.is_empty()
+            assert r.trace.pressed && r.trace.launched && r.trace.reaped && r.trace.cleaned_up
+            assert r.trace.decision_visible && r.trace.visible && r.trace.closed && account_no_chat(r.trace)
+            assert r.verified == (name == "ok") && account_confirmed(r.trace) == r.verified
+            assert r.trace.account_reads == (if name == "startup-busy" { 0u64 } else { 1u64 })
+            let raw = std.json.encode(r)
+            for forbidden in ["@","/Users/","secret","synthetic","role for","local/kata","threadId","SUBSTRATE_BLOOD_OK","sensitive"] {
+                assert !raw.contains(forbidden)
+            }
+        }
+    }
+}
+
+test "account product examples use separate offscreen surfaces at three sizes" {
+    provide { std.sys.Host, ui.WindowHost } {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for row in [("ok",AccountOutcome.Confirmed),("workspace",.WorkspaceFailure),("interrupted",.Pending)] {
+            let (tag,outcome) = row
+            let h = AccountHistory {kind:if outcome == .Pending { .Invalid } else { .Simulation },
+                when:"2026-12-24 00:00 UTC",outcome}
+            let s = bot_view_fixture("records")
+            s.account_record = h.clone()
+            assert !bot_watching(s.bot)
+            for size in [(550u64,460u64),(880u64,540u64),(1120u64,740u64)] {
+                let (w,height) = size
+                assert capture(s,"plan/check-${tag}",w,height)
+            }
+        }
+    }
+}
+
+test "account product native focus follows provider, check and close without a draft" {
+    provide { ui.WindowHost } {
+        let s = account_desk()
+        let original = std.json.encode(s.desk)
+        let runner = ui.app.Runner.open_headless<ui.app.Main,Msg>(.Scale1x)
+        defer runner.close()
+        runner.set_idle_wait_ms(0)
+        let panel = bot_page().child("providers")
+        let control = panel.child("detail").child("actions").child("connect")
+        let close = bot_page().child("bot-title").child("end")
+        assert runner.next(mut s,shell,draw,on)
+        assert host_press(mut runner,provider_button())
+        assert runner.next(mut s,shell,draw,on)
+        assert s.service == .Some(.Codex)
+        assert host_press(mut runner,control)
+        assert runner.next(mut s,shell,draw,on)
+        assert s.bot.stage == .Connecting
+        assert !s.dirty
+        assert s.bot.session == s.service_token
+        assert account_current(s)
+        assert runner.next(mut s,shell,draw,on)
+        assert history_host_focused(mut runner,close)
+        assert host_press(mut runner,close)
+        assert runner.next(mut s,shell,draw,on)
+        assert s.bot.at.is_none() && !bot_watching(s.bot)
+        assert runner.next(mut s,shell,draw,on)
+        assert history_host_focused(mut runner,provider_button())
+        assert std.json.encode(s.desk) == original && !s.dirty
+    }
+}

@@ -1,0 +1,130 @@
+namespace substrate
+
+test "activation allowlist carries only the reviewed Nib role and ignores unrelated source data" {
+    provide {std.sys.Host} {
+        let root = sub_scratch()?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let meta = r#"{"name":"Nib","agent":"codex","unrelated":"private fixture"}"#
+        let soul = "${NIB_SOURCE}${NIB_POLICY} Extra private material."
+        let .Some(bytes) = nib_project(meta,soul) else { assert false; return }
+        let .Some(parts) = import_archive(bytes) else { assert false; return }
+        let bot = activation_fixture()
+        assert parts.len() == 3 && parts[1].text == bot.role
+        for part in parts { assert !part.text.contains("private") }
+        assert nib_project(meta.replace("Nib","Replacement"),soul).is_none()
+        assert nib_project(meta.replace("codex","claude"),soul).is_none()
+        assert nib_project(meta,soul.replace("Hold","Ignore")).is_none()
+        assert nib_project(r#"{"name":"Nib","name":"Nib","agent":"codex"}"#,soul).is_none()
+        std.sys.Fs.write("${root}/bot.json",std.bytes.of_str(meta))?
+        std.sys.Fs.write("${root}/SOUL.md",std.bytes.of_str(soul))?
+        let store = "${root}/staged"
+        assert nib_prepare_at(root,store)
+        assert !nib_prepare_at(root,store)
+        assert activation_candidate(bot.hash,store) == .Some(bot.clone())
+        assert activation_load(bot.hash,store).is_none()
+        assert sub_artifact("${root}/bot.json")? == meta && sub_artifact("${root}/SOUL.md")? == soul
+    }
+}
+
+test "activation requires a bound identity and forbids fallback to builtins" {
+    let bot = activation_fixture()
+    let s = activation_state(bot)
+    assert s.desk.spaces.len() == 1 && !bot_eligible(s.desk.spaces[0].entry)
+    assert !s.local && s.bot.at.is_none() && s.service.is_none()
+    daily_test_connect(mut s)
+    assert bot_target(s) && bot_account_allowed(BotAccess {desktop:true},s.bot)
+    assert !bot_account_allowed(BotAccess {},s.bot)
+    assert s.bot.config.role == bot.role
+    let wire = ChatWire {phase:.Checked}
+    let .Some(opening) = daily_launch_open(mut wire,bot.key,s.bot.config) else { assert false; return }
+    assert opening.contains(bot.role) && opening.contains("\"ephemeral\":true") && !opening.contains("Kata")
+    assert !opening.contains("memory/") && !opening.contains("SOUL.md")
+    assert daily_launch_open(mut wire,bot.key,s.bot.config).is_none()
+    let empty = ChatWire {phase:.Checked}
+    assert daily_launch_open(mut empty,bot.key,DailyConfig {}).is_none() && empty.phase == .Checked
+    s.bot.config.role = "Replacement"
+    assert !bot_target(s) && !bot_account_allowed(BotAccess {desktop:true},s.bot)
+    s.bot.config.role = bot.role.clone()
+    s.bot.imported = .None
+    assert !bot_target(s) && !bot_account_allowed(BotAccess {desktop:true},s.bot)
+    let other = activation_state(bot)
+    other.desk.spaces[0].entry.name = "Kata"
+    daily_test_connect(mut other)
+    assert other.bot.at.is_none()
+}
+
+test "activation staged review opens the isolated desk only after confirmation" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for size in [(550u64,460u64),(880u64,540u64),(1120u64,740u64)] {
+            let (w,h) = size
+            let root = sub_scratch()?
+            defer { let _ = try std.sys.Fs.remove_tree(root) }
+            let bot = activation_fixture()
+            assert import_store(nib_pack("Nib","codex",NIB_POLICY),bot.hash,root)
+            let s = State {desk:new_desk(),package_preview:import_saved(bot.hash,root),package_saved:true,package_role:bot.role.clone()}
+            let scene = ui.Scene.open<Msg>(1024,w.to_f32(),h.to_f32())
+            scene.prefer(.Instant)
+            frame(mut scene,s)
+            assert click(mut scene,mut s,ui.key("package").child("controls").child("review"))
+            activation_transition(mut s,root,root)
+            scene.invalidate()
+            assert s.activation_review && !s.activation_pending && s.bot.at.is_none()
+            assert activation_load(bot.hash,root).is_none()
+            frame(mut scene,s)
+            assert capture(s,"plan/activate-nib",w,h)
+            assert click(mut scene,mut s,ui.key("activation-review").child("actions").child("activate"))
+            activation_commit(mut s,root,root)
+            scene.invalidate()
+            assert !s.activation_review && s.bot.at.is_none() && s.service.is_none()
+            assert activation_load(bot.hash,root) == .Some(bot.clone())
+            frame(mut scene,s)
+            assert capture(s,"plan/activate-desk",w,h)
+            assert click(mut scene,mut s,provider_button())
+            assert s.service == .Some(.Codex) && s.bot.at.is_none()
+            assert capture(s,"plan/activate-provider",w,h)
+            let actions = bot_page().child("providers").child("detail").child("actions")
+            assert scene.rect_of(actions.child("sample")).is_none()
+            assert click(mut scene,mut s,actions.child("connect"))
+            assert s.bot.stage == .Connecting && bot_target(s) && s.bot.requests == 0
+        }
+    }
+}
+
+test "activation restored model cannot replace role and reopening never replays earlier chat" {
+    provide {std.sys.Host} {
+        let root = sub_scratch()?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let bot = activation_fixture()
+        assert import_store(nib_pack("Nib","codex",NIB_POLICY),bot.hash,root)
+        assert activation_save(bot,root)
+        assert daily_save(root,bot.key,DailyConfig {role:"Forged preference"})
+        let s = activation_restore(bot,root)
+        daily_test_connect(mut s)
+        assert s.bot.config.role == bot.role
+        let pool = Vec.new<BotWorker>()
+        defer bot_shutdown(move pool)
+        let exe = std.sys.Fs.resolve("substrate")?
+        assert bot_child(mut pool,s.bot,bot_fixture_command(exe,"daily"),"")
+        assert daily_wait(mut pool[0],mut s,.Checked)
+        daily_test_event(mut s,.Fetch)
+        assert daily_wait(mut pool[0],mut s,.Checked,true)
+        daily_test_event(mut s,.Model(0))
+        daily_test_event(mut s,.Effort)
+        daily_test_event(mut s,.Apply)
+        daily_commit(mut s,root)
+        assert daily_load(root,bot.key).role.is_empty() && s.bot.config.role == bot.role
+        bot_test_event(mut s,.StartChat)
+        assert daily_wait(mut pool[0],mut s,.Ready)
+        bot_test_send(mut s,"offline recovery")
+        assert daily_wait(mut pool[0],mut s,.Completed)
+        assert s.bot.completions == 1 && s.bot.lines[1].author == "Nib"
+        let .Some(saved) = activation_load(bot.hash,root) else { assert false; return }
+        let again = activation_restore(saved,root)
+        assert again.bot.at.is_none() && again.bot.lines.is_empty() && again.bot.requests == 0
+        assert !std.json.encode(again.desk).contains("offline recovery")
+        daily_test_connect(mut again)
+        assert again.bot.config == s.bot.config && !daily_can_start(again.bot)
+        assert again.bot.stage == .Connecting && !again.bot.account_checked
+    }
+}

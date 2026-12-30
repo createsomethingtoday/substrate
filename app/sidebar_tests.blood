@@ -1,0 +1,35 @@
+namespace substrate
+
+test "a shared bot is nested under both groups and its host twin remains distinct" {
+    let d = new_desk()
+    assert rows(d, "").len() == 6
+    toggle_group(mut d, "local/client")
+    toggle_group(mut d, "local/ops")
+    let visible = rows(d, "")
+    let bobbins: Vec<str> = []
+    for row in visible {
+        if d.spaces[row.index].entry.key == "local/bobbin" { bobbins.push(row.parent.clone()) }
+    }
+    assert bobbins.len() == 2 && bobbins[0] == "local/client" && bobbins[1] == "local/ops"
+    let found = rows(d, "  BOBBIN ")
+    assert found.len() == 2 && d.spaces[found[0].index].entry.key != d.spaces[found[1].index].entry.key
+}
+
+test "a reveal reuses an expanded parent, preserving other folds" {
+    let d = new_desk()
+    reveal(mut d, "local/bobbin")
+    assert d.expanded.len() == 1 && d.expanded[0] == "local/client"
+    toggle_group(mut d, "local/client")
+    toggle_group(mut d, "local/studio")
+    reveal(mut d, "local/bobbin")
+    assert d.expanded.len() == 1 && d.expanded[0] == "local/studio"
+    reveal(mut d, "runtime:lab/bobbin")
+    assert d.expanded.len() == 1
+}
+
+test "bot search excludes projects and matches a local purpose" {
+    let d = new_desk()
+    assert rows(d, "Agency site").is_empty()
+    let found = rows(d, "design review")
+    assert found.len() == 1 && found[0].index == 0
+}

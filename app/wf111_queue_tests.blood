@@ -1,0 +1,44 @@
+namespace substrate
+
+test "Build 111 queue advertises the server filter vocabulary on both reads" {
+    for name in ["template_review_list_queue","template_review_my_queue"] {
+        let schema=wf_hub_tool_input_schema(name)
+        assert schema.contains(r#""enum":["ready_to_review","in_review","changes_requested","approved","published"]"#)
+        assert schema.contains(r#""additionalProperties":false"#)
+        assert schema.contains("submittedDate_desc") && schema.contains("decisionDate_asc")
+        let list=name=="template_review_list_queue"
+        assert schema.contains("assigned")==list
+        assert schema.contains("include_completed")!=list
+        assert schema.contains(if list {"\"maximum\":500"} else {"\"maximum\":100"})
+    }
+}
+
+test "Build 111 queue prompt uses server key instead of display label" {
+    for target in ["","reckjVma6Iid5A3jl"] {
+        let prompt=wf_review_triage_prompt(target)
+        assert prompt.contains("ready_to_review") && prompt.contains("unassigned")
+        assert prompt.contains("template_review_list_queue") && prompt.contains("template_review_my_queue")
+    }
+}
+
+fn queue_probe111(raw:str,list:bool)->Result<str,str> {
+    let doc=try {std.json.decode<std.json.Value>(raw)?} catch {_=>return .Err("bad fixture")}
+    wf_queue_args(if list {"template_review_list_queue"} else {"template_review_my_queue"},doc)
+}
+
+test "Build 111 queue preserves filters on ready aliases and rejects unsupported input" {
+    for label in ["ready_to_review","Ready for Review","ready_for_review","🆕Ready for Review"] {
+        let .Ok(args)=queue_probe111("{\"status\":${std.json.encode(label)},\"assigned\":\"unassigned\",\"limit\":1}",true) else {assert false;return}
+        assert args==r#"{"status":"ready_to_review","assigned":"unassigned","limit":1}"#
+    }
+    for raw in [r#"{"status":"response_to_review"}"#,r#"{"status":"all"}"#,r#"{"status":null}"#,r#"{"statuses":[]}"#,r#"{"assigned":true}"#,r#"{"sort":"oldest"}"#,r#"{"limit":501}"#,r#"{"limit":0}"#,r#"{"include_feedback":true}"#] {
+        assert queue_probe111(raw,true) is .Err(_)
+    }
+    assert queue_probe111(r#"{"assigned":"any"}"#,false) is .Err(_)
+    assert queue_probe111(r#"{"limit":101}"#,false) is .Err(_)
+    assert queue_probe111(r#"{"include_feedback":false,"limit":100}"#,false) is .Ok(_)
+    for status in wf_queue_statuses() {
+        let raw="{\"status\":${std.json.encode(status)}}"
+        assert queue_probe111(raw,false)==.Ok(raw)
+    }
+}

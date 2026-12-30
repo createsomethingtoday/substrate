@@ -1,0 +1,100 @@
+namespace substrate
+
+const SPACE_IMAGE_FOLDER:str="substrate-space-images-v1"
+const SPACE_IMAGE_IDS:[str;2]=["create-something","webflow"]
+
+fn space_image_id(id:str) -> bool {id=="webflow" || id=="create-something"}
+
+// Home and its ancestors are caller trusted. Reject redirected descendants;
+// the dedicated store must be private. No bot artwork or account store is used.
+fn space_image_root(home:str,create:bool) -> Option<str> needs {std.sys.Fs} {
+    if !home.starts_with("/") || home=="/" || home.ends_with("/") {return .None}
+    try {
+        if std.sys.Fs.resolve(home)?!=home || !(std.sys.Fs.lstat(home)?.kind is .Dir) {return .None}
+        for suffix in ["Library","Library/Application Support"] {
+            let folder="${home}/${suffix}"
+            if create && !std.sys.Fs.exists(folder)? {std.sys.Fs.create_dir_mode(folder,448u32)?}
+            if !(std.sys.Fs.lstat(folder)?.kind is .Dir) || std.sys.Fs.resolve(folder)?!=folder {return .None}
+        }
+        let root="${home}/Library/Application Support/${SPACE_IMAGE_FOLDER}"
+        if create && !std.sys.Fs.exists(root)? {std.sys.Fs.create_dir_mode(root,448u32)?}
+        if !archive_directory(root) || std.sys.Fs.resolve(root)?!=root {return .None}
+        .Some(move root)
+    } catch {_=>.None}
+}
+
+fn space_image_decode(bytes:[u8]) -> Option<image.Image> {
+    if !creative_png_header(bytes) {return .None}
+    try {
+        let src=image.png_decode(bytes,image.Caps {max_pixels:CREATIVE_PNG_PIXELS,max_chunks:8192},.Libpng)?
+        let w=src.w.to_u64()
+        let h=src.h.to_u64()
+        if w!=creative_be32(bytes,16) || h!=creative_be32(bytes,20) || src.pixels.len()!=w*h*4 {return .None}
+        let side=std.num.min(w,h)
+        let x=(w-side)/2
+        let y=(h-side)/2
+        let pixels:Vec<u8>=[]
+        for row in 0..side {for col in 0..side {for c in 0..4u64 {pixels.push(src.pixels[((row+y)*w+col+x)*4+c])}}}
+        .Some(image.resize(image.Image {w:side.to_u32(),h:side.to_u32(),pixels:move pixels},96u32,96u32)?)
+    } catch {_=>.None}
+}
+
+fn space_image_read(folder:str,id:str,private:bool) -> Option<image.Image> needs {std.sys.Fs} {
+    if !space_image_id(id) {return .None}
+    try {
+        if !(std.sys.Fs.lstat(folder)?.kind is .Dir) {return .None}
+        let path="${folder}/${id}.png"
+        let stat=std.sys.Fs.lstat(path)?
+        if !(stat.kind is .File) || (private && (stat.mode & 63u16)!=0) {return .None}
+        let bytes=std.sys.Fs.read_regular_bounded_nofollow(path,CREATIVE_PNG_BYTES)?
+        space_image_decode(bytes.view_of())
+    } catch {_=>.None}
+}
+
+fn space_images(home:str,base:str,mut win:ui.Window) -> Vec<Portrait> needs {std.sys.Fs,ui.WindowHost} {
+    let out=Vec.new<Portrait>()
+    for id in SPACE_IMAGE_IDS {
+        let img:Option<image.Image>=.None
+        if space_image_root(home,false) is .Some(root) {img=space_image_read(root,id,true)}
+        if img.is_none() && !base.is_empty() {img=space_image_read("${base}/spaces",id,false)}
+        let .Some(src)=move img else {continue}
+        let tile=portrait_texture(src.pixels.view_of(),23.0)
+        let round=portrait_texture(src.pixels.view_of(),48.0)
+        let handle=win.upload_image(tile.view_of(),96,96)
+        let circle=win.upload_image(round.view_of(),96,96)
+        if !handle.is_none() && !circle.is_none() {out.push(Portrait {key:id.clone(),name:id.clone(),handle,circle})}
+    }
+    move out
+}
+
+// 0 success, 2 rejected input or filesystem failure. Empty path resets only
+// this approved workspace override. Atomic replacement preserves prior artwork.
+fn space_image_command(home:str,id:str,path:str) -> u8 needs {std.sys.Fs} {
+    if !space_image_id(id) {return 2u8}
+    try {
+        let bytes:Vec<u8>=[]
+        if !path.is_empty() {
+            let raw=std.sys.Fs.read_regular_bounded_nofollow(path,CREATIVE_PNG_BYTES)?;for byte in raw.view_of() {bytes.push(byte)}
+            if space_image_decode(bytes.view_of()).is_none() {return 2u8}
+        }
+        let .Some(root)=space_image_root(home,true) else {return 2u8}
+        let target="${root}/${id}.png"
+        let exists=try {let stat=std.sys.Fs.lstat(target)?;if !(stat.kind is .File) || (stat.mode & 63u16)!=0 {return 2u8};true} catch {_=>false}
+        if path.is_empty() {
+            if exists {std.sys.Fs.remove_tree(target)?;std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root))?}
+            return 0u8
+        }
+        let staging="${root}/${id}.pending"
+        std.sys.Fs.create_dir_mode(staging,448u32)?
+        defer {let _=try std.sys.Fs.remove_tree(staging)}
+        let temporary="${staging}/image.png"
+        let fd=std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temporary),.CreateNew,384u32)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd,bytes.view_of())?
+        std.sys.Fs.sync(fd,.Stable)?
+        std.sys.Fs.rename(temporary,target)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root))?
+        if space_image_read(root,id,true).is_none() {return 2u8}
+        0u8
+    } catch {_=>2u8}
+}

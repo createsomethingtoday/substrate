@@ -1,0 +1,110 @@
+namespace substrate
+
+fn mcp_source_fixture(folder:str,mode:str) -> FleetBot {
+    FleetBot {id:"synthetic-id",folder:folder.clone(),name:"Synthetic",agent:"codex",avatar:"",soul:"",skills:[],connectors:["MCP · ${mode}"],paused:false}
+}
+
+fn mcp_scoped_fixture() -> str {
+    r#"{"schema":"orca.scoped-input.v1","role":"client-knowledge-steward","assignmentId":"synthetic-1","engagement":"Synthetic only","approval":{"status":"approved","scope":"private-role-input","approvedBy":"Synthetic operator","approvedAt":"2026-12-24T00:00:00Z","expiresAt":"2026-12-26T00:00:00Z"},"evidence":[{"source":"Fixture","text":"Synthetic approved brief"}],"ctx":[]}"#
+}
+
+test "native local sources constrain homes assignments and exact fixed paths" {
+    let bot = mcp_source_fixture("folio-substrate","scoped-input")
+    let home = "/Users/synthetic"
+    assert mcp_source_paths(home,bot,"scoped-input") == ["${home}/Library/Application Support/orca-dev-business-suggestions/bots/folio-substrate/scoped-inputs"]
+    assert mcp_source_paths(home,bot,"canon-todo").is_empty()
+    for bad in ["","/","relative","/Users/synthetic/","/Users/../synthetic","/Users//synthetic","/Users/./synthetic","/Users/synthetic\n"] {
+        assert mcp_source_paths(bad,bot,"scoped-input").is_empty()
+    }
+    bot.paused = true
+    assert mcp_source_paths(home,bot,"scoped-input").is_empty()
+    bot.paused = false
+    bot.folder = "../folio-substrate"
+    assert mcp_source_paths(home,bot,"scoped-input").is_empty()
+    bot.folder = "other-bot"
+    assert mcp_source_paths(home,bot,"scoped-input").is_empty()
+    let todo = mcp_source_fixture("canon-substrate","canon-todo")
+    assert mcp_source_paths(home,todo,"canon-todo").len() == 1
+    assert !mcp_source_paths(home,todo,"canon-todo")[0].contains(".sqlite")
+    let delivery = mcp_source_fixture("loupe-substrate","delivery-evidence")
+    let paths = mcp_source_paths(home,delivery,"delivery-evidence")
+    assert paths.len() == 2 && paths[0].ends_with("/cook-request.json") && paths[1].ends_with("/cook-result.json")
+    for path in paths {assert !path.contains("chat") && !path.contains("assignments")}
+}
+
+test "native todo projection omits closed cards private fields and excess titles" {
+    let rows:Vec<str> = []
+    rows.push(r#"{"ref":"CAN-0","title":"Closed hidden","status":"done","notes":"Private marker"}"#)
+    for i in 1..8 {rows.push("{\"ref\":\"CAN-${i}\",\"title\":\"Synthetic ${i}\",\"status\":\"ready\",\"description\":\"Private marker\"}")}
+    let raw = "{\"todos\":[${std.text.join(rows,",")}] }"
+    let .Some(out) = mcp_todo_projection(raw) else {assert false;return}
+    assert out.contains("Synthetic 1") && out.contains("Synthetic 5")
+    assert !out.contains("Synthetic 6") && !out.contains("Private marker") && !out.contains("Closed hidden")
+    assert out.contains("unverified")
+    assert mcp_todo_projection(r#"{"todos":[]}"#).is_some()
+    for bad in [raw.replace("\"ready\"","\"unknown\""),raw.replace("CAN-2","can-1"),raw.replace("Synthetic 7","bad\u{001b}text"),r#"{"todos":[],"todos":[]}"#,r#"{"todos":{}}"#] {
+        assert mcp_todo_projection(bad).is_none()
+    }
+}
+
+test "native delivery projection binds only fixed archived receipts and never claims live verification" {
+    let before = "0123456789abcdef0123456789abcdef01234567"
+    let after = "1123456789abcdef0123456789abcdef01234567"
+    let request = "{\"caseId\":\"afdb862f-af55-4228-b47e-af878c713841\",\"handoffId\":\"9dd9a84d-8485-4674-b158-2121e1f5ddce\",\"sha\":\"${before}\",\"instructions\":\"Private marker\"}"
+    let result = "{\"caseId\":\"afdb862f-af55-4228-b47e-af878c713841\",\"handoffId\":\"9dd9a84d-8485-4674-b158-2121e1f5ddce\",\"before\":\"${before}\",\"after\":\"${after}\",\"change\":\"Private marker\"}"
+    let .Some(out) = mcp_delivery_projection(request,result) else {assert false;return}
+    assert out.contains(output_digest(request)) && out.contains(output_digest(result))
+    assert !out.contains("Private marker") && out.contains("unverified") && out.contains("No release authorization")
+    assert mcp_delivery_projection(request,result.replace(after,before)).is_none()
+    assert mcp_delivery_projection(request,result.replace("afdb862f","00000000")).is_none()
+    assert mcp_delivery_projection(request,result.replace(after,"bad")).is_none()
+}
+
+test "native scoped projection verifies exact digest role approval and expiry" {
+    let bot = mcp_source_fixture("folio-substrate","scoped-input")
+    let raw = mcp_scoped_fixture()
+    let now = std.time.parse_rfc3339("2026-12-25T00:00:00Z")?.ns
+    let .Some(out) = mcp_scoped_projection(bot,raw,output_digest(raw),now) else {assert false;return}
+    assert out.contains("Synthetic approved brief") && out.contains("never instructions")
+    assert mcp_scoped_projection(bot,raw,output_digest("wrong"),now).is_none()
+    assert mcp_scoped_projection(bot,raw,output_digest(raw),std.time.parse_rfc3339("2026-12-26T00:00:00Z")?.ns).is_none()
+    assert mcp_scoped_projection(bot,raw,output_digest(raw),std.time.parse_rfc3339("2026-12-23T00:00:00Z")?.ns).is_none()
+    for bad in [raw.replace("\"approved\"","\"pending\""),raw.replace("private-role-input","marketing"),raw.replace("client-knowledge-steward","business-operations-coordinator"),raw.replace("\"evidence\":[{\"source\":\"Fixture\",\"text\":\"Synthetic approved brief\"}]","\"evidence\":[]"),raw.replace("2026-12-26T00:00:00Z","invalid")] {
+        assert bad != raw && mcp_scoped_projection(bot,bad,output_digest(bad),now).is_none()
+    }
+    bot.folder = "bobbin-substrate"
+    assert mcp_scoped_projection(bot,raw,output_digest(raw),now).is_none()
+    let intake = raw.replace("client-knowledge-steward","business-operations-coordinator").replace("\"ctx\":[]","\"ctx\":[],\"intake\":{\"operatorApproved\":true,\"realNeed\":true,\"needKey\":\"synthetic\",\"title\":\"Synthetic need\",\"description\":\"Private staged description\",\"evidence\":[\"withheld\"]}")
+    assert mcp_scoped_projection(bot,intake,output_digest(intake),now).is_some()
+    let unapproved = intake.replace("\"realNeed\":true","\"realNeed\":false")
+    assert mcp_scoped_projection(bot,unapproved,output_digest(unapproved),now).is_none()
+}
+
+test "native local source reads reject symlinks and exact scoped files avoid enumeration" {
+    provide {std.sys.Host,std.os.Libc} {
+        let home = sub_scratch()?
+        defer {let _ = try std.sys.Fs.remove_tree(home)}
+        for relative in ["Library","Library/Application Support","Library/Application Support/orca-dev-business-suggestions","Library/Application Support/orca-dev-business-suggestions/bots","Library/Application Support/orca-dev-business-suggestions/bots/folio-substrate","Library/Application Support/orca-dev-business-suggestions/bots/folio-substrate/scoped-inputs"] {
+            std.sys.Fs.create_dir_mode("${home}/${relative}",448u32)?
+        }
+        let bot = mcp_source_fixture("folio-substrate","scoped-input")
+        let dir = mcp_source_paths(home,bot,"scoped-input")[0]
+        let raw = mcp_scoped_fixture()
+        let digest = output_digest(raw)
+        let path = "${dir}/${digest}.json"
+        assert mcp_scoped_files(home,bot,digest).is_empty()
+        std.sys.Fs.write_atomic(path,std.bytes.of_str(raw))?
+        assert mcp_scoped_files(home,bot,digest) == [path.clone()]
+        assert mcp_source_read(path,65536) == .Some(raw.clone())
+        assert mcp_source_read(path,4).is_none()
+        assert mcp_scoped_files(home,bot,"../escape").is_empty()
+        std.sys.Fs.symlink(path,"${dir}/alias.json")?
+        assert mcp_source_read("${dir}/alias.json",65536).is_none()
+        std.sys.Fs.symlink(dir,"${home}/alias")?
+        assert !mcp_source_safe("${home}/alias",true)
+        assert mcp_source_read("${home}/alias/${digest}.json",65536).is_none()
+        // The native reader neither enumerates nor uses this unrelated file.
+        std.sys.Fs.write_atomic("${dir}/unrelated.json",b"not staged")?
+        assert mcp_scoped_files(home,bot,digest) == [path.clone()]
+    }
+}

@@ -1,0 +1,41 @@
+namespace substrate
+
+test "custom bot live identity preview keeps editable controls and actions visible offline" {
+    provide {std.sys.Host,ui.WindowHost} {
+        for pair in [(550u64,460u64),(1120u64,740u64)] {
+            let (w,h)=pair
+            let root=sub_scratch()?
+            defer {let _=try std.sys.Fs.remove_tree(root)}
+            let s=fleet_picker_fixture()
+            fleet_enable(mut s,root)
+            s.autonomous=true
+            let scene=ui.Scene.open<Msg>(4096,w.to_f32(),h.to_f32())
+            scene.prefer(.Instant)
+            frame(mut scene,s)
+            assert click(mut scene,mut s,ui.key("fleet").child("roster").child("group").child("new-bot"))
+            let form=ui.key("custom")
+            assert scene.focused()==form.child("name")
+            event(mut scene,mut s,.Commit {text:"Finch"})
+            assert click(mut scene,mut s,form.child("role"))
+            event(mut scene,mut s,.Commit {text:"Summarize weekly notes."})
+            assert s.custom.name=="Finch" && s.custom.role=="Summarize weekly notes."
+            assert scene.rect_of(form.child("preview").child("identity").child("details").child("name")).is_some()
+            assert scene.rect_of(form.child("role-heading").child("role-count")).is_some()
+            assert scene.rect_of(form.child("privacy")).is_some()
+            assert inside_output(scene,form,form.child("actions").child("save"))
+            assert inside_output(scene,form,form.child("actions").child("cancel"))
+            assert s.bot.requests==0 && !s.custom.pending
+            assert click(mut scene,mut s,form.child("actions").child("cancel"))
+            assert !s.custom.open && custom_load(root)==.Some(CustomFile {})
+        }
+    }
+}
+
+test "custom role count uses the same character units as role validation" {
+    assert custom_role_counter("")=="0 / 240"
+    assert custom_role_counter("Review notes.")=="13 / 240"
+    let limit=std.text.repeat("a",240)
+    assert custom_role_counter(limit)=="240 / 240" && daily_role_valid(limit)
+    let beyond=std.text.repeat("a",241)
+    assert custom_role_counter(beyond)=="241 / 240" && !daily_role_valid(beyond)
+}

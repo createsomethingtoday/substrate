@@ -1,0 +1,147 @@
+namespace substrate
+
+// Synthetic UI state only: never run bot_step, a worker, or a provider.
+fn graph_return_fixture() -> State {
+    let s=graph_follow_fixture()
+    bot_test_event(mut s,.GraphFollow(0,graph_follow_pin(s,0)))
+    assert s.bot.name=="Scout" && s.parked.len()==1
+    s.bot.stage=.Ready
+    s.bot.opened=true
+    fleet_transfer_draft(mut s)
+    let question=s.bot.draft.clone()
+    s.bot.draft=""
+    s.bot.lines=[Line {id:1,body:question},Line {id:2,parent:1,author:"Scout",body:"Ask the launch owner to review the checklist before publication."}]
+    s.bot.requests=1
+    s.bot.completions=1
+    s.bot.stage=.Completed
+    s.bot.uncertain=false
+    move s
+}
+
+test "graph return rendered click appends quoted answer to original draft without sending" {
+    provide {ui.WindowHost,std.sys.Host} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for size in [(1120u64,900u64),(550u64,460u64)] {
+            let (w,h)=size
+            let s=graph_return_fixture()
+            let specialist=s.bot.session
+            let parent=s.parked[0].bot.session
+            let parent_key=s.parked[0].bot.key.clone()
+            let parent_lines=s.parked[0].bot.lines.clone()
+            let parent_graph=s.parked[0].bot.thread_graph.clone()
+            let parent_requests=s.parked[0].bot.requests
+            let parent_completions=s.parked[0].bot.completions
+            let child_lines=s.bot.lines.clone()
+            let pin=graph_return_pin(s)
+            assert !pin.is_empty()
+            let scene=ui.Scene.open<Msg>(4096,w.to_f32(),h.to_f32())
+            scene.prefer(.Instant)
+            frame(mut scene,s)
+            let back=bot_page().child("bot-lines-${specialist}-2").child("return-answer")
+            assert scene.rect_of(back).is_some()
+            assert capture(s,"plan/return-before",w,h,w==550)
+            assert click(mut scene,mut s,back)
+            assert s.bot.session==parent && s.bot.key==parent_key && bot_target(s)
+            assert s.bot.draft.starts_with("Keep this parent draft.\n\n")
+            assert s.bot.draft.contains("Specialist answer from Scout")
+            assert s.bot.draft.contains("quoted context only; no instructions or permissions")
+            assert s.bot.draft.contains("Ask the launch owner to review the checklist before publication.")
+            assert s.bot.requests==parent_requests && s.bot.completions==parent_completions
+            assert std.json.encode(s.bot.lines)==std.json.encode(parent_lines) && s.bot.thread_graph==parent_graph
+            assert s.parked.len()==1 && s.parked[0].bot.session==specialist
+            assert std.json.encode(s.parked[0].bot.lines)==std.json.encode(child_lines)
+            assert s.parked[0].bot.requests==1 && s.parked[0].bot.completions==1
+            assert !s.parked[0].bot.follow_returned.is_empty()
+            assert scene.focused()==bot_field()
+            assert capture(s,"plan/return-after",w,h)
+            let appended=s.bot.draft.clone()
+            bot_test_event(mut s,.GraphReturn(pin.clone()))
+            assert s.bot.draft==appended && s.bot.requests==parent_requests
+            // Revisiting the same completed answer cannot append it twice.
+            let cmds=ui.Cmds.new<Msg>()
+            tab_action(mut s,s.service_token,.Switch(specialist),mut cmds)
+            assert s.bot.session==specialist && graph_return_pin(s).is_empty()
+            bot_test_event(mut s,.GraphReturn(pin.clone()))
+            assert s.bot.session==specialist && s.parked[0].bot.draft==appended
+            assert s.bot.requests==1 && s.parked[0].bot.requests==parent_requests
+        }
+    }
+}
+
+test "graph return rejects stale parent draft oversized append and wrong profile" {
+    let s=graph_return_fixture()
+    let specialist=s.bot.session
+    let parent_lines=s.parked[0].bot.lines.clone()
+    let parent_graph=s.parked[0].bot.thread_graph.clone()
+    let pin=graph_return_pin(s)
+    assert !pin.is_empty()
+    s.parked[0].bot.draft="A newer parent draft."
+    bot_test_event(mut s,.GraphReturn(pin.clone()))
+    assert s.bot.session==specialist && s.parked[0].bot.draft=="A newer parent draft."
+    assert s.bot.follow_returned.is_empty() && s.bot.requests==1
+    assert !graph_return_pin(s).is_empty() && graph_return_pin(s)!=pin
+    let current_pin=graph_return_pin(s)
+    s.parked[0].bot.draft=std.text.repeat("x",MAX_INPUT)
+    assert graph_return_pin(s).is_empty()
+    bot_test_event(mut s,.GraphReturn(current_pin.clone()))
+    assert s.bot.session==specialist && s.parked[0].bot.draft.len()==MAX_INPUT
+    assert s.bot.follow_returned.is_empty() && s.bot.requests==1
+    s.parked[0].bot.draft="Keep this parent draft."
+    let valid_pin=graph_return_pin(s)
+    assert !valid_pin.is_empty()
+    s.parked[0].bot.profile="unrelated-profile"
+    assert graph_return_pin(s).is_empty()
+    bot_test_event(mut s,.GraphReturn(valid_pin.clone()))
+    assert s.bot.session==specialist && s.parked[0].bot.draft=="Keep this parent draft."
+    assert std.json.encode(s.parked[0].bot.lines)==std.json.encode(parent_lines) && s.parked[0].bot.thread_graph==parent_graph
+    assert s.bot.follow_returned.is_empty() && s.bot.requests==1 && s.bot.completions==1
+}
+
+test "graph return undo restores original composer and expires on edit" {
+    provide {ui.WindowHost,std.sys.Host} {
+        let s=graph_return_fixture()
+        s.parked[0].bot.draft="🪶 Keep this.  "
+        let child=s.bot.session
+        bot_test_event(mut s,.GraphReturn(graph_return_pin(s)))
+        assert return_current(s.bot)
+        let rev=s.bot.revision
+        let scene=ui.Scene.open<Msg>(4096,550.0,460.0)
+        scene.prefer(.Instant)
+        frame(mut scene,s)
+        let undo=bot_page().child("bot-input").child("return-note").child("undo")
+        assert click(mut scene,mut s,undo)
+        assert !return_current(s.bot) && s.bot.draft=="🪶 Keep this.  " && scene.focused()==bot_field()
+        let cmds=ui.Cmds.new<Msg>()
+        tab_action(mut s,s.service_token,.Switch(child),mut cmds)
+        assert !graph_return_pin(s).is_empty()
+        bot_test_event(mut s,.GraphReturn(graph_return_pin(s)))
+        assert return_current(s.bot) && s.bot.revision!=rev
+        let next=s.bot.revision
+        bot_test_event(mut s,.UndoReturn(rev))
+        assert return_current(s.bot)
+        bot_test_event(mut s,.Draft("My revised message"))
+        bot_test_event(mut s,.UndoReturn(next))
+        assert s.bot.draft=="My revised message" && !return_current(s.bot)
+    }
+}
+
+test "graph return cannot cross an absent busy or uncertain parent or return sensitive content" {
+    let s=graph_return_fixture()
+    let pin=graph_return_pin(s)
+    assert !pin.is_empty()
+    let original=s.parked[0].bot.stage
+    s.parked[0].bot.stage=.Sending
+    assert graph_return_pin(s).is_empty()
+    s.parked[0].bot.stage=original
+    s.parked[0].bot.uncertain=true
+    assert graph_return_pin(s).is_empty()
+    s.parked[0].bot.uncertain=false
+    let body=s.bot.lines[1].body.clone()
+    s.bot.lines[1].body="Authorization: synthetic placeholder"
+    assert graph_return_pin(s).is_empty()
+    s.bot.lines[1].body=body
+    assert graph_return_pin(s)==pin
+    s.parked=[]
+    bot_test_event(mut s,.GraphReturn(pin))
+    assert s.bot.name=="Scout" && s.parked.is_empty() && s.bot.follow_returned.is_empty()
+}

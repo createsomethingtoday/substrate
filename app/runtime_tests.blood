@@ -1,0 +1,64 @@
+namespace substrate
+
+test "independent commands complete in their own tab after switching workspaces" {
+    let d = new_desk()
+    new_chat(mut d)
+    draft(mut d, "/task Check the sidebar")
+    assert submit(mut d) == .Started
+    assert submit(mut d) == .Busy
+    open_space(mut d, "local/client")
+    draft(mut d, "/members")
+    assert submit(mut d) == .Started
+    assert pending_count(d) == 2
+    open_space(mut d, "runtime:lab/bobbin")
+    finish_pending(mut d)
+    assert pending_count(d) == 0
+    assert d.items.len() == 1 && d.items[0].owner == "local/kata" && d.items[0].chat == 2
+    assert d.spaces[d.active].entry.key == "runtime:lab/bobbin"
+    open_space(mut d, "local/client")
+    let chat = d.spaces[d.active].chats[0]
+    assert chat.lines[3].body == "Bobbin, Folio"
+    assert chat.lines[3].parent == 3
+    finish_pending(mut d)
+    assert d.items.len() == 1
+}
+
+test "notes stay local, cancel is final and restored work never auto-runs" {
+    let d = new_desk()
+    draft(mut d, "My private note")
+    assert submit(mut d) == .Note && pending_count(d) == 0
+    draft(mut d, "/task do not create this")
+    assert submit(mut d) == .Started
+    stop_pending(mut d)
+    finish_pending(mut d)
+    assert d.items.len() == 0 && pending_count(d) == 0
+    draft(mut d, "/task interrupted")
+    assert submit(mut d) == .Started
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir(STORE_DIR)?
+        assert save_desk(d)
+        let .Some(back) = load_desk() else { assert false; return }
+        assert pending_count(back) == 0 && back.items.len() == 0
+    }
+}
+
+test "invalid pending commands cannot access an out of bounds line" {
+    let d = new_desk()
+    d.spaces[0].chats[0].pending = 900
+    assert !valid_desk(d)
+}
+
+test "a long roster reply stays within the store limit" {
+    let d = new_desk()
+    let names: Vec<str> = []
+    for i in 0..30u64 {
+        let name = "日本語日本語日本語日本語日本語日本語日本語日本語日本語日本語日本語日本語日本語日本語日本語日本語日本語日本語日本語日本語${i}"
+        assert add_space(mut d, .Bot, name, []).is_empty()
+        names.push(d.spaces[d.active].entry.key.clone())
+    }
+    assert add_space(mut d, .Group, "Full team", names).is_empty()
+    draft(mut d, "/members")
+    assert submit(mut d) == .Started
+    finish_pending(mut d)
+    assert valid_desk(d)
+}

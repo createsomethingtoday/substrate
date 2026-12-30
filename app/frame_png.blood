@@ -1,0 +1,61 @@
+namespace substrate
+
+fn png_be(mut out: Vec<u8>, value: u64) {
+    for shift in [24u64,16,8,0] { out.push(((value >> shift) & 255).to_u8()) }
+}
+
+fn png_crc(bytes: [u8]) -> u64 { std.hash.crc32(bytes).to_u64() }
+
+fn png_chunk(mut out: Vec<u8>, kind: [u8], data: [u8]) {
+    png_be(mut out,data.len())
+    let start = out.len()
+    for byte in kind { out.push(byte) }
+    for byte in data { out.push(byte) }
+    let crc = png_crc(out[start..out.len()])
+    png_be(mut out,crc)
+}
+
+fn png_straight(channel: u8, alpha: u8) -> u8 {
+    if alpha == 0 { return 0u8 }
+    let value = (channel.to_u64() * 255 + alpha.to_u64() / 2) / alpha.to_u64()
+    if value > 255 { 255u8 } else { value.to_u8() }
+}
+
+// Native Metal readback is top-down premultiplied BGRA. PNG stores straight RGBA.
+// Bound dimensions before multiplication or allocation, matching the prior converter.
+fn frame_png(w: u64, h: u64, pixels: [u8]) -> Option<Vec<u8>> {
+    if w == 0 || h == 0 || w > 4096 || h > 4096 { return .None }
+    if pixels.len() != w * h * 4 { return .None }
+    let raw = Vec.with_capacity<u8>(h * (1 + w * 4))
+    for y in 0u64..h {
+        raw.push(0u8)
+        for x in 0u64..w {
+            let i = (y * w + x) * 4
+            let a = pixels[i + 3]
+            raw.push(png_straight(pixels[i + 2],a))
+            raw.push(png_straight(pixels[i + 1],a))
+            raw.push(png_straight(pixels[i],a))
+            raw.push(a)
+        }
+    }
+    let z = std.compress.deflate.deflate_zlib_level(raw,1u8)
+    let out: Vec<u8> = b"\x89PNG\r\n\x1a\n"
+    let header: Vec<u8> = []
+    png_be(mut header,w); png_be(mut header,h)
+    for byte in [8u8,6,0,0,0] { header.push(byte) }
+    png_chunk(mut out,b"IHDR",header)
+    // Explicit sRGB rendering intent, as in the original CoreGraphics converter.
+    png_chunk(mut out,b"sRGB",[0u8])
+    png_chunk(mut out,b"IDAT",z)
+    png_chunk(mut out,b"IEND",[])
+    .Some(move out)
+}
+
+fn save_frame_png(name: str, w: u64, h: u64, pixels: [u8]) -> bool needs { std.sys.Fs } {
+    let .Some(bytes) = frame_png(w,h,pixels) else { return false }
+    try {
+        // The caller owns destination-directory preparation, just as for write_atomic.
+        std.sys.Fs.write_atomic(name,bytes)?
+        true
+    } catch { _ => false }
+}

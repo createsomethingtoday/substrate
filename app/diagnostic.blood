@@ -1,0 +1,95 @@
+namespace substrate
+
+// Reports are observations. They are never accepted as a subscription receipt.
+// Only fixed protocol codes and counts can cross the process boundary.
+@derive(Copy, Eq, std.Json)
+enum EvidenceSource { Synthetic, FirstAttempt, FollowUp }
+
+@derive(Copy, Eq, std.Json)
+enum ReplyStage { NotStarted, RequestAttempted, ThreadOpened, TurnStarted, TextMatched, CompletionObserved }
+
+@derive(std.Json)
+struct Diagnostic {
+    schema: u64 = 1
+    source: EvidenceSource
+    stage: ReplyStage
+    code: str
+    requests: u64
+    advisory_count: Option<u64>
+    clean_exit_observed: bool
+    verified: bool
+    tool_replies: u64 = 0
+    automatic_retry: bool = false
+}
+
+fn diagnostic_stage(requests: u64, thread_seen: bool, turn_seen: bool, matched: bool, completed: bool) -> ReplyStage {
+    if completed { return .CompletionObserved }
+    if matched { return .TextMatched }
+    if turn_seen { return .TurnStarted }
+    if thread_seen { return .ThreadOpened }
+    if requests == 1 { return .RequestAttempted }
+    .NotStarted
+}
+
+fn diagnostic_code(outcome: SubOutcome) -> str {
+    match outcome {
+        .Complete => "verified_reply"
+        .Launch => "launch_failed"
+        .Write => "request_write_failed"
+        .Timeout => "deadline_exceeded"
+        .Stream => "transport_read_failed"
+        .Truncated => "truncated_frame"
+        .MissingReply => "incomplete_turn"
+        .Nonzero => "unclean_exit"
+        .Fatal => "unclassified_error"
+        .StreamError => "stream_error"
+        .TurnFailed => "turn_failed"
+        .Cancelled => "cancelled"
+        .Tool => "tool_blocked"
+        .Malformed => "malformed_event"
+        .Mismatch => "message_rejected"
+        .Unexpected => "unexpected_event"
+        .Overflow => "input_limit"
+    }
+}
+
+fn diagnostic_sample(s: SubStream, outcome: SubOutcome) -> Diagnostic {
+    let stage = diagnostic_stage(s.requests,!s.trial.thread.is_empty(),s.trial.started,s.trial.matched,s.trial.done)
+    let observed = sub_finish(s)
+    let result = if outcome == .Complete || s.stop.is_some() { observed } else { outcome }
+    let verified = result == .Complete && observed == .Complete
+    Diagnostic {source:.Synthetic,stage,code:diagnostic_code(result),requests:s.requests,
+        advisory_count:.Some(s.trial.warnings),clean_exit_observed:s.clean,verified}
+}
+
+// The fixture has only Stdio and Clock. Run only this exact executable, with no network,
+// inherited environment, write access or ability to launch a different program.
+fn diagnostic_command(exe: str, scenario: str) -> std.sys.Command {
+    let binary = std.json.encode(exe)
+    let rules = "(version 1) (allow default) (deny network*) (deny file-write*) (deny process-exec) (allow process-exec (literal ${binary})) (deny file-read* (subpath \"/Users\") (subpath \"/Applications\") (subpath \"/private/tmp\") (subpath \"/Volumes\")) (allow file-read* (literal ${binary})) (allow file-write* (literal \"/dev/null\"))"
+    let cmd = std.sys.command(SUB_SANDBOX)
+    cmd.args = ["-p",rules,exe.clone(),"--subscription-fixture",scenario.clone()]
+    cmd.cwd = "/"
+    cmd.env = .Some([])
+    cmd.timeout_ns = 5_000_000_000
+    move cmd
+}
+
+fn diagnostic_example(name: str) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    match name {
+        "stream-error" | "turn-failed" | "failed-after-match" | "late-reply" | "bad-error" |
+        "warning-only" | "cancelled" | "delayed" | "timeout" | "ok" | "tool" | "cut" | "nonzero" | "extra" => {}
+        _ => return 2u8
+    }
+    try {
+        let exe = std.sys.Fs.resolve(std.sys.Process.self_path()?)?
+        let stream = SubStream {}
+        let budget = if name == "timeout" { 850_000_000u64 } else { 5_000_000_000u64 }
+        let cancel = name == "cancelled"
+        let peer = if cancel { "delayed" } else { name.clone() }
+        let outcome = sub_transfer(diagnostic_command(exe,peer),mut stream,budget,cancel)
+        let report = diagnostic_sample(stream,outcome)
+        up_print(std.json.encode(report))?
+        if report.verified { 0u8 } else { 1u8 }
+    } catch { _ => 2u8 }
+}

@@ -1,0 +1,143 @@
+namespace substrate
+
+// Verified 2026-12-25 against Google's desktop OAuth documentation:
+// https://developers.google.com/identity/protocols/oauth2/native-app
+// Credentials are transport stdin only; no shell, disk, inherited env, retries,
+// redirects, provider-controlled destinations or raw provider errors escape.
+@derive(std.Json)
+struct GoogleClient {id:str,secret:str}
+@derive(std.Json)
+struct GoogleGrant {access:str,refresh:str,expires:i64}
+
+const GOOGLE_METADATA_SCOPE:str = "https://www.googleapis.com/auth/drive.metadata.readonly"
+
+fn google_token_ascii(value:str,limit:u64) -> bool {
+    if value.is_empty() || value.len() > limit {return false}
+    for c in value.chars() {
+        if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 95 || c == 46 || c == 47 || c == 126 || c == 43 || c == 61) {return false}
+    }
+    true
+}
+
+fn google_client_valid(client:GoogleClient) -> bool {
+    if client.id.len() > 256 || !client.id.ends_with(".apps.googleusercontent.com") {return false}
+    let stem = client.id[0..client.id.len()-27]
+    if stem.is_empty() {return false}
+    for c in stem.chars() {
+        if !((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45) {return false}
+    }
+    // Desktop secrets are optional in Google's protocol. If supplied, reject
+    // delimiters rather than letting them alter the curl config or form.
+    client.secret.is_empty() || google_token_ascii(client.secret,512)
+}
+
+fn google_refresh_valid(token:str) -> bool {google_token_ascii(token,2048) && token.len() >= 20}
+
+fn google_token_command() -> std.sys.Command {
+    let cmd = profile_command("unknown")
+    cmd.args = ["-q","--config","-","--silent","--fail","--proto","=https","--proto-redir","=https",
+        "--tlsv1.2","--proxy","","--noproxy","*","--connect-timeout","3","--max-time","6",
+        "--max-filesize","16384","--max-redirs","0","--write-out","\n%{http_code}",
+        "--request","POST","--header","Content-Type: application/x-www-form-urlencoded","https://oauth2.googleapis.com/token"]
+    move cmd
+}
+
+fn google_exchange_input(client:GoogleClient,code:GoogleCode) -> str {
+    if !google_client_valid(client) || !google_browser_code_valid(code.code) || !google_browser_redirect_valid(code.redirect) || code.verifier.len() != 64 {return ""}
+    for c in code.verifier.chars() {if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) {return ""}}
+    let id = google_browser_component(client.id)
+    let secret = google_browser_component(client.secret)
+    let value = google_browser_component(code.code)
+    let redirect = google_browser_component(code.redirect)
+    "data = \"grant_type=authorization_code&client_id=${id}&client_secret=${secret}&code=${value}&redirect_uri=${redirect}&code_verifier=${code.verifier}\"\n"
+}
+
+fn google_renew_input(client:GoogleClient,refresh:str) -> str {
+    if !google_client_valid(client) || !google_refresh_valid(refresh) {return ""}
+    let id = google_browser_component(client.id)
+    let secret = google_browser_component(client.secret)
+    let token = google_browser_component(refresh)
+    "data = \"grant_type=refresh_token&client_id=${id}&client_secret=${secret}&refresh_token=${token}\"\n"
+}
+
+// A missing scope is rejected even on refresh: a bare refresh-token string
+// carries no proof of the scopes of its original grant. Preserve no broad grant.
+// Capture now before starting the request so expiry is conservative.
+fn google_token_response(raw:str,previous:str,now:i64) -> Option<GoogleGrant> {
+    if raw.len() > 16384 || !raw.ends_with("\n200") || now <= 0 || now > 9223285636854775807 {return .None}
+    if !previous.is_empty() && !google_refresh_valid(previous) {return .None}
+    try {
+        let data = std.json.decode<std.json.Value>(raw[0..raw.len()-4])?
+        if !unique_object_tree(data) || !(data is .Object {..}) || rpc_has(data,"error") || rpc_has(data,"errors") ||
+            rpc_text(data,"scope") != GOOGLE_METADATA_SCOPE || rpc_text(data,"token_type") != "Bearer" {return .None}
+        let access = rpc_text(data,"access_token")
+        if !fleet_google_token_valid(access) {return .None}
+        let .Some(seconds) = rpc_field(data,"expires_in").as_i64() else {return .None}
+        if seconds <= 0 || seconds > 86400 {return .None}
+        let refresh = if rpc_has(data,"refresh_token") {rpc_text(data,"refresh_token")} else {previous}
+        if !google_refresh_valid(refresh) {return .None}
+        .Some(GoogleGrant {access:access.clone(),refresh:refresh.clone(),expires:now+seconds*1000000000})
+    } catch {_ => .None}
+}
+
+fn google_transport_read(mut child:std.sys.IoChild,input:str,start:u64) -> Option<str>
+    needs {std.sys.Process,std.sys.Clock} {
+    try {
+        child.write_all(std.bytes.of_str(input))?
+        child.close_stdin()
+        let data:Vec<u8> = []
+        loop {
+            let now = std.sys.Clock.now()
+            if now < start || now-start >= FLEET_SLACK_LIMIT {return .None}
+            let bytes = std.bytes.Bytes.new()
+            let n = try {child.read_stdout_within(mut bytes,10000000)?} catch {
+                std.sys.IoError {kind:.TimedOut,..} => continue
+                _ => return .None
+            }
+            if n > 16384-data.len() {return .None}
+            if n > 0 {
+                for byte in bytes.view_of() {data.push(byte)}
+                continue
+            }
+            let .Some(code) = child.wait_within(10000000)? else {continue}
+            if code != .Code(0u8) {return .None}
+            return .Some(std.text.from_utf8(data)?)
+        }
+    } catch {_ => .None}
+}
+
+fn google_transport(cmd:std.sys.Command,input:str) -> Option<str> needs {std.sys.Process,std.sys.Clock} {
+    if input.is_empty() || input.len() > 12000 {return .None}
+    try {
+        let start = std.sys.Clock.now()
+        let child = std.sys.spawn_io(cmd,std.sys.SpawnOptions {
+            stdin:.Pipe,stdout:.Capture,stderr:.Null,own_group:false,reset_sigpipe:true
+        })?
+        let result = google_transport_read(mut child,input,start)
+        child.abort()
+        result
+    } catch {_ => .None}
+}
+
+fn google_exchange(client:GoogleClient,code:GoogleCode) -> Option<GoogleGrant> needs {std.sys.Process,std.sys.Clock} {
+    let input = google_exchange_input(client,code)
+    if input.is_empty() {return .None}
+    let now = std.sys.Clock.wall().ns
+    let .Some(raw) = google_transport(google_token_command(),input) else {return .None}
+    google_token_response(raw,"",now)
+}
+
+fn google_renew(client:GoogleClient,refresh:str) -> Option<GoogleGrant> needs {std.sys.Process,std.sys.Clock} {
+    let input = google_renew_input(client,refresh)
+    if input.is_empty() {return .None}
+    let now = std.sys.Clock.wall().ns
+    let .Some(raw) = google_transport(google_token_command(),input) else {return .None}
+    google_token_response(raw,refresh,now)
+}
+
+fn google_identity(token:str) -> Option<str> needs {std.sys.Process,std.sys.Clock} {
+    let input = profile_header("google",token)
+    if input.is_empty() {return .None}
+    let .Some(raw) = google_transport(fleet_google_command(),input) else {return .None}
+    fleet_google_response(raw)
+}

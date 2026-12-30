@@ -1,0 +1,756 @@
+namespace substrate
+
+// Blood-native contextual follow-up suggestions grounded in Blood Context
+// (ctx-blood + Blood workspace memory) and first-class Blood Turbopuffer search.
+// Suggestions only ever populate the draft on explicit user action (click or Tab);
+// they never auto-send and never bypass operator control.
+
+enum SuggestOp { Accept, ToggleWhy, Next, Dismiss, Refresh }
+
+@derive(Eq, std.Json)
+struct SuggestionSource {
+    kind: str = ""
+    label: str = ""
+    citation: str = ""
+    excerpt: str = ""
+}
+
+@derive(Eq, std.Json)
+struct SuggestedPrompt {
+    id: str = ""
+    text: str = ""
+    why: str = ""
+    sources: Vec<SuggestionSource> = []
+}
+
+@derive(Eq, std.Json)
+struct SuggestRequest {
+    bot_name: str = ""
+    bot_role: str = ""
+    user_prompt: str = ""
+    assistant_reply: str = ""
+    workspace_rules: Vec<str> = []
+}
+
+@derive(Eq, std.Json)
+struct SuggestResponse {
+    query: str = ""
+    ctx_engine: str = ""
+    turbo_ns: str = ""
+    items: Vec<SuggestedPrompt> = []
+    note: str = ""
+}
+
+struct BotSuggestionState {
+    session: u64 = 0
+    turn: u64 = 0
+    loading: bool = false
+    requested: bool = false
+    dismissed: bool = false
+    why_open: bool = false
+    why_revision: u64 = 0
+    active: u64 = 0
+    query: str = ""
+    ctx_engine: str = ""
+    turbo_ns: str = ""
+    items: Vec<SuggestedPrompt> = []
+}
+
+fn suggest_stopword(w: str) -> bool {
+    for s in [
+        "the","and","for","with","this","that","from","have","been","still","need","needs",
+        "will","would","could","should","about","into","your","their","they","them","only",
+        "just","more","also","then","than","when","what","which","where","here","there",
+        "none","some","each","before","after","first","does","were","over","under","between",
+        "through","while","being","other","these","those","very","much","such","make","made",
+        "next","step","steps","reply","team","chat","message","turn","responded","previously",
+        "supplied","retained","remains","outstanding","additional","response","round","claimed",
+        "established","establishes","confirm","confirmed","complete","completed","previous",
+        "guidance","receipts","contributions","view","creative","direction","locked","development",
+        "approved","production","design","implementation","decision","decisions","status","ready",
+        "notes","note","update","updates","summary","result","results","review","reviewed",
+        "current","final","local","work","working","task","tasks","item","items","let","lets",
+        "create","deploy","native","without","within","using","based","ensure","check",
+        "checks","not","yet","now","can","may","all","any","our","you","how","why","who",
+        "flick","loupe","nib","splice","folio","bobbin","scout","pennant","spline","canon","kata"
+    ] {
+        if w == s { return true }
+    }
+    false
+}
+
+fn suggest_token_weight(tok: str, low: str) -> u64 {
+    let score = 10u64
+    if tok.contains("/") || tok.contains("_") || tok.contains("-") || tok.contains(".") { score += 25 }
+    if low == "blood" || low == "turbopuffer" || low == "substrate" || low == "ctx" || low == "canon" || low == "mcp" { score += 20 }
+    if tok.len() >= 7 { score += 8 }
+    let bytes = std.bytes.of_str(tok)
+    if !bytes.is_empty() && bytes[0] >= 65u8 && bytes[0] <= 90u8 { score += 5 }
+    score
+}
+
+fn suggest_clean_token(raw: str) -> str {
+    let buf: Vec<u8> = []
+    for b in std.bytes.of_str(raw) {
+        let ok = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 95u8 || b == 46u8 || b == 47u8
+        if ok {
+            buf.push(b)
+        } else if !buf.is_empty() {
+            break
+        }
+    }
+    let s = try { std.text.from_utf8(buf)? } catch { _ => "" }
+    while s.starts_with(".") || s.starts_with("-") || s.starts_with("/") { s = s[1..s.len()].clone() }
+    while s.ends_with(".") || s.ends_with("-") || s.ends_with("/") { s = s[0..s.len() - 1].clone() }
+    s
+}
+
+fn suggest_token_sensitive(tok: str, low: str) -> bool {
+    if !harness_shareable(tok) { return true }
+    for prefix in ["ghp_","gho_","ghu_","ghs_","ghr_","github_pat_","tpuf_","sk-","sk_","xoxb-","xoxp-","xoxa-","lin_api_","ntn_","akia","eyj"] {
+        if low.starts_with(prefix) { return true }
+    }
+    // Reject long opaque secret-like tokens (high digit+alpha mix without path/file structure)
+    if tok.len() >= 24 && !tok.contains("/") && !low.ends_with(".blood") && !low.ends_with(".md") && !low.ends_with(".ts") && !low.ends_with(".json") {
+        let digits = 0u64
+        let uppers = 0u64
+        let lowers = 0u64
+        for b in std.bytes.of_str(tok) {
+            if b >= 48u8 && b <= 57u8 { digits += 1 }
+            else if b >= 65u8 && b <= 90u8 { uppers += 1 }
+            else if b >= 97u8 && b <= 122u8 { lowers += 1 }
+        }
+        if digits >= 4 && (uppers >= 2 || lowers >= 6) { return true }
+    }
+    false
+}
+
+fn suggest_extract_query(user_prompt: str, assistant_reply: str, bot_name: str) -> str {
+    let targets = suggest_explicit_targets(user_prompt)
+    if turbo_query_valid(targets) { return targets }
+    let combined = "${user_prompt}\n${assistant_reply}"
+    let bot_low = std.text.ascii_lower_str(bot_name.trim())
+    let tokens: Vec<str> = []
+    let weights: Vec<u64> = []
+    let seen: Vec<str> = []
+    let words = combined.replace("\n", " ").replace("\t", " ").split(" ")
+    for raw in words {
+        let tok = suggest_clean_token(raw.trim())
+        if tok.len() < 3 || tok.len() > 42 { continue }
+        let low = std.text.ascii_lower_str(tok)
+        if low == bot_low || suggest_stopword(low) || suggest_token_sensitive(tok, low) { continue }
+        let has_alpha = false
+        for b in std.bytes.of_str(low) {
+            if b >= 97u8 && b <= 122u8 { has_alpha = true; break }
+        }
+        if !has_alpha { continue }
+        let found = false
+        for i in 0..seen.len() {
+            if seen[i] == low {
+                // Repetition is not evidence of intent; each term votes once.
+                found = true
+                break
+            }
+        }
+        if !found {
+            seen.push(low.clone())
+            weights.push(suggest_token_weight(tok, low))
+            tokens.push(tok)
+        }
+    }
+    if tokens.is_empty() { return "Substrate Blood" }
+    let picked: Vec<str> = []
+    for _ in 0..5u64 {
+        let best = 0u64
+        let best_w = 0u64
+        for i in 0..tokens.len() {
+            if weights[i] > best_w {
+                best_w = weights[i]
+                best = i
+            }
+        }
+        if best_w == 0 { break }
+        picked.push(tokens[best].clone())
+        weights[best] = 0
+    }
+    if picked.is_empty() { return "Substrate Blood" }
+    let q = ""
+    for i in 0..picked.len() {
+        let sep = if i == 0 { "" } else { " " }
+        if q.len() + sep.len() + picked[i].len() > 110 { break }
+        q.push("${sep}${picked[i]}")
+    }
+    if turbo_query_valid(q) { move q } else { "Substrate Blood" }
+}
+
+fn suggest_topic_noise(low: str) -> bool {
+    low == "verify" || low == "verification" || low == "verified" || low == "constraints" ||
+        low == "constraint" || low == "blocked" || low == "access" || low == "identify" ||
+        low == "moving" || low == "forward" || low == "outline" || low == "concrete" ||
+        low == "inspect" || low == "reusable" || low == "patterns" || low == "search" ||
+        low == "turbopuffer" || low == "turbopuffer_search" || low == "ctx_search" ||
+        low == "summarize" || low == "couldn" || low == "couldnt" || low == "paste" ||
+        low == "contents" || low == "file" || low == "files" || low == "before" || low == "steps"
+}
+
+
+fn suggest_parse_ctx_json(raw: str, kind: str, label: str, limit: u64) -> Vec<SuggestionSource> {
+    let out: Vec<SuggestionSource> = []
+    let data = try { std.json.decode<std.json.Value>(raw)? } catch { _ => return out }
+    let .List { items } = rpc_field(data, "results") else { return out }
+    for idx in 0..items.len() {
+        let item = items[idx]
+        if out.len() >= limit { break }
+        let sid = rpc_text(item, "provider_session_id").trim()
+        let cid = rpc_text(item, "ctx_session_id").trim()
+        let citation_raw = if !sid.is_empty() { sid } else { cid }
+        let citation = turbo_sanitize_text(citation_raw, 96)
+        let excerpt = turbo_sanitize_text(rpc_text(item, "snippet"), 220)
+        if excerpt.is_empty() || excerpt.contains("redacted:") { continue }
+        let cite = if citation.is_empty() { "recent session" } else { citation }
+        out.push(SuggestionSource { kind: kind.clone(), label: label.clone(), citation: cite, excerpt })
+    }
+    move out
+}
+
+fn suggest_run_ctx(exe: str, home: str, query: str) -> (str, Vec<SuggestionSource>)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if home.is_empty() || !turbo_query_valid(query) || !harness_shareable(query) { return ("none", []) }
+    // 1. Prefer SHA-verified bundled ctx-blood when ~/.ctx-blood index exists
+    if context_verified_blood_cli(exe, home) is .Some(blood_bin) {
+        let blood_dir = "${home}/.ctx-blood"
+        let cmd = std.sys.command(blood_bin)
+        cmd.cwd = home.clone()
+        cmd.env = .Some(["HOME=${home}", "CTX_BLOOD_DATA_ROOT=${blood_dir}", "PATH=/usr/bin:/bin", "LC_ALL=en_US.UTF-8", "NO_COLOR=1"])
+        cmd.args = ["--data-root", blood_dir, "search", query.clone(), "--limit", "2", "--refresh", "off", "--format", "json"]
+        let (code, timed_out, stdout) = auto_exec_bounded(cmd, "", 5u64, 65536u64)
+        if !timed_out && code == 0 {
+            return ("Blood CTX", suggest_parse_ctx_json(stdout, "blood_ctx", "Blood CTX", 2u64))
+        }
+        return ("Blood CTX", [])
+    }
+    // 2. Read-only fallback to local CTX CLI if ~/.ctx-blood is not initialized yet
+    let local_bin = context_cli(home)
+    let has_local = try { std.sys.Fs.lstat(local_bin)?.kind is .File } catch { _ => false }
+    if has_local {
+        let cmd = std.sys.command(local_bin)
+        cmd.cwd = home.clone()
+        cmd.env = .Some(["HOME=${home}", "PATH=/usr/bin:/bin:${home}/.local/bin", "LC_ALL=en_US.UTF-8", "NO_COLOR=1"])
+        cmd.args = ["search", query.clone(), "--limit", "2", "--refresh", "off", "--format", "json"]
+        let (code, timed_out, stdout) = auto_exec_bounded(cmd, "", 5u64, 65536u64)
+        if !timed_out && code == 0 {
+            return ("Local CTX", suggest_parse_ctx_json(stdout, "local_ctx", "CTX", 2u64))
+        }
+    }
+    ("none", [])
+}
+
+fn suggest_match_memory(rules: Vec<str>, query: str) -> Vec<SuggestionSource> {
+    let out: Vec<SuggestionSource> = []
+    let terms = std.text.ascii_lower_str(query).split(" ")
+    for r in rules {
+        if out.len() >= 2 { break }
+        let clean = turbo_sanitize_text(r, 220)
+        if clean.is_empty() || clean.contains("redacted:") { continue }
+        let low = std.text.ascii_lower_str(clean)
+        let matched = false
+        for t in terms {
+            let tt = t.trim()
+            if tt.len() >= 4 && low.contains(tt) { matched = true; break }
+        }
+        if matched {
+            out.push(SuggestionSource {
+                kind: "workspace_memory", label: "Blood memory",
+                citation: ".substrate-blood/workspace-memory-v1.json", excerpt: clean
+            })
+        }
+    }
+    move out
+}
+
+fn suggest_short_path(path: str) -> str {
+    if path.len() <= 54 { return path.clone() }
+    let parts = path.split("/")
+    if parts.len() >= 3 {
+        let tail = "${parts[parts.len() - 2]}/${parts[parts.len() - 1]}"
+        if tail.len() <= 54 { return tail }
+    }
+    path[0..path.floor_char_boundary(54)].clone()
+}
+
+fn suggest_repository_path(raw: str) -> bool {
+    let t = std.text.ascii_lower_str(suggest_clean_token(raw))
+    for ext in [".blood", ".ts", ".tsx", ".js", ".mjs", ".md", ".rs", ".json", ".toml"] {
+        if t.ends_with(ext) { return true }
+    }
+    t.starts_with("packages/") || t.starts_with("experiments/") || t.starts_with("scripts/") || t.starts_with("src/") || t.starts_with("docs/")
+}
+
+// Retrieval needs intent from this exchange. Team names and generic UX words
+// cannot establish a repository task; prior bot prose must not invent one.
+fn suggest_repository_turn(req: SuggestRequest) -> bool {
+    let user = std.text.ascii_lower_str(req.user_prompt)
+    for raw in user.replace("\n", " ").split(" ") {
+        let t = suggest_clean_token(raw)
+        if suggest_repository_path(t) { return true }
+    }
+    let words = " "
+    for raw in user.replace("\n", " ").split(" ") { words.push("${suggest_clean_token(raw)} ") }
+    for word in ["repository", "codebase", "turbopuffer", "source code", "unit test", "regression test", "implement code", "debug code", "compile"] {
+        if words.contains(" ${word} ") { return true }
+    }
+    // Existing native rendering capability checks are technical work even when
+    // the user delegates the proof without naming its source file.
+    let reply = std.text.ascii_lower_str(req.assistant_reply)
+    reply.contains("blood rendering") && (reply.contains("verif") || reply.contains("runtime"))
+}
+
+fn suggest_repository_hits(req: SuggestRequest, query: str, turbo: TurbopufferResult) -> TurbopufferResult {
+    let paths: Vec<str> = []
+    for raw in req.user_prompt.replace("\n", " ").split(" ") {
+        let t = suggest_clean_token(raw)
+        if suggest_repository_path(t) { paths.push(t.clone()) }
+    }
+    let filtered = turbo.clone()
+    filtered.hits = []
+    for hit in turbo.hits {
+        let matched = false
+        if paths.is_empty() {
+            let content = std.text.ascii_lower_str("${hit.path} ${hit.snippet}")
+            let overlap = 0u64
+            for raw in query.split(" ") {
+                let term = std.text.ascii_lower_str(raw)
+                if term.len() >= 4 && !suggest_stopword(term) && !suggest_topic_noise(term) && content.contains(term) { overlap += 1 }
+            }
+            matched = overlap >= 2
+        }
+        for path in paths {
+            if hit.path == path || hit.path.ends_with("/${path}") { matched = true; break }
+        }
+        if matched { filtered.hits.push(hit.clone()) }
+    }
+    move filtered
+}
+
+fn suggest_context_turn(req: SuggestRequest) -> bool {
+    let user = std.text.ascii_lower_str(req.user_prompt)
+    user.contains("ctx") || user.contains("prior context") || user.contains("previous decision") || user.contains("workspace memory")
+}
+
+// Apply the same relevance gate before any source can become primary or secondary.
+fn suggest_history_sources(query: str, sources: Vec<SuggestionSource>) -> Vec<SuggestionSource> {
+    let filtered: Vec<SuggestionSource> = []
+    for source in sources {
+        let content = std.text.ascii_lower_str("${source.citation} ${source.excerpt}")
+        let overlap = 0u64
+        let path_match = false
+        let has_path = false
+        for raw in query.split(" ") {
+            let term = std.text.ascii_lower_str(suggest_clean_token(raw))
+            if suggest_repository_path(term) {
+                has_path = true
+                for word in content.replace("\n", " ").replace("\t", " ").split(" ") {
+                    let path = suggest_clean_token(word)
+                    if path == term || path.ends_with("/${term}") { path_match = true; break }
+                }
+            } else if term.len() >= 4 && !suggest_stopword(term) && !suggest_topic_noise(term) {
+                for word in content.replace("\n", " ").split(" ") {
+                    if suggest_clean_token(word) == term { overlap += 1; break }
+                }
+            }
+        }
+        if (has_path && path_match) || (!has_path && overlap >= 2) { filtered.push(source.clone()) }
+    }
+    move filtered
+}
+
+fn suggest_build_items(req: SuggestRequest, query: str, ctx_engine: str,
+    ctx_sources: Vec<SuggestionSource>, turbo: TurbopufferResult,
+    mem_sources: Vec<SuggestionSource>) -> Vec<SuggestedPrompt> {
+    let repository = suggest_repository_turn(req)
+    let ctx_sources = suggest_history_sources(query, ctx_sources)
+    let mem_sources = suggest_history_sources(query, mem_sources)
+    // Context evidence can still support non-code continuity, but repository
+    // citations only participate in repository work (including secondary sources).
+    let turbo = if repository { suggest_repository_hits(req, query, turbo) } else { TurbopufferResult {} }
+    let items: Vec<SuggestedPrompt> = []
+    if !repository && ctx_sources.is_empty() && mem_sources.is_empty() { return items }
+    let reply_low = std.text.ascii_lower_str(req.assistant_reply)
+    let needs_verify = reply_low.contains("verif") || reply_low.contains("outstanding") || reply_low.contains("unconfirmed") || reply_low.contains("check")
+    let mentions_team = reply_low.contains("loupe") || reply_low.contains("flick") || reply_low.contains("nib") || reply_low.contains("splice")
+
+    // Suggestion 1: Grounded in top Turbopuffer repository citation (+ Blood CTX if matched)
+    if !turbo.hits.is_empty() {
+        let top = turbo.hits[0]
+        let short_p = suggest_short_path(top.path)
+        let prompt_text = if needs_verify {
+            "Use turbopuffer_search to verify the last reply against ${short_p}."
+        } else {
+            "What should change next in ${short_p}?"
+        }
+        let srcs: Vec<SuggestionSource> = [
+            SuggestionSource {
+                kind: "turbopuffer", label: "Turbopuffer",
+                citation: top.citation.clone(),
+                excerpt: if top.snippet.is_empty() { "Indexed repository file ${top.path}" } else { top.snippet.clone() }
+            }
+        ]
+        if !ctx_sources.is_empty() { srcs.push(ctx_sources[0].clone()) }
+        else if !mem_sources.is_empty() { srcs.push(mem_sources[0].clone()) }
+        let why = if !ctx_sources.is_empty() {
+            "Grounded in Turbopuffer (${short_p}) and ${ctx_engine} history for \"${query}\"."
+        } else if !mem_sources.is_empty() {
+            "Grounded in Turbopuffer (${short_p}) and Blood workspace memory for \"${query}\"."
+        } else {
+            "Grounded in Blood-native Turbopuffer hybrid search (${short_p}) for \"${query}\"."
+        }
+        items.push(SuggestedPrompt { id: "sug-turbo-1", text: move prompt_text, why: move why, sources: move srcs })
+    }
+
+    // Suggestion 2: Grounded in Blood CTX / workspace memory continuity
+    if !ctx_sources.is_empty() || !mem_sources.is_empty() {
+        let srcs: Vec<SuggestionSource> = []
+        let primary_label = ""
+        if !ctx_sources.is_empty() {
+            srcs.push(ctx_sources[0].clone())
+            primary_label = ctx_engine.clone()
+        }
+        if !mem_sources.is_empty() {
+            srcs.push(mem_sources[0].clone())
+            if primary_label.is_empty() { primary_label = "Blood workspace memory" }
+        }
+        if turbo.hits.len() >= 2 {
+            let h2 = turbo.hits[1]
+            srcs.push(SuggestionSource {
+                kind: "turbopuffer", label: "Turbopuffer",
+                citation: h2.citation.clone(),
+                excerpt: if h2.snippet.is_empty() { "Indexed repository file ${h2.path}" } else { h2.snippet.clone() }
+            })
+        }
+        // Search terms are ranked independently. Keep them in the evidence,
+        // never join them into a phrase in a user-editable prompt.
+        let reference = if ctx_sources.is_empty() { "the workspace rules" } else { "decisions in CTX" }
+        let prompt_text = if mentions_team {
+            "Check the team’s next steps against ${reference}."
+        } else if ctx_sources.is_empty() {
+            "Does this reply conflict with the workspace rules?"
+        } else {
+            "Does this reply conflict with any decisions in CTX?"
+        }
+        let why = "Searched ${primary_label} for “${query}”."
+        items.push(SuggestedPrompt { id: "sug-ctx-2", text: move prompt_text, why: move why, sources: move srcs })
+    }
+
+    // Suggestion 3: Second distinct Turbopuffer file comparison (if available)
+    if turbo.hits.len() >= 2 {
+        let first_p = turbo.hits[0].path.clone()
+        for i in 1..turbo.hits.len() {
+            let h = turbo.hits[i]
+            if h.path != first_p {
+                let sp = suggest_short_path(h.path)
+                let srcs: Vec<SuggestionSource> = [
+                    SuggestionSource {
+                        kind: "turbopuffer", label: "Turbopuffer",
+                        citation: h.citation.clone(),
+                        excerpt: if h.snippet.is_empty() { "Indexed repository file ${h.path}" } else { h.snippet.clone() }
+                    }
+                ]
+                items.push(SuggestedPrompt {
+                    id: "sug-turbo-3",
+                    text: "Check ${sp} in Turbopuffer for similar patterns or edge cases.",
+                    why: "Secondary Turbopuffer match (${sp}) for \"${query}\".",
+                    sources: move srcs
+                })
+                break
+            }
+        }
+    }
+
+    // Graceful fallback if both Turbopuffer and CTX returned zero matches (e.g. offline)
+    if items.is_empty() {
+        let bot = if req.bot_name.trim().is_empty() { "the bot" } else { req.bot_name.trim().clone() }
+        let fallback_text = if needs_verify {
+            "What is still blocked, and what evidence would resolve it?"
+        } else {
+            "Turn ${bot}’s reply into a checklist with acceptance criteria."
+        }
+        items.push(SuggestedPrompt {
+            id: "sug-turn-1",
+            text: move fallback_text,
+            why: "Derived from this exchange (no additional Blood CTX or Turbopuffer matches returned).",
+            sources: []
+        })
+    }
+
+    // Final safety filter: keep only valid, secret-free suggestions
+    let clean: Vec<SuggestedPrompt> = []
+    for item in items {
+        if clean.len() >= 3 { break }
+        if item.text.trim().is_empty() || item.text.len() > 320 { continue }
+        if !detail_text_valid(item.text) || !harness_shareable(item.text) { continue }
+        if !detail_text_valid(item.why) || !harness_shareable(item.why) { continue }
+        clean.push(item.clone())
+    }
+    move clean
+}
+
+fn suggest_generate(exe: str, home: str, req: SuggestRequest) -> SuggestResponse
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    if !suggest_repository_turn(req) && !suggest_context_turn(req) {
+        return SuggestResponse {ctx_engine:"none",note:"Retrieval skipped: no repository or context follow-up requested."}
+    }
+    let query = suggest_extract_query(req.user_prompt, req.assistant_reply, req.bot_name)
+    let turn_safe = (req.user_prompt.trim().is_empty() || harness_shareable(req.user_prompt)) &&
+        (req.assistant_reply.trim().is_empty() || harness_shareable(req.assistant_reply)) &&
+        harness_shareable(query)
+    if !turn_safe {
+        let items = suggest_build_items(req, query, "none", [], TurbopufferResult {}, [])
+        return SuggestResponse {
+            query, ctx_engine: "none", turbo_ns: "",
+            items, note: "External retrieval skipped because the turn contains credential-like text."
+        }
+    }
+    let (ctx_engine, ctx_sources) = suggest_run_ctx(exe, home, query)
+    let mem_sources = suggest_match_memory(req.workspace_rules, query)
+    let turbo = if suggest_repository_turn(req) { turbopuffer_query(home, query, "hybrid", 3u64) } else { TurbopufferResult {} }
+    let items = suggest_build_items(req, query, ctx_engine, ctx_sources, turbo, mem_sources)
+    let effective_ctx = if ctx_engine != "none" { ctx_engine } else if !mem_sources.is_empty() { "Blood memory" } else { "none" }
+    SuggestResponse {
+        query, ctx_engine: effective_ctx, turbo_ns: turbo.ns,
+        items, note: turbo.error
+    }
+}
+
+fn suggest_cli(exe: str, home: str) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    let raw = try {
+        let buf = std.bytes.Bytes.new()
+        while buf.len() < 32769 {
+            if std.sys.Stdio.read_in_max(mut buf, 32769 - buf.len())? == 0 { break }
+        }
+        if buf.len() > 32768 { return 2u8 }
+        buf.to_str()?.clone()
+    } catch { _ => return 2u8 }
+    let req = try { std.json.decode<SuggestRequest>(raw)? } catch { _ => return 2u8 }
+    let resp = suggest_generate(exe, home, req)
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${std.json.encode(resp)}\n"))
+    0u8
+}
+
+fn suggest_current(b: BotChat) -> Option<SuggestedPrompt> {
+    if b.suggestions.dismissed || b.suggestions.items.is_empty() { return .None }
+    if b.suggestions.session != b.session || b.suggestions.turn != b.completions { return .None }
+    let idx = if b.suggestions.active < b.suggestions.items.len() { b.suggestions.active } else { 0u64 }
+    .Some(b.suggestions.items[idx].clone())
+}
+
+fn suggest_visible(s: State, b: BotChat, terminal: bool) -> bool {
+    if terminal || bot_busy(b) || b.stage != .Completed || b.lines.is_empty() || !b.draft.is_empty() { return false }
+    if b.picker.open || b.team_open || s.branch.mode != .Closed || !b.read_request.is_empty() { return false }
+    if b.suggestions.dismissed { return false }
+    if b.suggestions.session != b.session || b.suggestions.turn != b.completions { return false }
+    b.suggestions.loading || !b.suggestions.items.is_empty()
+}
+
+fn suggest_action(mut s: State, op: SuggestOp, mut cmds: ui.Cmds<Msg>) {
+    let b = s.bot
+    match op {
+        .Accept => {
+            if !b.draft.is_empty() || bot_busy(b) || b.stage != .Completed { return }
+            let .Some(item) = suggest_current(b) else { return }
+            s.bot.draft = item.text.clone()
+            s.bot.oversized = false
+            s.bot.revision += 1
+            s.bot.suggestions.why_open = false
+            s.bot.focus_draft = true
+            cmds.focus(bot_field())
+            s.refresh = true
+        }
+        .ToggleWhy => {
+            if suggest_current(b).is_none() { return }
+            if !b.suggestions.why_open { s.bot.suggestions.why_revision += 1 }
+            s.bot.suggestions.why_open = !s.bot.suggestions.why_open
+            s.refresh = true
+        }
+        .Next => {
+            if b.suggestions.items.len() <= 1 { return }
+            s.bot.suggestions.active = (b.suggestions.active + 1u64) % b.suggestions.items.len()
+            s.bot.suggestions.why_open = false
+            s.refresh = true
+        }
+        .Dismiss => {
+            s.bot.suggestions.dismissed = true
+            s.bot.suggestions.why_open = false
+            s.refresh = true
+        }
+        .Refresh => {
+            s.bot.suggestions = BotSuggestionState {}
+            s.refresh = true
+        }
+    }
+}
+
+// Use the same path selection for the full desktop prompt and worker query.
+fn suggest_explicit_targets(body: str) -> str {
+    let paths = ""
+    for raw in body.replace("\n", " ").replace("\t", " ").split(" ") {
+        let token = suggest_clean_token(raw)
+        if !suggest_repository_path(token) || suggest_token_sensitive(token, std.text.ascii_lower_str(token)) { continue }
+        if paths.len() + token.len() + 1 > 110 { continue }
+        if (" ${paths} ").contains(" ${token} ") { continue }
+        if !paths.is_empty() { paths.push(" ") }
+        paths.push(token)
+    }
+    move paths
+}
+
+// Reserve space for explicit targets before taking a whole-token prefix.
+fn suggest_request_user(body: str) -> str {
+    if body.len() <= 800 { return body.clone() }
+    let paths = suggest_explicit_targets(body)
+    let budget = if paths.is_empty() {800u64} else {799u64 - paths.len()}
+    let end = body.floor_char_boundary(budget)
+    let bytes = std.bytes.of_str(body)
+    while end > 0 && bytes[end] != 32u8 && bytes[end] != 9u8 && bytes[end] != 10u8 && bytes[end] != 13u8 { end -= 1 }
+    let prefix = body[0..end].clone()
+    if paths.is_empty() { return prefix }
+    "${paths}\n${prefix}"
+}
+
+fn suggest_build_request(s: State, root: str) -> Option<SuggestRequest> needs { std.sys.Fs } {
+    let b = s.bot
+    if b.lines.is_empty() { return .None }
+    let last_reply = ""
+    let last_user = ""
+    let idx = b.lines.len()
+    while idx > 0 {
+        idx -= 1
+        let l = b.lines[idx]
+        if last_reply.is_empty() && !l.author.is_empty() {
+            last_reply = l.body.clone()
+        } else if last_user.is_empty() && l.author.is_empty() {
+            last_user = l.body.clone()
+        }
+        if !last_reply.is_empty() && !last_user.is_empty() { break }
+    }
+    if last_reply.is_empty() { return .None }
+    // Inspect the entire selected turn before any lossy compaction.
+    if !harness_shareable(last_reply) || (!last_user.is_empty() && !harness_shareable(last_user)) { return .None }
+    last_user = suggest_request_user(last_user)
+    if last_reply.len() > 2400 { last_reply = last_reply[0..last_reply.floor_char_boundary(2400)].clone() }
+    let mem = workspace_memory_load(root)
+    let rules: Vec<str> = []
+    for e in mem.notes {
+        if rules.len() >= 12 { break }
+        rules.push(e.text.clone())
+    }
+    .Some(SuggestRequest {
+        bot_name: b.name.clone(),
+        bot_role: "",
+        user_prompt: move last_user,
+        assistant_reply: move last_reply,
+        workspace_rules: move rules
+    })
+}
+
+// Structured raw JSON reader for --suggest-next (up to 64 KiB, no 4 KiB display clipping).
+fn suggest_job_tick(mut job: HostJob) -> Option<Option<str>> needs { std.sys.Process, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now < job.started || now - job.started >= job.timeout_ns { return .Some(.None) }
+    if !job.eof {
+        let bytes = std.bytes.Bytes.new()
+        let n = try { job.child.read_stdout_within(mut bytes, 0)? } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => return .None
+            _ => return .Some(.None)
+        }
+        if n > 65536 - job.data.len() { return .Some(.None) }
+        if n > 0 {
+            for byte in bytes.view_of() { job.data.push(byte) }
+            return .None
+        }
+        job.eof = true
+    }
+    let status = try { job.child.wait_within(0)? } catch { _ => return .Some(.None) }
+    let .Some(exit) = status else { return .None }
+    let .Code(code) = exit else { return .Some(.None) }
+    if code != 0u8 { return .Some(.None) }
+    let raw = try { std.text.from_utf8(job.data)? } catch { _ => return .Some(.None) }
+    .Some(.Some(raw.clone()))
+}
+
+fn suggest_clear_parked_loading(mut s: State, key: str) {
+    for i in 0..s.parked.len() {
+        let pk = "${s.parked[i].bot.session}:${s.parked[i].bot.completions}"
+        if pk == key && s.parked[i].bot.suggestions.loading {
+            s.parked[i].bot.suggestions.loading = false
+            if s.parked[i].bot.suggestions.items.is_empty() {
+                s.parked[i].bot.suggestions.requested = false
+            }
+        }
+    }
+}
+
+fn suggest_step(mut jobs: Vec<HostJob>, mut s: State, exe: str, root: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    // Poll running suggestion job first
+    if !jobs.is_empty() {
+        let key = jobs[0].key.clone()
+        let expected_key = "${s.bot.session}:${s.bot.completions}"
+        if !s.fleet_session || key != expected_key || s.bot.stage != .Completed {
+            host_stop(mut jobs)
+            s.bot.suggestions.loading = false
+            suggest_clear_parked_loading(mut s, key)
+            return
+        }
+        let .Some(maybe_raw) = suggest_job_tick(mut jobs[0]) else { return }
+        host_stop(mut jobs)
+        s.bot.suggestions.loading = false
+        if maybe_raw is .Some(body) {
+            let resp = try { std.json.decode<SuggestResponse>(body)? } catch { _ => { s.refresh = true; return } }
+            s.bot.suggestions.query = resp.query.clone()
+            s.bot.suggestions.ctx_engine = resp.ctx_engine.clone()
+            s.bot.suggestions.turbo_ns = resp.turbo_ns.clone()
+            s.bot.suggestions.items = resp.items.clone()
+            s.bot.suggestions.active = 0
+            s.refresh = true
+        } else {
+            s.refresh = true
+        }
+        return
+    }
+    // Kick off a fresh background suggestion fetch when an active chat completes a turn
+    if !s.fleet_session || !s.bot.opened || s.bot.leaving || s.bot.stage != .Completed || s.bot.lines.is_empty() || quick_chat(s.bot) {
+        return
+    }
+    let same_turn = s.bot.suggestions.session == s.bot.session && s.bot.suggestions.turn == s.bot.completions
+    if same_turn && (s.bot.suggestions.requested || s.bot.suggestions.dismissed) { return }
+    if exe.is_empty() { return }
+    // Record attempt before validation so rejected turns never rescan every frame.
+    s.bot.suggestions = BotSuggestionState {
+        session: s.bot.session, turn: s.bot.completions,
+        loading: false, requested: true
+    }
+    let .Some(req) = suggest_build_request(s, root) else { return }
+    if !suggest_repository_turn(req) && !suggest_context_turn(req) { return }
+    let .Some(home) = sub_user_home() else { return }
+    let cmd = std.sys.command(exe)
+    cmd.args = ["--suggest-next"]
+    cmd.cwd = home.clone()
+    cmd.env = .Some(["HOME=${home}", "PATH=/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:${home}/.local/bin", "LC_ALL=en_US.UTF-8", "NO_COLOR=1"])
+    let child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true
+        })?
+    } catch { _ => return }
+    let payload = "${std.json.encode(req)}\n"
+    let wrote = try {
+        child.write_all(std.bytes.of_str(payload))?
+        true
+    } catch { _ => false }
+    if !wrote { child.abort(); return }
+    child.close_stdin()
+    s.bot.suggestions.loading = true
+    let key = "${s.bot.session}:${s.bot.completions}"
+    jobs.push(HostJob { child: move child, key, started: std.sys.Clock.now(), timeout_ns: 12_000_000_000u64 })
+    s.refresh = true
+}

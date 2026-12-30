@@ -1,0 +1,53 @@
+namespace substrate
+
+// Mirror packages/webflow-template-review-mcp/src/tools.ts. Health labels
+// describe Airtable states, not the vocabulary of either queue tool.
+fn wf_queue_statuses()->Vec<str> {["ready_to_review","in_review","changes_requested","approved","published"]}
+fn wf_queue_assignments()->Vec<str> {["any","assigned","unassigned"]}
+fn wf_queue_sorts()->Vec<str> {["submittedDate_desc","submittedDate_asc","decisionDate_desc","decisionDate_asc"]}
+
+fn wf_queue_schema(list:bool)->str {
+    let extra=if list {
+        "\"assigned\":{\"type\":\"string\",\"enum\":${std.json.encode(wf_queue_assignments())}}"
+    } else {
+        r#""include_completed":{"type":"boolean"},"include_feedback":{"type":"boolean"}"#
+    }
+    let max=if list {500u64} else {100u64}
+    "{\"type\":\"object\",\"properties\":{\"status\":{\"type\":\"string\",\"enum\":${std.json.encode(wf_queue_statuses())}},\"sort\":{\"type\":\"string\",\"enum\":${std.json.encode(wf_queue_sorts())}},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":${max}},${extra}},\"additionalProperties\":false}"
+}
+
+// Only translate unambiguous ready labels. Never fall back to an unfiltered
+// queue, or expand an individual Response to Review into changes_requested.
+fn wf_queue_args(name:str,args:std.json.Value)->Result<str,str> {
+    let list=name=="template_review_list_queue"
+    let .Object {keys,values}=args else {return .Err("Queue arguments must be an object.")}
+    let fields=Vec.new<str>()
+    for i in 0..keys.len() {
+        let key=keys[i]
+        let v=values[i]
+        let text=match v.as_str() {.Some(s)=>s,.None=>""}
+        let encoded=v.encode()
+        let ok=false
+        if key=="status" {
+            let status=match std.text.ascii_lower_str(text.trim()) {
+                "ready_for_review" | "ready for review" | "🆕ready for review" | "🆕 ready for review" => "ready_to_review"
+                _ => text.clone()
+            }
+            for allowed in wf_queue_statuses() {if status==allowed {ok=true}}
+            if !ok {return .Err("${name} [arguments] Use ready_to_review, in_review, changes_requested, approved or published as status.")}
+            encoded=std.json.encode(status)
+        } else if key=="assigned" && list {
+            for allowed in wf_queue_assignments() {if text==allowed {ok=true}}
+        } else if key=="sort" {
+            for allowed in wf_queue_sorts() {if text==allowed {ok=true}}
+        } else if key=="limit" {
+            let max=if list {500u64} else {100u64}
+            if v.as_u64() is .Some(n) {ok=n>=1 && n<=max}
+        } else if !list && (key=="include_completed" || key=="include_feedback") {
+            ok=v.as_bool().is_some()
+        }
+        if !ok {return .Err("${name} [arguments] Check filter names, values and limits against this queue tool's schema.")}
+        fields.push("${std.json.encode(key)}:${encoded}")
+    }
+    .Ok("{${std.text.join(fields,",")}}")
+}

@@ -1,0 +1,136 @@
+namespace substrate
+
+enum CustomOp {Look(u64),Demo(ReplyExpression),BackToEditor,ReplayDemo,Duplicate,Starter(u64),New,Edit,Cancel,Name(str),Role(str),Pause,Save}
+
+fn custom_action(mut s:State,stamp:u64,op:CustomOp,mut cmds:ui.Cmds<Msg>) {
+    if stamp!=s.service_token || !s.fleet_chat_enabled || s.local || s.fleet_session || s.custom.pending {return}
+    if op is .New || op is .Edit {
+        if s.custom.open || s.memory.load || s.memory.erase || s.memory.access.pending.is_some() || s.memory.slack {return}
+        if op is .Edit {
+            if !custom_owned(s,s.desk.active) {return}
+            let bot = s.fleet[s.desk.active]
+            s.custom.name = bot.name.clone()
+            s.custom.role = bot.soul.clone()
+            s.custom.paused = bot.paused
+            s.custom.id = bot.id.clone()
+        }
+        s.custom.open = true
+        s.service_token += 1
+        cmds.focus(ui.key("custom").child("name"))
+    } else if !s.custom.open {return}
+    else if op is .Look(n) {if !s.custom.demo.open {look_action(mut s,n,mut cmds)};return}
+    else if s.custom.dressing {if op is .Cancel {look_action(mut s,62,mut cmds)};return}
+    else if op is .ReplayDemo {
+        if !s.custom.demo.open || s.instant_ink || s.custom.demo.mode==.Still {return}
+        s.custom.demo=ReplyDemo {open:true,mode:s.custom.demo.mode,playing:true}
+        cmds.focus(ui.key("reply-demo").child("foot").child("play"))
+    }
+    else if op is .Demo(mode) {
+        s.custom.demo=ReplyDemo {open:true,mode:mode,playing:!s.instant_ink && mode!=.Still}
+        s.service_token+=1
+        cmds.focus(ui.key("reply-demo").child("modes").child(demo_label(mode)))
+    } else if s.custom.demo.open {
+        if !(op is .BackToEditor || op is .Cancel) {return}
+        s.custom.demo=ReplyDemo {}
+        s.service_token+=1
+        cmds.focus(ui.key("custom").child("preview").child("identity").child("tag"))
+    } else if op is .BackToEditor {return}
+    else if op is .Duplicate {custom_duplicate(mut s,mut cmds)}
+    else if op is .Starter(index) {custom_apply_starter(mut s,index)}
+    else if op is .Cancel {
+        if s.custom.id.is_empty() && !s.custom.copying {cmds.focus(ui.key("fleet").child("roster").child("group").child("new-bot"))}
+        else {cmds.focus(ui.key("fleet").child("reader").child("identity").child("edit-bot"))}
+        s.custom = CustomEditor {ready:s.custom.ready,file:s.custom.file.clone()}
+        s.service_token += 1
+    } else {
+        s.custom.note = ""
+        if op is .Name(text) {s.custom.name = text.clone()}
+        if op is .Role(text) {s.custom.role = text.clone()}
+        if op is .Pause && !s.custom.id.is_empty() {s.custom.paused = !s.custom.paused}
+        if op is .Save {
+            s.custom.note = custom_problem(s)
+            s.custom.pending = s.custom.note.is_empty()
+        }
+    }
+    s.refresh = true
+}
+
+fn custom_role_counter(role:str) -> str {
+    let count = output_units(role)
+    "${count} / 240"
+}
+
+fn custom_view(s:State,mut v:ui.View<Msg>) {
+    if s.custom.dressing {dressing_view(s,mut v);return}
+    if s.custom.demo.open {reply_demo_view(s,mut v);return}
+    let e = s.custom
+    let creating = e.id.is_empty()
+    let paused = !creating && s.desk.active<s.fleet.len() && s.fleet[s.desk.active].paused
+    let changed = !creating && e.paused!=paused
+    let stamp = s.service_token
+    let plain = action_style(mut v,CHROME,INK,13.0,true)
+    let title = label_style(mut v,20.0,INK,true)
+    let label = label_style(mut v,13.0,INK,true)
+    let body = label_style(mut v,13.0,BODY,false)
+    let hint = label_style(mut v,12.5,MUTED,false)
+    let input = v.style(ui.Style {bg:.Some(rgb(OB_CARD_SURFACE)),border_w:1.0,border:.Some(rgb(LINE)),color:.Some(rgb(INK)),font:font(14.0,false),radius:8.0,pad:ui.Insets.xy(10.0,6.0),caret_ink:.Some(rgb(OB_PROGRESS_FG))})
+    let outline_btn = v.style(ui.Style {bg:.Some(rgb(PAPER)),hover_bg:.Some(rgb(WASH)),pressed_bg:.Some(rgb(ACTIVE)),border_w:1.0,border:.Some(rgb(OB_NEUTRAL_BORDER)),color:.Some(rgb(OB_PROGRESS_FG)),font:font(12.5,true),radius:7.0,pad:ui.Insets.xy(10.0,5.0)})
+    let issue = custom_problem(s)
+    v.key(.Escape,ui.Mods {},.Fleet(.Custom(stamp,.Cancel)))
+    v.key(.Char(113u32),ui.Mods {cmd:true},.Quit)
+    let inset=std.num.max(26.0f32,(v.width()-640.0)*0.5)
+    let margin=std.num.max(0.0f32,(v.height()-540.0)*0.5)
+    v.col("custom",ui.Box {h:.Fill,gap:10.0,pad:ui.Insets {left:inset,right:inset,top:38.0+margin,bottom:18.0+margin},style:surface(mut v,PAPER,0.0)}) {mut v =>
+        v.row("header",ui.Box {align:.Center,gap:12.0}) {mut v =>
+            v.text("heading",if e.copying {"Duplicate bot"} else if creating {"New bot"} else {"Edit bot"},title)
+            v.space()
+            if !creating {
+                v.text("now","Currently",hint)
+                v.text("current",if paused {"Paused"} else {"Active"},label_style(mut v,13.0,if paused {0x87511c} else {BODY},true))
+                v.button_styled("duplicate","Duplicate",action_style(mut v,CHROME,LINK,13.0,true),.Fleet(.Custom(stamp,.Duplicate)))
+                v.describe(0u8,"Create a new bot from the saved role. The original stays unchanged.")
+            }
+        }
+        v.text_box("privacy",if s.autonomous {"Auto can read CTX and run Mac commands in chat. Roles save as plain text on this Mac and go to OpenAI when you chat. Leave out secrets."} else {"Saved as plain text on this Mac. Starting a chat shares the role with OpenAI. Leave out secrets."},.Fill,.Hug,body)
+        v.row("name-heading",ui.Box {align:.Center,gap:8.0}) {mut v =>
+            v.text("name-label","Name",label)
+            v.text("rules","1–32 letters (A–Z), digits, dots, dashes or underscores",hint)
+        }
+        v.field("name","Example: Finch",e.name,ui.FieldSpec {style:input,h:.Fixed(36.0)},{move q => Msg.Fleet(.Custom(stamp,.Name(move q)))})
+        v.row("role-heading",ui.Box {align:.Center,gap:8.0}) {mut v =>
+            v.text("role-label","Role",label)
+            
+            v.text("role-count",custom_role_counter(e.role),label_style(mut v,12.5,if output_units(e.role)>240 {ALERT} else {MUTED},false))
+            v.describe(0u8,"Role character count. Maximum 240 characters.")
+        }
+        v.field("role","What should this bot help you with?",e.role,ui.FieldSpec {style:input,h:.Fixed(36.0)},{move q => Msg.Fleet(.Custom(stamp,.Role(move q)))})
+        if creating && !e.copying {custom_starters(s,mut v)}
+        v.scroll("preview",ui.Box {h:.Fill,gap:8.0}) {mut v =>
+            if !e.note.is_empty() {v.text_box("error",e.note,.Fill,.Hug,label_style(mut v,13.0,ALERT,true))}
+            else if !issue.is_empty() && !e.name.is_empty() {v.text_box("hint",issue,.Fill,.Hug,hint)}
+            v.row("identity",ui.Box {gap:10.0,pad:ui.Insets {left:12.0,right:12.0,top:10.0,bottom:10.0},align:.Center,style:ob_card_style(mut v,OB_CARD_SURFACE,10.0)}) {mut v =>
+                editor_avatar(s,mut v)
+                v.col("details",ui.Box {w:.Fill,gap:3.0}) {mut v =>
+                    v.text("name",if e.name.is_empty() {"Your new bot"} else {fit(mut v,e.name,v.width()-2.0*inset-280.0,13.0,true)},label)
+                    v.text("state",if creating {"Starts active · no connections"} else if e.paused {"Paused after saving"} else {"Active after saving"},hint)
+                }
+                v.button_styled("dress","Dress up",outline_btn,.Fleet(.Custom(stamp,.Look(64))))
+                v.button_styled("tag","Preview reply",outline_btn,.Fleet(.Custom(stamp,.Demo(.Wave))))
+                v.describe(0u8,"Preview sample reply motion locally without sending a message")
+            }
+            if v.measure_text(e.role,font(14.0,false)) > v.width()-2.0*inset-22.0 {v.text_box("instructions",e.role,.Fill,.Hug,body)}
+            if e.copying {v.text_box("copy","Only the role is copied. The new bot starts active with no chats or connections.",.Fill,.Hug,hint)}
+            if !creating {
+                let status = if changed {if e.paused {"Saving pauses new chats. Existing chats stay on this Mac."} else {"Saving resumes this bot. No chat starts automatically."}}
+                    else if paused {"This bot is paused. Choose Resume bot, then save to start new chats."} else {"This bot is active. Pausing takes effect when you save."}
+                v.text_box("status",status,.Fill,.Hug,if changed {label} else {hint})
+            }
+        }
+        v.row("actions",ui.Box {gap:8.0,align:.Center}) {mut v =>
+            if !creating {v.button_styled("pause",if changed {"Undo status change"} else if e.paused {"Resume bot"} else {"Pause bot"},plain,.Fleet(.Custom(stamp,.Pause)))}
+            v.space()
+            v.button_styled("cancel","Cancel",plain,.Fleet(.Custom(stamp,.Cancel)))
+            v.button_styled("save",if creating {"Create bot"} else if changed {if e.paused {"Save and pause"} else {"Save and resume"}} else {"Save changes"},bot_primary(mut v),.Fleet(.Custom(stamp,.Save)))
+        }
+    }
+}

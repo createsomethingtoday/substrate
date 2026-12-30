@@ -1,0 +1,188 @@
+namespace substrate
+
+// Neither names nor results are runnable server definitions. Only these two
+// operations may read local material, after an explicit action in Connectors.
+struct LocalLookup {pending:str = "",query:str = "",digest:str = "",owner:str = "",note:str = ""}
+
+fn local_connector(provider:str) -> bool {
+    provider == "role-context" || provider == "repository-context" || mcp_extra_local(provider)
+}
+
+fn local_assigned(bot:FleetBot,provider:str) -> bool {
+    if !local_connector(provider) || !fleet_role_available(bot) || !inv_leaf(bot.folder) {return false}
+    if mcp_extra_local(provider) && provider != "chrome-devtools" {return mcp_source_assigned(bot,provider)}
+    for label in bot.connectors {if label == "MCP · ${provider}" {return true}}
+    false
+}
+
+fn local_bound(m:FleetMemory,bot:FleetBot) -> bool {
+    let provider = m.snapshot_provider
+    !m.detail && local_assigned(bot,provider) && m.access.owner == bot.id && m.access.provider == provider &&
+        m.lookup.owner == bot.id && m.lookup.pending.is_empty() && m.channels == m.status &&
+        !m.channels.trim().is_empty() && m.verified == output_digest(m.channels)
+}
+
+fn local_action(mut s:State,action:MemoryAction) {
+    if s.fleet_tab != 2 || s.memory.slack || s.memory.access.pending.is_some() ||
+        !s.memory.lookup.pending.is_empty() || s.memory.access.removing {return}
+    let bot = s.fleet[s.desk.active]
+    if action is .ScopedDigest(text) {
+        if !local_assigned(bot,"scoped-input") || text.len() > 128 {return}
+        if s.memory.snapshot_provider == "scoped-input" {grant_reset_snapshot(mut s.memory)}
+        s.memory.lookup.digest = text.clone()
+        s.memory.lookup.note = ""
+    }
+    if action is .LocalQuery(text) {
+        if !local_assigned(bot,"repository-context") || text.len() > 512 {return}
+        if s.memory.snapshot_provider == "repository-context" {grant_reset_snapshot(mut s.memory)}
+        s.memory.lookup.query = text.clone()
+        s.memory.lookup.note = ""
+    }
+    if action is .LocalRead(provider) && local_assigned(bot,provider) {
+        grant_reset_snapshot(mut s.memory)
+        s.mcp_generation += 1
+        s.memory.lookup.owner = bot.id.clone()
+        s.memory.lookup.pending = provider.clone()
+        s.memory.lookup.note = "Connecting to local MCP…"
+        s.memory.snapshot_provider = provider.clone()
+        s.memory.access.provider = provider.clone()
+        s.memory.access.owner = bot.id.clone()
+        s.memory.access.note = ""
+    }
+}
+
+fn local_role(root:str,bot:FleetBot) -> Option<str> needs {std.sys.Fs,std.os.Libc} {
+    if !local_assigned(bot,"role-context") {return .None}
+    let dir = "${root}/${bot.folder}"
+    try {
+        if std.sys.Fs.resolve(dir)? != dir || !(std.sys.Fs.lstat(dir)?.kind is .Dir) {return .None}
+        let meta = std.json.decode<std.json.Value>(sub_artifact("${dir}/bot.json",65536)?)?
+        if !unique_object_tree(meta) || rpc_text(meta,"id") != bot.id || rpc_text(meta,"name") != bot.name {return .None}
+        let path = "${dir}/ROLE-CONTEXT.md"
+        let info = std.sys.Fs.lstat(path)?
+        if !(info.kind is .File) {return .None}
+        {
+            let links = try {std.sys.stat_nlink(std.os.lstat(path)?)} catch {_ => 0u64}
+            if links != 1 {return .None}
+        }
+        let body = sub_artifact(path,16384)?
+        if std.sys.Fs.lstat(path)? != info {return .None}
+        if body.trim().is_empty() || std.json.encode(body).len() > 24000 {return .None}
+        for c in body.chars() {
+            if (c < 32 && c != 10 && c != 9) || (c >= 127 && c <= 159) || (c >= 8234 && c <= 8238) || (c >= 8294 && c <= 8297) {return .None}
+        }
+        .Some(move body)
+    } catch {_ => .None}
+}
+
+@derive(std.Json)
+struct RepoRow {path:str,blob:str,mode:str,bytes:u64,kind:str}
+@derive(std.Json)
+struct RepoCatalog {revision:str,files:Vec<RepoRow>}
+
+// Read the existing approved catalog locally. Search paths, never contents.
+// No Python reader, imported command, repository traversal or remote query.
+fn catalog_paths(raw:str,digest:str,revision:str,query:str) -> Option<str> {
+    let term = std.text.ascii_lower_str(query.trim())
+    if term.is_empty() || term.len() > 512 || revision.len() != 40 || output_digest(raw) != digest {return .None}
+    for c in revision.chars() {if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) {return .None}}
+    let doc = try {std.json.decode<RepoCatalog>(raw)?} catch {_ => return .None}
+    if doc.revision != revision {return .None}
+    let found = 0u64
+    let result = "Indexed revision ${revision}"
+    for row in doc.files {
+        if row.path.len() > 512 || !detail_text_valid(row.path) || row.path.contains("\n") || row.path.starts_with("/") ||
+            !std.text.ascii_lower_str(row.path).contains(term) {continue}
+        result.push("\n${row.path}")
+        found += 1
+        if found == 5 {break}
+    }
+    if found == 0 {return .None}
+    .Some(move result)
+}
+
+fn local_repository(home:str,query:str) -> Option<str> needs {std.sys.Fs} {
+    if query.trim().is_empty() {return .None}
+    try {
+        let reader = std.sys.Fs.resolve("${home}/.local/bin/cs-complete-search")?
+        let dir = std.path.parent(reader)?
+        let revision = sub_artifact("${dir}/revision.txt",64)?.trim().clone()
+        if !dir.ends_with("/candidates/${revision}") {return .None}
+        let digest = sub_artifact("${dir}/approved-manifest.sha256",80)?.trim().clone()
+        catalog_paths(sub_artifact("${dir}/manifest.json",8388608)?,digest,revision,query)
+    } catch {_ => .None}
+}
+
+fn local_finish(mut m:FleetMemory,result:Option<str>) {
+    m.lookup.pending = ""
+    if result is .Some(text) {
+        m.channels = text.clone()
+        m.status = text.clone()
+        m.verified = output_digest(text)
+        m.lookup.note = ""
+    } else {
+        m.lookup.note = mcp_unavailable(m.snapshot_provider)
+    }
+}
+
+
+fn local_panel(s:State,mut v:ui.View<Msg>,bot:FleetBot,owner:str) {
+    let caption = label_style(mut v,13.0,MUTED,false)
+    let title = label_style(mut v,15.0,INK,true)
+    let button = action_style(mut v,PAPER,INK,13.0,true)
+    let busy = s.memory.slack || s.memory.access.pending.is_some() || !s.memory.lookup.pending.is_empty() || s.memory.access.removing
+    for provider in ["role-context","repository-context","scoped-input","canon-todo","delivery-evidence","chrome-devtools"] {
+        if !local_assigned(bot,provider) {continue}
+        let scoped = provider == "scoped-input"
+        v.col(provider,ui.Box {w:.Fill,gap:8.0,pad:ui.Insets.xy(12.0,12.0),style:surface(mut v,CHROME,10.0)}) {mut v =>
+            v.text("heading",grant_name(provider),title)
+            v.text_box("scope",mcp_hint(provider),.Fill,.Hug,caption)
+            if !busy {
+                if scoped {
+                    let key = owner.clone()
+                    let input = field_style(mut v,PAPER,14.0)
+                    v.field("digest","Approved SHA-256",s.memory.lookup.digest,ui.FieldSpec {style:input,h:.Fixed(34.0)},{move q => Msg.Fleet(.Memory(key.clone(),.ScopedDigest(move q)))})
+                    v.on_key(.Enter,ui.Mods {},.Fleet(.Memory(owner.clone(),.LocalRead(provider.clone()))))
+                }
+                if provider == "repository-context" {
+                    let key = owner.clone()
+                    let input = field_style(mut v,PAPER,14.0)
+                    v.field("query","Search repository paths",s.memory.lookup.query,ui.FieldSpec {style:input,h:.Fixed(34.0)},{move q => Msg.Fleet(.Memory(key.clone(),.LocalQuery(move q)))})
+                    v.on_key(.Enter,ui.Mods {},.Fleet(.Memory(owner.clone(),.LocalRead(provider.clone()))))
+                }
+                v.button_styled("read",mcp_local_button(provider),button,.Fleet(.Memory(owner.clone(),.LocalRead(provider.clone()))))
+            }
+            if s.memory.snapshot_provider == provider {
+                if !s.memory.lookup.note.is_empty() {v.text_box("note",s.memory.lookup.note,.Fill,.Hug,caption)}
+                if s.memory.lookup.pending == provider {
+                    v.button_styled("cancel","Cancel",button,.Fleet(.Memory(owner.clone(),.CancelLocal)))
+                }
+                if local_bound(s.memory,bot) {
+                    v.text_box("result",s.memory.channels,.Fill,.Hug,label_style(mut v,14.0,INK,false))
+                    if scoped {v.text_box("private","Private preview only. Sharing is unavailable.",.Fill,.Hug,caption)}
+                    else if !busy {v.button_styled("share",if s.memory.share {"Remove tool"} else {"Review in Chat"},button,.Fleet(.Memory(owner.clone(),.Share)))}
+                }
+            }
+        }
+    }
+}
+
+fn connector_support(bot:FleetBot,label:str) -> str {
+    if bot.paused {return "Paused"}
+    if label == "MCP · role-context" && local_assigned(bot,"role-context") {return "Local document preview"}
+    if label == "MCP · repository-context" && local_assigned(bot,"repository-context") {return "Local path search"}
+    if label.starts_with("MCP · ") {
+        let key = label["MCP · ".len()..]
+        if mcp_extra_local(key) && local_assigned(bot,key) {return mcp_local_button(key)}
+        if ext_provider(key) && profile_eligible(bot,key) {return "Read-only · Verify in Substrate"}
+    }
+    for service in ["slack","linear","notion","google"] {
+        if !profile_eligible(bot,service) {continue}
+        let name = if service == "google" {"Google"} else {grant_name(service)}
+        if label == name || label == "${name} (${grant_slots(bot,service)})" ||
+            (service == "notion" && (label == "MCP · Notion" || label == "MCP · notion")) {
+            return "Read-only · Verify in Substrate"
+        }
+    }
+    "Assignment only · Unavailable in Blood"
+}

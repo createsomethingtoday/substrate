@@ -1,0 +1,36 @@
+namespace substrate
+
+test "device native target is always inside a supported main display" {
+    assert device_target_ok(0,0,1440,900)
+    assert device_target_ok(1439,899,1440,900)
+    assert !device_target_ok(1440,899,1440,900)
+    assert !device_target_ok(1439,900,1440,900)
+    assert !device_size_ok(0,900)
+    assert !device_size_ok(4097,1)
+    assert !device_size_ok(4096,3000)
+    assert !device_size_ok(18446744073709551615u64,2)
+}
+
+test "device native capture converts colors with top left origin and rejects wrong geometry" {
+    let px = [1u8,2,3,255,4,5,6,255,7,8,9,255,10,11,12,255]
+    let .Some(bytes) = frame_png(2,2,px) else {assert false;return}
+    let .Some(frame) = device_frame_from_png(bytes,2,2) else {assert false;return}
+    assert frame.width == 2 && frame.height == 2 && frame.pixels == px
+    assert device_frame_from_png(bytes,2,1).is_none()
+    assert device_frame_from_png(bytes,1,2).is_none()
+    assert device_frame_from_png(b"invalid",2,2).is_none()
+}
+
+test "device native capture resamples retina pixels into logical points" {
+    let px = [8u8,64,250,255,8,64,250,255,8,64,250,255,8,64,250,255]
+    let .Some(bytes) = frame_png(2,2,px) else {assert false;return}
+    let .Some(frame) = device_frame_from_png(bytes,1,1) else {assert false;return}
+    assert frame.width == 1 && frame.height == 1 && frame.pixels == [8u8,64,250,255]
+}
+
+test "device native rejects self and unresolved pointer targets" {
+    assert !device_external(123,123)
+    assert !device_external(0,123)
+    assert !device_external(-1,123)
+    assert device_external(222,123)
+}

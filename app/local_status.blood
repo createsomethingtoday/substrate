@@ -1,0 +1,75 @@
+namespace substrate
+
+fn status_button() -> ui.Id {
+    bot_page().child("bot-input").child("buttons").child("status")
+}
+
+fn status_available(s:State) -> bool {
+    let b = s.bot
+    s.fleet_session && usage_available(b) && (b.stage == .Ready || b.stage == .Completed || bot_busy(b))
+}
+
+// Read only the active turn's flags and last line. Delta counts can include earlier turns.
+fn local_phase(b:BotChat) -> str {
+    if b.stage == .Queued {return "Queued on this Mac"}
+    if b.stage == .Stopping {return "Waiting for cancellation"}
+    if b.stage == .Completed {return "Reply received"}
+    if b.stage != .Sending {return "Ready for a message"}
+    if !b.acknowledged {return "Waiting for Codex to accept"}
+    if !b.started {return "Accepted by Codex"}
+    if !b.lines.is_empty() && !b.lines[b.lines.len()-1].author.is_empty() {return "Receiving reply"}
+    "Waiting for the first reply text"
+}
+
+fn first_reply_delay(ms:u64) -> str {
+    if ms<1000 {return "${ms} ms"}
+    let tenths = ms/100 + (if ms%100>=50 {1u64} else {0u64})
+    "${tenths/10}.${tenths%10} s"
+}
+
+// Each bar records a provider event. No idle clock or simulated progress.
+fn session_signal(mut v:ui.View<Msg>,b:BotChat) {
+    let complete = b.stage == .Completed
+    let active = b.stage == .Sending
+    let level = if complete {4u64} else if !active {0u64} else if b.first_text_ms.is_some() {3u64}
+        else if b.started {2u64} else if b.acknowledged {1u64} else {0u64}
+    v.row("events",ui.Box {w:.Fixed(18.0),align:.Center,gap:2.0,h:.Fixed(16.0)}) {mut v =>
+        v.decorative()
+        for i in 0..4 {
+            let rise = std.num.clamp(v.spring("event-${i}",if i < level {1.0} else {0.0},motion.SWIFT),0.0,1.0)
+            let color = if i >= level {0xc8d1dc} else if complete {0x197253} else {LINK}
+            v.rect("bar-${i}",ui.Box {w:.Fixed(3.0),h:.Fixed(3.0+rise*(4.0+2.0*i.to_f32())),style:surface(mut v,color,1.5)})
+        }
+    }
+}
+
+fn local_status_detail(mut v:ui.View<Msg>,b:BotChat) {
+    let caption = label_style(mut v,12.5,0x475567,false)
+    let strong = label_style(mut v,13.0,INK,true)
+    v.col("local",ui.Box {style:surface(mut v,CHROME,11.0),pad:ui.Insets.xy(12.0,10.0),gap:5.0}) {mut v =>
+        v.row("heading",ui.Box {align:.Center,gap:5.0}) {mut v =>
+            session_signal(mut v,b)
+            v.text("title",if b.stage == .Completed {"Reply received"} else {"Session status"},strong)
+            v.space()
+            if b.first_text_ms is .Some(ms) && b.stage != .Queued {v.text("latency","First text in ${first_reply_delay(ms)}",caption)}
+            else {v.text("shortcut","⌘I",caption)}
+        }
+        let phase = local_phase(b)
+        if b.stage != .Completed {v.text("phase",phase,strong)}
+        let replies = if b.completions == 1 {"1 reply"} else {"${b.completions} replies"}
+        let messages = if b.requests == 1 {"1 request"} else {"${b.requests} requests"}
+        v.text("counts","This session   ·   ${messages}   ·   ${replies}",caption)
+        let context = if b.usage.used == 0 {"Context not reported"} else {"Last context · ${usage_context(b.usage)}"}
+        v.text_box("context",context,.Fill,.Hug,caption)
+    }
+}
+
+fn local_status_button(mut v:ui.View<Msg>,b:BotChat,label:str,small:bool,at:Visit,stamp:u64) {
+    let hovered = v.is_hovered(status_button())
+    let wash = v.spring("local-wash",if b.status_open {1.0} else if hovered {0.65} else {0.0},motion.SWIFT)
+    let style = v.style(ui.Style {bg:.Some(motion_mix(PAPER,0xe4edfa,wash)),pressed_bg:.Some(rgb(ACTIVE)),
+        color:.Some(motion_mix(MUTED,LINK,wash)),font:font(if small {12.0} else {13.0},false),
+        radius:8.0,pad:ui.Insets.xy(8.0,6.0)})
+    v.button_styled("status",label,style,.Bot(at,stamp,.Status))
+    v.describe(if b.status_open {ui.EXPANDED} else {0u8},"Toggle local status with Command I. No provider request.")
+}

@@ -1,0 +1,315 @@
+namespace substrate
+
+@derive(Copy,Eq)
+enum GuideAction { SignIn, CancelLogin, EditStarter(u64), ResetStarter(u64), Starter(u64), UseStarter(u64), Canon, Show, Skip, Back, Next, Create }
+
+struct Onboarding {
+    setup:FirstSetup=FirstSetup {}
+    held:str = ""
+    held_owner:str = ""
+    held_folder:str = ""
+    held_revision:u64 = 0
+    starter:u64 = 0
+    editing:bool = false
+    prompts:Vec<str> = []
+    overflow:Vec<bool> = []
+    context:ContextSetup=ContextSetup {}
+    enabled:bool = false
+    open:bool = false
+    step:u64 = 0
+    pending:bool = false
+    remembered:bool = false
+    failed:bool = false
+}
+
+// A private, empty directory records a single bit. Never rewrite workspace
+// data or follow a redirected marker, even on concurrent dismissal.
+const GUIDE_SEEN:str = "workspace-guide-v1.seen"
+
+fn onboarding_start(mut s:State,root:str) needs {std.sys.Fs} {
+    if !s.autonomous || !s.fleet_chat_enabled || s.fleet.is_empty() || s.local || s.fleet_session {return}
+    let seen = archive_directory(root) && archive_directory("${root}/${GUIDE_SEEN}")
+    let first = !seen && !s.inbox.open && !s.recovery.failed && s.recovery.previous.revision==0
+    s.onboarding = Onboarding {enabled:true,open:first,remembered:seen}
+}
+
+fn onboarding_disk(mut s:State,root:str) needs {std.sys.Fs} {
+    if !s.onboarding.pending || !s.onboarding.enabled {return}
+    s.onboarding.pending = false
+    let marker = "${root}/${GUIDE_SEEN}"
+    let _ = try {
+        if !std.sys.Fs.exists(root)? {std.sys.Fs.create_dir_mode(root,448u32)?}
+        if archive_directory(root) {std.sys.Fs.create_dir_mode(marker,448u32)?}
+        true
+    } catch {_ => false}
+    s.onboarding.remembered = archive_directory(root) && archive_directory(marker)
+    s.onboarding.failed = !s.onboarding.remembered
+    s.refresh = true
+}
+
+fn guide_can_create(s:State) -> bool {
+    s.onboarding.step==2 && s.fleet_chat_enabled && s.custom.ready && !s.custom.pending && !s.totals.open &&
+        !s.memory.load && !s.memory.erase && s.memory.access.pending.is_none() && !s.memory.slack && s.fleet.len()<MAX_SPACES
+}
+
+fn onboarding_action(mut s:State,op:GuideAction,mut cmds:ui.Cmds<Msg>) {
+    if !s.onboarding.enabled || s.custom.open || s.fleet_session || s.inbox.open || s.saved.open || s.compact.open || s.aside.shown {return}
+    if s.onboarding.open && s.onboarding.setup.waiting && (op==.Skip || op==.Next) {
+        setup_action(mut s,.CancelLogin)
+    }
+    if op==.Show {
+        if s.onboarding.open {return}
+        s.onboarding.editing=false
+        s.onboarding.open = true
+        s.onboarding.step = 0
+    } else if !s.onboarding.open {return}
+    else if op==.SignIn || op==.CancelLogin {
+        setup_action(mut s,op)
+        return
+    }
+    else if op is .EditStarter(n) {
+        if !guide_can_chat(s) || n>=3 || n!=s.onboarding.starter {return}
+        s.onboarding.editing=!s.onboarding.editing
+        let row=ui.key("guide").child("lesson-2").child("starters").child("edit")
+        cmds.focus(row.child(if s.onboarding.editing {"prompt-${n}"} else {"toggle"}))
+        return
+    }
+    else if op is .ResetStarter(n) {
+        if n>=3 || n!=s.onboarding.starter || !guide_can_chat(s) || s.onboarding.prompts.is_empty() {return}
+        s.onboarding.prompts[n]=starter_text(n)
+        s.onboarding.overflow[n]=false
+        s.onboarding.editing=false
+        cmds.focus(ui.key("guide").child("lesson-2").child("starters").child("edit").child("toggle"))
+        return
+    }
+    else if op is .Starter(n) {
+        if guide_can_chat(s) && n<3 {s.onboarding.starter=n;s.onboarding.editing=false}
+        return
+    } else if op==.Canon || op is .UseStarter(_) {
+        let .Some(i)=guide_canon(s) else {return}
+        if !guide_can_chat(s) {return}
+        if op is .UseStarter(n) {if n>=3 || n!=s.onboarding.starter || !starter_valid(s) {return}}
+        s.onboarding.open=false
+        s.onboarding.pending=!s.onboarding.remembered
+        fleet_action(mut s,.Pick(i),mut cmds)
+        fleet_action(mut s,.Tab(4),mut cmds)
+        if op is .UseStarter(_) {hold_starter(mut s)}
+        cmds.focus(ui.key("fleet").child("reader").child("chat-actions").child("continue"))
+        return
+    }
+    else if op==.Create {
+        if !guide_can_create(s) {return}
+        let stamp = s.service_token
+        custom_action(mut s,stamp,.New,mut cmds)
+        if s.custom.open {
+            s.sidebar = true
+            s.onboarding.open = false
+            s.onboarding.pending = !s.onboarding.remembered
+        }
+        return
+    }
+    else if op==.Skip || (op==.Next && s.onboarding.step==2) {
+        s.onboarding.open = false
+        s.onboarding.pending = !s.onboarding.remembered
+        cmds.focus(guide_button(s))
+        return
+    } else if op==.Back {
+        s.onboarding.editing=false
+        if s.onboarding.step>0 {s.onboarding.step-=1}
+    } else if op==.Next {s.onboarding.step+=1}
+    cmds.focus(ui.key("guide").child("actions").child(if guide_can_chat(s) {"use"} else {"next"}))
+}
+
+fn guide_button(s:State) -> ui.Id {
+    let controls = fleet_controls(s)
+    if s.sidebar {controls.child("group").child("guide")} else {controls.child("guide")}
+}
+
+fn onboarding_help(s:State,mut v:ui.View<Msg>) {
+    let style = action_style(mut v,if s.sidebar {CHROME} else {WASH},INK,13.0,false)
+    v.button_styled("guide","Guide",style,.Guide(.Show))
+    v.describe(0u8,"Review model selection, Auto tools and what goes to OpenAI")
+}
+
+// Native geometry keeps the welcome companion crisp at every window size.
+// Expressions change only with deliberate interaction: no looping motion,
+// timers or extra tab stops, including when reduced motion is preferred.
+fn guide_companion(mut v:ui.View<Msg>,step:u64) {
+    let watching = v.is_hovered(ui.key("guide").child("greeting").child("companion")) ||
+        v.is_hovered(ui.key("guide").child("actions").child("next"))
+    let eye = surface(mut v,0xffe6b2,3.0)
+    let shell = surface(mut v,0x393d38,16.0)
+    let face = surface(mut v,0x65735e,10.0)
+    v.col("companion",ui.Box {w:.Fixed(50.0),h:.Fixed(50.0),gap:3.0,align:.Center,justify:.Center,style:shell}) {mut v =>
+        v.decorative()
+        v.rect("antenna",ui.Box {w:.Fixed(if watching {14.0} else {8.0}),h:.Fixed(3.0),style:eye})
+        v.col("face",ui.Box {w:.Fixed(40.0),h:.Fixed(30.0),align:.Center,justify:.Center,gap:5.0,style:face}) {mut v =>
+            v.row("eyes",ui.Box {w:.Fill,justify:.Center,gap:12.0,align:.Center}) {mut v =>
+                v.rect("left",ui.Box {w:.Fixed(5.0),h:.Fixed(if watching {10.0} else {7.0}),style:eye})
+                v.rect("right",ui.Box {w:.Fixed(if step==2 {8.0} else {5.0}),h:.Fixed(if step==2 && !watching {3.0} else if watching {10.0} else {7.0}),style:eye})
+            }
+            v.rect("smile",ui.Box {w:.Fixed(if step==2 {13.0} else {8.0}),h:.Fixed(2.0),style:eye})
+        }
+    }
+}
+
+fn onboarding_view(s:State,mut v:ui.View<Msg>) {
+    let step = s.onboarding.step
+    let setup = s.onboarding.setup
+    let first = step==0 && setup.enabled
+    let small = v.height()<580.0 || v.width()<700.0
+    let pad = std.num.max(24.0,(v.width()-570.0)*0.5)
+    let top = if small {24.0} else {std.num.max(32.0,(v.height()-480.0)*0.5)}
+    let title = label_style(mut v,if small {24.0} else {30.0},INK,true)
+    let body = label_style(mut v,if small {15.0} else {17.0},BODY,false)
+    let meta = label_style(mut v,13.0,MUTED,false)
+    let accent = label_style(mut v,14.0,INK,true)
+    let quiet = action_style(mut v,CHROME,INK,13.0,true)
+    v.key(.Escape,ui.Mods {},.Guide(.Skip))
+    v.key(.Char(113u32),ui.Mods {cmd:true},.Quit)
+    v.col("guide",ui.Box {h:.Fill,pad:ui.Insets {left:pad,right:pad,top:top,bottom:top-8.0},gap:if small {12.0} else {16.0},style:surface(mut v,PAPER,0.0)}) {mut v =>
+        v.row("heading",ui.Box {align:.Center,gap:8.0}) {mut v =>
+            v.text("brand","Substrate",label_style(mut v,14.0,INK,true))
+            v.text("step","Getting acquainted · ${step+1} of 3",meta)
+            v.space()
+            v.button_styled("skip",if s.onboarding.remembered {"Close"} else {"Skip guide"},quiet,.Guide(.Skip))
+        }
+        v.row("progress",ui.Box {gap:5.0}) {mut v =>
+            for i in 0..3u64 {
+                v.rect("part-${i}",ui.Box {w:.Fill,h:.Fixed(3.0),style:surface(mut v,if i<=step {LINK} else {LINE},1.5)})
+            }
+        }
+        v.row("greeting",ui.Box {align:.Center,gap:14.0}) {mut v =>
+            if guide_canon(s) is .Some(i) {fleet_face(s,mut v,i,50.0)} else {guide_companion(mut v,step)}
+            v.col("hello",ui.Box {w:.Fill,gap:4.0}) {mut v =>
+                v.text("welcome",if first {"Hi, I’m Canon. Let’s get set up."} else if step==0 {if guide_canon(s).is_some() {"Hi, I’m Canon. Let’s meet the team."} else {"Hi! Let’s find your teammate."}} else if step==1 {"Here’s what I can do."} else if guide_can_chat(s) {"Want to try a task together?"} else {"Let’s make a bot of your own."},label_style(mut v,if small {17.0} else {21.0},INK,true))
+            }
+        }
+        v.scroll("lesson-${step}",ui.Box {w:.Fill,h:.Fill,gap:if (first || step==1) && small {6.0} else if first || step==1 {10.0} else {14.0},pad:ui.Insets {top:6.0}}) {mut v =>
+            if first {
+                v.text("title",if !setup.ready {"Chat is unavailable"} else if setup.waiting {"Finish in your browser"} else if setup.detected {"Saved sign-in found"} else {"Connect ChatGPT"},title)
+                v.row("runtime",ui.Box {w:.Fill,align:.Center,gap:8.0,pad:ui.Insets.xy(12.0,8.0),style:surface(mut v,CHROME,8.0)}) {mut v =>
+                    v.text("version","Codex ${SUB_CLI}",accent)
+                    v.space()
+                    v.text("source",if !setup.ready {"Couldn’t verify"} else if setup.bundled {"Included with Substrate"} else {"Installed on this Mac"},label_style(mut v,13.0,if setup.ready {BODY} else {ALERT},false))
+                }
+                if !setup.ready {
+                    v.text_box("repair","Replace Substrate with a fresh copy from a trusted source, then reopen it. You can still explore your bots offline.",.Fill,.Hug,body)
+                } else if setup.waiting {
+                    v.text_box("waiting","Sign in with ChatGPT, then come back here. Leaving this step cancels sign-in.",.Fill,.Hug,body)
+                } else {
+                    if !setup.note.is_empty() {v.text_box("result",setup.note,.Fill,.Hug,accent)}
+                    else if setup.detected {
+                        v.text_box("detected","Continue to your first chat and choose “Check sign-in” to verify your account with OpenAI.",.Fill,.Hug,body)
+                    } else {
+                        v.text_box("offline","Sign in to chat, or continue offline and return to Guide when you’re ready.",.Fill,.Hug,body)
+                    }
+                    v.text_box("profile","Signing in opens your browser and creates a separate profile on this Mac. Starter bots use it unless they already have a saved choice.",.Fill,.Hug,meta)
+                }
+            } else if step==0 {
+                v.text("title","Choose a teammate",title)
+                v.text_box("body","Pick a bot in the sidebar. Read Soul to see how it works, then open Chat and choose Continue.",.Fill,.Hug,body)
+                v.text("label","Which model answers?",accent)
+                v.text_box("detail","Choose “Check sign-in” to verify your account with OpenAI. In “Models & usage”, you can change your saved choice. The default is Astra 6.3 Medium when available.",.Fill,.Hug,body)
+            } else if step==1 {
+                v.text("title","What Auto can do",title)
+                v.text_box("body","Auto can run commands and change files without asking.",.Fill,.Hug,body)
+                v.text("context","Project history",accent)
+                v.text_box("engine",context_summary(s.onboarding.context),.Fill,.Hug,body)
+                v.text("label","Sent to OpenAI",accent)
+                v.text_box("detail","Chat shares bot instructions and messages. Auto can share search matches, command output and requested previews.",.Fill,.Hug,body)
+                v.text("storage","Stored on this Mac",accent)
+                v.text_box("local","Drafts and saved chats are plain text. Keep secrets out.",.Fill,.Hug,body)
+            } else {
+                if guide_can_chat(s) {
+                    v.text("title","Write your first message",title)
+                    starter_view(s,mut v)
+                    v.text_box("detail",starter_hint(s),.Fill,.Hug,meta)
+                } else {
+                v.text("title","Try a first conversation",title)
+                v.text_box("body","In a new Chat, review the instructions and model before you choose Start chat. Type a question, then choose Send.",.Fill,.Hug,body)
+                v.col("example",ui.Box {gap:6.0,pad:ui.Insets.xy(16.0,12.0),style:surface(mut v,CHROME,10.0)}) {mut v =>
+                    v.text("label","Example prompt",accent)
+                    v.text_box("prompt","“Help me plan a 15-minute project kickoff. Give me three questions to ask the team.”",.Fill,.Hug,body)
+                }
+                v.text_box("again","Choose New bot to create a teammate and dress it up. You can reopen this guide from the bot list.",.Fill,.Hug,meta)
+                }
+            }
+        }
+        if s.onboarding.failed {v.text_box("failed","Couldn’t save your guide preference on this Mac.",.Fill,.Hug,meta)}
+        v.row("actions",ui.Box {align:.Center,gap:8.0}) {mut v =>
+            if first && setup.ready {
+                if setup.waiting {v.button_styled("cancel-login","Cancel sign-in",quiet,.Guide(.CancelLogin))}
+                else {
+                    let label=if setup.detected {"Add another account"} else if setup.note.is_empty() {"Sign in with ChatGPT"} else {"Try sign-in again"}
+                    v.button_styled("sign-in",label,if setup.detected {quiet} else {bot_primary(mut v)},.Guide(.SignIn))
+                }
+            }
+            if step>0 {v.button_styled("back","Back",quiet,.Guide(.Back))}
+            v.space()
+            if guide_can_chat(s) {v.button_styled("canon","Blank chat",action_style(mut v,0xeaf1ff,LINK,13.0,true),.Guide(.Canon))}
+            if guide_can_create(s) {v.button_styled("create","New bot",quiet,.Guide(.Create))}
+            if guide_can_chat(s) && !starter_valid(s) {v.button_styled("use","Draft with Canon",quiet,.Locked)}
+            else if guide_can_chat(s) {v.button_styled("use","Draft with Canon",bot_primary(mut v),.Guide(.UseStarter(s.onboarding.starter)))}
+            else if first && (!setup.ready || setup.waiting || !setup.detected) {v.button_styled("next",if setup.waiting {"Cancel and continue"} else {"Continue offline"},quiet,.Guide(.Next))}
+            else {v.button_styled("next",if step==0 {"Next · Auto tools"} else if step==1 {"Next · First chat"} else {"Done"},bot_primary(mut v),.Guide(.Next))}
+        }
+    }
+}
+
+fn guide_canon(s:State) -> Option<u64> {
+    for i in 0..s.fleet.len() {
+        let b=s.fleet[i]
+        if (starter_coordinator(b) || (b.name=="Canon" && !b.folder.is_empty() && b.avatar=="5c472db2023283b2")) &&
+           i<s.desk.spaces.len() && s.desk.spaces[i].entry.key=="fleet/${b.id}" && fleet_role_available(b) && !fleet_instructions(b,.None).is_empty() {return .Some(i)}
+    }
+    .None
+}
+
+fn guide_can_chat(s:State) -> bool {
+    !s.local && s.onboarding.step==2 && guide_canon(s).is_some() && s.fleet_chat_enabled && !s.totals.open &&
+        !s.fleet_session && s.bot.at.is_none() && s.bot.draft.is_empty() && quick_clean(s) &&
+        !s.memory.host && !s.memory.text_only && !restore_full(s) && s.parked.len()<4
+}
+
+fn starter_text(i:u64) -> str {
+    if i==0 {return "Help me plan a 15-minute project kickoff. Give me three questions to ask the team."}
+    if i==1 {return "Ask me which project to look up, then use CTX to summarize the latest decisions and open questions."}
+    if i==2 {return "Introduce yourself and help me choose a teammate for my first project. Ask what I’m working on."}
+    ""
+}
+
+// Guide edits belong to this window. Only the chosen draft enters Canon’s chat.
+fn starter_value(s:State) -> str {
+    let n=s.onboarding.starter
+    if n<s.onboarding.prompts.len() {return s.onboarding.prompts[n].clone()}
+    starter_text(n)
+}
+
+fn starter_edit(mut s:State,n:u64,value:str) {
+    if !s.onboarding.editing || !s.onboarding.enabled || !s.onboarding.open || !guide_can_chat(s) || n>=3 || n!=s.onboarding.starter ||
+        s.custom.open || s.inbox.open || s.saved.open || s.compact.open || s.aside.shown {return}
+    if s.onboarding.prompts.is_empty() {
+        for i in 0..3u64 {
+            s.onboarding.prompts.push(starter_text(i))
+            s.onboarding.overflow.push(false)
+        }
+    }
+    s.onboarding.overflow[n]=value.len()>MAX_INPUT
+    if !s.onboarding.overflow[n] {s.onboarding.prompts[n]=value.clone()}
+}
+
+fn starter_too_long(s:State) -> bool {
+    let n=s.onboarding.starter
+    n<s.onboarding.overflow.len() && s.onboarding.overflow[n]
+}
+
+fn starter_valid(s:State) -> bool {
+    !starter_too_long(s) && !starter_value(s).trim().is_empty()
+}
+
+fn starter_hint(s:State) -> str {
+    if starter_too_long(s) {return "That edit exceeded 4,096 bytes. Try a shorter message or reset."}
+    if !starter_valid(s) {return "Type a message or choose Blank chat."}
+    "Edits stay in this guide until you quit. Choose Send in chat to share."
+}

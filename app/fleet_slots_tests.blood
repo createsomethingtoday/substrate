@@ -1,0 +1,139 @@
+namespace substrate
+
+// Offline fixtures only: these checks never read credentials or local profiles.
+test "fleet account slots preserve the primary namespace and isolate every other scope" {
+    for provider in ["slack","linear","notion","google"] {
+        assert vault_slot_account("kata",provider,1) == vault_account("kata",provider)
+        assert vault_slot_account("kata",provider,2) == .Some("kata:${provider}:slot-2")
+        assert vault_slot_account("kata",provider,0).is_none()
+        assert vault_slot_account("kata",provider,1000000).is_none()
+    }
+    assert vault_slot_account("kata","slack",2) != vault_slot_account("kata","linear",2)
+    assert vault_slot_account("kata","slack",2) != vault_slot_account("bobbin","slack",2)
+    assert vault_slot_account("kata","slack",2) != vault_slot_account("kata-slot-2","slack",1)
+    assert vault_slot_account("kata:slack","linear",2).is_none()
+    assert vault_slot_account("kata","slack:slot-2",1).is_none()
+}
+
+test "fleet changing account slots clears staged output and removal approval" {
+    let s = access_fixture()
+    let key = "fleet/kata"
+    memory_action(mut s,key,.Grant("slack",.Check))
+    let _ = grant_finish(mut s,.Check,"T1 · U1",false,"fixture-primary")
+    s.memory.access.pending = .None
+    s.memory.channels = "#reviewed-primary"
+    s.memory.status = "#reviewed-primary"
+    s.memory.share = true
+    s.memory.detail = true
+    s.memory.access.selected = "primary-item"
+    s.memory.access.choices = [PreviewChoice {id:"primary-item",label:"Primary account"}]
+    memory_action(mut s,key,.Grant("slack",.Forget))
+    assert s.memory.access.removing
+    memory_action(mut s,key,.Grant("slack",.Slot(2)))
+    assert grant_slot(s.memory.access,"slack") == 2
+    assert !s.memory.access.removing && !s.memory.share && !s.memory.detail
+    assert s.memory.verified.is_empty() && s.memory.channels.is_empty() && s.memory.status.is_empty()
+    assert s.memory.access.token_binding.is_empty() && s.memory.access.selected.is_empty() && s.memory.access.choices.is_empty()
+    memory_action(mut s,key,.Grant("slack",.Confirm))
+    memory_action(mut s,key,.Grant("slack",.List))
+    assert s.memory.access.pending.is_none()
+    memory_action(mut s,key,.Grant("slack",.Check))
+    assert s.memory.access.pending_slot == 2 && grant_valid(s,"slack","kata")
+    // A forged selection change cannot authorize completing the old operation.
+    s.memory.access.slack_slot = 1
+    assert !grant_valid(s,"slack","kata")
+}
+
+test "fleet slots are bounded isolated by provider and locked during pending requests" {
+    let s = access_fixture()
+    let key = "fleet/kata"
+    assert grant_slots(s.fleet[0],"slack") == 2 && grant_slots(s.fleet[0],"linear") == 2
+    for slot in [0u64,3u64,999999u64] {
+        memory_action(mut s,key,.Grant("slack",.Slot(slot)))
+        assert grant_slot(s.memory.access,"slack") == 1
+    }
+    memory_action(mut s,key,.Grant("linear",.Slot(2)))
+    assert grant_slot(s.memory.access,"linear") == 2 && grant_slot(s.memory.access,"slack") == 1
+    memory_action(mut s,key,.Grant("linear",.Add))
+    memory_action(mut s,key,.Grant("linear",.Slot(1)))
+    memory_action(mut s,key,.Grant("slack",.Slot(2)))
+    assert grant_slot(s.memory.access,"linear") == 2 && grant_slot(s.memory.access,"slack") == 1
+    assert s.memory.access.pending == .Some(.Add) && s.memory.access.pending_slot == 2
+    s.memory.access.pending = .None
+    s.memory.slack = true
+    memory_action(mut s,key,.Grant("linear",.Slot(1)))
+    assert grant_slot(s.memory.access,"linear") == 2
+    s.memory.slack = false
+    memory_action(mut s,"fleet/bobbin",.Grant("linear",.Slot(1)))
+    assert grant_slot(s.memory.access,"linear") == 2
+}
+
+test "fleet list authorization requires the checked account slot" {
+    let s = access_fixture()
+    let key = "fleet/kata"
+    memory_action(mut s,key,.Grant("linear",.Check))
+    let _ = grant_finish(mut s,.Check,"Fixture primary",false,"fixture-binding")
+    s.memory.access.pending = .None
+    s.memory.access.linear_slot = 2
+    memory_action(mut s,key,.Grant("linear",.List))
+    assert s.memory.access.pending.is_none()
+    s.memory.access.linear_slot = 1
+    memory_action(mut s,key,.Grant("linear",.List))
+    assert s.memory.access.pending == .Some(.List)
+}
+
+test "fleet stale account probe is discarded before it can save a token" {
+    provide {std.sys.Host,ConnectorPrompt,FleetKeychain,std.Unsafe,std.os.Libc} {
+        let s = access_fixture()
+        memory_action(mut s,"fleet/kata",.Grant("linear",.Add))
+        let cmd = diagnostic_command(std.sys.Fs.resolve("substrate")?,"linear")
+        cmd.args[3] = "--profile-fixture"
+        assert cmd.program == SUB_SANDBOX && cmd.args[1].contains("(deny network*)")
+        let pool = Vec.new<SlackProbe>()
+        defer {for p in move pool {slack_close(move p)}}
+        assert profile_pipe(mut pool,s.fleet[0],"linear","lin_api_synthetic_fixture_123456",cmd,false)
+        pool[0].account_slot = 2
+        pool[0].pending_secret = "lin_api_synthetic_fixture_123456"
+        grant_step(mut pool,mut s)
+        assert pool.is_empty() && s.memory.access.pending.is_none()
+        assert s.memory.verified.is_empty() && s.memory.access.token_binding.is_empty()
+        assert s.bot.requests == 0
+    }
+}
+
+test "fleet account selector exposes slot scope and blocks changes while checking" {
+    provide {std.sys.Host,ui.WindowHost} {
+        let s = access_fixture()
+        let scene = ui.Scene.open<Msg>(4096,550.0,740.0)
+        scene.prefer(.Instant)
+        let card = ui.key("fleet").child("reader").child("page-0-2-0").child("slack")
+        frame(mut scene,s)
+        assert native_label(scene,card.child("account")).contains("slot 1 of 2")
+        assert click(mut scene,mut s,card.child("slots").child("next"))
+        assert grant_slot(s.memory.access,"slack") == 2
+        assert native_label(scene,card.child("account")).contains("slot 2 of 2")
+        assert scene.a11y.node(card.child("env")).is_none()
+        assert click(mut scene,mut s,card.child("actions").child("check"))
+        assert s.memory.access.pending == .Some(.Check)
+        assert scene.a11y.node(card.child("slots").child("previous")).is_none()
+    }
+}
+
+
+test "fleet account slot counts follow only canonical assigned labels" {
+    let s = access_fixture()
+    for provider in ["slack","linear","google"] {
+        let label = if provider == "slack" {"Slack"} else if provider == "linear" {"Linear"} else {"Google"}
+        s.fleet[0].connectors = ["${label} (12)"]
+        assert grant_slots(s.fleet[0],provider) == 12
+        for malformed in ["${label} (0)","${label} (02)","${label} (2x)","${label} (1000000)"] {
+            s.fleet[0].connectors = [malformed.clone()]
+            assert grant_slots(s.fleet[0],provider) == 0
+        }
+        s.fleet[0].connectors = [label.clone()]
+        assert grant_slots(s.fleet[0],provider) == 1
+        s.fleet[0].paused = true
+        assert grant_slots(s.fleet[0],provider) == 0
+        s.fleet[0].paused = false
+    }
+}

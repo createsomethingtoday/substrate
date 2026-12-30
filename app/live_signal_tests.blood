@@ -1,0 +1,92 @@
+namespace substrate
+
+test "live signals correlate only the three startup requests" {
+    for pair in [(ChatWirePhase.Initialize,1u64),(.Account,2u64),(.Opening,3u64)] {
+        let (phase,id) = pair
+        for entry in [("-32600",LiveSignal.InvalidRequest),("-32603",.Internal),("-32001",.Busy),("-32601",.MissingMethod),("-32699",.Other)] {
+            let (code,signal) = entry
+            let raw = "{\"jsonrpc\":\"2.0\",\"id\":${id},\"error\":{\"code\":${code},\"message\":\"synthetic\",\"data\":{\"reason\":\"synthetic\",\"metadata\":[1,true,null]}}}"
+            assert live_classify(phase,raw) == signal
+            assert live_classify(.Checked,raw) == .None
+            assert live_classify(.Streaming,raw) == .None
+        }
+    }
+    for phase in [ChatWirePhase.Initialize,.Opening] {
+        assert live_classify(phase,r#"{"id":2,"error":{"code":-32603,"message":"synthetic"}}"#) == .UnexpectedId
+    }
+    assert live_classify(.Account,r#"{"id":99,"error":{"code":-32001,"message":"synthetic"}}"#) == .UnexpectedId
+    assert live_classify(.Account,r#"{"id":1,"result":{}}"#) == .UnexpectedId
+}
+
+test "live signals reject malformed duplicate mixed and extended envelopes" {
+    for raw in ["", "{", "[]", "null",
+        r#"{"id":2,"id":2,"error":{"code":-32603,"message":"synthetic"}}"#,
+        r#"{"id":2,"error":{"code":-32603,"message":"synthetic","code":-32001}}"#,
+        r#"{"id":2,"error":{"code":-32603,"message":"synthetic","data":{"x":1,"x":2}}}"#,
+        r#"{"id":2,"result":{},"error":{"code":-32603,"message":"synthetic"}}"#,
+        r#"{"id":2,"method":"warning","error":{"code":-32603,"message":"synthetic"}}"#,
+        r#"{"id":2,"params":{},"error":{"code":-32603,"message":"synthetic"}}"#,
+        r#"{"id":2,"metadata":{},"error":{"code":-32603,"message":"synthetic"}}"#,
+        r#"{"id":2,"error":{"code":-32603,"message":"synthetic","metadata":{}}}"#,
+        r#"{"id":2,"emittedAtMs":1,"error":{"code":-32603,"message":"synthetic"}}"#,
+        r#"{"id":"2","error":{"code":-32603,"message":"synthetic"}}"#,
+        r#"{"id":null,"error":{"code":-32603,"message":"synthetic"}}"#,
+        r#"{"id":2,"error":{"code":"-32603","message":"synthetic"}}"#,
+        r#"{"id":2,"error":{"code":-32603.5,"message":"synthetic"}}"#,
+        r#"{"id":2,"error":{"code":-32603,"message":"synthetic","\u0063ode":-32603}}"#,
+        r#"{"id":2,"\u0069d":2,"result":{}}"#,
+        r#"{"id":2,"error":{"code":null,"message":"synthetic"}}"#,
+        r#"{"id":2,"error":{"code":false,"message":"synthetic"}}"#,
+        r#"{"id":2,"error":{"message":"synthetic"}}"#,
+        r#"{"id":2,"error":{"code":-32603,"message":false}}"#,
+        r#"{"jsonrpc":"1.0","id":2,"error":{"code":-32603,"message":"synthetic"}}"#,
+        r#"{"id":2}"#, r#"{"id":2,"result":null}"#,
+        r#"{"method":"error","params":{"error":null}}"#,
+        r#"{"method":"error","params":{"error":{"message":"synthetic"},"willRetry":"true"}}"#,
+        r#"{"method":"warning","params":[],"emittedAtMs":1}"#,
+        r#"{"method":"warning","result":{}}"#] {
+        assert live_classify(.Account,raw) == .Malformed
+    }
+    let huge = ""
+    for _ in 0..65537 { huge.push("x") }
+    assert live_classify(.Account,huge) == .Malformed
+}
+
+test "live advisories and notifications do not infer a request cause" {
+    for method in ["warning","configWarning","deprecationNotice","guardianWarning"] {
+        let raw = "{\"method\":${std.json.encode(method)},\"params\":{\"message\":\"workspace routing discovery failed\",\"code\":-32603},\"emittedAtMs\":1}"
+        assert live_classify(.Account,raw) == .Warning
+    }
+    assert live_classify(.Account,r#"{"method":"error","params":{"error":{"message":"synthetic","code":-32001},"willRetry":false}}"#) == .Notification
+    assert live_classify(.Account,r#"{"method":"synthetic/unknown","params":{}}"#) == .Other
+    assert live_classify(.Account,r#"{"method":"skills/changed","params":{}}"#) == .None
+    assert live_classify(.Account,r#"{"id":2,"result":{"account":null}}"#) == .None
+    assert live_classify(.Account,r#"{"id":2,"error":{"code":-32603,"message":"workspace routing discovery failed","data":null}}"#) == .Internal
+    assert live_classify(.Account,r#"{"id":2,"error":{"code":-32600,"message":"synthetic","data":{"reason":"governmentWorkspaceRequired","action":"relogin"}}}"#) == .InvalidRequest
+}
+
+test "live signal labels are fixed neutral and bounded" {
+    assert live_signal_label(.None).is_empty()
+    for signal in [LiveSignal.Warning,.InvalidRequest,.MissingMethod,.Internal,.Busy,.Notification,.UnexpectedId,.Malformed,.Other] {
+        let label = live_signal_label(signal)
+        assert !label.is_empty() && label.len() < 120
+        for forbidden in ["/Users/","token=","@","synthetic","workspace routing","sent","delivered"] {
+            assert !label.contains(forbidden)
+        }
+        assert !std.json.encode(signal).is_empty()
+    }
+}
+
+test "live advisories survive a failing check without supplying its diagnosis" {
+    let w = ChatWire {phase:.Account}
+    let warning = r#"{"method":"configWarning","params":{"message":"synthetic-private-path"}}"#
+    let error = r#"{"id":2,"error":{"code":-32603,"message":"synthetic-private-workspace"}}"#
+    assert chat_wire_frame(mut w,warning).is_empty() && w.advisory == .Configuration
+    assert chat_wire_frame(mut w,warning).is_empty() && w.advisory == .Configuration
+    assert chat_wire_frame(mut w,r#"{"method":"deprecationNotice","params":{}}"#).is_empty()
+    assert w.advisory == .Mixed && w.warnings == 3 && w.signal == .None
+    assert chat_wire_frame(mut w,error).is_empty() && w.signal == .Internal && w.reason == .None
+    assert w.phase == .Failed && w.failed_at == .Account && w.detail == .AccountCheckFailed
+    assert w.advisory == .Mixed && w.warnings == 3
+    assert live_note(.None,"guardianWarning") == .Guardian && live_note(.Guardian,"error") == .Guardian
+}

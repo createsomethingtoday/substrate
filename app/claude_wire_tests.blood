@@ -1,0 +1,53 @@
+namespace substrate
+
+// Synthetic CLI-shaped fixtures only. These establish no live CLI behavior.
+fn claude_test_envelope(result:str) -> str {
+    "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":${std.json.encode(result)},\"modelUsage\":{\"claude-opus-4-6\":{\"inputTokens\":10,\"outputTokens\":2}},\"permission_denials\":[]}"
+}
+
+test "claude wire accepts one exact model text result" {
+    let raw = claude_test_envelope("Hello\n世界")
+    assert claude_reply(raw,"claude-opus-4-6")==.Some("Hello\n世界")
+    assert claude_reply(" \n${raw}\n ","claude-opus-4-6").is_some()
+    assert claude_reply(claude_test_envelope("{\"type\":\"tool_use\"}"),"claude-opus-4-6").is_some()
+    assert claude_reply(raw,"opus").is_none()
+    assert claude_reply(raw,"").is_none()
+}
+
+test "claude wire rejects malformed multiple and ambiguous envelopes" {
+    let raw = claude_test_envelope("Hello")
+    for bad in ["", "null", "[]", "{}", "{", "${raw}\n${raw}", "[${raw}]",
+        raw.replace("\"result\":\"Hello\"", "\"result\":\"Hello\",\"result\":\"Other\""),
+        raw.replace("\"inputTokens\":10", "\"inputTokens\":10,\"inputTokens\":11"),
+        raw.replace("\"result\":\"Hello\",", ""),
+        raw.replace("\"result\":\"Hello\"", "\"result\":null"),
+        raw.replace("\"result\":\"Hello\"", "\"result\":[{\"type\":\"text\",\"text\":\"Hello\"}]"),
+        raw.replace("\"Hello\"", "\"   \""),
+        raw.replace("\"is_error\":false", "\"is_error\":\"false\""),
+        raw.replace("\"subtype\":\"success\"", "\"subtype\":\"error_max_turns\""),
+        raw.replace("\"is_error\":false", "\"is_error\":true"),
+        raw.replace("\"type\":\"result\"", "\"type\":\"assistant\"")] {
+        assert claude_reply(bad,"claude-opus-4-6").is_none()
+    }
+}
+
+test "claude wire rejects error tools denials and model routing ambiguity" {
+    let raw = claude_test_envelope("Hello")
+    for extra in ["\"error\":null", "\"errors\":[]", "\"tool_calls\":[]",
+        "\"content\":[{\"type\":\"tool_use\",\"name\":\"Read\"}]", "\"stop_reason\":\"tool_use\""] {
+        assert claude_reply(raw.replace("\"type\":\"result\"", "${extra},\"type\":\"result\""),"claude-opus-4-6").is_none()
+    }
+    for bad in [raw.replace("\"permission_denials\":[]", "\"permission_denials\":[{}]"),
+        raw.replace("\"claude-opus-4-6\":{", "\"other-model\":{"),
+        raw.replace("\"modelUsage\":{", "\"modelUsage\":{\"other-model\":{},"),
+        raw.replace("\"modelUsage\":{", "\"modelUsage\":{\"claude-opus-4-6\":{},"),
+        raw.replace("\"modelUsage\"", "\"missingModelUsage\"")] {
+        assert claude_reply(bad,"claude-opus-4-6").is_none()
+    }
+}
+
+test "claude wire bounds raw and decoded text bytes" {
+    assert claude_reply(std.text.repeat(" ",CLAUDE_WIRE_BYTES+1),"claude-opus-4-6").is_none()
+    assert claude_reply(claude_test_envelope(std.text.repeat("x",CLAUDE_REPLY_BYTES)),"claude-opus-4-6").is_some()
+    assert claude_reply(claude_test_envelope(std.text.repeat("x",CLAUDE_REPLY_BYTES+1)),"claude-opus-4-6").is_none()
+}

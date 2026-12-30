@@ -1,0 +1,108 @@
+namespace substrate
+
+test "mixed history type collision survives the plain text projection" {
+    let .Some(review) = timeline_examples() else { assert false; return }
+    let row = review.rows[2]
+    let .Some(raw) = media_sample(review.thread,row) else { assert false; return }
+    let .Some(v) = read_media(review.thread,row,raw) else { assert false; return }
+    assert v.proof == .Changed && v.saved.items.len() == 4 && v.later.items.len() == 4
+    assert v.saved.items[1].kind == .Image && v.saved.items[1].text.is_empty()
+    assert v.later.items[1].kind == .Text && v.later.items[1].text == "[image]"
+    assert v.saved.items[2].kind == .Text && v.saved.items[2].text == "[audio]"
+    assert v.later.items[2].kind == .Audio && v.later.items[2].text.is_empty()
+    assert media_projection(v.saved) == .Some("Friday proof\n[image]\n[audio]\n[audio]")
+    assert media_projection(v.saved) == media_projection(v.later)
+}
+
+test "mixed history independent recordings cover ordered labels an omitted field and unchanged arguments" {
+    provide { std.sys.Host } {
+        let .Some(review) = timeline_examples() else { assert false; return }
+        let names = ["roster","scan-1","scan-2"]
+        let proofs = [MediaProof.SameLayout,.Missing,.Changed]
+        for i in 0..3u64 {
+            let row = review.rows[i]
+            let raw = std.sys.Fs.read_text("fixtures/mixed-history/${names[i]}.json")?
+            let .Some(sample) = media_sample(review.thread,row) else { assert false; return }
+            assert sample == raw.trim()
+            let .Some(info) = read_media(review.thread,row,sample) else { assert false; return }
+            assert info.proof == proofs[i] && info.saved.state == .Present && info.tab == .Saved
+            assert read_media("thr_elsewhere",row,sample).is_none()
+            assert read_media(review.thread,review.rows[(i+1)%3],sample).is_none()
+            for list in [info.saved.clone(),info.later.clone()] {
+                for part in list.items {
+                    assert !part.text.contains("assets.invalid")
+                    if part.kind != .Text { assert part.text.is_empty() }
+                }
+            }
+            if i == 0 {
+                assert media_projection(info.saved) == .Some("Spring workshop\n[image]\n[audio]\nSix editors invited.")
+                assert media_projection(info.saved) == media_projection(info.later)
+            } else if i == 1 {
+                assert info.saved.items[2].kind == .Text && info.saved.items[2].text.is_empty()
+                assert media_projection(info.saved) == .Some("The footer is missing.\n[audio]\n")
+                assert info.later.state == .Absent && media_projection(info.later).is_none()
+            }
+        }
+    }
+}
+
+fn test_media_list(raw: str) -> Option<MediaList> {
+    let value = try { std.json.decode<std.json.Value>(raw)? } catch { _ => return .None }
+    if !unique_object_tree(value) { return .None }
+    media_pieces(value)
+}
+
+test "mixed history preserves absence null no items and explicit text including a line break" {
+    let .Some(a) = test_media_list("{}") else { assert false; return }
+    let .Some(b) = test_media_list(r#"{"contentItems":null}"#) else { assert false; return }
+    let .Some(c) = test_media_list(r#"{"contentItems":[]}"#) else { assert false; return }
+    let .Some(d) = test_media_list(r#"{"contentItems":[{"type":"inputText","text":""}]}"#) else { assert false; return }
+    assert a.state == .Absent && b.state == .Null && c.state == .Empty && d.state == .Present
+    assert media_projection(a).is_none() && media_projection(b).is_none() && media_projection(c).is_none()
+    assert media_projection(d) == .Some("")
+    let .Some(one) = test_media_list(r#"{"contentItems":[{"type":"inputText","text":"α\nb"}]}"#) else { assert false; return }
+    let .Some(two) = test_media_list(r#"{"contentItems":[{"type":"inputText","text":"α"},{"type":"inputText","text":"b"}]}"#) else { assert false; return }
+    assert media_projection(one) == media_projection(two)
+    assert media_verdict(one,two) == .Changed && media_verdict(two,two) == .SameText
+    assert media_verdict(d,c) == .Missing
+    let .Some(pair) = test_media_list(r#"{"contentItems":[{"type":"inputImage","imageUrl":"file:///example.invalid"},{"type":"inputAudio","audioUrl":"data:opaque"}]}"#) else { assert false; return }
+    let .Some(swapped) = test_media_list(r#"{"contentItems":[{"type":"inputAudio","audioUrl":"data:opaque"},{"type":"inputImage","imageUrl":"file:///example.invalid"}]}"#) else { assert false; return }
+    assert media_verdict(pair,swapped) == .Changed && media_verdict(pair,pair) == .SameLayout
+}
+
+test "mixed history wrong fields identity and oversized records produce no display" {
+    let .Some(review) = timeline_examples() else { assert false; return }
+    let row = review.rows[2]
+    let .Some(raw) = media_sample(review.thread,row) else { assert false; return }
+    let bad = [
+        ["imageUrl","audioUrl"], ["inputAudio","inputVideo"],
+        ["\"text\":\"Friday proof\"","\"text\":null"],
+        ["\"imageUrl\":\"https://assets.invalid/proof\"","\"imageUrl\":{}"],
+        ["\"imageUrl\":\"https://assets.invalid/proof\"","\"imageUrl\":\"\""],
+        ["\"imageUrl\":","\"more\":1,\"imageUrl\":"],
+        ["\"audioUrl\":","\"audioUrl\":\"first\",\"audioUrl\":"],
+        ["\"saved\":","\"saved\":null,\"saved\":"],
+        ["\"later\":","\"unsafe\":1,\"later\":"],
+        ["\"success\":true","\"success\":false"],
+        ["\"scan\":2","\"scan\":1"], ["\"proof_check\"","\"other\""],
+        ["\"turnId\":","\"turnId\":0,\"extra\":"],
+        ["\"status\":\"completed\"","\"status\":\"inProgress\""],
+        ["\"id\":","\"namespace\":\"other\",\"id\":"]
+    ]
+    for change in bad {
+        let rebuilt = changed_wire(raw,change[0],change[1])
+        assert rebuilt != raw && read_media(review.thread,row,rebuilt).is_none()
+    }
+    assert read_media(review.thread,row,changed_wire(raw,"https://assets.invalid/proof",std.text.repeat("x",8193))).is_none()
+    assert read_media(review.thread,row,changed_wire(raw,"Friday proof",std.text.repeat("a",1025))).is_none()
+    assert read_media(review.thread,row,std.text.repeat(" ",65537)).is_none()
+    let unit = r#"{"type":"inputText","text":"x"}"#
+    let many = std.text.repeat("${unit},",11)
+    assert test_media_list("{\"contentItems\":[${many}${unit}]}").is_some()
+    assert test_media_list("{\"contentItems\":[${many}${unit},${unit}]}").is_none()
+    let doc = std.json.decode<std.json.Value>(raw)?
+    let item = rpc_field(doc,"saved")
+    assert history_part(item,row.pair.saved.id).is_none()
+    assert sparse_call(item).is_none()
+    assert terminal_tool_part(item,row.pair.saved.id,OUTPUT_TEXT_LIMIT).is_none()
+}

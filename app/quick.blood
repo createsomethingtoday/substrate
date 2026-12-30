@@ -1,0 +1,26 @@
+namespace substrate
+
+// A separate opt-in chat. No heuristics on user text and no automatic fallback.
+const QUICK_BASE:str = "Answer the user's single question directly and concisely using only the message. No tools, commands, browsing, files, other sessions or background tasks. If context is missing, say so."
+const QUICK_INSTRUCTIONS:str = "One independent text answer. Do not delegate or take actions."
+
+fn quick_clean(s:State) -> bool {
+    s.memory.recovered.is_none() && quick_memory_clean(s.memory,s.fleet_skill)
+}
+
+fn quick_memory_clean(m:FleetMemory,skill:Option<u64>) -> bool {
+    m.snapshot_provider!=CREATIVE && !m.saving && !m.load && !m.failed && !m.share && !m.detail && !m.erase &&
+        m.draft.is_empty() && m.active.is_empty() && m.resume.is_empty() && m.prior.is_empty() &&
+        m.channels.is_empty() && m.access.pending.is_none() && !m.slack && skill.is_none()
+}
+
+fn quick_chat(b:BotChat) -> bool {
+    if b.fleet_context is .Some(c) {return c.quick}
+    false
+}
+
+fn turn_limit(b:BotChat) -> u64 {if quick_chat(b) || worker_chat(b) {1u64} else {BOT_MAX_TURNS}}
+
+fn quick_valid(c:FleetContext) -> bool {
+    c.history.is_empty() && c.channels.is_empty() && !c.detail && c.instructions == QUICK_INSTRUCTIONS
+}

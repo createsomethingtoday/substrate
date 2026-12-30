@@ -1,0 +1,66 @@
+namespace substrate
+
+fn evidence_case109() -> WfReviewCase {
+    let line="1. On About, follow the H1 with H2 to help screen reader users navigate."
+    WfReviewCase {
+        preview_url:"https://minuete-128.webflow.io/",
+        recommendation:"changes-requested",
+        confirmed_findings:"accessibility-03 | https://minuete-128.webflow.io/about | H4 immediately follows H1 | Screen reader users lose heading context | ${line}",
+        draft_feedback:line
+    }
+}
+
+test "Minuete listing copy and unverified fields cannot become creator instructions" {
+    let c=WfReviewCase {
+        recommendation:"changes-requested",
+        draft_feedback:"1. Remove the keyword list from the listing.\n2. Fill the Features field and CMS description.",
+        manual_checks:"Validator unavailable. Confirm visibility of the stored fields.",
+        editorial_suggestions:"Describe the animations more specifically."
+    }
+    wf_review_calibrate(mut c)
+    assert c.recommendation=="manual-review" && c.draft_feedback.is_empty()
+    assert c.editorial_suggestions.contains("animations") && c.manual_checks.contains("visibility")
+    assert !wf_review_evidence_allows(c,.RequestChanges)
+    assert !wf_review_evidence_allows(c,.Approve)
+}
+
+test "Each creator instruction needs matching evidence from the reviewed site" {
+    let c=evidence_case109()
+    assert wf_review_evidence_allows(c,.RequestChanges)
+    for (before,after) in [
+        ("accessibility-03","made-up-09"),("minuete-128.","another-site."),
+        ("H4 immediately follows H1","Unverified heading issue"),("Screen reader users lose heading context",""),
+        ("H4 immediately follows H1","CMS description is empty"),
+        ("H4 immediately follows H1","Internal Features field is empty")
+    ] {
+        let bad=c.clone()
+        bad.confirmed_findings=c.confirmed_findings.replace(before,after)
+        assert !wf_review_evidence_allows(bad,.RequestChanges)
+    }
+    c.draft_feedback.push("\n2. Shorten the final paragraph.")
+    wf_review_calibrate(mut c)
+    assert c.draft_feedback.is_empty() && c.recommendation=="manual-review"
+}
+
+test "Approval requires explicit completion with no pending manual checks" {
+    let c=WfReviewCase {recommendation:"approve",designer_status:"ok",rubric_coverage:"published_site_plus_ego_designer",evidence_summary:"Published validation completed with no failed checks."}
+    assert !wf_review_evidence_allows(c,.Approve)
+    c.validation_complete=true
+    assert wf_review_evidence_allows(c,.Approve)
+    c.manual_checks="Confirm CMS settings."
+    wf_review_calibrate(mut c)
+    assert c.recommendation=="manual-review" && !wf_review_evidence_allows(c,.Approve)
+}
+
+test "A supported observation cannot authorize unrelated listing advice" {
+    let c=evidence_case109()
+    let changed="1. Rewrite the listing introduction to sound more exciting."
+    c.confirmed_findings=c.confirmed_findings.replace(c.draft_feedback,changed)
+    c.draft_feedback=changed
+    assert !wf_review_evidence_allows(c,.RequestChanges)
+}
+
+test "Pending validation cannot be overridden by a model completion flag" {
+    let c=WfReviewCase {recommendation:"approve",designer_status:"ok",rubric_coverage:"published_site_plus_ego_designer",validation_complete:true,evidence_summary:"Validator unavailable. Manual review required."}
+    assert !wf_review_evidence_allows(c,.Approve)
+}

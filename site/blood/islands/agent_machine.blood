@@ -1,0 +1,222 @@
+/// Island 2: Tactile "Meet the Blood Agent Machine" Control Deck (`agent-machine`).
+/// Interactive 2x2 hardware-inspired workbench running live in Blood 0.0.26 WebAssembly.
+namespace substrate_islands
+
+@derive(Copy, Eq, Show, Default, web.Wire)
+pub enum WaveGroup {
+    @std.Default(default)
+    Engineering
+    Editorial
+    Delivery
+}
+
+@derive(Copy, Eq, Show, Default, web.Wire)
+pub enum TermTestMode {
+    @std.Default(default)
+    Idle
+    FastRibbon
+    DockedShell
+    Stopped
+}
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct MachineState {
+    pub group: WaveGroup = .Engineering
+    pub wave_step: u32 = 2u32
+    pub active_turn_guard: bool = true
+    pub current_space: str = "Create Something"
+    pub switch_blocked: bool = false
+    pub term_mode: TermTestMode = .FastRibbon
+    pub interactions: u32 = 0u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum MachineMsg {
+    SetGroup(WaveGroup)
+    AdvanceWave
+    ToggleActiveGuard
+    TrySwitchSpace
+    ReturnToChat
+    RunFastCmd
+    RunLongCmd
+    StopShellCmd
+}
+
+pub fn machine_init(move _p: web.Empty) -> MachineState {
+    MachineState {
+        group: .Engineering,
+        wave_step: 2u32,
+        active_turn_guard: true,
+        current_space: "Create Something",
+        switch_blocked: false,
+        term_mode: .FastRibbon,
+        interactions: 0u32,
+    }
+}
+
+pub fn machine_on(mut s: MachineState, move msg: MachineMsg, mut _cmds: web.Cmds<MachineMsg>) {
+    s.interactions += 1u32
+    match msg {
+        .SetGroup(g) => {
+            s.group = g
+            s.wave_step = 1u32
+        },
+        .AdvanceWave => {
+            s.wave_step = if s.wave_step >= 3u32 { 1u32 } else { s.wave_step + 1u32 }
+        },
+        .ToggleActiveGuard => {
+            s.active_turn_guard = !s.active_turn_guard
+            if !s.active_turn_guard {
+                s.switch_blocked = false
+            }
+        },
+        .TrySwitchSpace => {
+            if s.active_turn_guard {
+                s.switch_blocked = true
+            } else {
+                s.switch_blocked = false
+                s.current_space = if s.current_space == "Create Something" { "Half Dozen" } else { "Create Something" }
+            }
+        },
+        .ReturnToChat => {
+            s.switch_blocked = false
+        },
+        .RunFastCmd => { s.term_mode = .FastRibbon },
+        .RunLongCmd => { s.term_mode = .DockedShell },
+        .StopShellCmd => { s.term_mode = .Stopped },
+    }
+}
+
+priv fn wave_labels(g: WaveGroup) -> (str, str, str) {
+    match g {
+        .Engineering => ("Canon · Blood core check", "Flick · Metal UI diff", "Loupe · Release gate"),
+        .Editorial => ("Nib · Field note draft", "Flick · Visual layout", "Loupe · Canon critique"),
+        .Delivery => ("Canon · Migration audit", "Nib · Operator docs", "Loupe · SHA-256 receipt"),
+    }
+}
+
+pub fn machine_draw(s: MachineState, mut v: web.View<MachineMsg>) {
+    let (w1, w2, w3) = wave_labels(s.group)
+    v.div(class: "machine-grid") { v =>
+        // Module 1: Parallel Team Wave Engine
+        v.div(class: "machine-card") { v =>
+            v.div(class: "machine-head") { v =>
+                v.span(class: "machine-tag") { v => v.text("Parallel waves · up to 6 teammates") }
+                v.h3 { v => v.text("Agent Groups & Thread Graph") }
+            }
+            v.div(class: "machine-pills") { v =>
+                v.button("wg-eng", "engineering-review", .SetGroup(.Engineering), class: if s.group == .Engineering { "sim-chip-btn is-active" } else { "sim-chip-btn" })
+                v.button("wg-ed", "editorial-campaign", .SetGroup(.Editorial), class: if s.group == .Editorial { "sim-chip-btn is-active" } else { "sim-chip-btn" })
+                v.button("wg-del", "client-delivery", .SetGroup(.Delivery), class: if s.group == .Delivery { "sim-chip-btn is-active" } else { "sim-chip-btn" })
+            }
+            v.div(class: "machine-wave-list") { v =>
+                v.div(class: if s.wave_step >= 1u32 { "wave-row is-done" } else { "wave-row" }) { v =>
+                    v.span { v => v.text(w1) }
+                    v.code { v => v.text(if s.wave_step >= 1u32 { "Done · 2.1s" } else { "Queued" }) }
+                }
+                v.div(class: if s.wave_step >= 2u32 { "wave-row is-done" } else { "wave-row" }) { v =>
+                    v.span { v => v.text(w2) }
+                    v.code { v => v.text(if s.wave_step >= 2u32 { "Done · 3.4s" } else { "Running..." }) }
+                }
+                v.div(class: if s.wave_step >= 3u32 { "wave-row is-done" } else { "wave-row" }) { v =>
+                    v.span { v => v.text(w3) }
+                    v.code { v => v.text(if s.wave_step >= 3u32 { "Approved · 0 P0" } else { "Waiting wave" }) }
+                }
+            }
+            v.button("wg-next", if s.wave_step >= 3u32 { "Replay 3-bot wave" } else { "Advance wave (${s.wave_step}/3)" }, .AdvanceWave, class: "sim-mini-btn is-active")
+        }
+
+        // Module 2: Clean Switch Boundary Simulator
+        v.div(class: "machine-card") { v =>
+            v.div(class: "machine-head") { v =>
+                v.span(class: "machine-tag") { v => v.text("space_switch.blood · Zero cross-Space leak") }
+                v.h3 { v => v.text("Clean Switch Boundary") }
+            }
+            v.div(class: "machine-status-strip") { v =>
+                v.span { v => v.text("Active Space: ") }
+                v.code { v => v.text(s.current_space) }
+            }
+            v.div(class: "machine-pills") { v =>
+                let guard_lbl = if s.active_turn_guard { "In-flight turn: ACTIVE" } else { "In-flight turn: IDLE" }
+                v.button("cs-guard", guard_lbl, .ToggleActiveGuard, class: if s.active_turn_guard { "sim-chip-btn is-active" } else { "sim-chip-btn" })
+                v.button("cs-try", "Switch Space", .TrySwitchSpace, class: "sim-mini-btn")
+            }
+            if s.switch_blocked {
+                v.div(class: "machine-alert") { v =>
+                    v.el("strong") { v => v.text("Switch blocked safely") }
+                    v.p { v => v.text("Finish or pause the active turn before switching so no approval or memory leaks across Spaces.") }
+                    v.button("cs-ret", "Return to active chat", .ReturnToChat, class: "sim-mini-btn")
+                }
+            } else {
+                v.div(class: "machine-ok-box") { v =>
+                    v.code { v => v.text("workspace-v1.json flushed · idle workers stopped · isolated state/ mounted") }
+                }
+            }
+        }
+
+        // Module 3: 900ms Anti-Flash Terminal Lab
+        v.div(class: "machine-card") { v =>
+            v.div(class: "machine-head") { v =>
+                v.span(class: "machine-tag") { v => v.text("terminal_session.blood · 900ms grace window") }
+                v.h3 { v => v.text("Anti-Flash Agent Shell") }
+            }
+            v.div(class: "machine-pills") { v =>
+                v.button("tm-fast", "Fast check (180ms)", .RunFastCmd, class: if s.term_mode == .FastRibbon { "sim-chip-btn is-active" } else { "sim-chip-btn" })
+                v.button("tm-long", "Long build (4.2s)", .RunLongCmd, class: if s.term_mode == .DockedShell { "sim-chip-btn is-active" } else { "sim-chip-btn" })
+                v.button("tm-stop", "Stop command", .StopShellCmd, class: if s.term_mode == .Stopped { "sim-chip-btn is-active" } else { "sim-chip-btn" })
+            }
+            match s.term_mode {
+                .Idle | .FastRibbon => {
+                    v.div(class: "machine-ribbon") { v =>
+                        v.code { v => v.text("✓ git status -sb · 180ms · stayed collapsed inline (0 layout jump)") }
+                    }
+                },
+                .DockedShell => {
+                    v.div(class: "machine-dock") { v =>
+                        v.div(class: "sim-term-prompt") { v => v.text("$ blood test --engine native") }
+                        v.div(class: "sim-term-ok") { v => v.text("✓ 1,572 / 1,572 passed on Blood v0.0.26 · 24-bit Metal ANSI") }
+                    }
+                },
+                .Stopped => {
+                    v.div(class: "machine-alert") { v =>
+                        v.el("strong") { v => v.text("Command halted by operator") }
+                        v.p { v => v.text("Shell terminated cleanly. Partial output withheld from the model context.") }
+                    }
+                },
+            }
+        }
+
+        // Module 4: Live Blood WASM Runtime Proof
+        v.div(class: "machine-card machine-card-proof") { v =>
+            v.div(class: "machine-head") { v =>
+                v.span(class: "machine-tag") { v => v.text("anomalyco/blood-web v4 · Live in this browser") }
+                v.h3 { v => v.text("Pure Blood 0.0.26 WASM") }
+            }
+            v.div(class: "proof-metrics") { v =>
+                v.div(class: "proof-stat") { v =>
+                    v.el("strong") { v => v.text("${s.interactions}") }
+                    v.span { v => v.text("Live WASM patches here") }
+                }
+                v.div(class: "proof-stat") { v =>
+                    v.el("strong") { v => v.text("0 B") }
+                    v.span { v => v.text("User-written UI JS") }
+                }
+                v.div(class: "proof-stat") { v =>
+                    v.el("strong") { v => v.text("0 MB") }
+                    v.span { v => v.text("Electron overhead") }
+                }
+                v.div(class: "proof-stat") { v =>
+                    v.el("strong") { v => v.text("caps: []") }
+                    v.span { v => v.text("Zero-import wasm32") }
+                }
+            }
+            v.p(class: "machine-foot-note") { v =>
+                v.text("Every click in the hero app and this deck executes Blood 0.0.26 reducers in substrate-islands.wasm and patches DOM nodes via BWOP v4.")
+            }
+        }
+    }
+}
+
+pub fn agent_machine_part() -> web.Part<MachineState, MachineMsg, web.Empty> {
+    web.Part.from("agent-machine", machine_init, machine_draw, machine_on)
+}

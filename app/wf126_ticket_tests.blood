@@ -1,0 +1,29 @@
+namespace substrate
+
+test "wf126 ticket defaults to public and separates catalog evidence from link evidence" {
+    let tool="template_review_get_ticket_thread"
+    let input=r#"{"version_id":"recBBB"}"#
+    let .Ok(sent)=wf_hub_proxy_args(tool,input) else {assert false;return}
+    assert rpc_field(std.json.decode<std.json.Value>(sent)?,"include_internal_notes").as_bool()==.Some(false)
+    let raw=r#"{"structuredContent":{"ok":true,"data":{"context":{"assetId":"recAAA","versionId":"recBBB","asset":{"assetId":"recAAA"},"version":{"versionId":"recBBB","assetId":"recAAA","rawFields":{"🕸️Open Zendesk":{"url":null}}}}}}}"#
+    let args=std.json.decode<std.json.Value>(input)?
+    let why="template_review_get_ticket_thread [route] catalog_unavailable"
+    let result=wf121_ticket_result(why,args,wf121_ticket_context(raw,"recBBB"))
+    assert result.contains("no_visible_ticket_id") && result.contains("catalog_unavailable")
+    let linked=raw.replace("\"rawFields\"",r#""zendeskTicketId":"987654","rawFields""#)
+    let other=wf121_ticket_result(why,args,wf121_ticket_context(linked,"recBBB"))
+    assert other.contains("ticket_id_present") && !other.contains("987654")
+    assert !wf121_ticket_result(why,args,wf121_ticket_context(linked,"recCCC")).contains("ticket_id_present")
+}
+
+test "wf126 only returns a matching public thread and never confuses null with a read" {
+    let raw=r#"{"content":[{"type":"text","text":"untrusted"}],"structuredContent":{"ok":true,"data":{"version_id":"recBBB","thread_status":"read","thread":{"includesInternalNotes":false,"comments":[{"isPublic":true,"body":"visible"}]}}}}"#
+    let .Ok(reply)=wf126_ticket_reply(std.json.decode<std.json.Value>(raw)?,"recBBB") else {assert false;return}
+    assert reply.contains("visible") && !reply.contains("untrusted")
+    for bad in [raw.replace("recBBB","recCCC"),raw.replace("false","true"),raw.replace("true,\"body","false,\"body"),raw.replace("read\"","no_ticket_linked\"")] {
+        assert wf126_ticket_reply(std.json.decode<std.json.Value>(bad)?,"recBBB") is .Err(_)
+    }
+    let missing=r#"{"content":[{"type":"text","text":"{\"ok\":true,\"data\":{\"version_id\":\"recBBB\",\"thread\":null,\"thread_status\":\"no_ticket_linked\"}}"}]}"#
+    let .Err(why)=wf126_ticket_reply(std.json.decode<std.json.Value>(missing)?,"recBBB") else {assert false;return}
+    assert why.contains("no_ticket_linked")
+}

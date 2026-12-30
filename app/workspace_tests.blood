@@ -1,0 +1,42 @@
+namespace substrate
+
+test "one workspace per host and bot, with pinned Home and independent drafts" {
+    let d = new_desk()
+    open_space(mut d, "local/bobbin")
+    new_chat(mut d)
+    draft(mut d, "First draft")
+    let number = d.spaces[d.active].current
+    assert number == 1
+    open_space(mut d, "runtime:lab/bobbin")
+    assert d.spaces[d.active].current == 0
+    assert d.spaces[d.active].chats[0].draft == ""
+    draft(mut d, "Lab draft")
+    open_space(mut d, "local/bobbin")
+    assert d.spaces[d.active].current == number
+    assert d.spaces[d.active].chats[number].draft == "First draft"
+    select_chat(mut d, 0)
+    close_chat(mut d, 0)
+    assert d.spaces[d.active].chats[0].open
+    select_chat(mut d, number)
+    close_chat(mut d, number)
+    assert d.spaces[d.active].current == 0
+    select_chat(mut d, number)
+    assert d.spaces[d.active].chats[number].draft == "First draft"
+    assert d.spaces[d.active].chats[number].open
+}
+
+test "search opens only the chosen host and Home stays pinned through keyboard navigation" {
+    let s = State { desk: new_desk() }
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, .Search("bobbin"), mut cmds)
+    on(mut s, .Move(1), mut cmds)
+    on(mut s, .Accept, mut cmds)
+    assert s.desk.spaces[s.desk.active].entry.key == "runtime:lab/bobbin"
+    assert s.query == "" && s.desk.expanded.len() == 0
+    on(mut s, .New, mut cmds)
+    on(mut s, .New, mut cmds)
+    on(mut s, .Close, mut cmds)
+    assert s.desk.spaces[s.desk.active].current == 1
+    on(mut s, .Shortcut(0), mut cmds)
+    assert s.desk.spaces[s.desk.active].current == 0
+}

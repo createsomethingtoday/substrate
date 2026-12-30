@@ -1,0 +1,93 @@
+namespace substrate
+
+// Closed diagnostics for pinned account/read errors only. Provider text remains
+// ephemeral; neither labels nor serialized values retain it. Existing workspace
+// and busy diagnostics remain owned by startup_detail.
+@derive(Copy, Eq, std.Json)
+enum LiveReason {
+    None, CloudTimeout, CloudAuthentication, CloudDenied, CloudRequestFailed,
+    CloudConfig, LocalDenied, AccountIdMissing, DiscoveryCancelled,
+    DiscoveryShutdown, BackendOriginMissing, RoutingOverrideInvalid,
+    RoutingOriginMissing, BackendConflict, ModelProviderUrlInvalid,
+    ChatGptBackendUrlInvalid, SessionBackendUrlInvalid, WorkspaceBackendUrlInvalid,
+    WorkspaceBackendOriginInvalid
+}
+
+fn live_reason(phase: ChatWirePhase, raw: str) -> LiveReason {
+    if phase != .Account { return .None }
+    let signal = live_classify(phase,raw)
+    if signal != .Internal && signal != .InvalidRequest { return .None }
+    let f = try { std.json.decode<std.json.Value>(raw)? } catch { _ => return .None }
+    if !unique_object_tree(f) || !startup_keys(f,["jsonrpc","id","error"]) ||
+        rpc_field(f,"id").as_u64() != .Some(2u64) { return .None }
+    let error = rpc_field(f,"error")
+    if !startup_keys(error,["code","message","data"]) || !(rpc_field(error,"data") is .Null) { return .None }
+    // No additional InvalidRequest strings have pinned source evidence.
+    if signal != .Internal { return .None }
+    let message = rpc_text(error,"message")
+    let fixed: LiveReason = match message {
+        "workspace routing requires a ChatGPT account id" => .AccountIdMissing
+        "workspace routing discovery cancelled" => .DiscoveryCancelled
+        "workspace routing discovery cancelled during shutdown" => .DiscoveryShutdown
+        "workspace routing discovery missing backend origin" => .BackendOriginMissing
+        "workspace routing discovery has invalid account routing override" => .RoutingOverrideInvalid
+        "workspace routing discovery must return an origin" => .RoutingOriginMissing
+        "required ChatGPT backend conflicts with workspace routing" => .BackendConflict
+        "invalid model provider URL" => .ModelProviderUrlInvalid
+        "invalid ChatGPT backend URL" => .ChatGptBackendUrlInvalid
+        "invalid session ChatGPT backend URL" => .SessionBackendUrlInvalid
+        "invalid workspace backend URL" => .WorkspaceBackendUrlInvalid
+        "workspace backend must use an HTTPS origin without credentials" => .WorkspaceBackendOriginInvalid
+        _ => .None
+    }
+    if fixed != .None { return fixed }
+    // Compare complete generated public shapes. Never accept a prefix with an
+    // arbitrary suffix, including arbitrary OS errors, URLs or response bodies.
+    for operation in ["load","reload"] {
+        for local in ["Operation not permitted (os error 1)","Permission denied (os error 13)","permission denied"] {
+            if message == "failed to ${operation} workspace requirements: ${local}" { return .LocalDenied }
+        }
+        for entry in [("request timed out",LiveReason.CloudTimeout),
+            ("authentication failed",.CloudAuthentication),("request failed",.CloudRequestFailed),
+            ("invalid bundle",.CloudConfig),("internal error",.CloudConfig)] {
+            let (reason,detail) = entry
+            let base = "failed to ${operation} workspace requirements: cloud config: ${reason}"
+            if message == base { return detail }
+            // Only canonical three digit HTTP statuses, never an arbitrary tail.
+            for status in [100u64,101,102,103,200,201,202,203,204,205,206,207,208,226,
+                300,301,302,303,304,305,307,308,400,401,402,403,404,405,406,407,408,409,
+                410,411,412,413,414,415,416,417,418,421,422,423,424,425,426,428,429,431,451,
+                500,501,502,503,504,505,506,507,508,510,511] {
+                if message == "${base} (HTTP ${status})" {
+                    if reason == "request failed" && (status == 401 || status == 403) { return .CloudDenied }
+                    return detail
+                }
+            }
+        }
+    }
+    .None
+}
+
+fn live_reason_label(reason: LiveReason) -> str {
+    match reason {
+        .None => ""
+        .CloudTimeout => "Codex reported a cloud configuration timeout."
+        .CloudAuthentication => "Codex reported a cloud configuration authentication failure."
+        .CloudDenied => "Codex reported a denied cloud configuration request."
+        .CloudRequestFailed => "Codex reported a cloud configuration request failure."
+        .CloudConfig => "Codex reported a cloud configuration error."
+        .LocalDenied => "Codex reported permission denied while loading workspace requirements."
+        .AccountIdMissing => "Codex reported a missing ChatGPT account ID for workspace routing."
+        .DiscoveryCancelled => "Codex reported that workspace discovery was cancelled."
+        .DiscoveryShutdown => "Codex reported that workspace discovery was cancelled during shutdown."
+        .BackendOriginMissing => "Codex reported a missing backend origin for workspace discovery."
+        .RoutingOverrideInvalid => "Codex reported an invalid account routing override."
+        .RoutingOriginMissing => "Codex reported a missing origin in workspace discovery."
+        .BackendConflict => "Codex reported conflicting ChatGPT backend requirements."
+        .ModelProviderUrlInvalid => "Codex reported an invalid model provider URL."
+        .ChatGptBackendUrlInvalid => "Codex reported an invalid ChatGPT backend URL."
+        .SessionBackendUrlInvalid => "Codex reported an invalid session ChatGPT backend URL."
+        .WorkspaceBackendUrlInvalid => "Codex reported an invalid workspace backend URL."
+        .WorkspaceBackendOriginInvalid => "Codex reported an invalid workspace backend origin."
+    }
+}

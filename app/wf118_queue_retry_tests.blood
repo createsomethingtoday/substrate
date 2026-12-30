@@ -1,0 +1,30 @@
+namespace substrate
+
+test "Build 118 queues replay exactly once on transient no-response transport faults" {
+    for name in ["template_review_list_queue", "template_review_my_queue"] {
+        for rc in [0i64, 5i64, 6i64, 7i64, 18i64, 28i64, 35i64, 52i64, 55i64, 56i64] {
+            assert wf118_queue_retryable(name, 0u64, rc, false, 0i64)
+            assert !wf118_queue_retryable(name, 1u64, rc, false, 0i64)
+        }
+    }
+}
+
+test "Build 118 queues never retry response policy size or nonqueue faults" {
+    for code in [200i64, 400i64, 401i64, 403i64, 429i64, 500i64, 503i64] {
+        assert !wf118_queue_retryable("template_review_list_queue", 0u64, 56i64, false, code)
+    }
+    for rc in [-1i64, 1i64, 2i64, 3i64, 23i64, 47i64, 60i64, 63i64, 77i64] {
+        assert !wf118_queue_retryable("template_review_list_queue", 0u64, rc, false, 0i64)
+    }
+    assert !wf118_queue_retryable("template_review_list_queue", 0u64, 28i64, true, 0i64)
+    for name in ["template_review_list_comments", "template_review_get_review_context", "template_review_update", "", "template_review_list_queue "] {
+        assert !wf118_queue_retryable(name, 0u64, 7i64, false, 0i64)
+    }
+}
+
+test "Build 118 queue HTTP zero replay requires empty nontruncated response" {
+    for raw in ["", "000", "\n000"] { assert wf118_queue_empty_response(raw) }
+    for raw in [" ", "\n", "invalid", "\nabc", "{}\n000", "partial", "\n200", "\n00", "\n0000"] {
+        assert !wf118_queue_empty_response(raw)
+    }
+}

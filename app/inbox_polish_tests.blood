@@ -1,0 +1,60 @@
+namespace substrate
+
+test "activity inbox polish full row keeps the intended session and filter" {
+    provide {std.sys.Host,ui.WindowHost} {
+        let s = inbox_fixture()
+        let session = s.parked[3].bot.session
+        let scene = ui.Scene.open<Msg>(4096,550.0,460.0)
+        scene.prefer(.Instant)
+        frame(mut scene,s)
+        event(mut scene,mut s,.Key {key:.Char(105u32),mods:ui.Mods {cmd:true,shift:true}})
+        let row = ui.key("inbox").child("list").child("row-${session}")
+        let .Some(hit) = scene.rect_of(row.child("open")) else {assert false;return}
+        assert hit.w >= 490.0 && hit.h >= 48.0
+        assert click(mut scene,mut s,row.child("open"))
+        assert s.bot.session == session && s.bot.read_request == "pending" && s.bot.read_choice.is_none()
+    }
+}
+
+test "activity inbox polish no matches offers a focused way back without losing the draft" {
+    provide {std.sys.Host,ui.WindowHost} {
+        let s = inbox_fixture()
+        s.parked[0].unread = false
+        let scene = ui.Scene.open<Msg>(4096,550.0,460.0)
+        scene.prefer(.Instant)
+        frame(mut scene,s)
+        event(mut scene,mut s,.Key {key:.Char(105u32),mods:ui.Mods {cmd:true,shift:true}})
+        let root = ui.key("inbox")
+        assert click(mut scene,mut s,root.child("filters").child("Unread"))
+        assert capture(s,"plan/cook-inbox-clear",550,460)
+        assert native_label(scene,root.child("list").child("empty").child("title")) == "No unread replies"
+        assert click(mut scene,mut s,root.child("list").child("empty").child("all"))
+        assert s.inbox.open && s.inbox.filter == .All && s.parked.len() == 4
+        assert scene.focused() == root.child("filters").child("All")
+        assert s.parked[0].bot.draft == "Show me the next step."
+    }
+}
+
+test "activity inbox polish hover settles without moving targets or changing requests" {
+    for pref in [ui.MotionPref.Full,.Reduced,.Instant] {
+        let s = inbox_fixture()
+        s.inbox.open = true
+        let scene = ui.Scene.open<Msg>(4096,550.0,460.0)
+        scene.prefer(pref)
+        interaction_frame(mut scene,mut s,1)
+        let id = s.parked[3].bot.session
+        let row = ui.key("inbox").child("list").child("row-${id}")
+        let .Some(hit) = scene.rect_of(row.child("open")) else {assert false;return}
+        let arrow = row.child("content").child("direction").child("next")
+        let .Some(before) = scene.rect_of(arrow) else {assert false;return}
+        scene.input_with(mut s,.Move {x:hit.x+14.0,y:hit.y+18.0},review_draw,dispatch)
+        for ms in [2u64,45u64,1100u64,1200u64] {
+            interaction_frame(mut scene,mut s,ms)
+            assert scene.rect_of(row.child("open")) == .Some(hit)
+        }
+        let .Some(after) = scene.rect_of(arrow) else {assert false;return}
+        if pref == .Full {assert after.x > before.x}
+        assert !scene.wants_frame_now()
+        assert s.parked[3].bot.read_request == "pending" && s.parked[3].bot.read_choice.is_none()
+    }
+}

@@ -1,0 +1,57 @@
+namespace substrate
+
+// Both records are synthetic extensions. Reuse the invocation but never
+// change its archived text. The independent fixtures pin the wire bytes.
+fn media_fragments(which: u64, later: bool) -> str {
+    if which == 0 {
+        let image = if later { "revised" } else { "original" }
+        return ",\"contentItems\":[{\"type\":\"inputText\",\"text\":\"Spring workshop\"},{\"type\":\"inputImage\",\"imageUrl\":\"https://assets.invalid/${image}\"},{\"type\":\"inputAudio\",\"audioUrl\":\"https://assets.invalid/welcome\"},{\"type\":\"inputText\",\"text\":\"Six editors invited.\"}]"
+    }
+    if which == 1 {
+        if later { return "" }
+        return r#","contentItems":[{"type":"inputText","text":"The footer is missing."},{"type":"inputAudio","audioUrl":"https://assets.invalid/scan"},{"type":"inputText","text":""}]"#
+    }
+    if later {
+        return r#","contentItems":[{"type":"inputText","text":"Friday proof"},{"type":"inputText","text":"[image]"},{"type":"inputAudio","audioUrl":"https://assets.invalid/reading"},{"type":"inputText","text":"[audio]"}]"#
+    }
+    r#","contentItems":[{"type":"inputText","text":"Friday proof"},{"type":"inputImage","imageUrl":"https://assets.invalid/proof"},{"type":"inputText","text":"[audio]"},{"type":"inputAudio","audioUrl":"https://assets.invalid/reading"}]"#
+}
+
+fn media_sample(thread: str, row: ComparedResult) -> Option<str> {
+    let .Some(which) = output_example_index(row) else { return .None }
+    let prior = row.pair.saved
+    let success = prior.kind == .Completed
+    let status = if success { "completed" } else { "failed" }
+    let header = "{\"type\":\"dynamicToolCall\",\"id\":${std.json.encode(prior.id)},\"tool\":${std.json.encode(prior.tool)},"
+    header.push("\"arguments\":${prior.input_json},\"status\":\"${status}\",\"success\":${std.json.encode(success)}")
+    let raw = "{\"threadId\":${std.json.encode(thread)},\"turnId\":${std.json.encode(row.turn)},"
+    raw.push("\"saved\":${header}${media_fragments(which,false)}},\"later\":${header}${media_fragments(which,true)}}}")
+    .Some(move raw)
+}
+
+fn selected_media(review: ResultComparison) -> Option<MediaTab> {
+    if review.media is .Some(content) { return .Some(content.tab) }
+    .None
+}
+
+fn media_action(mut review: ResultComparison, action: HistoryAction, c: Chat, a: Archive, at: Visit, entries: [HistoryEntry]) -> bool {
+    if review.fields || review.timeline.is_some() || review.output.is_some() { return true }
+    let index = review.index
+    let tab = MediaTab.Saved
+    if review.media is .Some(prior) {
+        if action == .Back { review.media = .None; return true }
+        let .MediaSide(i,source,target) = action else { return true }
+        if index != i || prior.tab != source || source == target { return true }
+        tab = target
+    } else {
+        let .Media(i) = action else { return true }
+        if index != i { return true }
+    }
+    if history_gap(c,at,a.thread,entries) != .Some(0u64) || !same_result_source(review,a,at) { return false }
+    let row = review.rows[index]
+    let .Some(raw) = media_sample(a.thread,row) else { return false }
+    let .Some(content) = read_media(a.thread,row,raw) else { return false }
+    content.tab = tab
+    review.media = .Some(move content)
+    true
+}

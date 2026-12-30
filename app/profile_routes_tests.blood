@@ -1,0 +1,105 @@
+namespace substrate
+
+fn routing_sample(key:str,name:str,hour:f64,week:f64) -> BotChat {
+    BotChat {stage:.Checked,route:.Codex,key:key.clone(),profile:name.clone(),account_checked:true,
+        catalog:DailyCatalog {ready:true,session_used:.Some(hour),week_used:.Some(week)}}
+}
+
+test "profile preferences restart keeps only bot choices and refuses stale writers" {
+    provide {std.sys.Host} {
+        let root=sub_scratch()?
+        defer {let _=try std.sys.Fs.remove_tree(root)}
+        let p=CodexProfiles {choices:[ProfileChoice {key:"fleet/kata",alias:"*"},ProfileChoice {key:"fleet/canon",alias:"work"}],dirty:true}
+        profile_observe(mut p,routing_sample("fleet/kata","private",40.0,77.0),100)
+        let stale=p.clone()
+        profile_commit(mut p,root)
+        assert p.revision==1 && !p.store_failed && !p.dirty
+        let data=std.sys.Fs.read_text("${root}/${PROFILE_FILE}")?
+        assert !data.contains("private") && !data.contains("77") && !data.contains("readings")
+        let fresh=CodexProfiles {}
+        profile_restore(mut fresh,root)
+        assert fresh.readings.is_empty() && profile_for(fresh,"fleet/kata")=="*" && profile_for(fresh,"fleet/canon")=="work"
+        profile_commit(mut stale,root)
+        assert stale.store_failed && std.sys.Fs.read_text("${root}/${PROFILE_FILE}")?==data
+        assert !profile_valid([ProfileChoice {key:"fleet/kata",alias:"../outside"}])
+        assert !profile_valid([p.choices[0].clone(),p.choices[0].clone()])
+        std.sys.Fs.write_atomic("${root}/${PROFILE_FILE}",b"corrupt")?
+        let damaged=CodexProfiles {}
+        profile_restore(mut damaged,root)
+        assert damaged.store_failed
+        let s=fleet_picker_fixture()
+        s.profiles=damaged
+        assert !profile_ready(s)
+    }
+}
+
+test "profile routing compares checked capacity across windows and ignores expired and foreign readings" {
+    let s=fleet_picker_fixture()
+    let key="fleet/${s.fleet[0].id}"
+    s.profiles.aliases=["studio","work"]
+    s.profiles.choices=[ProfileChoice {key:key.clone(),alias:"*"}]
+    s.observed_at=100
+    assert !profile_ready(s)
+    profile_observe(mut s.profiles,routing_sample("fleet/other","",1.0,1.0),100)
+    profile_observe(mut s.profiles,routing_sample(key,"missing",0.0,0.0),100)
+    profile_observe(mut s.profiles,routing_sample(key,"studio",100.0,5.0),100)
+    assert !profile_ready(s)
+    profile_observe(mut s.profiles,routing_sample(key,"work",10.0,78.0),100)
+    profile_observe(mut s.profiles,routing_sample(key,"studio",55.0,30.0),100)
+    assert profile_best(s,key)==.Some("studio")
+    profile_observe(mut s.profiles,routing_sample("fleet/other","studio",100.0,30.0),100)
+    assert profile_best(s,key)==.Some("work")
+    profile_observe(mut s.profiles,routing_sample(key,"studio",55.0,30.0),100)
+    let bad=routing_sample(key,"studio",1.0,1.0)
+    bad.stage=.Failed
+    profile_observe(mut s.profiles,bad,100)
+    assert profile_best(s,key)==.Some("work")
+    let weekly=routing_sample(key,"",1.0,2.0)
+    weekly.catalog.session_used=.None
+    profile_observe(mut s.profiles,weekly,100)
+    assert profile_best(s,key)==.Some("") && profile_usage_label(s,"")=="Week 2%"
+    s.observed_at+=PROFILE_FRESH_NS
+    assert !profile_ready(s)
+    s.profiles.choices[0].alias="work"
+    assert profile_ready(s)
+    s.profiles.aliases.clear()
+    assert !profile_ready(s)
+}
+
+test "profile routing native Auto selection locks the chat and leaves cold starts disconnected" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for (w,h) in [(550u64,460u64),(1120u64,740u64)] {
+            let s=fleet_picker_fixture()
+            let key="fleet/${s.fleet[0].id}"
+            s.autonomous=true
+            s.profiles.aliases=["studio","work"]
+            s.profiles.choices=[ProfileChoice {key:key.clone(),alias:"*"}]
+            let cmds=ui.Cmds.new<Msg>()
+            on(mut s,.Fleet(.Tab(4)),mut cmds)
+            on(mut s,.Fleet(.Continue),mut cmds)
+            let scene=ui.Scene.open<Msg>(4096,w.to_f32(),h.to_f32())
+            scene.prefer(.Instant);frame(mut scene,s)
+            let panel=bot_page().child("account")
+            let change=panel.child("profile").child("change")
+            assert !profile_ready(s)
+            assert capture(s,"plan/routing-cold",w,h)
+            bot_test_event(mut s,.Connect)
+            assert s.bot.at.is_none()
+            s.observed_at=100
+            profile_observe(mut s.profiles,routing_sample(key,"",92.0,18.0),100)
+            profile_observe(mut s.profiles,routing_sample(key,"studio",17.0,30.0),100)
+            profile_observe(mut s.profiles,routing_sample(key,"work",52.0,61.0),100)
+            scene.invalidate();frame(mut scene,s)
+            assert click(mut scene,mut s,change)
+            assert capture(s,"plan/routing-usage",w,h)
+            assert click(mut scene,mut s,panel.child("auto"))
+            assert capture(s,"plan/routing-selected",w,h)
+            assert click(mut scene,mut s,bot_page().child("check-signin"))
+            assert s.bot.profile=="studio" && s.bot.stage==.Connecting
+            profile_observe(mut s.profiles,routing_sample(key,"studio",100.0,99.0),101)
+            s.observed_at=101
+            assert profile_best(s,key)==.Some("work") && s.bot.profile=="studio" && s.bot.requests==0
+        }
+    }
+}

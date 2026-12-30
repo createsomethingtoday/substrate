@@ -1,0 +1,147 @@
+namespace substrate
+
+// Version 2 samples stay inside tests. A diagnostic can never be a receipt.
+fn sub_make_receipt(s: SubStream, outcome: SubOutcome, guard: str, started: str, ended: str) -> SubReceipt {
+    SubReceipt {
+        cli_version:SUB_CLI, guard_sha256:output_digest(guard), started:started.clone(), ended:ended.clone(),
+        turn_requests:s.requests, thread_observed:!s.trial.thread.is_empty(), turn_observed:s.trial.started,
+        matched:s.trial.matched, completed:s.trial.done, clean_exit:s.clean, jsonl_warnings:s.trial.warnings,
+        outcome, reply_sha256:if s.trial.matched { output_digest(PLAN_MATCH) } else { "" }
+    }
+}
+
+test "subscription stream requires complete lines and a separate clean exit" {
+    let trial = SubStream {requests:1}
+    let bytes = "${CLI_SAMPLE}\n${CLI_WARNING}\n${CLI_BEGIN}\n${CLI_MESSAGE}\n${CLI_DONE}"
+    for c in std.bytes.of_str(bytes) { assert sub_chunk(mut trial,[c]).is_none() }
+    assert sub_finish(trial) == .Truncated
+    assert sub_chunk(mut trial,b"\n").is_none()
+    assert sub_finish(trial) == .Nonzero
+    trial.clean = true
+    assert sub_finish(trial) == .Complete
+    assert sub_chunk(mut trial,b"x").is_some()
+}
+
+test "subscription process protocol rejects errors tools overflow invalid UTF8 and extra events" {
+    let sample = "${CLI_SAMPLE}\n${CLI_BEGIN}\n"
+    for pair in [(r#"{"type":"turn.failed"}"#,SubOutcome.Malformed),(r#"{"type":"error"}"#,.Malformed),
+        (r#"{"type":"error","message":"failed"}"#,.StreamError),
+        (r#"{"type":"turn.failed","error":{"message":"failed"}}"#,.TurnFailed),
+        (CLI_MESSAGE.replace("agent_message","mcp_tool_call"),.Tool),
+        (CLI_MESSAGE.replace("agent_message","command_execution"),.Tool),
+        (CLI_MESSAGE.replace("BLOOD_OK","BLOOD_NO"),.Mismatch),("]",.Malformed),
+        ("${CLI_MESSAGE}\n${CLI_DONE}\n${CLI_DONE}",.Unexpected)] {
+        let (row,reason) = pair
+        let trial = SubStream {requests:1}
+        assert sub_chunk(mut trial,std.bytes.of_str("${sample}${row}\n")) == .Some(reason)
+    }
+    let invalid = SubStream {}
+    assert sub_chunk(mut invalid,[255u8,10u8]) == .Some(.Malformed)
+    let huge = SubStream {}
+    assert sub_chunk(mut huge,std.bytes.of_str(std.text.repeat("x",65537))) == .Some(.Overflow)
+    let many = SubStream {frames:128}
+    assert sub_chunk(mut many,b"{}\n") == .Some(.Overflow)
+    let early = SubStream {requests:1,clean:true}
+    assert sub_chunk(mut early,std.bytes.of_str(sample)).is_none()
+    assert sub_finish(early) == .MissingReply
+}
+
+test "native subscription peer reads exactly one line through EOF and cannot mint evidence" {
+    provide { std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        for row in [("ok",SubOutcome.Complete),("early",.MissingReply),("tool",.Tool),
+            ("cut",.Truncated),("nonzero",.Nonzero),("extra",.Unexpected)] {
+            let (case_name,expected) = row
+            let cmd = std.sys.command(exe)
+            cmd.env = .Some([])
+            cmd.cwd = "/"
+            cmd.args = ["--subscription-fixture",case_name.clone()]
+            cmd.timeout_ns = 5_000_000_000
+            let stream = SubStream {}
+            let actual = sub_transfer(cmd,mut stream,5_000_000_000)
+            assert actual == expected && stream.requests == 1
+            assert sub_transfer(cmd,mut stream,5_000_000_000) == .Write && stream.requests == 1
+            let result = sub_make_receipt(stream,actual,"fixture","start","end")
+            let raw = std.json.encode(result)
+            for dynamic in ["fixture-private-ID","Fixture café","synthetic-item","mcp_tool_call","SUBSTRATE_BLOOD_OK"] {
+                assert !raw.contains(dynamic)
+            }
+            assert sub_decode("fixture",raw,"fixture").is_none()
+        }
+    }
+}
+
+test "sandbox binds the fixed Codex installation to an empty workspace and fresh environment" {
+    let root = "/private/tmp/fake"
+    let cli = "/Users/sample/fake-cli"
+    for operation in [SubOperation.Schema,.Version,.SignedOut,.Inspect,.Status,.Submit] {
+        let cmd = sub_command(cli,root,"/Users/sample",operation)
+        assert cmd.program == "/usr/bin/sandbox-exec" && cmd.cwd == "/private/tmp/fake/empty"
+        assert cmd.args[0] == "-p" && cmd.args[2] == cli
+        let rules = cmd.args[1]
+        assert rules.contains("(deny file-write*)") && rules.contains("(deny process-exec)")
+        assert rules.contains("(deny file-read*)") && rules.contains("com.apple.securityd")
+        assert rules.contains("(literal \"/\")") && rules.contains("(literal \"/etc\")")
+        for wide in ["/","/private","/private/tmp","/Users","/etc","/private/etc","/Applications"] {
+            assert !rules.contains("(subpath ${std.json.encode(wide)})")
+        }
+        assert !rules.contains("/private/var/folders") && !rules.contains("/Volumes")
+        assert rules.contains("(deny network*)") == (operation != .Submit)
+        assert rules.contains("/Users/sample/.codex/auth.json") == (operation == .Status || operation == .Submit)
+        let .Some(env) = cmd.env else { assert false; return }
+        assert env.len() == 4 && env[0] == SUB_PATH && env[1] == "HOME=/private/tmp/fake/home"
+        assert env[2] == "TMPDIR=/private/tmp/fake/tmp" && env[3] == "CODEX_HOME=/private/tmp/fake/profile"
+        if operation != .Submit { assert !cmd.args.contains("exec"); continue }
+        assert !cmd.args.contains(PLAN_PROMPT) && cmd.args[cmd.args.len()-1] == "-"
+        for arg in ["--ephemeral","--json","--ignore-user-config","--skip-git-repo-check","--sandbox","read-only",
+            r#"model_provider="openai""#,r#"forced_login_method="chatgpt""#,r#"history.persistence="none""#,
+            r#"web_search="disabled""#,"mcp_servers={}","features.shell_tool=false","features.hooks=false","features.plugins=false"] {
+            assert cmd.args.contains(arg)
+        }
+    }
+}
+
+test "subscription status needs one unambiguous login line and a matching exit" {
+    let known = "Logged in using ChatGPT\n"
+    let result = std.sys.Output {status:.Code(0u8),stdout:"",stderr:known.clone()}
+    assert sub_status(result,true) && !sub_status(result,false)
+    for bad in ["Not logged in", "logged in using API key", "OPENAI_API_KEY",known,"Logged in using SSO"] {
+        result.stdout = bad.clone()
+        assert !sub_status(result,true)
+    }
+    result.stdout = ""
+    result.timed_out = true
+    assert !sub_status(result,true)
+    result.timed_out = false
+    result.status = .Code(1u8)
+    assert !sub_status(result,true)
+    result.stderr = "Not logged in\n"
+    assert sub_status(result,false) && !sub_status(result,true)
+}
+
+test "signed out app server admits only disabled remote control and ignores no request" {
+    let known = r#"{"method":"remoteControl/status/changed","params":{"status":"disabled"}}"#
+    assert sub_boot_notice(std.json.decode<std.json.Value>(known)?)
+    for value in ["enabled","connecting",""] {
+        assert !sub_boot_notice(std.json.decode<std.json.Value>(known.replace("disabled",value))?)
+    }
+    for raw in [known.replace("\"method\"","\"id\":1,\"method\""),
+        r#"{"method":"turn/start"}"#,r#"{"method":"item/tool/call"}"#,r#"{"method":"account/updated"}"#] {
+        assert !sub_boot_notice(std.json.decode<std.json.Value>(raw)?)
+    }
+    assert rpc_field(rpc_field(std.json.decode<std.json.Value>(PLAN_ACCOUNT)?,"params"),"refreshToken").as_bool() == .Some(false)
+}
+
+test "offline Codex notification accepts a numeric emission timestamp only on notifications" {
+    let stamped = r#"{"method":"remoteControl/status/changed","params":{"status":"disabled"},"emittedAtMs":1780000000123}"#
+    let .Some(row) = plan_frame(stamped) else { assert false; return }
+    assert sub_boot_notice(row)
+    for invalid in [stamped.replace("1780000000123","false"),stamped.replace("1780000000123","-1"),
+        stamped.replace("1780000000123","\"1780000000123\""),stamped.replace("emittedAtMs","unknown"),
+        stamped.replace("1780000000123","1,\"emittedAtMs\":2"),
+        r#"{"id":1,"result":{},"emittedAtMs":1}"#] {
+        assert plan_frame(invalid).is_none()
+    }
+    let .Some(changed) = plan_frame(stamped.replace("disabled","enabled")) else { assert false; return }
+    assert !sub_boot_notice(changed)
+}

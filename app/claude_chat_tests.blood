@@ -1,0 +1,101 @@
+namespace substrate
+
+fn claude_fixture() -> SpaceProfile {
+    SpaceProfile {id:"swatch",name:"Swatch · Template Reviewer",model:"claude-sonnet-5-5",
+        role:"# Swatch\n\nReview the supplied template description and report concrete next steps.",skills:[],connectors:[]}
+}
+
+test "Claude chat journals an unanswered message before delivery and restores without resending" {
+    provide {std.sys.Host,ui.WindowHost} {
+        let root=sub_scratch()?
+        defer {let _=try std.sys.Fs.remove_tree(root)}
+        let s=space_view_fixture()
+        let m=claude_fixture()
+        s.spaces.push(SpaceOverview {id:"webflow",name:"Webflow Marketplace",members:[m.clone()]})
+        s.webflow_root=root.clone()
+        s.spaces_open=true
+        s.space_index=1
+        let cmds=ui.Cmds.new<Msg>()
+        on(mut s,.SpaceOp("webflow",.Open(0)),mut cmds)
+        space_draft(mut s.studio_space,root,m.id)
+        claude_open(mut s.studio_space,root,m)
+        let question="What should I check before submitting the template?"
+        on(mut s,.SpaceOp("webflow",.Edit("swatch",question.clone())),mut cmds)
+        assert claude_prompt(s.studio_space,m).contains(question)
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        assert capture(s,"plan/guide-canon-claude-compose",550,460)
+        on(mut s,.SpaceOp("webflow",.Send("socket",claude_send_key(s.studio_space,m,s.claude_generation))),mut cmds)
+        assert s.studio_space.chat.phase==.Idle
+        on(mut s,.SpaceOp("webflow",.Send("swatch",claude_send_key(s.studio_space,m,s.claude_generation))),mut cmds)
+        assert s.studio_space.chat.phase==.Check
+        on(mut s,.SpaceOp("webflow",.StopClaude),mut cmds)
+        let jobs=Vec.new<HostJob>()
+        defer host_shutdown(move jobs)
+        claude_step(mut s.studio_space,m,root,"",mut jobs)
+        assert s.studio_space.chat.phase==.Idle && jobs.is_empty() && s.studio_space.value==question
+        assert claude_reserve(mut s.studio_space,m,root)
+        s.studio_space.chat.phase=.Waiting
+        on(mut s,.Space(0),mut cmds)
+        assert s.space_index==1 && s.studio_space.value.is_empty()
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        assert capture(s,"plan/guide-canon-claude-wait",550,460)
+        let recovered=SpaceDesk {loading:true,member:.Some(0)}
+        space_draft(mut recovered,root,m.id)
+        claude_open(mut recovered,root,m)
+        assert recovered.chat.phase==.Idle && claude_pending(recovered.chat.history) && recovered.value.is_empty()
+        recovered.value="Never submit"
+        assert claude_prompt(recovered,m).is_empty()
+        let answer=CLAUDE_EXAMPLE.replace("SUBSTRATE_BLOOD_OK","Review the **navigation**, then test every breakpoint.")
+        assert claude_start(mut jobs,std.sys.command("/bin/cat"),claude_key(m,s.studio_space.chat.history),answer)
+        let until=std.sys.Clock.now()+2000000000
+        while !jobs.is_empty() && std.sys.Clock.now()<until {
+            claude_tick(mut s,mut jobs)
+            std.sys.Clock.sleep(std.time.millis(3))
+        }
+        assert jobs.is_empty()
+        assert !claude_pending(s.studio_space.chat.history)
+        assert capture(s,"plan/guide-canon-claude-chat",550,460)
+        assert capture(s,"plan/guide-canon-claude-chat",1120,740)
+        recovered.chat.phase=.Dismiss
+        claude_step(mut recovered,m,root,"",mut jobs)
+        assert claude_pending(recovered.chat.history)
+        let again=SpaceDesk {loading:true,member:.Some(0)}
+        space_draft(mut again,root,m.id)
+        claude_open(mut again,root,m)
+        again.value="What next?"
+        assert claude_prompt(again,m).contains("breakpoint")
+        let other=m.clone()
+        other.id="socket"
+        assert claude_prompt(again,other).is_empty()
+        assert claude_reserve(mut again,m,root)
+        claude_finish(mut again,root,CLAUDE_EXAMPLE.replace("claude-sonnet-5-5","claude-fable-5-2"))
+        assert claude_pending(again.chat.history)
+        again.chat.phase=.Dismiss
+        claude_step(mut again,m,root,"",mut jobs)
+        assert again.chat.history.turns.len()==1 && !claude_pending(again.chat.history)
+        assert jobs.is_empty() && s.bot.requests==0
+    }
+}
+
+test "Claude account refusal retains the draft and never starts a turn" {
+    provide {std.sys.Host} {
+        let root=sub_scratch()?
+        defer {let _=try std.sys.Fs.remove_tree(root)}
+        let d=SpaceDesk {loading:true}
+        let m=claude_fixture()
+        space_draft(mut d,root,m.id)
+        claude_open(mut d,root,m)
+        d.value="Keep this draft"
+        d.chat.phase=.Check
+        let jobs=Vec.new<HostJob>()
+        defer host_shutdown(move jobs)
+        assert claude_start(mut jobs,std.sys.command("/bin/cat"),claude_key(m,d.chat.history),CLAUDE_SIGNED.replace("max","unknown"))
+        let limit=std.sys.Clock.now()+2000000000
+        while !jobs.is_empty() && std.sys.Clock.now()<limit {
+            claude_step(mut d,m,root,"",mut jobs)
+            std.sys.Clock.sleep(std.time.millis(3))
+        }
+        assert jobs.is_empty() && d.chat.phase==.Idle && d.note.contains("unconfirmed")
+        assert d.chat.history.turns.is_empty() && d.value=="Keep this draft"
+    }
+}

@@ -1,0 +1,77 @@
+namespace substrate
+
+fn devour_status(p:DevourPanel) -> str {
+    if !p.problem.is_empty() {return "Needs attention"}
+    if p.active && !p.wanted {return "Stopping"}
+    if p.active {return if p.pending==0 {"On · Idle"} else {"On · Delivering"}}
+    if p.wanted {return "Starting"}
+    "Off"
+}
+fn devour_latest(kind:str) -> str {
+    match kind {
+        "dispatch" => "Team work dispatched"
+        "launched" => "Team member started"
+        "launch-failed" => "Team member could not start"
+        "progress" => "Team member made progress"
+        "stalled" => "Team member stalled"
+        "resumed" => "Team member resumed"
+        "completed" => "Team member completed"
+        "failed" => "Team member failed"
+        "cancelled" => "Team work cancelled"
+        "scheduled-ok" => "Scheduled work confirmed"
+        "scheduled-failed" => "Scheduled work failed"
+        "scheduled-skipped" => "Scheduled work skipped"
+        "scheduled-uncertain" => "Scheduled result uncertain"
+        "beat" => "Team heartbeat received"
+        "beat-fail" => "Team heartbeat failed"
+        _ => "Local team event received"
+    }
+}
+fn devour_count(mut v:ui.View<Msg>,id:str,label:str,value:u64) {
+    v.row(id,ui.Box {w:.Fill,align:.Center,gap:8.0}) {mut v =>
+        v.text("label",label,label_style(mut v,13.0,MUTED,false))
+        v.space()
+        v.text("value","${value}",label_style(mut v,14.0,INK,true))
+    }
+}
+fn devour_view(s:State,mut v:ui.View<Msg>) {
+    let p=s.devour
+    let width=std.num.min(640.0,v.width()-36.0)
+    let small=v.height()<550.0
+    let quiet=label_style(mut v,12.5,MUTED,false)
+    let normal=label_style(mut v,13.5,BODY,false)
+    let button=action_style(mut v,ACTIVE,LINK,13.0,true)
+    v.key(.Enter,ui.Mods {cmd:true},palette_msg(s,.DevourWanted(!p.wanted)))
+    v.key(.Escape,ui.Mods {},palette_msg(s,.Cancel))
+    v.key(.Char(119u32),ui.Mods {cmd:true},palette_msg(s,.Cancel))
+    v.key(.Char(112u32),ui.Mods {cmd:true,shift:true},palette_msg(s,.Cancel))
+    v.key(.Char(113u32),ui.Mods {cmd:true},.Quit)
+    v.col("commands",ui.Box {w:.Fill,h:.Fill,style:surface(mut v,CHROME,0.0),align:.Center,pad:ui.Insets.xy(0.0,if small {20.0} else {64.0})}) {mut v =>
+        v.col("card",ui.Box {w:.Fixed(width),h:.Fixed(std.num.min(400.0,v.height()-40.0)),style:surface(mut v,PAPER,16.0),gap:10.0,pad:ui.Insets.xy(16.0,14.0)}) {mut v =>
+            v.row("head",ui.Box {align:.Center,gap:8.0}) {mut v =>
+                v.text("title","Devour diagnostics",label_style(mut v,16.0,INK,true))
+                v.space()
+                v.button_styled("close","Close",action_style(mut v,CHROME,MUTED,12.5,true),palette_msg(s,.Cancel))
+            }
+            v.text_box("scope","Monitor team activity on this Mac. Devour receives no prompts or replies.",.Fill,.Hug,quiet)
+            v.row("control",ui.Box {align:.Center,gap:8.0}) {mut v =>
+                v.text_box("status",devour_status(p),.Hug,.Hug,label_style(mut v,14.0,if p.problem.is_empty() {INK} else {ALERT},true))
+                v.space()
+                v.button_styled("toggle",if p.wanted {"Stop diagnostics"} else {"Start diagnostics"},button,palette_msg(s,.DevourWanted(!p.wanted)))
+                v.describe(0u8,if p.wanted {"Stop forwarding local team events"} else {"Enable local team event diagnostics for this session"})
+            }
+            separator(mut v,"rule",false)
+            v.scroll("details",ui.Box {w:.Fill,h:.Fill,gap:9.0}) {mut v =>
+                if !p.problem.is_empty() {v.text_box("problem",p.problem,.Fill,.Hug,label_style(mut v,13.0,ALERT,false))}
+                devour_count(mut v,"pending","Pending events",p.pending)
+                devour_count(mut v,"delivered","Delivered events",p.delivered)
+                devour_count(mut v,"completed","Completed workers",p.completed)
+                devour_count(mut v,"failed","Failed workers",p.failed)
+                devour_count(mut v,"stalls","Stall warnings",p.stalls)
+                v.text_box("last",if p.last.is_empty() {"No events received yet."} else {"Last event · ${devour_latest(p.last)}"},.Fill,.Hug,normal)
+                v.text_box("retention","Stopping discards local session records. Counters reset on the next start.",.Fill,.Hug,quiet)
+                v.text_box("idle",if p.wanted {"You can close this panel while diagnostics run."} else {"Diagnostics start off each time you open Substrate."},.Fill,.Hug,quiet)
+            }
+        }
+    }
+}

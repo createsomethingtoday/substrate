@@ -1,0 +1,551 @@
+namespace substrate
+
+@derive(Copy, Eq, std.Json)
+enum ChatWirePhase { Initialize, Account, Checked, Opening, Ready, Sending, Streaming, Complete, Stopping, Cancelled, Failed }
+@derive(Copy, Eq)
+enum ChatFault { None, Protocol, Tool, Auth, ChangedAccount, OtherAccount, Limit, Network, Service, Interrupted, TurnFailed, Retry, Mismatch }
+@derive(Copy, Eq)
+enum ChatMismatch { Unknown, Thread, Turn, Echo, Message, Snapshot, Usage }
+
+struct ChatWire {
+    mismatch:ChatMismatch = .Unknown
+    creative:bool = false
+    image_item:str = ""
+    image_result:str = ""
+    task_pin:str = ""
+    usage: ChatUsage = ChatUsage {}
+    usage_turn:u64 = 0
+    limits_changed: bool = false
+    session_used: Option<f64> = .None
+    week_used: Option<f64> = .None
+    large_echo:bool = false
+    tool:FleetTool = FleetTool {}
+    phase: ChatWirePhase = .Initialize
+    fault: ChatFault = .None
+    detail: StartupDetail = .None
+    failed_at: ChatWirePhase = .Initialize
+    signal: LiveSignal = .None
+    reason: LiveReason = .None
+    signed_out: bool = false
+    catalog: LiveCatalog = .Unknown
+    retry_cause: ChatFault = .None
+    recovering_stream:bool = false
+    stream_notices:u64 = 0
+    // Only responses actually written on this turn may be acknowledged.
+    awaiting_resolution:Vec<str> = []
+    thread: str = ""
+    thread_notice: bool = false
+    closed: bool = false
+    turn: str = ""
+    echo: str = ""
+    sent_digest: str = ""
+    sent_images: Vec<str> = []
+    text: str = ""
+    requests: u64 = 0
+    deltas: u64 = 0
+    warnings: u64 = 0
+    advisory: LiveAdvisory = .None
+    next_id: u64 = 4
+    pending: u64 = 0
+    interrupt_id: u64 = 0
+    accepted: bool = false
+    started: bool = false
+    interrupted: bool = false
+    interrupt_ack: bool = false
+    message: str = ""
+    message_done: bool = false
+    message_phase: str = ""
+    reasoning: bool = false
+    interim: Vec<str> = []
+    old_turns: Vec<str> = []
+}
+fn chat_wire_fail(mut w: ChatWire, fault: ChatFault) -> bool { w.image_result = ""; w.reasoning = false; w.phase = .Failed; w.fault = fault; false }
+fn chat_wire_send(mut w: ChatWire, prompt: str) -> Option<str> {
+    chat_wire_send_bounded(mut w,prompt,4096)
+}
+fn chat_wire_send_bounded(mut w:ChatWire,prompt:str,limit:u64) -> Option<str> {
+    chat_wire_send_bounded_images(mut w,prompt,limit,[])
+}
+fn chat_wire_send_bounded_images(mut w:ChatWire,prompt:str,limit:u64,images:[str]) -> Option<str> {
+    if limit > FLEET_WIRE_MAX || w.closed || w.thread.is_empty() || (w.phase != .Ready && w.phase != .Complete) || prompt.trim().is_empty() || prompt.len() > limit || w.next_id >= 9007199254740991 || images.len() > UPLOAD_MAX_IMAGES { return .None }
+    let verified_imgs: Vec<str> = []
+    for p in images {
+        if !upload_path_valid(p) { return .None }
+        verified_imgs.push(p.clone())
+    }
+    if !w.turn.is_empty() { w.old_turns.push(w.turn.clone()) }
+    w.image_item = ""; w.image_result = ""
+    w.large_echo = limit > MAX_INPUT
+    w.tool.device = DeviceReview {}
+    w.tool.kind = ""; w.tool.input = ""; w.tool.output = ""
+    w.tool.commands.clear()
+    w.tool.can_continue=false
+    w.tool.search_limited=false
+    w.tool.prior_ctx = .None
+    w.tool.prior_searches = []
+    w.tool.item = ""; w.tool.turn = ""; w.tool.called = false; w.tool.done = false; w.tool.declined = false
+    w.recovering_stream=false
+    w.stream_notices=0
+    w.awaiting_resolution.clear()
+    w.echo = ""
+    w.sent_digest = output_digest(prompt)
+    w.sent_images = verified_imgs.clone()
+    w.turn = ""; w.text = ""; w.message = ""; w.message_done = false
+    w.message_phase = ""
+    w.reasoning = false
+    w.interim.clear()
+    w.accepted = false; w.started = false; w.interrupted = false; w.interrupt_ack = false
+    w.pending = w.next_id; w.next_id += 1; w.requests += 1; w.phase = .Sending
+    let input_items = "[{\"type\":\"text\",\"text\":${std.json.encode(prompt)},\"text_elements\":[]}"
+    for p in verified_imgs {
+        input_items.push(",{\"type\":\"localImage\",\"path\":${std.json.encode(p)}}")
+    }
+    input_items.push("]")
+    .Some("{\"id\":${w.pending},\"method\":\"turn/start\",\"params\":{\"threadId\":${std.json.encode(w.thread)},\"input\":${input_items}}}")
+}
+fn chat_wire_stop(mut w: ChatWire) -> Option<str> {
+    if (w.phase != .Sending && w.phase != .Streaming) || w.turn.is_empty() { return .None }
+    w.image_result = ""
+    w.interrupt_id = w.next_id; w.next_id += 1; w.phase = .Stopping
+    .Some("{\"id\":${w.interrupt_id},\"method\":\"turn/interrupt\",\"params\":{\"threadId\":${std.json.encode(w.thread)},\"turnId\":${std.json.encode(w.turn)}}}")
+}
+fn chat_wire_bind(mut w: ChatWire, turn: std.json.Value) -> bool {
+    let id = rpc_text(turn,"id")
+    if id.is_empty() || !single_line(id,160) || w.old_turns.contains(id) || (!w.echo.is_empty() && id != w.echo) || (!w.turn.is_empty() && w.turn != id) { return chat_wire_fail(mut w,.Mismatch) }
+    if rpc_text(turn,"status") != "inProgress" || !(rpc_field(turn,"error") is .Null) { return chat_wire_fail(mut w,.Protocol) }
+    let issue = chat_snapshot(w,turn)
+    if issue != .None { return chat_wire_fail(mut w,issue) }
+    w.turn = id.clone(); true
+}
+// The frame decoder can initialize and read the account. It has no role
+// or prompt argument. Only a later, local action can construct the opening.
+fn chat_wire_can_open(w:ChatWire) -> bool {
+    w.phase == .Checked && !w.closed && w.fault == .None && w.thread.is_empty() &&
+        !w.thread_notice && w.requests == 0 && w.pending == 0 && w.next_id == 4
+}
+fn chat_wire_open(mut w: ChatWire, key: str) -> Option<str> {
+    if !chat_wire_can_open(w) { return .None }
+    let opening = bot_opening(key)
+    if opening.is_empty() { return .None }
+    w.phase = .Opening
+    .Some(move opening)
+}
+
+fn chat_wire_update(mut w: ChatWire, f: std.json.Value, raw: str, mut writes: Vec<str>) -> bool {
+    if rpc_has(f,"id") {
+        let id = rpc_field(f,"id").as_u64()
+        let result = rpc_field(f,"result")
+        if w.phase == .Initialize && id == .Some(1) {
+            if rpc_text(result,"userAgent").is_empty() { return chat_wire_fail(mut w,.Protocol) }
+            w.phase = .Account; writes.push(CODEX_READY.clone()); writes.push(PLAN_ACCOUNT.clone()); return true
+        }
+        if w.phase == .Account && id == .Some(2) {
+            w.catalog = live_catalog(result)
+            let account = codex_plan_state(raw,2)
+            if account == .Some(.DifferentAuth) { return chat_wire_fail(mut w,.OtherAccount) }
+            if account == .Some(.SignedOut) { w.signed_out = true; return chat_wire_fail(mut w,.Auth) }
+            if account != .Some(.ChatGPT) { return chat_wire_fail(mut w,.Protocol) }
+            w.phase = .Checked
+            return true
+        }
+        if w.phase == .Opening && id == .Some(3) {
+            let .Some(thread) = plan_thread(result) else { return chat_wire_fail(mut w,.Protocol) }
+            if !w.thread.is_empty() && w.thread != thread { return chat_wire_fail(mut w,.Mismatch) }
+            w.thread = move thread; w.phase = .Ready; return true
+        }
+        if w.phase == .Stopping && id == .Some(w.interrupt_id) && !w.interrupt_ack {
+            let .Object {keys,..} = result else { return chat_wire_fail(mut w,.Protocol) }
+            if keys.len() != 0 { return chat_wire_fail(mut w,.Protocol) }
+            w.interrupt_ack = true
+            if w.interrupted { w.reasoning = false; w.phase = .Cancelled; w.fault = .Interrupted }
+            return true
+        }
+        if (w.phase == .Sending || w.phase == .Streaming || w.phase == .Stopping) && id == .Some(w.pending) && !w.accepted {
+            if !chat_wire_bind(mut w,rpc_field(result,"turn")) { return false }
+            w.accepted = true; if w.phase != .Stopping { w.phase = .Streaming }; return true
+        }
+        return chat_wire_fail(mut w,.Protocol)
+    }
+    let method = rpc_text(f,"method")
+    let p = rpc_field(f,"params")
+    // Only object-valued notice parameters are supported on this channel.
+    // Do not count a malformed warning and then accept the next valid reply.
+    if rpc_has(f,"params") && !(p is .Object { .. }) { return chat_wire_fail(mut w,.Protocol) }
+    let advisory = method == "warning" || method == "configWarning" || method == "deprecationNotice" || method == "guardianWarning"
+    let info = sub_boot_notice(f) || plan_info(method) || advisory || method == "app/list/updated" ||
+        method == "thread/readState/changed" || method == "turn/moderationMetadata" || method == "model/safetyBuffering/updated"
+    if method == "modelProvider/authRecoveryStarted" || method == "modelProvider/authRecoveryCompleted" {
+        return chat_wire_fail(mut w,.Auth)
+    }
+    if w.phase == .Opening && method == "thread/status/changed" && w.thread.is_empty() {
+        let announced = rpc_text(p,"threadId")
+        if !single_line(announced,160) { return chat_wire_fail(mut w,.Mismatch) }
+        // A status can precede the RPC response. Keep only the proposed ID.
+        // Only plan_thread can move the connection into the Ready state.
+        w.thread = announced.clone()
+    }
+    let startup_error = method == "error" && (w.phase == .Initialize || w.phase == .Account || w.phase == .Checked || w.phase == .Opening)
+    if rpc_has(p,"threadId") && !((info || startup_error) && rpc_field(p,"threadId") is .Null) &&
+        (w.thread.is_empty() || rpc_text(p,"threadId") != w.thread) { return chat_wire_fail(mut w,.Mismatch) }
+    // ThreadSettingsUpdatedNotification can arrive between thread/start
+    // and the first turn acknowledgement. Never adopt settings as local policy.
+    if method=="thread/settings/updated" {
+        let .Object {keys,..}=p else {return chat_wire_fail(mut w,.Protocol)}
+        if keys.len()!=2 || w.thread.is_empty() || w.closed || rpc_text(p,"threadId")!=w.thread ||
+            !(rpc_field(p,"threadSettings") is .Object {..}) {return chat_wire_fail(mut w,.Protocol)}
+        return true
+    }
+    if method=="serverRequest/resolved" {
+        let .Object {keys,..}=p else {return chat_wire_fail(mut w,.Protocol)}
+        let id=rpc_id(rpc_field(p,"requestId"))
+        if keys.len()!=2 || rpc_text(p,"threadId")!=w.thread || w.thread.is_empty() ||
+            w.closed || w.phase!=.Streaming || !w.accepted || !w.started || w.turn.is_empty() ||
+            w.tool.turn!=w.turn || id.is_empty() || !w.tool.request_ids.contains(id) ||
+            !w.awaiting_resolution.contains(id) {return chat_wire_fail(mut w,.Tool)}
+        // A receipt does not complete a tool, authorize a new one or extend a deadline.
+        let pending:Vec<str>=[]
+        for key in w.awaiting_resolution {if key!=id {pending.push(key.clone())}}
+        w.awaiting_resolution=move pending
+        return true
+    }
+    if method == "account/updated" {
+        if rpc_text(p,"authMode") != "chatgpt" { return chat_wire_fail(mut w,.Auth) }
+        // Codex may finish background workspace discovery after account/read.
+        // A different account event invalidates the in-memory choice, even
+        // when the indicated billing method is unchanged.
+        if w.phase != .Initialize && w.phase != .Account && rpc_text(p,"reason") != "workspaceRoutingReady" {
+            return chat_wire_fail(mut w,.ChangedAccount)
+        }
+        return true
+    }
+    if method == "thread/started" {
+        let announced = rpc_field(p,"thread")
+        let id = rpc_text(announced,"id")
+        if (rpc_has(announced,"ephemeral") && rpc_field(announced,"ephemeral").as_bool() != .Some(true)) ||
+            !(rpc_field(announced,"path") is .Null) ||
+            (rpc_has(announced,"modelProvider") && rpc_text(announced,"modelProvider") != "openai") {
+            return chat_wire_fail(mut w,.Protocol)
+        }
+        if rpc_has(announced,"turns") {
+            let .List {items} = rpc_field(announced,"turns") else { return chat_wire_fail(mut w,.Protocol) }
+            if items.len() != 0 { return chat_wire_fail(mut w,.Protocol) }
+        }
+        if w.thread_notice || !single_line(id,160) || (w.phase != .Opening && w.thread.is_empty()) ||
+            (!w.thread.is_empty() && w.thread != id) { return chat_wire_fail(mut w,.Mismatch) }
+        w.thread_notice = true
+        w.thread = id.clone()
+        return true
+    }
+    if method == "thread/closed" {
+        if w.phase != .Complete || rpc_text(p,"threadId") != w.thread || w.closed { return chat_wire_fail(mut w,.Protocol) }
+        w.closed = true
+        return true
+    }
+    if (method == "item/started" || method == "item/completed") && rpc_text(rpc_field(p,"item"),"type") == "userMessage" {
+        // The one pending message can be echoed before either acknowledgement
+        // or turn start. Echoing a prompt never grants authority to stop a turn.
+        if w.phase != .Sending && w.phase != .Streaming && w.phase != .Stopping { return chat_wire_fail(mut w,.Protocol) }
+        let echo = rpc_text(p,"turnId")
+        if rpc_text(p,"threadId") != w.thread || !single_line(echo,160) || w.old_turns.contains(echo) ||
+            (!w.turn.is_empty() && echo != w.turn) || (!w.echo.is_empty() && echo != w.echo) ||
+            !chat_echo_matches(w,rpc_field(p,"item")) { return chat_wire_fail(mut w,.Mismatch) }
+        w.echo = echo.clone()
+        return true
+    }
+    // Discard only telemetry for a previously completed turn on this thread.
+    // Never bind an ID, accept output or update usage from the stale frame.
+    if method=="thread/tokenUsage/updated" && !w.thread.is_empty() &&
+        rpc_text(p,"threadId")==w.thread && w.old_turns.contains(rpc_text(p,"turnId")) {return true}
+    // A non-authoritative notice can race both acknowledgements. Discard it
+    // without taking its turn ID, publishing usage or permitting an interrupt.
+    if w.phase==.Sending && w.turn.is_empty() && !w.thread.is_empty() &&
+        rpc_text(p,"threadId")==w.thread && single_line(rpc_text(p,"turnId"),160) &&
+        (method=="thread/tokenUsage/updated" || method=="turn/moderationMetadata" || method=="model/safetyBuffering/updated") {
+        return true
+    }
+    if rpc_has(p,"turnId") && !((info || startup_error) && rpc_field(p,"turnId") is .Null) {
+        let expected = if method == "turn/started" && w.turn.is_empty() { rpc_text(rpc_field(p,"turn"),"id") } else { w.turn.clone() }
+        if expected.is_empty() || rpc_text(p,"turnId") != expected { return chat_wire_fail(mut w,.Mismatch) }
+    }
+    if method == "thread/tokenUsage/updated" { chat_usage_update(mut w,p); return true }
+    if method == "account/rateLimits/updated" { chat_limits_update(mut w,p); return true }
+    if info {
+        if advisory {
+            w.warnings += 1
+            w.advisory = live_note(w.advisory,method)
+        }
+        return true
+    }
+    if method == "error" {
+        let cause = chat_error_class(rpc_field(p,"error"),.Service)
+        if rpc_field(p,"willRetry").as_bool() == .Some(true) {
+            if cause==.Network && chat_wait_for_stream(w,p) {
+                w.stream_notices+=1
+                w.recovering_stream=true
+                return true
+            }
+            w.retry_cause = cause
+            return chat_wire_fail(mut w,.Retry)
+        }
+        return chat_wire_fail(mut w,cause)
+    }
+    if w.phase != .Sending && w.phase != .Streaming && w.phase != .Stopping { return chat_wire_fail(mut w,.Protocol) }
+    if rpc_text(p,"threadId") != w.thread { return chat_wire_fail(mut w,.Mismatch) }
+    if method == "turn/started" {
+        if w.started { return chat_wire_fail(mut w,.Protocol) }
+        if !chat_wire_bind(mut w,rpc_field(p,"turn")) { return false }
+        w.started = true; return true
+    }
+    if method == "turn/completed" {
+        let turn = rpc_field(p,"turn")
+        if rpc_text(turn,"id") != w.turn || w.turn.is_empty() { return chat_wire_fail(mut w,.Mismatch) }
+        let status = rpc_text(turn,"status")
+        if !fleet_tool_settled(w) {return chat_wire_fail(mut w,.Tool)}
+        let snapshot = chat_snapshot(w,turn)
+        if snapshot != .None { return chat_wire_fail(mut w,snapshot) }
+        if w.phase == .Stopping && status == "interrupted" && !w.interrupted && w.accepted && w.started &&
+            rpc_field(turn,"error") is .Null {
+            w.reasoning = false; w.interrupted = true; if w.interrupt_ack { w.phase = .Cancelled; w.fault = .Interrupted }; return true
+        }
+        if status == "failed" { return chat_wire_fail(mut w,chat_error_class(rpc_field(turn,"error"),.TurnFailed)) }
+        let ready = if w.creative && (w.tool.provider!= "host" || !w.image_item.is_empty()) {
+            !w.image_result.is_empty() && (w.message.is_empty() || w.message_done)
+        } else { w.message_done && !w.text.is_empty() }
+        if status != "completed" || !w.accepted || !w.started || !ready || !(rpc_field(turn,"error") is .Null) { return chat_wire_fail(mut w,.Protocol) }
+        if w.phase == .Stopping { return chat_wire_fail(mut w,.Interrupted) }
+        w.reasoning = false
+        w.recovering_stream=false; w.phase = .Complete; return true
+    }
+    if w.turn.is_empty() || rpc_text(p,"turnId") != w.turn { return chat_wire_fail(mut w,.Mismatch) }
+    if method == "item/started" || method == "item/completed" {
+        w.recovering_stream=false
+        let item = rpc_field(p,"item"); let kind = rpc_text(item,"type")
+        if kind == "imageGeneration" {return image_wire_item(mut w,item,method=="item/started")}
+        if kind == "reasoning" { w.reasoning = method == "item/started"; return true }
+        if kind == "userMessage" { return true }
+        if kind == "error" {
+            if rpc_text(item,"severity") != "warning" { return chat_wire_fail(mut w,.TurnFailed) }
+            if method == "item/completed" { w.warnings += 1 }
+            return true
+        }
+        if kind != "agentMessage" { return chat_wire_fail(mut w,.Tool) }
+        let id = rpc_text(item,"id")
+        let .Some(text) = rpc_field(item,"text").as_str() else { return chat_wire_fail(mut w,.Protocol) }
+        if id.is_empty() || id==w.image_item || !single_line(id,160) || (!w.message.is_empty() && w.message != id) { return chat_wire_fail(mut w,.Mismatch) }
+        if text.len() > 32768 { return chat_wire_fail(mut w,.Limit) }
+        let phase = rpc_text(item,"phase")
+        if (!(rpc_field(item,"phase") is .Null) && phase != "final_answer" && phase != "commentary" &&
+            phase != "partial_answer") || (!phase.is_empty() && !w.message_phase.is_empty() && phase != w.message_phase) ||
+            w.interim.contains(id) { return chat_wire_fail(mut w,.Protocol) }
+        if !phase.is_empty() { w.message_phase = phase.clone() }
+        if method == "item/started" {
+            if !w.message.is_empty() { return chat_wire_fail(mut w,.Protocol) }
+            w.reasoning = false
+            w.message = id.clone(); w.text = text.clone(); return true
+        }
+        if w.message.is_empty() || !text.starts_with(w.text) || (w.message_done && text != w.text) { return chat_wire_fail(mut w,.Protocol) }
+        if w.message_phase == "commentary" || w.message_phase == "partial_answer" {
+            // An interim item can precede a final answer. Its content is
+            // never accepted as a completed turn or as proof of delivery.
+            if w.interim.len() >= 32 || w.message_done { return chat_wire_fail(mut w,.Protocol) }
+            w.interim.push(id.clone())
+            w.message = ""
+            w.message_phase = ""
+            w.text = ""
+            return true
+        }
+        w.message = id.clone(); w.text = text.clone(); w.message_done = true; return true
+    }
+    if method == "item/agentMessage/delta" {
+        let .Some(delta) = rpc_field(p,"delta").as_str() else { return chat_wire_fail(mut w,.Protocol) }
+        if w.message_done || w.message.is_empty() || rpc_text(p,"itemId") != w.message { return chat_wire_fail(mut w,.Mismatch) }
+        if w.text.len() + delta.len() > 32768 { return chat_wire_fail(mut w,.Limit) }
+        w.recovering_stream=false
+        w.reasoning = false
+        w.text.push(delta); w.deltas += 1; return true
+    }
+    if method.starts_with("item/commandExecution/") || method.starts_with("item/fileChange/") ||
+        method.starts_with("item/mcpToolCall/") || method.starts_with("item/tool/") || method.starts_with("hook/") {
+        return chat_wire_fail(mut w,.Tool)
+    }
+    chat_wire_fail(mut w,.Protocol)
+}
+fn chat_wire_frame(mut w: ChatWire, raw: str) -> Vec<str> {
+    let writes: Vec<str> = []
+    let phase = w.phase
+    if phase == .Failed || phase == .Cancelled { return writes }
+    if !w.tool.channels.is_empty() && fleet_tool_event(mut w,raw,mut writes) {
+        if w.phase == .Failed {w.failed_at = phase; writes.clear()}
+        return writes
+    }
+    if image_wire_frame(w,raw,if w.large_echo || preview_count(w.tool)>0 {196608} else {65536}) is .Some(frame) {
+        chat_wire_update(mut w,frame,raw,mut writes)
+        if w.fault==.Mismatch {w.mismatch=chat_mismatch(w,frame)}
+    } else {
+        let fault = chat_rejected_frame(w,raw)
+        chat_wire_fail(mut w,fault)
+    }
+    if w.phase == .Failed {
+        w.failed_at = phase
+        w.signal = live_classify(phase,raw)
+        if phase == .Account && (w.signal == .InvalidRequest || w.signal == .Internal ||
+            w.signal == .Busy || (w.signal == .Other && w.fault == .Service)) { w.catalog = .RpcError }
+        if w.fault == .Service {
+            w.detail = startup_detail(phase,raw)
+            if w.detail == .AccountCheckFailed { w.reason = live_reason(phase,raw) }
+        }
+    }
+    writes
+}
+
+// Codex can announce its own connection retry on an already accepted turn.
+// Staying on this pipe does not write a request, rebind IDs or extend a deadline.
+fn chat_wait_for_stream(w:ChatWire,p:std.json.Value) -> bool {
+    if w.task_pin.is_empty() || w.closed || w.phase!=.Streaming || !w.accepted || !w.started ||
+        w.requests==0 || w.thread.is_empty() || w.turn.is_empty() || rpc_text(p,"threadId")!=w.thread ||
+        rpc_text(p,"turnId")!=w.turn || w.stream_notices>=3 || w.message_done ||
+        !w.tool.item.is_empty() || !w.tool.commands.is_empty() || w.tool.prior_ctx.is_some() || !w.tool.prior_searches.is_empty() ||
+        !w.image_item.is_empty() || !w.image_result.is_empty() {return false}
+    let .Object {keys,values}=rpc_field(rpc_field(p,"error"),"codexErrorInfo") else {return false}
+    if keys.len()!=1 || (keys[0]!="responseStreamConnectionFailed" && keys[0]!="responseStreamDisconnected" &&
+        keys[0]!="httpConnectionFailed") || !(values[0] is .Object {..}) {return false}
+    let code=rpc_field(values[0],"httpStatusCode")
+    if code is .Null {return true}
+    let .Some(n)=code.as_u64() else {return false}
+    n==408 || n==500 || n==502 || n==503 || n==504
+}
+
+// Keep only a fixed category, never a rejected identifier or payload.
+fn chat_mismatch(w:ChatWire,frame:std.json.Value) -> ChatMismatch {
+    let p=rpc_field(frame,"params")
+    let method=rpc_text(frame,"method")
+    if rpc_has(p,"threadId") && rpc_text(p,"threadId")!=w.thread {return .Thread}
+    if method=="thread/tokenUsage/updated" {return .Usage}
+    if rpc_has(p,"turnId") && rpc_text(p,"turnId")!=w.turn {return .Turn}
+    if method=="turn/completed" && !w.turn.is_empty() && rpc_text(rpc_field(p,"turn"),"id")==w.turn {return .Snapshot}
+    if method=="turn/started" || method=="turn/completed" {return .Turn}
+    if method=="item/started" || method=="item/completed" {
+        if rpc_text(rpc_field(p,"item"),"type")=="userMessage" {return .Echo}
+        return .Message
+    }
+    if method=="item/agentMessage/delta" {return .Message}
+    .Unknown
+}
+
+// Diagnose only public categories. Never forward raw provider text, request
+// arguments, status details or account fields to the transcript or evidence.
+fn chat_error_class(error: std.json.Value, fallback: ChatFault) -> ChatFault {
+    let info = rpc_field(error,"codexErrorInfo")
+    if info is .Object { .. } {
+        for tag in ["httpConnectionFailed","responseStreamConnectionFailed","responseStreamDisconnected","responseTooManyFailedAttempts"] {
+            if rpc_has(info,tag) {
+                let status = rpc_field(rpc_field(info,tag),"httpStatusCode").as_u64()
+                if status == .Some(401) { return .Auth }
+                if status == .Some(429) { return .Limit }
+                return .Network
+            }
+        }
+    }
+    match rpc_text(error,"codexErrorInfo") {
+        "contextWindowExceeded" | "usageLimitExceeded" => .Limit
+        "unauthorized" => .Auth
+        _ => fallback
+    }
+}
+
+// These frames never produce a reply, even if they look like tool requests.
+fn chat_rejected_frame(w: ChatWire, raw: str) -> ChatFault {
+    if raw.is_empty() || raw.len() > 65536 { return .Protocol }
+    let f = try { std.json.decode<std.json.Value>(raw)? } catch { _ => return .Protocol }
+    if !unique_object_tree(f) || rpc_id(rpc_field(f,"id")).is_empty() || rpc_has(f,"result") ||
+        (rpc_has(f,"jsonrpc") && rpc_text(f,"jsonrpc") != "2.0") { return .Protocol }
+    let method = rpc_text(f,"method")
+    if rpc_has(f,"method") && !rpc_has(f,"error") {
+        if method == "item/tool/call" || method == "item/commandExecution/requestApproval" ||
+            method == "item/fileChange/requestApproval" || method == "item/permissions/requestApproval" ||
+            method == "item/tool/requestUserInput" || method == "mcpServer/elicitation/request" { return .Tool }
+        if method == "account/chatgptAuthTokens/refresh" { return .Auth }
+        return .Protocol
+    }
+    let .Some(id) = rpc_field(f,"id").as_u64() else { return .Protocol }
+    if rpc_has(f,"method") || rpc_has(f,"params") || !(rpc_field(f,"error") is .Object { .. }) { return .Protocol }
+    let applies = (id == 1 && w.phase == .Initialize) || (id == 2 && w.phase == .Account) ||
+        (id == 3 && w.phase == .Opening) || (id == w.pending && w.phase == .Sending && !w.accepted) ||
+        (id == w.interrupt_id && w.phase == .Stopping && !w.interrupt_ack)
+    if !applies { return .Mismatch }
+    chat_error_class(rpc_field(rpc_field(f,"error"),"data"),.Service)
+}
+
+fn chat_echo_matches(w: ChatWire, item: std.json.Value) -> bool {
+    let .List {items} = rpc_field(item,"content") else { return false }
+    if items.len() != 1 + w.sent_images.len() { return false }
+    if rpc_text(items[0],"type") != "text" || output_digest(rpc_text(items[0],"text")) != w.sent_digest { return false }
+    for i in 0..w.sent_images.len() {
+        let img_item = items[1 + i]
+        if rpc_text(img_item, "type") != "localImage" || rpc_text(img_item, "path") != w.sent_images[i] {
+            return false
+        }
+    }
+    true
+}
+
+// A turn snapshot must not hide executable items or contradict the stream.
+fn chat_snapshot(w: ChatWire, turn: std.json.Value) -> ChatFault {
+    if !rpc_has(turn,"items") { return .None }
+    let .List {items} = rpc_field(turn,"items") else { return .Protocol }
+    let seen = false
+    let seen_image = false
+    let current_tool = false
+    let search_index = 0u64
+    let command_index=0u64
+    for item in std.buf.view_of(items) {
+        let kind = rpc_text(item,"type")
+        if kind == "imageGeneration" {
+            if !w.creative {return .Tool}
+            if seen_image || !image_wire_snapshot(w,item) {return .Mismatch}
+            seen_image = true
+            continue
+        }
+        if kind == "reasoning" { continue }
+        if kind == "userMessage" {
+            if !chat_echo_matches(w,item) { return .Mismatch }
+            continue
+        }
+        if kind == "error" { return .TurnFailed }
+        if kind == "dynamicToolCall" && fleet_tool_snapshot(w,item) {
+            if current_tool {return .Mismatch}
+            let item_id = rpc_text(item,"id")
+            if item_id == w.tool.item {
+                current_tool = true
+                continue
+            }
+            let is_search = false
+            for ps in w.tool.prior_searches {
+                if ps.item == item_id { is_search = true; break }
+            }
+            if is_search {
+                if command_index > 0 {return .Mismatch}
+                while search_index < w.tool.prior_searches.len() && w.tool.prior_searches[search_index].item != item_id {search_index+=1}
+                if search_index >= w.tool.prior_searches.len() {return .Mismatch}
+                search_index += 1
+            } else {
+                while command_index<w.tool.commands.len() && w.tool.commands[command_index].item!=item_id {command_index+=1}
+                if command_index>=w.tool.commands.len() {return .Mismatch}
+                command_index+=1
+            }
+            continue
+        }
+        if kind != "agentMessage" { return .Tool }
+        let phase = rpc_text(item,"phase")
+        if phase == "commentary" || phase == "partial_answer" {
+            if !w.interim.contains(rpc_text(item,"id")) { return .Mismatch }
+            continue
+        }
+        if !(rpc_field(item,"phase") is .Null) && phase != "final_answer" { return .Protocol }
+        if seen || !w.message_done || rpc_text(item,"id") != w.message || rpc_text(item,"text") != w.text {
+            return .Mismatch
+        }
+        seen = true
+    }
+    .None
+}

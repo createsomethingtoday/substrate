@@ -1,0 +1,282 @@
+namespace substrate
+
+// Deliberately synthetic; this process reads only its bounded protocol stream.
+fn chat_peer_scenario(s: str) -> bool {
+    s=="team-owner" || s=="team-peer" || s=="team-auto-owner" || s=="team-auto-peer" || s == "material-loop" || s == "terminal-pty" || s == "create-image" || s == "live-linear" || s == "live-linear-deny" || s == "auto-ctx" || s == "ctx-command" || s == "ctx-pair" || s == "ctx-probe" || s == "host-ctx" || s == "host-test" || s == "observe-shell" || s == "observe-page" || s == "host-deny" || s == "worker" || s == "worker-slow" || s == "quick-slow" || s == "quick" || s == "fleet-read-decline" || s == "fleet-linear-detail" || s == "fleet-notion-detail" || s == "fleet-slack-detail" || s == "fleet-linear-review" || s == "fleet-notion-review" || s == "fleet-review" || s == "daily-read" || s == "daily" || s == "daily-change" || s == "sample" || s == "verify" || s == "workspace-timeout" || s == "account-error" ||
+        s == "account-change" || s == "lost-open" || s == "chat-error" || s == "startup-busy" || s == "signed-out" || s == "api-key" || s == "offline" || s == "failure" || s == "tool" || s == "late" || s == "slow" || s == "ack-only"
+}
+fn chat_peer_prompt(s: str, text: str) -> bool {
+    !text.trim().is_empty() && text.len() <= MAX_INPUT && (s != "verify" || text == "Reply with exactly SUBSTRATE_BLOOD_OK")
+}
+fn chat_peer_event(method: str, thread: str, turn: str, tail: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    peer_send("{\"method\":${std.json.encode(method)},\"params\":{\"threadId\":${std.json.encode(thread)},\"turnId\":${std.json.encode(turn)},${tail}}}")?
+}
+fn chat_peer(scenario: str) -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    if !chat_peer_scenario(scenario) { return 2 }
+    try {
+        let pair = scenario == "ctx-pair" || scenario == "ctx-command"
+        let mixed = scenario == "ctx-command"
+        let ctx = scenario=="team-peer" || scenario=="team-auto-peer" || scenario == "auto-ctx" || pair || scenario == "ctx-probe" || scenario == "host-ctx"
+        let host = scenario=="team-owner" || scenario=="team-auto-owner" || ctx || scenario=="material-loop" || scenario=="terminal-pty" || scenario=="observe-shell" || scenario=="observe-page" || scenario=="create-image" || scenario == "host-test" || scenario == "host-deny"
+        let fresh = scenario=="live-linear" || scenario=="live-linear-deny"
+        let decline = scenario == "fleet-read-decline" || scenario=="live-linear-deny"
+        let detail = (decline && !fresh) || scenario == "fleet-linear-detail" || scenario == "fleet-notion-detail" || scenario == "fleet-slack-detail"
+        let worker = scenario=="team-peer" || scenario=="team-auto-peer" || scenario == "worker" || scenario == "worker-slow"
+        let quick = worker || scenario == "quick" || scenario == "quick-slow"
+        let review = fresh || detail || scenario == "fleet-review" || scenario == "fleet-linear-review" || scenario == "fleet-notion-review"
+        let provider = if fresh {LIVE_LINEAR} else if (decline || scenario == "fleet-linear-review" || scenario == "fleet-linear-detail") {"linear"} else if (scenario == "fleet-notion-review" || scenario == "fleet-notion-detail") {"notion"} else {"slack"}
+        let tool_name = fleet_tool_name(provider,detail)
+        let snapshot = if detail {"Reviewed excerpt"} else if fresh || provider == "linear" {"QA-42 · Review navigation"} else if provider == "notion" {"Review navigation"} else {"Public channels · First page\n#design"}
+        if history_line()?.trim() != (if host || review || quick {FLEET_TOOL_INIT} else {PLAN_INIT}) { return 2 }
+        if scenario == "startup-busy" {
+            peer_send(r#"{"id":1,"error":{"code":-32001,"message":"fixture only"}}"#)?
+            return 0
+        }
+        peer_send(r#"{"id":1,"result":{"userAgent":"Synthetic Blood chat fixture","codexHome":"/fixture","platformFamily":"unix","platformOs":"macos"}}"#)?
+        if history_line()?.trim() != CODEX_READY || history_line()?.trim() != PLAN_ACCOUNT { return 2 }
+        if scenario == "workspace-timeout" || scenario == "account-error" {
+            peer_send(r#"{"method":"warning","params":{"message":"redacted fixture advisory"}}"#)?
+            if scenario == "workspace-timeout" {
+                peer_send(r#"{"id":2,"error":{"code":-32603,"message":"workspace routing discovery timed out"}}"#)?
+            } else {
+                peer_send(r#"{"id":2,"error":{"code":-32603,"message":"Private fixture text at /Users/example/private"}}"#)?
+            }
+            return 0
+        }
+        let account = if scenario == "signed-out" { "null" } else if scenario == "api-key" { r#"{"type":"apiKey"}"# } else { r#"{"type":"chatgpt","email":"sample@example.invalid","planType":"plus"}"# }
+        peer_send("{\"id\":2,\"result\":{\"account\":${account},\"requiresOpenaiAuth\":true}}")?
+        if scenario == "signed-out" || scenario == "api-key" { return 0 }
+        if scenario == "account-change" {
+            peer_send(r#"{"method":"account/updated","params":{"authMode":"chatgpt","reason":"login"}}"#)?
+            return 0
+        }
+        if scenario == "daily-read" || scenario == "daily" || scenario == "daily-change" {
+            let catalog = peer_read()?
+            if catalog.method != "model/list" || catalog.id != 1000 || rpc_field(catalog.params,"includeHidden").as_bool() != .Some(false) { return 2 }
+            if scenario == "daily-change" {
+                peer_send(r#"{"method":"account/updated","params":{"authMode":"chatgpt","reason":"login"}}"#)?
+                return 0
+            }
+            peer_send(DAILY_MODELS_SAMPLE)?
+            let limits = peer_read()?
+            if limits.method != "account/rateLimits/read" || limits.id != 1001 { return 2 }
+            peer_send(DAILY_LIMITS_SAMPLE)?
+            if scenario == "daily-read" {
+                let tail = std.bytes.Bytes.new()
+                if std.sys.Stdio.read_in_max(mut tail,1)? != 0 { return 2u8 }
+                return 0u8
+            }
+        }
+        let start = peer_read(if host || scenario == "daily" {FLEET_WIRE_MAX} else {8192})?
+        if start.method=="model/list" && start.id==1000 {
+            peer_send(DAILY_MODELS_SAMPLE)?
+            let usage = peer_read()?
+            if usage.method!="account/rateLimits/read" || usage.id!=1001 {return 2}
+            peer_send(DAILY_LIMITS_SAMPLE)?
+            start = peer_read(FLEET_WIRE_MAX)?
+        }
+        if start.id != 3 || start.method != "thread/start" { return 2 }
+        if scenario == "lost-open" { return 0 }
+        if scenario == "chat-error" {
+            peer_send(r#"{"id":3,"error":{"code":-32603,"message":"private thread fixture"}}"#)?
+            return 0
+        }
+        let p = start.params
+        if fresh && (rpc_text(p,"baseInstructions")!=LINEAR_LIVE_BASE || !rpc_text(p,"developerInstructions").contains(LINEAR_LIVE_BASE)) {return 2}
+        if quick {
+            let instructions = rpc_text(p,"developerInstructions")
+            if worker {
+                if (scenario=="team-peer" || scenario=="team-auto-peer") && (instructions.contains("Canon") || instructions.contains("Parent only")) {return 2}
+                if scenario!="team-auto-peer" && (!instructions.contains("Review the weekly field notes.") || !instructions.contains("Read the source brief.")) {return 2}
+                if instructions.contains("busy") || instructions.contains("Main draft only") || rpc_text(p,"baseInstructions") != (if scenario=="team-peer" || scenario=="team-auto-peer" {CTX_BASE} else {WORKER_BASE}) {return 2}
+            } else if instructions != QUICK_INSTRUCTIONS || rpc_text(p,"baseInstructions") != QUICK_BASE {return 2}
+            if rpc_field(p,"isolatedDynamicTools").as_bool() != .Some(true) {return 2}
+            for field in ["dynamicTools","environments"] {
+                let .List {items} = rpc_field(p,field) else {return 2}
+                if items.len() != (if (scenario=="team-peer" || scenario=="team-auto-peer") && field=="dynamicTools" {1u64} else {0u64}) {return 2}
+            }
+        }
+        if scenario == "daily" && rpc_text(p,"model") != "synthetic-chat-fixture" { return 2 }
+        if rpc_field(p,"ephemeral").as_bool() != .Some(true) || rpc_text(p,"sandbox") != "read-only" || rpc_text(p,"approvalPolicy") != "on-request" || rpc_text(p,"modelProvider") != "openai" || rpc_text(p,"developerInstructions").trim().is_empty() || rpc_has(p,"dynamicTools") != (host || review || quick) || rpc_has(p,"tools") { return 2 }
+        peer_send(r#"{"id":3,"result":{"thread":{"id":"thr_chat_fixture","path":null,"ephemeral":true,"modelProvider":"openai","turns":[]},"model":"synthetic-chat-fixture","modelProvider":"openai","approvalPolicy":"on-request","sandbox":{"type":"readOnly","networkAccess":false}}}"#)?
+        if review {
+            let .List {items} = rpc_field(p,"dynamicTools") else {return 2}
+            if items.len() != 1 || rpc_text(items[0],"type") != "function" || rpc_text(items[0],"name") != tool_name ||
+                rpc_text(p,"developerInstructions").contains("Answer 15") {return 2}
+        }
+        if host {
+            let .List {items} = rpc_field(p,"dynamicTools") else {return 2}
+            if ctx && !mixed && items.len()==1 {
+                if rpc_text(items[0],"name")!="ctx_search" || rpc_text(p,"baseInstructions")!=CTX_BASE || !rpc_text(p,"developerInstructions").contains(CTX_BASE) {return 2}
+            } else if (items.len()!=6 && items.len()!=7 && items.len()!=8) || (items.len()==6 && rpc_text(items[5],"name")!="turbopuffer_search") || (items.len()==7 && (rpc_text(items[5],"name")!="save_memory" || rpc_text(items[6],"name")!="turbopuffer_search")) || (items.len()==8 && (rpc_text(items[5],"name")!="ask_teammate" || rpc_text(items[6],"name")!="save_memory" || rpc_text(items[7],"name")!="turbopuffer_search")) || (scenario=="team-owner" && items.len()!=8) || rpc_text(items[4],"name")!="browser_open" || rpc_text(items[1],"name")!="mac_command" || rpc_text(items[0],"name")!="ctx_search" ||
+                rpc_text(p,"baseInstructions")!=HOST_BASE || !rpc_text(p,"developerInstructions").contains(HOST_BASE) {return 2}
+        }
+        let weekday = if rpc_text(p,"developerInstructions").contains("Bot: Bobbin") {"Friday"} else if rpc_text(p,"developerInstructions").contains("Bot: Loupe") {"Monday"} else {"Tuesday"}
+        let peer_context = "Synthetic context for ${weekday}"
+        let previous = 3u64
+        for index in 0..32 {
+            let request = std.json.decode<PeerMessage>(plan_line()?)?
+            if request.id < 4 || request.id <= previous || request.method != "turn/start" || rpc_text(request.params,"threadId") != "thr_chat_fixture" { return 2 }
+            if scenario == "daily" && (rpc_text(request.params,"model") != "synthetic-chat-fixture" ||
+                rpc_text(request.params,"effort") != "high") { return 2 }
+            previous = request.id
+            let input = peer_one(peer_field(request.params,"input")?)?
+            if rpc_text(input,"type") != "text" { return 2 }
+            let prompt = rpc_text(input,"text")
+            if scenario=="team-peer" || scenario=="team-auto-peer" {std.sys.Clock.sleep(std.time.millis(220))}
+            let local_peer=(scenario=="team-peer" && index==0 && prompt==(if weekday=="Friday" {"bobbin: review the source brief for Friday."} else if weekday=="Monday" {"loupe: review the source brief for Friday."} else {"scout: review the source brief for Friday."})) || (scenario=="team-auto-peer" && index==0 && !prompt.trim().is_empty())
+            let local_owner=(scenario=="team-owner" || scenario=="team-auto-owner") && prompt.starts_with("Substrate already dispatched")
+            if scenario=="team-owner" && local_owner && (!prompt.contains("Advice from Bobbin") || !prompt.contains("Advice from Loupe") || !prompt.contains("Advice from Scout") || !prompt.contains("Ask Bobbin, Loupe and Scout to review the source brief for Friday.")) {return 2}
+            if scenario=="team-auto-owner" && local_owner && (!prompt.contains("Advice from ") || !prompt.contains("Do not claim the routing service is unavailable")) {return 2}
+            if quick && !local_peer && (index != 0 || prompt != (if scenario=="team-peer" {if rpc_text(p,"developerInstructions").contains("Bot: Bobbin") {"Bobbin review the source brief for Friday"} else if rpc_text(p,"developerInstructions").contains("Bot: Loupe") {"Loupe review the source brief for Monday"} else {"Scout review the source brief for Tuesday"}} else if worker {"Main draft only"} else {"1"})) {return 2}
+            if review && index == 0 {
+                if detail {
+                    if prompt != "Review the excerpt" {return 2}
+                } else if provider == "slack" {
+                    if !prompt.contains("Question 0") || !prompt.contains("Answer 15") || !prompt.contains("Next question") {return 2}
+                } else if prompt != "Review my titles" {return 2}
+            } else if !chat_peer_prompt(scenario,prompt) {return 2}
+            let thread = if scenario == "late" { "thr_old_fixture" } else { "thr_chat_fixture" }
+            let turn = "turn_chat_${index}"
+            let item = "msg_chat_${index}"
+            if scenario=="team-owner" {
+                peer_send("{\"method\":\"thread/settings/updated\",\"params\":{\"threadId\":\"${thread}\",\"threadSettings\":{\"model\":\"fixture\"}}}")?
+            }
+            let progress = "{\"id\":${std.json.encode(turn)},\"status\":\"inProgress\",\"items\":[],\"error\":null}"
+            peer_send("{\"id\":${request.id},\"result\":{\"turn\":${progress}}}")?
+            chat_peer_event("turn/started",thread,turn,"\"turn\":${progress}")?
+            chat_peer_event("item/completed",thread,turn,"\"item\":{\"id\":\"user_${index}\",\"type\":\"userMessage\",\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(prompt)}}]}")?
+            chat_peer_event("item/started",thread,turn,"\"item\":{\"id\":\"reason_${index}\",\"type\":\"reasoning\",\"summary\":[],\"content\":[]}")?
+            if scenario=="create-image" {
+                if rpc_text(p,"baseInstructions")!=HOST_BASE || rpc_field(p,"isolatedDynamicTools").as_bool()!=.Some(true) {return 2}
+                chat_peer_event("item/started",thread,turn,r#""item":{"type":"imageGeneration","id":"img","status":"in_progress","result":""}"#)?
+                let payload = r#""item":{"type":"imageGeneration","id":"img","status":"completed","result":"PNG","savedPath":"/untrusted"}"#.replace("PNG",CREATIVE_TEST_PNG)
+                chat_peer_event("item/completed",thread,turn,payload)?
+                chat_peer_event("turn/completed",thread,turn,"\"turn\":{\"id\":${std.json.encode(turn)},\"status\":\"completed\",\"items\":[],\"error\":null}")?
+                continue
+            }
+            let material=scenario=="material-loop"
+            if material && index==0 {
+                let root=prompt.replace("Build and check a felt material in ","")
+                if !root.starts_with("/private/tmp/substrate-blood-") {return 2}
+                for c in root.replace("/private/tmp/substrate-blood-","").chars() {
+                    if c!=45 && (c<48 || c>57) {return 2}
+                }
+                let commands=[
+                    "cd ${root} && test -d . && printf READY",
+                    "cd ${root} && printf '%s\\n' 'Package { name: \"felt\" version: \"0.1.0\" }' > package.blood && printf '%s\\n' 'namespace felt' 'pub fn pressure(x:f64)->f64 {if x<0.0 {0.0} else if x>1.0 {1.0} else {x}}' > lib.blood && printf CREATED",
+                    "cd ${root} && blood check felt 2>&1",
+                    "cd ${root} && printf '%s\\n' 'Package { name: \"felt\", version: \"0.1.0\" }' > package.blood && blood check felt && printf VERIFIED",
+                    "cd ${root} && cp before.png \"$$SUBSTRATE_PREVIEW\" && printf FIRST",
+                    "cd ${root} && cp after.png \"$$SUBSTRATE_PREVIEW\" && printf SECOND"]
+                let markers=["READY","CREATED","expected comma","VERIFIED","FIRST","SECOND"]
+                for n in 0..commands.len() {
+                    let args="{\"input\":${std.json.encode(commands[n])}}"
+                    let base="\"type\":\"dynamicToolCall\",\"id\":\"material-${n}\",\"tool\":\"mac_command\",\"arguments\":${args}"
+                    let rid=920+n
+                    chat_peer_event("item/started",thread,turn,"\"item\":{${base},\"status\":\"inProgress\"}")?
+                    peer_send("{\"id\":${rid},\"method\":\"item/tool/call\",\"params\":{\"threadId\":\"${thread}\",\"turnId\":\"${turn}\",\"callId\":\"material-${n}\",\"tool\":\"mac_command\",\"arguments\":${args}}}")?
+                    let reply=std.json.decode<std.json.Value>(plan_line()?)?
+                    let result=rpc_field(reply,"result")
+                    let .List {items:parts}=rpc_field(result,"contentItems") else {return 2}
+                    if parts.len()!=(if n>=4 {2u64} else {1u64}) {return 2}
+                    if n>=4 {
+                        if rpc_text(parts[1],"type")!="inputImage" {return 2}
+                        let .Some(pic)=device_decode(rpc_text(parts[1],"imageUrl")) else {return 2}
+                        if pic.w!=96 || pic.h!=64 || (n==4 && pic.pixels[0]<200) || (n==5 && pic.pixels[2]<200) {return 2}
+                    }
+                    let content=parts[0]
+                    if rpc_field(reply,"id").as_u64()!=.Some(rid) || !rpc_text(content,"text").contains(markers[n]) || rpc_field(result,"success").as_bool()!=.Some(true) {return 2}
+                    chat_peer_event("item/completed",thread,turn,"\"item\":{${base},\"status\":\"completed\",\"success\":true,\"contentItems\":${rpc_field(result,"contentItems").encode()}}")?
+                }
+            }
+            if pair && index == 0 {
+                if prompt != (if mixed {CTX_COMMAND_PROMPT} else {CTX_PAIR_PROMPT}) {return 2}
+                for query in 0..2 {
+                    let call = "ctx-pair-${query}"
+                    let request_id = 911+query
+                    let name = if mixed && query==1 {"mac_command"} else {"ctx_search"}
+                    let args = "{\"input\":${std.json.encode(if query==0 {CTX_PAIR_FIRST} else if mixed {CTX_COMMAND_INPUT} else {CTX_PAIR_SECOND})}}"
+                    let base = "\"type\":\"dynamicToolCall\",\"id\":${std.json.encode(call)},\"tool\":${std.json.encode(name)},\"arguments\":${args}"
+                    chat_peer_event("item/started",thread,turn,"\"item\":{${base},\"status\":\"inProgress\"}")?
+                    peer_send("{\"id\":${request_id},\"method\":\"item/tool/call\",\"params\":{\"threadId\":\"${thread}\",\"turnId\":\"${turn}\",\"callId\":${std.json.encode(call)},\"tool\":${std.json.encode(name)},\"arguments\":${args}}}")?
+                    let reply = std.json.decode<std.json.Value>(plan_line()?)?
+                    let result = rpc_field(reply,"result")
+                    let content = peer_one(rpc_field(result,"contentItems"))?
+                    let ok = query==0
+                    if rpc_field(reply,"id").as_u64()!=.Some(request_id) || rpc_text(content,"text")!=(if ok {CTX_PAIR_RESULT} else {"Read declined."}) || rpc_field(result,"success").as_bool()!=.Some(ok) {return 2}
+                    chat_peer_event("item/completed",thread,turn,"\"item\":{${base},\"status\":\"completed\",\"success\":${ok},\"contentItems\":[${content.encode()}]}")?
+                }
+            }
+            if host && !local_peer && !local_owner && scenario!="team-auto-owner" && !material && !pair && index == 0 {
+                let name = if scenario=="team-owner" {"ask_teammate"} else if scenario=="observe-page" {"browser_open"} else if ctx {"ctx_search"} else {"mac_command"}
+                let args = if scenario=="team-owner" {r#"{"input":"Bobbin review the source brief for Friday\n---\nLoupe review the source brief for Monday\n---\nScout review the source brief for Tuesday"}"#} else if scenario=="observe-page" {r#"{"input":"https://example.org/docs"}"#} else if scenario=="observe-shell" {r#"{"input":"uname -s"}"#} else if scenario=="team-peer" || scenario=="team-auto-peer" {"{\"input\":${std.json.encode(weekday)}}"} else if ctx {r#"{"input":"Substrate Blood"}"#} else {r#"{"input":"printf SUBSTRATE_LOCAL_OK"}"#}
+                let base = "\"type\":\"dynamicToolCall\",\"id\":\"call-1\",\"tool\":\"${name}\",\"arguments\":${args}"
+                chat_peer_event("item/started",thread,turn,"\"item\":{${base},\"status\":\"inProgress\"}")?
+                peer_send("{\"id\":901,\"method\":\"item/tool/call\",\"params\":{\"threadId\":\"${thread}\",\"turnId\":\"${turn}\",\"callId\":\"call-1\",\"tool\":\"${name}\",\"arguments\":${args}}}")?
+                let reply = std.json.decode<std.json.Value>(plan_line()?)?
+                let result = rpc_field(reply,"result")
+                let item = peer_one(rpc_field(result,"contentItems"))?
+                let ok = scenario=="team-peer" || scenario=="team-auto-peer" || scenario=="team-owner" || scenario=="terminal-pty" || scenario=="observe-shell" || scenario=="observe-page" || scenario == "auto-ctx" || scenario == "host-test" || scenario == "ctx-probe"
+                if scenario=="team-owner" && (!rpc_text(item,"text").starts_with("Advice from Bobbin") || !rpc_text(item,"text").contains("Bobbin review the source brief for Friday") || !rpc_text(item,"text").contains("Advice from Loupe") || !rpc_text(item,"text").contains("Advice from Scout") || !rpc_text(item,"text").contains("Synthetic context for Friday") || !rpc_text(item,"text").contains("Synthetic context for Monday") || !rpc_text(item,"text").contains("Synthetic context for Tuesday")) {return 2}
+                if scenario=="team-owner" {
+                    peer_send("{\"method\":\"serverRequest/resolved\",\"params\":{\"threadId\":\"${thread}\",\"requestId\":901}}")?
+                }
+                if scenario=="terminal-pty" && rpc_text(item,"text")!="Terminal output (exit status unknown)\nSUBSTRATE_LOCAL_OK" {return 2}
+                if scenario=="auto-ctx" && !rpc_text(item,"text").starts_with("Exit 0\n") {return 2}
+                if rpc_field(reply,"id").as_u64() != .Some(901) || rpc_text(item,"text") != (if scenario=="observe-shell" {"Exit 0\nDarwin\n"} else if scenario=="observe-page" {"Browser closed. Navigation unconfirmed."} else if scenario=="team-owner" || scenario=="auto-ctx" || scenario=="terminal-pty" {rpc_text(item,"text")} else if scenario=="team-peer" || scenario=="team-auto-peer" {peer_context.clone()} else if scenario == "ctx-probe" {CTX_PROBE_RESULT} else if ok {"Exit 0\nSUBSTRATE_LOCAL_OK"} else {"Read declined."}) || rpc_field(result,"success").as_bool() != .Some(ok) {return 2}
+                chat_peer_event("item/completed",thread,turn,"\"item\":{${base},\"status\":\"completed\",\"success\":${ok},\"contentItems\":[${item.encode()}]}")?
+            }
+            if review && index == 0 {
+                let base = "\"type\":\"dynamicToolCall\",\"id\":\"call-1\",\"tool\":${std.json.encode(tool_name)},\"arguments\":{}"
+                chat_peer_event("item/started",thread,turn,"\"item\":{${base},\"status\":\"inProgress\"}")?
+                peer_send("{\"id\":901,\"method\":\"item/tool/call\",\"params\":{\"threadId\":\"${thread}\",\"turnId\":\"${turn}\",\"callId\":\"call-1\",\"tool\":${std.json.encode(tool_name)},\"arguments\":{}}}")?
+                let reply = std.json.decode<std.json.Value>(plan_line()?)?
+                let result = rpc_field(reply,"result")
+                let item = peer_one(rpc_field(result,"contentItems"))?
+                if rpc_field(reply,"id").as_u64() != .Some(901) || rpc_text(item,"text") != (if decline {"Read declined."} else {snapshot.clone()}) || rpc_field(result,"success").as_bool() != .Some(!decline) {return 2}
+                chat_peer_event("item/completed",thread,turn,"\"item\":{${base},\"status\":\"completed\",\"success\":${!decline},\"contentItems\":[${item.encode()}]}")?
+            }
+            if scenario == "tool" {
+                peer_send("{\"id\":900,\"method\":\"item/tool/call\",\"params\":{\"threadId\":${std.json.encode(thread)},\"turnId\":${std.json.encode(turn)},\"callId\":\"synthetic_call\",\"tool\":\"forbidden_fixture_tool\",\"arguments\":{}}}")?
+                return 0
+            }
+            chat_peer_event("item/started",thread,turn,"\"item\":{\"id\":${std.json.encode(item)},\"type\":\"agentMessage\",\"text\":\"\"}")?
+            let first = if pair || scenario == "ctx-probe" || scenario == "verify" || scenario == "failure" { "SUBSTRATE_" } else { "Sample reply — you wrote: " }
+            let second = if scenario=="team-auto-owner" && !local_owner {"Campaign direction proposal: Building Substrate with Blood, storytelling, and verified technical claims."} else if scenario=="team-peer" || scenario=="team-auto-peer" {"${std.json.encode(prompt)} · ${peer_context}"} else if review {"Reviewed."} else if pair || scenario == "ctx-probe" || scenario == "verify" || scenario == "failure" { "BLOOD_OK" } else { std.json.encode(prompt) }
+            chat_peer_event("item/agentMessage/delta",thread,turn,"\"itemId\":${std.json.encode(item)},\"delta\":${std.json.encode(first)}")?
+            if scenario == "offline" { return 0 }
+            std.sys.Clock.sleep(std.time.millis(70))
+            chat_peer_event("item/agentMessage/delta",thread,turn,"\"itemId\":${std.json.encode(item)},\"delta\":${std.json.encode(second)}")?
+            let status = "completed"
+            if scenario == "worker-slow" || scenario == "quick-slow" || scenario == "slow" || scenario == "ack-only" {
+                let interrupt = peer_read()?
+                if interrupt.id <= previous || interrupt.method != "turn/interrupt" || rpc_text(interrupt.params,"threadId") != thread || rpc_text(interrupt.params,"turnId") != turn { return 2 }
+                previous = interrupt.id
+                peer_send("{\"id\":${interrupt.id},\"result\":{}}")?
+                if scenario == "ack-only" { return 0 }
+                status = "interrupted"
+            }
+            if scenario == "failure" { status = "failed" }
+            let full = "${first}${second}"
+            chat_peer_event("item/completed",thread,turn,"\"item\":{\"id\":${std.json.encode(item)},\"type\":\"agentMessage\",\"text\":${std.json.encode(full)}}")?
+            let error = if scenario == "failure" { r#"{"message":"Synthetic completion failure","codexErrorInfo":"other"}"# } else { "null" }
+            chat_peer_event("turn/completed",thread,turn,"\"turn\":{\"id\":${std.json.encode(turn)},\"status\":${std.json.encode(status)},\"items\":[],\"error\":${error}}")?
+            if pair || scenario == "ctx-probe" || scenario == "verify" {
+                let tail = std.bytes.Bytes.new()
+                if std.sys.Stdio.read_in_max(mut tail,1)? != 0 { return 2u8 }
+                return 0u8
+            }
+        }
+        0
+    } catch { std.sys.IoError { .. } => 3, std.Malformed { .. } => 2, std.json.Bad { .. } => 2 }
+}
+
+const CTX_PAIR_FIRST:str = "Synthetic first CTX query"
+const CTX_PAIR_SECOND:str = "Synthetic second CTX query"
+const CTX_PAIR_RESULT:str = "Synthetic first CTX result: SUBSTRATE_BLOOD_OK"
+const CTX_PAIR_PROMPT:str = "Synthetic fixture: search CTX twice with distinct queries in this turn."
+
+const CTX_COMMAND_INPUT:str = "printf SUBSTRATE_SYNTHETIC_COMMAND_ONLY"
+const CTX_COMMAND_PROMPT:str = "Synthetic fixture: search CTX then request a Mac command in this turn."
+const CREATIVE_TEST_PNG:str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="

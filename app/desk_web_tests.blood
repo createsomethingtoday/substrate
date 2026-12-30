@@ -1,0 +1,95 @@
+namespace substrate
+
+test "web body preserves toolbar in normal and flipped coordinates" {
+    let bounds=WebRect {x:0.0,y:0.0,width:1200.0,height:800.0}
+    let normal=web_body(bounds,false)
+    assert normal.x==0.0 && normal.y==0.0 && normal.width==1200.0 && normal.height==706.0
+    let flipped=web_body(bounds,true)
+    assert flipped.y==94.0 && flipped.height==706.0
+    let tiny=web_body(WebRect {x:0.0,y:0.0,width:20.0,height:40.0},false)
+    assert tiny.height==0.0
+}
+
+test "web native objc ABI and ephemeral configuration offline" {
+    provide {DeskWebNative} {
+        let pool=web_send(web_send(DeskWebNative.cls(c"NSAutoreleasePool"),c"alloc"),c"init")
+        defer web_send(pool,c"drain")
+        assert DeskWebNative.cls(c"WKWebView")!=0
+        assert web_send(DeskWebNative.cls(c"NSThread"),c"isMainThread")!=0
+        let config=web_send(web_send(DeskWebNative.cls(c"WKWebViewConfiguration"),c"alloc"),c"init")
+        defer web_send(config,c"release")
+        let store=web_send(DeskWebNative.cls(c"WKWebsiteDataStore"),c"nonPersistentDataStore")
+        assert store!=0
+        web_one(config,c"setWebsiteDataStore:",store)
+        assert web_send(web_send(config,c"websiteDataStore"),c"isPersistent")==0
+        let bytes=std.bytes.of_str("Substrate Browser")
+        let string=DeskWebNative.string(0,bytes,17,0x08000100,0)
+        defer DeskWebNative.release(string)
+        assert web_text(string)=="Substrate Browser"
+        let view=web_send(web_send(DeskWebNative.cls(c"NSView"),c"alloc"),c"init")
+        defer web_send(view,c"release")
+        web_set_rect(view,WebRect {x:0.0,y:0.0,width:1200.0,height:800.0})
+        let bounds=web_rect(view)
+        assert bounds.width==1200.0 && bounds.height==800.0
+        let w=DeskWeb {}
+        web_close(mut w)
+        assert w.view==0 && w.window==0
+    }
+}
+
+test "web offscreen WK view loads synthetic local html without windows" {
+    provide {DeskWebNative} {
+        let pool=web_send(web_send(DeskWebNative.cls(c"NSAutoreleasePool"),c"alloc"),c"init")
+        defer web_send(pool,c"drain")
+        let app=web_send(DeskWebNative.cls(c"NSApplication"),c"sharedApplication")
+        let before=web_send(web_send(app,c"windows"),c"count")
+        let config=web_send(web_send(DeskWebNative.cls(c"WKWebViewConfiguration"),c"alloc"),c"init")
+        defer web_send(config,c"release")
+        web_one(config,c"setWebsiteDataStore:",web_send(DeskWebNative.cls(c"WKWebsiteDataStore"),c"nonPersistentDataStore"))
+        let view=web_init(web_send(DeskWebNative.cls(c"WKWebView"),c"alloc"),WebRect {x:0.0,y:0.0,width:800.0,height:600.0},config)
+        assert view!=0
+        defer web_send(view,c"release")
+        defer web_send(view,c"stopLoading")
+        // No superview or window: this view cannot receive keyboard/mouse events.
+        assert web_send(view,c"window")==0 && web_send(view,c"superview")==0
+        let html="<!doctype html><meta http-equiv='Content-Security-Policy' content=\"default-src 'none'\"><title>Synthetic offline browser check</title><p>Local fixture only</p>"
+        let bytes=std.bytes.of_str(html)
+        let text=DeskWebNative.string(0,bytes,html.len().to_i64(),0x08000100,0)
+        defer DeskWebNative.release(text)
+        DeskWebNative.two(view,DeskWebNative.sel(c"loadHTMLString:baseURL:"),text,0)
+        let ready=false
+        for i in 0..100 {
+            let date=DeskWebNative.seconds(DeskWebNative.cls(c"NSDate"),DeskWebNative.sel(c"dateWithTimeIntervalSinceNow:"),0.05)
+            web_one(web_send(DeskWebNative.cls(c"NSRunLoop"),c"currentRunLoop"),c"runUntilDate:",date)
+            if web_text(web_send(view,c"title"))=="Synthetic offline browser check" && web_send(view,c"isLoading")==0 {ready=true;break}
+        }
+        assert ready
+        assert web_send(view,c"window")==0 && web_send(view,c"superview")==0
+        assert web_send(web_send(app,c"windows"),c"count")==before
+        let w=DeskWeb {}
+        assert web_step(mut w,"","")==""
+        assert w.window==0 && w.view==0 && w.title=="" && !w.loading
+    }
+}
+
+test "web observer attaches to a hidden native window and detaches on close" {
+    provide {DeskWebNative} {
+        let pool=web_send(web_send(DeskWebNative.cls(c"NSAutoreleasePool"),c"alloc"),c"init")
+        defer web_send(pool,c"drain")
+        let _=web_send(DeskWebNative.cls(c"NSApplication"),c"sharedApplication")
+        let win=web_send(DeskWebNative.cls(c"NSWindow"),c"new")
+        assert win!=0
+        defer web_send(win,c"release")
+        let name=DeskWebNative.string(0,std.bytes.of_str("Substrate Browser"),17,0x08000100,0)
+        defer DeskWebNative.release(name)
+        web_one(win,c"setTitle:",name)
+        assert web_send(win,c"isVisible")==0
+        let web=DeskWeb {}
+        defer web_close(mut web)
+        let _=web_step(mut web,"","")
+        assert web.view!=0 && web.window==win
+        assert web_send(web.view,c"window")==win && web_send(win,c"isVisible")==0
+        web_close(mut web)
+        assert web.window==0 && web.view==0
+    }
+}

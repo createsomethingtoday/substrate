@@ -1,0 +1,97 @@
+namespace substrate
+
+// Single-turn JSONL verifier shared by the real test and synthetic peers.
+// Provider text and identifiers are held in memory only.
+struct CliTrial {
+    thread: str = ""
+    started: bool = false
+    item: str = ""
+    matched: bool = false
+    done: bool = false
+    rejected: bool = false
+    warnings: u64 = 0
+    opening: bool = false
+    prefix: str = ""
+}
+
+fn plan_login(status: str) -> bool { status == "Logged in using ChatGPT" }
+
+fn cli_update(mut trial: CliTrial, raw: str) -> bool {
+    if raw.len() > 65536 { return false }
+    let row = try { std.json.decode<std.json.Value>(raw)? } catch { _ => return false }
+    if !unique_object_tree(row) || rpc_has(row,"error") || rpc_has(row,"method") { return false }
+    let event = rpc_text(row,"type")
+    // Codex exec is a single-thread stream. No event may smuggle a second
+    // action in a spare envelope field.
+    let fields = if event == "turn.started" { 1u64 } else { 2u64 }
+    if !history_object_size(row,fields) { return false }
+    if event == "thread.started" {
+        let token = rpc_text(row,"thread_id")
+        if !trial.thread.is_empty() || !single_line(token,160) || chat_handle(.Codex,token,.None).is_none() { return false }
+        trial.thread = move token
+        return true
+    }
+    if trial.thread.is_empty() { return false }
+    if event == "turn.started" {
+        if trial.started { return false }
+        trial.started = true
+        return true
+    }
+    // Only a completed ErrorItem is advisory. The protocol omits severity
+    // when absent. An error envelope always fails, even with the same text.
+    if event == "item.completed" {
+        let notice = rpc_field(row,"item")
+        if rpc_text(notice,"type") == "error" {
+            let explicit = rpc_has(notice,"severity")
+            let n = if explicit { 4u64 } else { 3u64 }
+            if !history_object_size(notice,n) || !single_line(rpc_text(notice,"id"),160) ||
+                (explicit && rpc_text(notice,"severity") != "warning") ||
+                rpc_text(notice,"message").trim().is_empty() { return false }
+            trial.warnings += 1
+            return true
+        }
+    }
+    if !trial.started { return false }
+    if event == "turn.completed" {
+        let usage = rpc_field(row,"usage")
+        let .Some(count) = rpc_field(usage,"output_tokens").as_u64() else { return false }
+        if !trial.matched || count == 0 { return false }
+        let known = 1u64
+        for key in ["input_tokens","cached_input_tokens","cache_write_input_tokens","reasoning_output_tokens"] {
+            if rpc_has(usage,key) {
+                if rpc_field(usage,key).as_u64().is_none() { return false }
+                known += 1
+            }
+        }
+        if !history_object_size(usage,known) { return false }
+        trial.done = true
+        return true
+    }
+    if event != "item.started" && event != "item.completed" && event != "item.updated" { return false }
+    let item = rpc_field(row,"item")
+    let kind = rpc_text(item,"type")
+    let .Some(text) = rpc_field(item,"text").as_str() else { return false }
+    if kind == "reasoning" {
+        return history_object_size(item,3) && single_line(rpc_text(item,"id"),160)
+    }
+    let phase = rpc_has(item,"phase")
+    let item_fields = if phase { 4u64 } else { 3u64 }
+    if kind != "agent_message" || trial.matched || !history_object_size(item,item_fields) ||
+        (phase && rpc_text(item,"phase") != "final_answer") ||
+        !codex_bind(mut trial.item,rpc_text(item,"id")) { return false }
+    if event == "item.started" {
+        if trial.opening { return false }
+        trial.opening = true
+    } else if event == "item.updated" && !trial.opening { return false }
+    if !PLAN_MATCH.starts_with(text) || !text.starts_with(trial.prefix) { return false }
+    if event != "item.completed" { trial.prefix = move text; return true }
+    trial.matched = text == PLAN_MATCH
+    trial.matched
+}
+
+fn cli_event(mut trial: CliTrial, raw: str) -> bool {
+    if trial.done || trial.rejected { return false }
+    if cli_update(mut trial,raw) { return true }
+    trial.rejected = true
+    false
+}

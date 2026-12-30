@@ -1,0 +1,31 @@
+/// Island bundle registration & SSR hydration entrypoints (zero comment markers).
+namespace substrate_islands
+
+pub fn islands(mut b: web.Bundle) {
+    b.add(hero_workspace_part())
+    b.add(agent_machine_part())
+}
+
+pub fn render_hero_ssr() -> str {
+    web.render_html { v =>
+        v.island(
+            hero_workspace_part(),
+            src: "/bw/substrate-islands.wasm",
+            build_id: "138",
+            boot: .Eager,
+            class: "bw-island-host",
+        )
+    }
+}
+
+pub fn render_machine_ssr() -> str {
+    web.render_html { v =>
+        v.island(
+            agent_machine_part(),
+            src: "/bw/substrate-islands.wasm",
+            build_id: "138",
+            boot: .Eager,
+            class: "bw-island-host",
+        )
+    }
+}

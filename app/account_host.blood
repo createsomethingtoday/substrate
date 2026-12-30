@@ -1,0 +1,169 @@
+namespace substrate
+
+@derive(Copy, Eq, std.Json)
+enum AccountSource { Simulation, ExistingSignIn }
+
+@derive(std.Json)
+struct AccountReceipt {
+    schema: u64 = 1
+    source: AccountSource
+    reservation: str
+    began: str
+    ended: str
+    trace: AccountTrace
+    verified: bool
+}
+
+fn account_receipt(source: AccountSource, reservation: str, began: str, t: AccountTrace) -> AccountReceipt
+    needs { std.sys.Clock } {
+    AccountReceipt {source,reservation:reservation.clone(),began:began.clone(),ended:bot_stamp(),
+        trace:t.clone(),verified:account_confirmed(t)}
+}
+
+// This runner never calls the desktop worker or the chat event pump. The
+// history screen is reached only after the isolated pipe has been disposed.
+fn account_desk() -> State {
+    let s = State {desk:new_desk(),bot:BotChat {enabled:true}}
+    new_chat(mut s.desk)
+    move s
+}
+
+fn account_current(s: State) -> bool {
+    bot_visible(s) && bot_target(s) && s.bot.key == "local/kata" && s.bot.route == .Codex &&
+        s.bot.stage == .Connecting && s.bot.session != 0 && s.bot.session == s.service_token &&
+        !s.bot.account_checked && !s.bot.open_requested && !s.bot.opened && s.bot.requests == 0 &&
+        !s.bot.leaving && s.bot.draft.is_empty() && s.bot.lines.is_empty() && !s.dirty
+}
+
+fn account_press(mut runner: ui.app.Runner<ui.app.Main,Msg>, mut s: State) -> bool needs { ui.WindowHost } {
+    let control = bot_page().child("providers").child("detail").child("actions").child("connect")
+    if !runner.next(mut s,shell,draw,on) || !host_press(mut runner,provider_button()) ||
+        !runner.next(mut s,shell,draw,on) || s.service != .Some(.Codex) || !host_press(mut runner,control) ||
+        !runner.next(mut s,shell,draw,on) || !account_current(s) { return false }
+    // Native actions dispatch on one frame. Focus belongs to the next
+    // committed tree. There is no chat event pump in either step.
+    runner.next(mut s,shell,draw,on) && account_current(s) &&
+        history_host_focused(mut runner,bot_page().child("bot-title").child("end"))
+}
+
+fn account_card_visible(mut runner: ui.app.Runner<ui.app.Main,Msg>, h: AccountHistory) -> bool {
+    let lease = runner.take_slot(0)
+    if move lease is .Some(slot) {
+        defer runner.restore_slot(0,move slot)
+        let panel = bot_page().child("providers")
+        let card = panel.child("detail")
+        return native_label(slot.session.scene,card.child("title")) == account_title(h.kind) &&
+            native_label(slot.session.scene,card.child("stamp")) == h.when &&
+            native_label(slot.session.scene,card.child("record")) == account_summary(h.outcome) &&
+            slot.session.scene.rect_of(card.child("actions").child("connect")).is_none() &&
+            slot.session.scene.rect_of(bot_field()).is_none() && slot.session.scene.focused() == panel.child("records")
+    }
+    false
+}
+
+// Exercise the same native transition as the desk, only after disposing
+// of the transport. Never activate Start chat, even after confirmation.
+fn account_decision(mut runner: ui.app.Runner<ui.app.Main,Msg>, mut s: State, wire: ChatWire,
+    t: AccountTrace) -> bool needs { ui.WindowHost } {
+    if !wire.closed || !wire.thread.is_empty() || wire.requests != 0 || wire.thread_notice { return false }
+    let confirmed = t.outcome == .Confirmed
+    if confirmed {
+        if wire.phase != .Checked || wire.fault != .None || !t.chatgpt_reply || !t.clean_exit || !t.eof ||
+            !t.reaped || !t.read_written || t.account_reads != 1 { return false }
+        bot_progress(mut s.bot,wire)
+    } else if wire.phase == .Failed {
+        bot_progress(mut s.bot,wire)
+    } else {
+        let issue: BotIssue = match t.outcome {
+            .ClientUnavailable => BotIssue.Version
+            .NoLocalProfile => .SignIn
+            .Timeout => .Deadline
+            .Launch | .Setup => .Launch
+            .Capacity => .Capacity
+            .Transport | .UncleanExit => .Transport
+            _ => .BadReply
+        }
+        bot_failed(mut s.bot,issue)
+    }
+    s.service_token += 1
+    runner.invalidate(ui.app.MAIN)
+    if !runner.next(mut s,shell,draw,on) || !bot_before_chat(s.bot) || s.bot.open_requested ||
+        s.bot.account_checked != confirmed || !s.bot.lines.is_empty() || s.dirty { return false }
+    let lease = runner.take_slot(0)
+    if move lease is .Some(slot) {
+        defer runner.restore_slot(0,move slot)
+        let panel = bot_page().child("check")
+        let buttons = bot_page().child("bot-input").child("buttons")
+        let heading = native_label(slot.session.scene,panel.child("heading"))
+        if native_label(slot.session.scene,bot_page().child("notice")) != s.notice ||
+            slot.session.scene.focused() != bot_page().child("bot-title").child("end") ||
+            slot.session.scene.rect_of(bot_field()).is_some() || slot.session.scene.rect_of(buttons.child("send")).is_some() { return false }
+        if confirmed {
+            return s.bot.stage == .Checked && heading == "ChatGPT sign-in confirmed" &&
+                native_label(slot.session.scene,buttons.child("start")) == "Start chat"
+        }
+        return s.bot.stage == .Failed && heading == "Sign-in unconfirmed" &&
+            slot.session.scene.rect_of(buttons.child("start")).is_none() &&
+            native_label(slot.session.scene,panel.child("delivery")) == "No message was sent."
+    }
+    false
+}
+
+fn account_finish_host(mut runner: ui.app.Runner<ui.app.Main,Msg>, mut s: State, original: str,
+    source: AccountSource, wire: ChatWire, mut t: AccountTrace, sample_picture: bool = false)
+    needs { ui.WindowHost, std.sys.Clock, std.sys.Fs } {
+    if t.outcome == .Pending || !t.pressed || !account_current(s) || !account_no_chat(t) ||
+        (t.launched && !t.reaped) || !t.cleaned_up { return }
+    s.notice = if source == .Simulation { "Offline sample. No account was used." }
+        else { "Check finished. No role or message was sent." }
+    if !account_decision(mut runner,mut s,wire,t) { return }
+    if source == .ExistingSignIn {
+        if !account_pictures(s,.Decision) { return }
+    } else if sample_picture && !account_pictures(s,.SampleDecision) { return }
+    t.decision_visible = true
+    if !host_press(mut runner,bot_page().child("bot-title").child("end")) ||
+        !runner.next(mut s,shell,draw,on) || s.bot.at.is_some() || bot_watching(s.bot) ||
+        !runner.next(mut s,shell,draw,on) || !history_host_focused(mut runner,provider_button()) { return }
+    t.closed = true
+    let kind = if source == .Simulation { AccountRecordKind.Simulation } else { AccountRecordKind.Saved }
+    s.account_record = AccountHistory {kind,when:account_time(bot_stamp()),outcome:t.outcome}
+    let link = bot_page().child("providers").child("records")
+    if !host_press(mut runner,provider_button()) || !runner.next(mut s,shell,draw,on) ||
+        s.service != .Some(.Codex) || !host_press(mut runner,link) || !runner.next(mut s,shell,draw,on) ||
+        !s.bot.review_records || !runner.next(mut s,shell,draw,on) || !account_card_visible(mut runner,s.account_record) ||
+        !host_press(mut runner,link) || !runner.next(mut s,shell,draw,on) || s.bot.review_records { return }
+    t.visible = s.bot.at.is_none() && !bot_watching(s.bot) && s.service == .Some(.Codex) &&
+        !s.dirty && std.json.encode(s.desk) == original && runner.open_error_count() == 0
+}
+
+// No environment capability, no live flag, and no executable path supplied by the command line.
+// A failed example cannot fall through to an account check.
+fn account_simulate(scenario: str, exe: str, sample_picture: bool = false) -> AccountReceipt needs { ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let began = bot_stamp()
+    let t = AccountTrace {cleaned_up:true}
+    let s = account_desk()
+    let before = std.json.encode(s.desk)
+    let runner = ui.app.Runner.open_headless<ui.app.Main,Msg>(.Scale1x)
+    defer runner.close()
+    runner.set_idle_wait_ms(0)
+    if !account_peer_scenario(scenario) || exe.is_empty() || !account_press(mut runner,mut s) {
+        t.outcome = .Display
+    } else {
+        t.pressed = true
+        let wire = account_exchange(account_peer_command(exe,scenario),mut t,bot_begin(),5_000_000_000)
+        account_finish_host(mut runner,mut s,before,.Simulation,wire,mut t,sample_picture)
+        if !t.visible || !t.closed { t.outcome = .Display }
+    }
+    account_receipt(.Simulation,"",began,t)
+}
+
+fn account_sample_command(scenario: str) -> u8
+    needs { ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    if !account_peer_scenario(scenario) { return 2u8 }
+    let exe = try { std.sys.Fs.resolve(std.sys.Process.self_path()?)? } catch { _ => return 2u8 }
+    let report = account_simulate(scenario,exe)
+    try {
+        up_print(std.json.encode(report))?
+        if report.verified { 0u8 } else { 1u8 }
+    } catch { _ => 2u8 }
+}

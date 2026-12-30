@@ -1,0 +1,134 @@
+namespace substrate
+
+struct SavedHit {index:u64,key:str,id:str,revision:u64,line:u64,excerpt:str}
+
+fn search_terms_split(term:str) -> Vec<str> {
+    let out:Vec<str> = []
+    for part in term.trim().split(" ") {
+        let t = part.trim()
+        if !t.is_empty() { out.push(t.clone()) }
+    }
+    move out
+}
+
+// Match either exact contiguous phrase or all space-separated tokens (multi-word AND).
+// Returns the byte offset and length of the best highlight span inside ASCII-folded text.
+fn saved_match_span(folded:str,term:str) -> Option<(u64,u64)> {
+    if term.is_empty() { return .None }
+    let direct:Option<u64> = try { .Some(folded.find(term)?) } catch { _ => .None }
+    if direct is .Some(at) { return .Some((at, term.len())) }
+    if !term.contains(" ") { return .None }
+    let tokens = search_terms_split(term)
+    if tokens.len() < 2 { return .None }
+    let first_at = 0u64
+    let first_len = 0u64
+    let have_first = false
+    for tok in tokens {
+        let pos:Option<u64> = try { .Some(folded.find(tok)?) } catch { _ => .None }
+        let .Some(at) = pos else { return .None }
+        if !have_first || at < first_at {
+            first_at = at
+            first_len = tok.len()
+            have_first = true
+        }
+    }
+    if have_first { .Some((first_at, first_len)) } else { .None }
+}
+
+// Find ALL non-overlapping byte spans matching any query token (sorted left-to-right).
+fn saved_multi_spans(text:str,term:str) -> Vec<(u64,u64)> {
+    let out:Vec<(u64,u64)> = []
+    let t = std.text.ascii_lower_str(term.trim())
+    if t.is_empty() || text.is_empty() { return move out }
+    let tokens = search_terms_split(t)
+    if tokens.is_empty() { return move out }
+    let folded = std.text.ascii_lower_str(text)
+    let n = folded.len()
+    let at = 0u64
+    while at < n && out.len() < 32 {
+        if !folded.is_char_boundary(at) {
+            at += 1
+            continue
+        }
+        let best = 0u64
+        for tok in tokens {
+            let tlen = tok.len()
+            if tlen > best && at + tlen <= n && folded.is_char_boundary(at + tlen) && folded[at..at + tlen] == tok {
+                best = tlen
+            }
+        }
+        if best > 0 && text.is_char_boundary(at) && text.is_char_boundary(at + best) {
+            out.push((at, best))
+            at += best
+        } else {
+            at += 1
+        }
+    }
+    move out
+}
+
+// Snap a left-trimmed prefix byte offset forward to a clean word boundary when possible.
+fn saved_snap_left_word(s:str,start:u64,stop:u64) -> u64 {
+    if start == 0 || start >= stop { return start }
+    // Already at a word start if previous byte is whitespace.
+    if s.byte(start - 1) <= 32 { return start }
+    let p = start
+    while p < stop && s.byte(p) > 32 { p += 1 }
+    while p < stop && s.byte(p) <= 32 { p += 1 }
+    if p < stop && s.is_char_boundary(p) { p } else { start }
+}
+
+// Fit trailing text to max width, snapping cleanly to a word boundary before appending "…".
+fn saved_fit_words(mut v:ui.View<Msg>,text:str,room:f32,pt:f32,bold:bool) -> str {
+    let face = font(pt, bold)
+    if v.measure_text(text, face) <= room { return text.clone() }
+    let ell = "…"
+    let ell_w = v.measure_text(ell, face)
+    if room <= ell_w { return "" }
+    let avail = room - ell_w
+    let lo = 0u64
+    let hi = text.len()
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2
+        let b = text.floor_char_boundary(mid)
+        if v.measure_text(text[..b], face) <= avail { lo = mid } else { hi = mid - 1 }
+    }
+    let cut = text.floor_char_boundary(lo)
+    if cut == 0 { return "" }
+    // Snap backward to a word boundary if one exists past the first third.
+    if cut < text.len() && text.byte(cut) > 32 {
+        let back = cut
+        while back > 0 && text.byte(back - 1) > 32 { back -= 1 }
+        while back > 0 && text.byte(back - 1) <= 32 { back -= 1 }
+        if back > cut / 3 && text.is_char_boundary(back) { cut = back }
+    }
+    "${text[..cut].trim_end()}…"
+}
+
+fn saved_excerpt(body:str,term:str) -> str {
+    // ASCII folding preserves byte offsets into the original message.
+    let folded = std.text.ascii_lower_str(body)
+    let .Some((at, mlen)) = saved_match_span(folded, term) else { return "" }
+    if body.len() <= 220 {return body.clone()}
+    let margin = if mlen < 220 { (220u64 - mlen) / 2 } else { 0u64 }
+    let start = if at > margin {at-margin} else {0u64}
+    if start > body.len()-220 {start = body.len()-220}
+    let end = body.floor_char_boundary(start+220)
+    while !body.is_char_boundary(start) {start += 1}
+    body[start..end].clone()
+}
+
+// Caller supplies a validated archive and a trimmed, ASCII-folded query.
+fn saved_lookup(mut hits:Vec<SavedHit>,index:u64,a:FleetArchive,term:str) {
+    if term.is_empty() || term.len() > 120 {return}
+    for chat in a.chats {
+        for i in 0..chat.lines.len() {
+            let excerpt = saved_excerpt(chat.lines[i].body,term)
+            if !excerpt.is_empty() {
+                hits.push(SavedHit {index:index,key:a.key.clone(),id:chat.id.clone(),
+                    revision:a.revision,line:i,excerpt:move excerpt})
+                break
+            }
+        }
+    }
+}

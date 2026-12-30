@@ -1,0 +1,91 @@
+namespace substrate
+
+// Ephemeral structural classification only. Never keep provider text or IDs.
+// This does not replace startup_detail's exact pinned workspace diagnostics.
+@derive(Copy, Eq, std.Json)
+enum LiveSignal { None, Warning, InvalidRequest, MissingMethod, Internal, Busy, Notification, UnexpectedId, Malformed, Other }
+
+// Keep only advisory kinds. A warning can accompany a perfectly valid
+// reply. It must never replace the next request's own failure category.
+@derive(Copy, Eq, std.Json)
+enum LiveAdvisory { None, Warning, Configuration, Deprecation, Guardian, Mixed }
+
+fn live_note(prior: LiveAdvisory, method: str) -> LiveAdvisory {
+    let kind: LiveAdvisory = match method {
+        "warning" => .Warning
+        "configWarning" => .Configuration
+        "deprecationNotice" => .Deprecation
+        "guardianWarning" => .Guardian
+        _ => return prior
+    }
+    if prior == .None || prior == kind { kind } else { .Mixed }
+}
+
+fn live_classify(phase: ChatWirePhase, raw: str) -> LiveSignal {
+    let expected: u64 = match phase {
+        .Initialize => 1
+        .Account => 2
+        .Opening => 3
+        _ => return .None
+    }
+    if raw.is_empty() || raw.len() > 65536 { return .Malformed }
+    let f = try { std.json.decode<std.json.Value>(raw)? } catch { _ => return .Malformed }
+    if !unique_object_tree(f) || !startup_keys(f,["jsonrpc","id","result","error","method","params","emittedAtMs"]) ||
+        (rpc_has(f,"jsonrpc") && rpc_text(f,"jsonrpc") != "2.0") { return .Malformed }
+    if rpc_has(f,"id") {
+        if rpc_has(f,"method") || rpc_has(f,"params") || rpc_has(f,"emittedAtMs") ||
+            rpc_has(f,"result") == rpc_has(f,"error") { return .Malformed }
+        let .Some(id) = rpc_field(f,"id").as_u64() else { return .Malformed }
+        if rpc_has(f,"error") {
+            let error = rpc_field(f,"error")
+            if !startup_keys(error,["code","message","data"]) || rpc_field(error,"message").as_str().is_none() ||
+                rpc_field(error,"code").as_i64().is_none() { return .Malformed }
+            // Require integer JSON spelling too; do not coerce floating codes.
+            let code = rpc_field(error,"code").encode()
+            if code.contains(".") || code.contains("e") || code.contains("E") { return .Malformed }
+            if id != expected { return .UnexpectedId }
+            return match code {
+                "-32600" => .InvalidRequest
+                "-32601" => .MissingMethod
+                "-32603" => .Internal
+                "-32001" => .Busy
+                _ => .Other
+            }
+        }
+        if !(rpc_field(f,"result") is .Object { .. }) { return .Malformed }
+        if id != expected { return .UnexpectedId }
+        return .None
+    }
+    if rpc_has(f,"result") || rpc_has(f,"error") || rpc_text(f,"method").is_empty() ||
+        (rpc_has(f,"params") && !(rpc_field(f,"params") is .Object { .. })) ||
+        (rpc_has(f,"emittedAtMs") && rpc_field(f,"emittedAtMs").as_u64().is_none()) { return .Malformed }
+    let method = rpc_text(f,"method")
+    if method == "error" {
+        let p = rpc_field(f,"params")
+        let error = rpc_field(p,"error")
+        if !(error is .Object { .. }) || rpc_field(error,"message").as_str().is_none() ||
+            (rpc_has(p,"willRetry") && rpc_field(p,"willRetry").as_bool().is_none()) { return .Malformed }
+        return .Notification
+    }
+    // An advisory is never evidence for the cause of a later RPC failure.
+    if method == "warning" || method == "configWarning" || method == "deprecationNotice" || method == "guardianWarning" { return .Warning }
+    if sub_boot_notice(f) || plan_info(method) || method == "app/list/updated" ||
+        method == "thread/readState/changed" || method == "turn/moderationMetadata" ||
+        method == "model/safetyBuffering/updated" { return .None }
+    .Other
+}
+
+fn live_signal_label(signal: LiveSignal) -> str {
+    match signal {
+        .None => ""
+        .Warning => "Codex reported an advisory. Check the connection result."
+        .InvalidRequest => "Codex rejected the request. Check client compatibility."
+        .MissingMethod => "Codex did not recognize this request. Check the client version."
+        .Internal => "Codex reported an internal error. Check the client."
+        .Busy => "Codex is busy. Wait before reconnecting."
+        .Notification => "Codex reported an error notice. Check the connection result."
+        .UnexpectedId => "Codex returned an unexpected response. Check the connection."
+        .Malformed => "Codex returned an unsupported response. Check client compatibility."
+        .Other => "The Codex response was not recognized. Check the client."
+    }
+}

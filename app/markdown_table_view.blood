@@ -1,0 +1,55 @@
+namespace substrate
+
+// A single column plan keeps the cells aligned across every row. At small
+// widths repeat the labels instead of forcing horizontal document scrolling.
+fn md_table_view(mut v:ui.View<Msg>,key:str,cells:Vec<Vec<str>>,width:f32,pt:f32) {
+    if cells.is_empty() || cells[0].is_empty() {return}
+    let n = cells[0].len()
+    let stacked = n>1 && (width<520.0 || width<n.to_f32()*155.0)
+    let pad = if width<520.0 {7.0f32} else {12.0f32}
+    let space = width-2.0*pad-16.0*(n-1).to_f32()
+    let first = if n==2 {std.num.min(space*0.39,pt*17.6)} else {space/n.to_f32()}
+    let compact_lead = n==3 && cells[0][0].trim().len()<=4 && space>=340.0
+    let font = std.num.max(13.0f32,pt)
+    let label = std.num.min(116.0f32,width*0.30)
+    let table_frame = if stacked { ui.StyleId.none() } else { v.style(ui.Style {bg:.Some(rgb(PAPER)),border_w:1.0,border:.Some(rgb(LINE)),radius:9.0}) }
+    v.col(key,ui.Box {w:.Fill,style:table_frame}) {mut v =>
+        for r in 0..cells.len() {
+            if stacked && r==0 && cells.len()>1 {continue}
+            if r>0 {
+                let rule_color = if !stacked && r==1 { LINE } else { OB_CARD_BORDER_LIT }
+                v.rect("line-${r}",ui.Box {h:.Fixed(1.0),style:surface(mut v,rule_color,0.0)})
+                v.decorative()
+            }
+            if stacked {
+                v.col("row-${r}",ui.Box {w:.Fill,gap:4.0,pad:ui.Insets.xy(0.0,8.0)}) {mut v =>
+                    for j in 0..n {
+                        v.row("cell-${j}",ui.Box {w:.Fill,gap:10.0}) {mut v =>
+                            if r>0 {
+                                v.col("key",ui.Box {w:.Fixed(label)}) {mut v =>
+                                    md_prose(mut v,cells[0][j],label,font-1.0,false,StreamInk {})
+                                }
+                            }
+                            v.col("value",ui.Box {w:.Fill}) {mut v =>
+                                md_prose(mut v,cells[r][j],if r==0 {width} else {width-label-10.0},font,r==0 || j==0,StreamInk {})
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Keep top/bottom rows transparent inside the rounded table card so 9pt corners stay razor-crisp.
+                let row_style = if r > 0 && r + 1 < cells.len() && r % 2 == 0 { surface(mut v, OB_CARD_SURFACE, 0.0) } else { ui.StyleId.none() }
+                v.row("row-${r}",ui.Box {w:.Fill,gap:16.0,pad:ui.Insets.xy(pad,if r==0 {7.5} else {7.0}),style:row_style}) {mut v =>
+                    for j in 0..n {
+                        let room = if compact_lead {
+                            if j==0 {56.0} else if j==2 {148.0} else {space-204.0}
+                        } else if j+1==n {space-first*j.to_f32()} else {first}
+                        v.col("cell-${j}",ui.Box {w:.Fixed(room)}) {mut v =>
+                            md_prose(mut v,cells[r][j],room,if r==0 {font-0.5} else {font},r==0,StreamInk {})
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

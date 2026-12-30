@@ -1,0 +1,317 @@
+namespace substrate
+
+// Build ./substrate before this suite. These tests launch the same fixed child
+// as desktop(), never another program or an existing Substrate installation.
+fn pump_once(mut workers: Vec<Worker>, mut s: State, exe: str, root: str = STORE_DIR) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    pump_workers(mut workers, mut s, exe, std.sys.Clock.now(), root)
+    if !workers.is_empty() { std.sys.Clock.sleep(std.time.millis(20)) }
+}
+
+fn drain_processes(mut workers: Vec<Worker>, mut s: State, exe: str, root: str = STORE_DIR) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    for _ in 0..260u64 {
+        pump_once(mut workers, mut s, exe, root)
+        if workers.is_empty() && live_count(s.desk) == 0 { return true }
+    }
+    false
+}
+
+test "a real child streams multiple updates before completing and reaping" {
+    provide { std.sys.Host } {
+        let s = State { desk: new_desk() }
+        let path = std.sys.Fs.resolve("substrate")?
+        let workers = Vec.new<Worker>()
+        defer shutdown(move workers)
+        draft(mut s.desk, "/run plan Draft, Review, Ship")
+        assert submit(mut s.desk) == .Started
+        pump_once(mut workers, mut s, path)
+        assert workers.len() == 1 && workers[0].child.pid() != std.sys.Process.pid()
+        let updates = 0u64
+        let last = ""
+        for _ in 0..200u64 {
+            pump_once(mut workers, mut s, path)
+            if workers.is_empty() { break }
+            let t = s.desk.spaces[0].chats[0].turns[0]
+            if t.events.len() > 1 {
+                let text = s.desk.spaces[0].chats[0].lines[t.root].body
+                if text != last { updates += 1; last = text.clone() }
+            }
+        }
+        assert workers.is_empty()
+        let turn = s.desk.spaces[0].chats[0].turns[0]
+        assert turn.end == .Complete
+        assert updates >= 2
+        assert s.desk.spaces[0].chats[0].lines[turn.root].body == "Your plan\n1. Draft\n2. Review\n3. Ship"
+        assert valid_desk(s.desk)
+    }
+}
+
+fn await_request(mut workers: Vec<Worker>, mut s: State, exe: str, at: Visit, root: str = STORE_DIR) -> Option<Packet> needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    for _ in 0..150u64 {
+        pump_once(mut workers, mut s, exe, root)
+        let chat = s.desk.spaces[at.space].chats[at.chat]
+        if chat.opening.is_some() { continue }
+        if !running(chat) { break }
+        let turn = chat.turns[chat.turns.len() - 1]
+        let last = turn.events[turn.events.len() - 1]
+        if last.kind == .Tool { return .Some(last.clone()) }
+    }
+    .None
+}
+
+test "real children hold their request and apply only one matching vote" {
+    provide { std.sys.Host } {
+        let path = std.sys.Fs.resolve("substrate")?
+        let s = State { desk: new_desk() }
+        let workers = Vec.new<Worker>()
+        defer shutdown(move workers)
+        for allow in [false, true] {
+            new_chat(mut s.desk)
+            let at = current(s.desk)
+            draft(mut s.desk, "/run task Review café ☕")
+            assert submit(mut s.desk) == .Started
+            let .Some(request) = await_request(mut workers, mut s, path, at) else { assert false; return }
+            assert s.desk.items.is_empty()
+            assert request.tool == TOOL_NAME && request.text == "Review café ☕"
+            for _ in 0..9u64 { pump_once(mut workers, mut s, path) }
+            assert workers.len() == 1 && s.desk.items.is_empty()
+            decide_tool(mut s, request, allow)
+            decide_tool(mut s, request, !allow)
+            assert drain_processes(mut workers, mut s, path)
+            let c = s.desk.spaces[at.space].chats[at.chat]
+            assert c.turns[0].end == .Complete
+            assert c.lines[1].body.contains(if allow { "Added to Items" } else { "Denied" })
+            assert s.desk.items.len() == (if allow { 1u64 } else { 0u64 })
+            assert valid_desk(s.desk)
+        }
+        assert s.desk.items[0].owner == "local/kata" && s.desk.items[0].chat == 3
+    }
+}
+
+test "real concurrent providers cancel independently across hosts and ignore a late delta" {
+    provide { std.sys.Host } {
+        let path = std.sys.Fs.resolve("substrate")?
+        let s = State { desk: new_desk() }
+        let workers = Vec.new<Worker>()
+        defer shutdown(move workers)
+        open_space(mut s.desk, "local/bobbin")
+        let first = current(s.desk)
+        assert start_turn(mut s.desk, "slow This message will be cancelled.") == .Started
+        open_space(mut s.desk, "runtime:lab/bobbin")
+        let second = current(s.desk)
+        assert start_turn(mut s.desk, "task Only on Lab") == .Started
+        pump_once(mut workers, mut s, path)
+        assert workers.len() == 2 && workers[0].child.pid() != workers[1].child.pid()
+        let .Some(tool) = await_request(mut workers, mut s, path, second) else { assert false; return }
+        open_space(mut s.desk, "local/bobbin")
+        decide_tool(mut s, tool, true)
+        assert s.desk.items.is_empty()
+        stop_pending(mut s.desk)
+        pump_once(mut workers, mut s, path)
+        assert workers.len() == 1 && workers[0].at == second
+        let previous = s.desk.spaces[first.space].chats[0].turns[0]
+        assert previous.end == .Cancelled
+        let token = previous.events[0].run.clone()
+        let seq = previous.events.len()
+        assert start_turn(mut s.desk, "Fresh readback") == .Started
+        assert !apply_event(mut s.desk, first, Packet { kind: .Delta, run: token.clone(), seq, text: "late" })
+        open_space(mut s.desk, "runtime:lab/bobbin")
+        decide_tool(mut s, tool, true)
+        assert drain_processes(mut workers, mut s, path)
+        assert s.desk.items.len() == 1 && s.desk.items[0].owner == "runtime:lab/bobbin"
+        assert s.desk.spaces[first.space].chats[0].turns[1].end == .Complete
+        assert valid_desk(s.desk)
+    }
+}
+
+test "timeout and child failure both release every worker" {
+    provide { std.sys.Host } {
+        let path = std.sys.Fs.resolve("substrate")?
+        let workers = Vec.new<Worker>()
+        defer shutdown(move workers)
+        let s = State { desk: new_desk() }
+        assert start_turn(mut s.desk, "slow Timeout example") == .Started
+        let now = std.sys.Clock.now()
+        pump_workers(mut workers, mut s, path, now)
+        assert workers.len() == 1
+        pump_workers(mut workers, mut s, path, now + STREAM_IDLE_NS)
+        assert workers.is_empty() && s.desk.spaces[0].chats[0].turns[0].end == .TimedOut
+        assert start_turn(mut s.desk, "fail") == .Started
+        assert drain_processes(mut workers, mut s, path)
+        assert s.desk.spaces[0].chats[0].turns[1].end == .Failed
+        assert start_turn(mut s.desk, "task Stale approval") == .Started
+        let .Some(tool) = await_request(mut workers, mut s, path, current(s.desk)) else { assert false; return }
+        pump_workers(mut workers, mut s, path, std.sys.Clock.now() + APPROVAL_IDLE_NS)
+        assert workers.is_empty()
+        decide_tool(mut s, tool, true)
+        assert s.desk.items.is_empty() && s.desk.spaces[0].chats[0].turns[2].end == .TimedOut
+        assert valid_desk(s.desk)
+    }
+}
+
+test "a click arriving after approval expiry never commits an item" {
+    provide { std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let pool = Vec.new<Worker>()
+        defer shutdown(move pool)
+        let s = State { desk: new_desk() }
+        let here = current(s.desk)
+        assert start_turn(mut s.desk, "task Expired") == .Started
+        let .Some(tool) = await_request(mut pool, mut s, exe, here) else { assert false; return }
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s, .Decide(tool.clone(), true), mut cmds)
+        // The OS may resume from sleep and deliver input before the next clock tick.
+        pump_workers(mut pool, mut s, exe, std.sys.Clock.now() + APPROVAL_IDLE_NS)
+        assert s.desk.items.is_empty()
+        assert pool.is_empty()
+        assert s.desk.spaces[0].chats[0].turns[0].end == .TimedOut
+    }
+}
+
+test "a dead child cannot acquire an approved item on the next poll" {
+    provide { std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let pool = Vec.new<Worker>()
+        defer shutdown(move pool)
+        let s = State { desk: new_desk() }
+        assert start_turn(mut s.desk, "task Already closed") == .Started
+        let .Some(tool) = await_request(mut pool, mut s, exe, current(s.desk)) else { assert false; return }
+        pool[0].child.close_stdin()
+        for _ in 0..80u64 {
+            if pool[0].child.try_wait()?.is_some() { break }
+            std.sys.Clock.sleep(std.time.millis(15))
+        }
+        assert pool[0].child.try_wait()?.is_some()
+        decide_tool(mut s, tool, true)
+        pump_once(mut pool, mut s, exe)
+        assert pool.is_empty() && s.desk.items.is_empty()
+        assert s.desk.spaces[0].chats[0].turns[0].end == .Failed
+    }
+}
+
+test "approval and item are one disk change before acknowledgment and never reapply" {
+    provide { std.sys.Host } {
+        let path = std.sys.Fs.resolve("substrate")?
+        let (pid, seed) = std.sys.Fs.temp_seed("item-recovery")
+        let root = ".blood/turn-${pid}-${seed}"
+        std.sys.Fs.create_dir_mode(root, 448u32)?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let s = State { desk: new_desk(), local: true }
+        let workers = Vec.new<Worker>()
+        defer shutdown(move workers)
+        let here = current(s.desk)
+        assert start_turn(mut s.desk, "task Record a receipt") == .Started
+        let .Some(tool) = await_request(mut workers, mut s, path, here) else { assert false; return }
+        assert save_desk(s.desk, root)
+        let .Some(before) = load_desk(root) else { assert false; return }
+        assert before.items.is_empty() && before.spaces[0].chats[0].turns[0].end == .Interrupted
+        decide_tool(mut s, tool, true)
+        assert s.desk.items.is_empty()
+        pump_workers(mut workers, mut s, path, std.sys.Clock.now(), root)
+        assert !s.save_failed && s.desk.items.len() == 1 && workers.len() == 1
+        let .Some(disk) = load_desk(root) else { assert false; return }
+        assert disk.items.len() == 1 && disk.items[0].origin == tool.run
+        assert disk.spaces[0].chats[0].turns[0].end == .Interrupted
+        assert save_desk(disk, root)
+        let .Some(reopened) = load_desk(root) else { assert false; return }
+        assert std.json.encode(disk) == std.json.encode(reopened)
+        let recovered = State { desk: move reopened }
+        decide_tool(mut recovered, tool, true)
+        let empty = Vec.new<Worker>()
+        defer shutdown(move empty)
+        pump_workers(mut empty, mut recovered, path, std.sys.Clock.now(), root)
+        assert empty.is_empty() && recovered.desk.items.len() == 1
+        assert drain_processes(mut workers, mut s, path)
+        assert save_desk(s.desk, root)
+        let .Some(final) = load_desk(root) else { assert false; return }
+        assert std.json.encode(final) == std.json.encode(s.desk)
+    }
+}
+
+test "a failed approval save leaves the item uncreated and permits denial" {
+    provide { std.sys.Host } {
+        for provider in [Provider.Script, .Codex] {
+            let s = State { desk: new_desk(), local: true }
+            let path = std.sys.Fs.resolve("substrate")?
+            let pool = Vec.new<Worker>()
+            defer shutdown(move pool)
+            let (pid, seed) = std.sys.Fs.temp_seed("missing")
+            let root = ".blood/missing-${pid}-${seed}"
+            std.sys.Fs.create_dir_mode(root, 448u32)?
+            defer { let _ = try std.sys.Fs.remove_tree(root) }
+            assert start_turn(mut s.desk, "task Safe rollback", provider) == .Started
+            let .Some(tool) = await_request(mut pool, mut s, path, current(s.desk), root) else { assert false; return }
+            // The dispatch succeeded. Simulate losing the store during review.
+            std.sys.Fs.remove_tree(root)?
+            decide_tool(mut s, tool, true)
+            pump_workers(mut pool, mut s, path, std.sys.Clock.now(), root)
+            assert s.save_failed && s.desk.items.is_empty()
+            assert approval_count(s.desk) == 1 && s.vote.is_none()
+            decide_tool(mut s, tool, false)
+            assert drain_processes(mut pool, mut s, path)
+            assert s.desk.items.is_empty() && valid_desk(s.desk)
+        }
+    }
+}
+
+test "a suspended monotonic clock cannot extend an approval beyond wall expiry" {
+    provide { std.sys.Host } {
+        for provider in [Provider.Script, .Codex] {
+            let exe = std.sys.Fs.resolve("substrate")?
+            let pool = Vec.new<Worker>()
+            defer shutdown(move pool)
+            let s = State { desk: new_desk() }
+            assert start_turn(mut s.desk, "task Expired during sleep", provider) == .Started
+            let .Some(tool) = await_request(mut pool, mut s, exe, current(s.desk)) else { assert false; return }
+            pool[0].wall_activity = std.sys.Clock.wall().ns - APPROVAL_IDLE_NS.to_i64()
+            decide_tool(mut s, tool, true)
+            pump_once(mut pool, mut s, exe)
+            assert s.desk.items.is_empty()
+            assert pool.is_empty() && s.desk.spaces[0].chats[0].turns[0].end == .TimedOut
+        }
+    }
+}
+
+test "a corrupt pipe is closed and reaped before a replacement can run" {
+    provide { std.sys.Host } {
+        for provider in [Provider.Script, .Codex] {
+            let exe = std.sys.Fs.resolve("substrate")?
+            let pool = Vec.new<Worker>()
+            defer shutdown(move pool)
+            let s = State { desk: new_desk() }
+            assert start_turn(mut s.desk, "slow Corrupt this stream", provider) == .Started
+            pump_once(mut pool, mut s, exe)
+            assert pool.len() == 1
+            let child = pool[0].child.pid()
+            // Simulate an invalid partial scalar read before the next complete line.
+            pool[0].buffer.push(255u8)
+            assert drain_processes(mut pool, mut s, exe)
+            assert reaped(child) && s.desk.items.is_empty()
+            assert s.desk.spaces[0].chats[0].turns[0].end == .Invalid
+            assert valid_desk(s.desk)
+            assert start_turn(mut s.desk, "Try again", provider) == .Started
+            assert drain_processes(mut pool, mut s, exe)
+            assert s.desk.spaces[0].chats[0].turns[1].end == .Complete
+        }
+    }
+}
+
+test "a missing executable and a lost worker never fall back to a shell or retry" {
+    provide { std.sys.Host } {
+        let pool = Vec.new<Worker>()
+        defer shutdown(move pool)
+        let s = State { desk: new_desk() }
+        assert start_turn(mut s.desk, "task Unavailable") == .Started
+        pump_once(mut pool, mut s, "")
+        assert s.desk.spaces[0].chats[0].turns[0].end == .Failed
+        assert pool.is_empty()
+        let at = current(s.desk)
+        assert start_turn(mut s.desk, "task Lost") == .Started
+        let run = run_id(at, 7)
+        assert apply_event(mut s.desk, at, Packet { kind: .Tool, seq: 1, text: "Lost", run: run.clone(), tool: TOOL_NAME })
+        let .Some(proposal) = approval(s.desk.spaces[0].chats[0]) else { assert false; return }
+        decide_tool(mut s, proposal, true)
+        pump_once(mut pool, mut s, std.sys.Fs.resolve("substrate")?)
+        assert pool.is_empty() && s.desk.items.is_empty() && s.vote.is_none()
+        assert s.desk.spaces[0].chats[0].turns[1].end == .Failed && valid_desk(s.desk)
+    }
+}

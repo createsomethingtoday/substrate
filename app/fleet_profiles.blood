@@ -1,0 +1,110 @@
+namespace substrate
+
+// Saved assignments permit a check; they do not supply or grant a credential.
+fn profile_eligible(bot:FleetBot,provider:str) -> bool {
+    if bot.paused || fleet_slack_variable(bot).is_empty() {return false}
+    if ext_provider(provider) {
+        for assigned in bot.connectors {if assigned == "MCP · ${provider}" {return true}}
+        return false
+    }
+    let label = if provider == "slack" {"Slack"} else if provider == "linear" {"Linear"} else if provider == "notion" {"Notion"} else if provider == "google" {"Google"} else {return false}
+    for assigned in bot.connectors {
+        if assigned == label {return true}
+        if provider == "notion" && (assigned == "MCP · notion" || assigned == "MCP · Notion") {return true}
+        // Counts are canonical decimal output from the saved profile reader.
+        if assigned.starts_with("${label} (") && assigned.ends_with(")") {
+            let digits = assigned[label.len()+2..assigned.len()-1]
+            if digits.is_empty() || digits.len() > 6 || digits.starts_with("0") {continue}
+            let valid = true
+            for c in digits.chars() {if c < 48 || c > 57 {valid = false}}
+            if valid {return true}
+        }
+    }
+    false
+}
+
+fn profile_token_valid(provider:str,token:str) -> bool {
+    if ext_provider(provider) {return !ext_header(provider,token).is_empty()}
+    if provider == "slack" {return fleet_slack_token_valid(token)}
+    if provider == "google" {return fleet_google_token_valid(token)}
+    if token.len() < 20 || token.len() > 512 {return false}
+    if provider == "linear" {
+        if !token.starts_with("lin_api_") {return false}
+    } else if provider == "notion" {
+        if !(token.starts_with("ntn_") || token.starts_with("secret_")) {return false}
+    } else {return false}
+    // A deliberately narrow alphabet excludes curl config quoting and controls.
+    for c in token.chars() {
+        if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45 || c == 95) {return false}
+    }
+    true
+}
+
+// Only validated credentials enter stdin; none enter argv, environment or URLs.
+fn profile_header(provider:str,token:str) -> str {
+    if ext_provider(provider) {return ext_header(provider,token)}
+    if provider == "linear" && linear_access_valid(token) {return "header = \"Authorization: Bearer ${token}\"\n"}
+    if !profile_token_valid(provider,token) {return ""}
+    if provider == "linear" {return "header = \"Authorization: ${token}\"\n"}
+    "header = \"Authorization: Bearer ${token}\"\n"
+}
+
+// Official protocol references: https://linear.app/developers/graphql and
+// https://developers.notion.com/reference/get-self . Query only the identity ID.
+fn profile_command(provider:str) -> std.sys.Command {
+    if ext_provider(provider) {return mcp_get(provider,false)}
+    if provider == "slack" {return fleet_slack_command()}
+    if provider == "google" {return fleet_google_command()}
+    let cmd = std.sys.command("/usr/bin/curl")
+    cmd.args = ["-q","--config","-","--silent","--fail","--proto","=https","--proto-redir","=https",
+        "--tlsv1.2","--proxy","","--noproxy","*","--connect-timeout","3","--max-time","6",
+        "--max-filesize","16384","--max-redirs","0","--write-out","\n%{http_code}"]
+    if provider == "linear" {
+        for arg in ["--request","POST","--header","Content-Type: application/json","--data-binary",
+            r#"{"query":"{ viewer { id } }"}"#,"https://api.linear.app/graphql"] {cmd.args.push(arg.clone())}
+    } else if provider == "notion" {
+        for arg in ["--request","GET","--header","Notion-Version: 2026-12-01","https://api.notion.com/v1/users/me"] {cmd.args.push(arg.clone())}
+    } else {
+        // Unknown provider has no destination and cannot perform a request.
+        cmd.args = ["-q","--config","-","--version"]
+    }
+    cmd.env = .Some(["HOME=/var/empty","PATH=/usr/bin:/bin","LC_ALL=C"])
+    cmd.cwd = "/"
+    cmd.timeout_ns = FLEET_SLACK_LIMIT
+    move cmd
+}
+
+fn profile_uuid(value:str) -> bool {
+    if value.len() != 36 {return false}
+    let at = 0u64
+    for c in value.chars() {
+        if at == 8 || at == 13 || at == 18 || at == 23 {
+            if c != 45 {return false}
+        } else if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102) || (c >= 65 && c <= 70)) {return false}
+        at += 1
+    }
+    true
+}
+
+// Ignore names, emails, bot metadata, workspace information and provider errors.
+// GraphQL partial success with errors is not identity verification.
+fn profile_response(provider:str,raw:str) -> Option<str> {
+    if ext_provider(provider) {return ext_response(provider,false,raw)}
+    if provider == "slack" {return fleet_slack_response(raw)}
+    if provider == "google" {return fleet_google_response(raw)}
+    if (provider != "linear" && provider != "notion") || raw.len() > 16384 || !raw.ends_with("\n200") {return .None}
+    try {
+        let data = std.json.decode<std.json.Value>(raw[0..raw.len()-4])?
+        if !unique_object_tree(data) || !(data is .Object {..}) {return .None}
+        let id = ""
+        if provider == "linear" {
+            if rpc_has(data,"errors") {return .None}
+            id = rpc_text(rpc_field(rpc_field(data,"data"),"viewer"),"id")
+        } else {
+            if rpc_text(data,"object") != "user" || rpc_text(data,"type") != "bot" {return .None}
+            id = rpc_text(data,"id")
+        }
+        if !profile_uuid(id) {return .None}
+        .Some(id.clone())
+    } catch {_ => .None}
+}

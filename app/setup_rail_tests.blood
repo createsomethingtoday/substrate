@@ -1,0 +1,55 @@
+namespace substrate
+
+test "setup rail anchors the selected bot without permitting stale or pending switches" {
+    provide {ui.WindowHost,std.sys.Host} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for w in [550u64,899u64,900u64,1120u64] {
+            let s = fleet_picker_fixture()
+            s.ctx_default = true
+            let cmds = ui.Cmds.new<Msg>()
+            on(mut s,.Fleet(.Tab(4)),mut cmds)
+            on(mut s,.Fleet(.Continue),mut cmds)
+            let scene = ui.Scene.open<Msg>(4096,w.to_f32(),600.0)
+            scene.prefer(.Instant)
+            frame(mut scene,s)
+            let rail = ui.key("root").child("workspace").child("rail")
+            let page = bot_page()
+            let check = page.child("check-signin")
+            let start = page.child("bot-input").child("buttons").child("start")
+            let first = s.service_token
+            assert inside_output(scene,page,check)
+            assert scene.rect_of(rail).is_some() == (w>=900)
+            if w<900 {continue}
+            let selected = rail.child("list").child("bot-0")
+            let .Some(row) = scene.rect_of(selected) else {assert false;return}
+            let .Some(initial) = scene.rect_of(rail) else {assert false;return}
+            assert click(mut scene,mut s,rail.child("heading").child("hide").child("action"))
+            let show = ui.key("root").child("tabs").child("show").child("action")
+            assert scene.focused()==show && scene.rect_of(rail).is_none()
+            assert click(mut scene,mut s,show)
+            assert click(mut scene,mut s,check)
+            assert s.bot.stage==.Connecting
+            assert capture(s,"plan/rail-checking",w,600)
+            on(mut s,.Rail(first,.Toggle),mut cmds)
+            on(mut s,.Rail(s.service_token,.Pick(1)),mut cmds)
+            assert s.sidebar && s.desk.active==0 && s.bot.stage==.Connecting
+            s.bot.stage = .Checked
+            s.bot.account_checked = true
+            scene.invalidate()
+            frame(mut scene,s)
+            assert inside_output(scene,page,start)
+            assert click(mut scene,mut s,start)
+            assert s.bot.stage==.Starting
+            assert capture(s,"plan/rail-opening",w,600)
+            s.bot.stage = .Ready
+            s.bot.opened = true
+            scene.invalidate()
+            frame(mut scene,s)
+            let .Some(final) = scene.rect_of(rail) else {assert false;return}
+            assert initial.x==final.x && initial.y==final.y && initial.w==final.w
+            let .Some(ready) = scene.rect_of(selected) else {assert false;return}
+            assert row.y == ready.y && row.h == ready.h
+            assert s.bot.requests==0
+        }
+    }
+}

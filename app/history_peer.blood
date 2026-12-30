@@ -1,0 +1,194 @@
+namespace substrate
+
+@derive(std.Json)
+struct HistorySeed { thread: str, mode: str, fixture: bool, count: u64 }
+
+// Fixture content exists in this executable only. Ordinary chat uploads
+// retain the original four-field bootstrap and cannot supply tool records.
+fn history_upload(e: HistoryEntry) -> str {
+    "{\"id\":${std.json.encode(e.id)},\"prompt\":${std.json.encode(e.prompt)},\"answer\":${std.json.encode(e.answer)},\"started\":${e.started}}"
+}
+
+fn add_sample_part(mut e: HistoryEntry, kind: HistoryKind, text: str, tool: str = "", input: str = "", second: str = "") {
+    let item = HistoryPart { id: "i_${e.id}_${e.middle.len()+1}", kind, tool: tool.clone(), input_json: input.clone() }
+    item.text.push(text.clone())
+    if !second.is_empty() { item.text.push(second.clone()) }
+    e.middle.push(move item)
+}
+
+fn history_sample(thread: str, number: u64) -> HistoryEntry {
+    let prompt = match number {
+        1 => "What are we launching?"
+        2 => "Who should try it first?"
+        3 => "What should they bring?"
+        4 => "Can you draft the invitation?"
+        5 => "/task Check the printed proof"
+        6 => "When does the studio open?"
+        7 => "What about accessibility?"
+        8 => "Where do we collect feedback?"
+        _ => "What still needs a decision?"
+    }
+    let answer = match number {
+        1 => "An open studio for people who make small magazines."
+        2 => "Invite the six editors from our spring workshop."
+        3 => "One unfinished spread and the question they want it to answer."
+        4 => "Bring a spread to the studio on Friday. We’ll print it, pin it up and read it together."
+        5 => "The date is clear. The invitation still needs a start time."
+        6 => "Doors open at nine. The first reading starts at ten."
+        7 => "Use the step-free side entrance and reserve two seats near the front."
+        8 => "Leave blank cards and pencils beside the print table."
+        _ => "Choose who will welcome the editors at the side entrance."
+    }
+    let e = HistoryEntry { id: "hist_${thread}_${number}", prompt: move prompt, answer: move answer, started: 1700000000 + number }
+    if number == 2 {
+        add_sample_part(mut e,.Agent,"I’ll check the workshop list.")
+        add_sample_part(mut e,.Completed,"Spring workshop · 6 editors","studio_roster",r#"{"project":"sample"}"#,"All six asked to try the next session.")
+    } else if number == 5 {
+        add_sample_part(mut e,.Agent,"I’ll check the printed invitation.")
+        add_sample_part(mut e,.Failed,"The first scan cuts off the footer.","proof_check",r#"{"scan":1,"note":"/task Check the printed proof"}"#)
+        add_sample_part(mut e,.Agent,"The second scan includes the whole page.")
+        add_sample_part(mut e,.Completed,"Friday is printed. The time is blank.","proof_check",r#"{"scan":2,"sides":["front","back"]}"#)
+    } else if number == 7 {
+        add_sample_part(mut e,.Agent,"The main entrance has three steps.")
+        add_sample_part(mut e,.User,"Is there another way in?")
+        add_sample_part(mut e,.Agent,"The side door opens onto a level path.")
+        add_sample_part(mut e,.User,"Please include seating, too.")
+    }
+    move e
+}
+
+fn history_user_item(id: str, text: str) -> str {
+    "{\"id\":\"${id}\",\"type\":\"userMessage\",\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(text)},\"text_elements\":[]}]}"
+}
+
+fn history_agent_item(id: str, text: str) -> str {
+    "{\"id\":\"${id}\",\"type\":\"agentMessage\",\"text\":${std.json.encode(text)}}"
+}
+
+fn history_full_items(e: HistoryEntry, unsafe_reply: bool) -> str {
+    let first = history_user_item("u_${e.id}",e.prompt)
+    let items = "[${first},"
+    for p in e.middle {
+        if p.kind == .User { items.push(history_user_item(p.id,p.text[0])) }
+        else if p.kind == .Agent { items.push(history_agent_item(p.id,p.text[0])) }
+        else {
+            let ok = p.kind == .Completed
+            let status = if ok { "completed" } else { "failed" }
+            let content = ""
+            for text in p.text {
+                if !content.is_empty() { content.push(",") }
+                content.push("{\"type\":\"inputText\",\"text\":${std.json.encode(text)}}")
+            }
+            items.push("{\"id\":\"${p.id}\",\"type\":\"dynamicToolCall\",\"tool\":${std.json.encode(p.tool)},\"arguments\":${p.input_json},\"status\":\"${status}\",\"success\":${std.json.encode(ok)},\"contentItems\":[${content}]}")
+        }
+        items.push(",")
+    }
+    if unsafe_reply {
+        items.push("{\"id\":\"a_${e.id}\",\"type\":\"dynamicToolCall\",\"tool\":\"substrate_add_item\",\"arguments\":{\"title\":\"Historical only\"},\"status\":\"completed\",\"success\":true}")
+    } else { items.push(history_agent_item("a_${e.id}",e.answer)) }
+    items.push("]")
+    move items
+}
+
+fn history_line() -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let line = std.bytes.Bytes.new()
+    while line.len() < WIRE_LIMIT {
+        if std.sys.Stdio.read_in_max(mut line, 1)? == 0 { fail std.Malformed { at: 0 } }
+        if line.byte(line.len()-1) == 10 { return line.to_str()? }
+    }
+    fail std.Malformed { at: WIRE_LIMIT }
+}
+
+fn history_object(raw: str, size: u64) -> std.json.Value fails { std.Malformed, std.json.Bad } {
+    let v = std.json.decode<std.json.Value>(raw)?
+    let .Object { keys, .. } = v else { fail std.Malformed { at: 0 } }
+    if keys.len() != size || !unique_object_tree(v) { fail std.Malformed { at: 0 } }
+    v
+}
+
+fn history_peer() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    try {
+        let raw = history_line()?
+        let v = history_object(raw, 4)?
+        peer_text(peer_field(v,"thread")?)?
+        peer_text(peer_field(v,"mode")?)?
+        peer_bool(peer_field(v,"fixture")?)?
+        peer_field(v,"count")?
+        let seed = std.json.decode<HistorySeed>(raw)?
+        if !wire_identifier(seed.thread) || !seed.thread.starts_with("thr_") || seed.thread.len() <= 4 || seed.count > 128 { return 2 }
+        if seed.fixture && (!seed.thread.starts_with("thr_archive_") || seed.thread.len() > 86) { return 2 }
+        if seed.mode != "normal" && seed.mode != "changed" && seed.mode != "cycle" && seed.mode != "duplicate" && seed.mode != "oversize" && seed.mode != "unsafe" && seed.mode != "slow" { return 2 }
+        let entries: Vec<HistoryEntry> = []
+        if seed.fixture { for n in 1..10u64 { entries.push(history_sample(seed.thread,n)) } }
+        let previous = 0u64
+        for n in 0..seed.count {
+            let line = history_line()?
+            let e = history_object(line,4)?
+            peer_field(e,"id")?
+            peer_field(e,"prompt")?
+            peer_field(e,"answer")?
+            peer_field(e,"started")?
+            let entry = std.json.decode<HistoryEntry>(line)?
+            if !wire_identifier(entry.id) || !entry.id.starts_with("turn_") || entry.id.len() == 5 ||
+               entry.prompt.trim().is_empty() || entry.prompt.len() > 1024 ||
+               entry.answer.trim().is_empty() || entry.answer.len() > MAX_OUTPUT || entry.started < 1800000000 || entry.started <= previous { return 2 }
+            for old in entries { if old.id == entry.id { return 2 } }
+            previous = entry.started
+            entries.push(entry)
+        }
+        let init = peer_read()?
+        if init.id != 1 || init.method != "initialize" || !history_object_size(init.params,2) { return 2 }
+        let info = peer_field(init.params,"clientInfo")?
+        let caps = peer_field(init.params,"capabilities")?
+        if !history_object_size(info,2) || peer_text(peer_field(info,"name")?)? != "substrate_blood" ||
+           peer_text(peer_field(info,"version")?)? != "0.1.0" || !history_object_size(caps,1) ||
+           !peer_bool(peer_field(caps,"experimentalApi")?)? { return 2 }
+        peer_send("{\"id\":1,\"result\":{\"userAgent\":\"substrate synthetic Blood peer\",\"codexHome\":\"/fixture\",\"platformFamily\":\"unix\",\"platformOs\":\"macos\"}}")?
+        let ready = peer_read()?
+        if ready.id != 0 || ready.method != "initialized" { return 2 }
+        let expected = 2u64
+        let summaries = 0u64
+        loop {
+            let m = peer_read()?
+            if expected > HISTORY_CALLS || m.id != expected || m.method != "thread/turns/list" { return 2 }
+            expected += 1
+            let .Object { keys, .. } = m.params else { return 2 }
+            if keys.len() != 5 || peer_text(peer_field(m.params,"threadId")?)? != seed.thread || peer_text(peer_field(m.params,"sortDirection")?)? != "desc" { return 2 }
+            let view = peer_text(peer_field(m.params,"itemsView")?)?
+            if view != "summary" && view != "full" { return 2 }
+            let limit = std.json.decode<u64>(std.json.encode(peer_field(m.params,"limit")?))?
+            if limit < 1 || limit > HISTORY_PAGE { return 2 }
+            let cursor = peer_field(m.params,"cursor")?
+            let offset = 0u64
+            if !(cursor is .Null) {
+                let c = peer_text(cursor)?
+                let found = false
+                for n in 1..entries.len() { if c == "page_${seed.thread}_${n}" { offset = n; found = true } }
+                if !found { return 2 }
+            }
+            if seed.mode == "slow" && expected == 3 { std.sys.Clock.sleep(std.time.millis(1500)) }
+            if view == "summary" { summaries += 1 }
+            let end = if offset + limit < entries.len() { offset + limit } else { entries.len() }
+            let data = ""
+            for i in offset..end {
+                let e = entries[entries.len()-1-i]
+                let id = if seed.mode == "duplicate" && view == "summary" && summaries > 1 && i == offset { entries[entries.len()-1].id.clone() } else { e.id.clone() }
+                let items = if view == "full" { history_full_items(e,seed.mode == "unsafe") } else { "[]" }
+                if !data.is_empty() { data.push(",") }
+                data = "${data}{\"id\":${std.json.encode(id)},\"startedAt\":${e.started},\"status\":\"completed\",\"itemsView\":${std.json.encode(view)},\"items\":${items}}"
+            }
+            let next = if end < entries.len() { std.json.encode("page_${seed.thread}_${end}") } else { "null" }
+            if seed.mode == "changed" && view == "full" { next = std.json.encode("changed_${seed.thread}_${end}") }
+            if seed.mode == "cycle" && view == "summary" && summaries == 2 { next = std.json.encode("page_${seed.thread}_${offset}") }
+            let response = "{\"id\":${m.id},\"result\":{\"data\":[${data}],\"nextCursor\":${next}}}"
+            if response.len() >= WIRE_LIMIT || (seed.mode == "oversize" && limit > 2) { peer_send("{\"id\":${m.id},\"error\":{\"code\":-32001,\"message\":\"Fixture history page exceeds frame limit\"}}")? }
+            else {
+                peer_send(response)?
+                // The client reads full pages oldest first. Reaching the
+                // newest page completes this single-use pipe.
+                if entries.is_empty() || (view == "full" && offset == 0) { return 0 }
+            }
+        }
+        2
+    } catch { std.sys.IoError { .. } => 3, std.Malformed { .. } => 2, std.json.Bad { .. } => 2 }
+}

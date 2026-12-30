@@ -1,0 +1,91 @@
+namespace substrate
+
+// Native retained-view inputs only. Never run bot_step or any provider.
+test "b90 plain return preserves two LF and command return queues at both widths" {
+    provide {ui.WindowHost,std.sys.Host} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for size in [(550u64,460u64),(1120u64,740u64)] {
+            let (w,h)=size
+            let s=graph_return_fixture()
+            s.bot.stage=.Ready
+            s.bot.draft=""
+            let requests=s.bot.requests
+            let completions=s.bot.completions
+            let lines=std.json.encode(s.bot.lines)
+            let scene=ui.Scene.open<Msg>(4096,w.to_f32(),h.to_f32())
+            scene.prefer(.Instant)
+            frame(mut scene,s)
+            assert click(mut scene,mut s,bot_field())
+            event(mut scene,mut s,.Commit {text:"First paragraph."})
+            assert s.bot.draft=="First paragraph."
+            event(mut scene,mut s,.Key {key:.Enter})
+            event(mut scene,mut s,.Key {key:.Enter})
+            event(mut scene,mut s,.Commit {text:"Second paragraph."})
+            assert s.bot.draft=="First paragraph.\n\nSecond paragraph."
+            assert s.bot.stage==.Ready && s.bot.requests==requests && s.bot.completions==completions
+            assert std.json.encode(s.bot.lines)==lines
+            assert capture(s,"plan/b90-input",w,h,false)
+            event(mut scene,mut s,.Key {key:.Enter,mods:ui.Mods {cmd:true}})
+            assert s.bot.stage==.Queued && s.bot.draft=="First paragraph.\n\nSecond paragraph."
+            assert s.bot.requests==requests && s.bot.completions==completions
+        }
+    }
+}
+
+test "b90 return at mid string keeps caret on inserted line" {
+    let s=graph_return_fixture()
+    s.bot.stage=.Ready
+    s.bot.draft=""
+    let requests=s.bot.requests
+    let scene=ui.Scene.open<Msg>(4096,550.0,460.0)
+    scene.prefer(.Instant)
+    frame(mut scene,s)
+    assert click(mut scene,mut s,bot_field())
+    event(mut scene,mut s,.Commit {text:"HeadTail"})
+    for i in 0..4 {event(mut scene,mut s,.Key {key:.Left})}
+    event(mut scene,mut s,.Key {key:.Enter})
+    event(mut scene,mut s,.Commit {text:"Middle"})
+    assert s.bot.draft=="Head\nMiddleTail"
+    let .Some(c)=scene.eph.caret else {assert false;return}
+    assert c.at.to_u64()==11
+    assert s.bot.stage==.Ready && s.bot.requests==requests
+}
+
+test "b90 native commit preserves embedded LF without dispatch" {
+    let s=graph_return_fixture()
+    s.bot.stage=.Ready
+    s.bot.draft=""
+    let requests=s.bot.requests
+    let scene=ui.Scene.open<Msg>(4096,1120.0,740.0)
+    scene.prefer(.Instant)
+    frame(mut scene,s)
+    assert click(mut scene,mut s,bot_field())
+    event(mut scene,mut s,.Commit {text:"One\n\nTwo\nThree"})
+    assert s.bot.draft=="One\n\nTwo\nThree"
+    event(mut scene,mut s,.Commit {text:" end"})
+    assert s.bot.draft=="One\n\nTwo\nThree end"
+    assert s.bot.stage==.Ready && s.bot.requests==requests
+}
+
+test "b90 selection shift return paste and send button preserve one draft" {
+    let s=graph_return_fixture()
+    s.bot.stage=.Ready
+    s.bot.draft="replace me"
+    let scene=ui.Scene.open<Msg>(4096,550.0,460.0)
+    scene.prefer(.Instant)
+    frame(mut scene,s)
+    assert click(mut scene,mut s,bot_field())
+    event(mut scene,mut s,.Key {key:.Char(97u32),mods:ui.Mods {cmd:true}})
+    event(mut scene,mut s,.Commit {text:"Résumé\r\n🐋"})
+    event(mut scene,mut s,.Key {key:.Enter,mods:ui.Mods {shift:true}})
+    assert s.bot.draft=="Résumé\n🐋\n"
+    event(mut scene,mut s,.Key {key:.Char(118u32),mods:ui.Mods {cmd:true}})
+    assert s.composer.paste && composer_current(s)
+    // Supply a fixture instead of reading the operator's clipboard.
+    bot_test_event(mut s,.InsertText("one\r\n\r\ntwo"))
+    assert s.bot.draft=="Résumé\n🐋\none\n\ntwo" && !s.composer.paste && s.bot.stage==.Ready
+    scene.invalidate()
+    frame(mut scene,s)
+    assert click(mut scene,mut s,bot_page().child("bot-input").child("buttons").child("send"))
+    assert s.bot.stage==.Queued
+}

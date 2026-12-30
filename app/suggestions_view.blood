@@ -1,0 +1,140 @@
+namespace substrate
+
+fn suggest_source_has(item: SuggestedPrompt, kind: str) -> bool {
+    for src in item.sources {
+        if src.kind == kind { return true }
+    }
+    false
+}
+
+fn suggest_badge_colors(kind: str) -> (u32, u32) {
+    if kind == "turbopuffer" { (OB_PROGRESS_BG, OB_PROGRESS_FG) }
+    else if kind == "blood_ctx" || kind == "local_ctx" { (OB_SUCCESS_BG, OB_SUCCESS_FG) }
+    else { (WASH, BODY) }
+}
+
+// Scroll belongs to one opening of one suggestion at one window geometry.
+// Ordinary wheel scrolling retains this identity; reopening or reflow starts at
+// the reason rather than inheriting an offset from different source content.
+fn suggestion_source_scroll_key(b: BotChat, window_w: f32, window_h: f32) -> str {
+    let s = b.suggestions
+    "why-panel-${s.session}-${s.turn}-${s.active}-${s.why_revision}-${window_w}-${window_h}"
+}
+
+fn suggestion_composer_strip(s: State, mut v: ui.View<Msg>, at: Visit, stamp: u64, small: bool, width: f32) {
+    let b = s.bot
+    if !suggest_visible(s, b, false) { return }
+    let quiet = label_style(mut v, if small { 11.5 } else { 12.0 }, MUTED, false)
+    let strong = label_style(mut v, if small { 12.5 } else { 13.5 }, INK, true)
+    let body = label_style(mut v, if small { 12.5 } else { 13.5 }, BODY, false)
+
+    if b.suggestions.loading && b.suggestions.items.is_empty() {
+        v.row("suggestion-loading", ui.Box {
+            w: .Fill, align: .Center, gap: 8.0,
+            pad: ui.Insets.xy(10.0, 6.0),
+            style: surface(mut v, CHROME, 10.0)
+        }) { mut v =>
+            v.text("label", fit(mut v, "Grounding next suggestion in Blood context & Turbopuffer…", std.num.max(120.0, width - 80.0), 12.0, false), quiet)
+        }
+        return
+    }
+
+    let .Some(item) = suggest_current(b) else { return }
+    let box_style = ob_card_style(mut v, OB_CARD_SURFACE, 10.0)
+    let use_style = v.style(ui.Style {
+        bg: .Some(rgb(PAPER)), hover_bg: .Some(rgb(WASH)), pressed_bg: .Some(rgb(ACTIVE)),
+        border_w: 1.0, border: .Some(rgb(OB_NEUTRAL_BORDER)), color: .Some(rgb(OB_PROGRESS_FG)),
+        font: ui.Font.sized(12.0, CHROME_SEMIBOLD), radius: 6.0, pad: ui.Insets.xy(9.0, 4.0)
+    })
+    let subtle_btn = action_style(mut v, OB_CARD_SURFACE, MUTED, 12.0, true)
+    let has_turbo = suggest_source_has(item, "turbopuffer")
+    let has_bctx = suggest_source_has(item, "blood_ctx")
+    let has_lctx = suggest_source_has(item, "local_ctx")
+    let has_mem = suggest_source_has(item, "workspace_memory")
+
+    v.col("suggestion", ui.Box {
+        w: .Fill, gap: if small { 5.0 } else { 7.0 },
+        pad: ui.Insets.xy(if small { 9.0 } else { 11.0 }, if small { 7.0 } else { 8.0 }),
+        style: box_style
+    }) { mut v =>
+        // Clickable suggested prompt line (inserts into draft, never auto-sends)
+        let prompt_btn = v.style(ui.Style {
+            bg: .Some(rgb(CHROME)), hover_bg: .Some(rgb(0xeef3fb)), pressed_bg: .Some(rgb(ACTIVE)),
+            color: .Some(rgb(INK)), radius: 6.0,
+            font: ui.Font.sized(if small { 13.0 } else { 14.0 }, ui.FACE_REGULAR),
+            pad: ui.Insets.xy(4.0, 2.0)
+        })
+        let shown = fit(mut v, item.text, std.num.max(140.0, width - (if small { 68.0 } else { 96.0 })), if small { 13.0 } else { 14.0 }, false)
+        v.button_styled("use-inline", shown, prompt_btn, .Bot(at, stamp, .Suggest(.Accept)))
+        v.describe(0u8, "Insert suggested follow-up into draft without sending (Tab)")
+
+        // Source chips + Why this? + Tab/Use + Next + Dismiss
+        v.row("bar", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+            if has_turbo {
+                v.row("tag-turbo", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets.xy(7.0, 2.0), style: surface(mut v, 0xeef4ff, 6.0) }) { mut v =>
+                    v.text("t", "Turbopuffer", label_style(mut v, 11.0, LINK, true))
+                }
+            }
+            if has_bctx || has_lctx {
+                v.row("tag-ctx", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets.xy(7.0, 2.0), style: surface(mut v, 0xe8f6ef, 6.0) }) { mut v =>
+                    v.text("t", if has_bctx { "Blood CTX" } else { "CTX" }, label_style(mut v, 11.0, 0x197253, true))
+                }
+            } else if has_mem {
+                v.row("tag-mem", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets.xy(7.0, 2.0), style: surface(mut v, 0xe8f6ef, 6.0) }) { mut v =>
+                    v.text("t", "Blood memory", label_style(mut v, 11.0, 0x197253, true))
+                }
+            }
+            v.button_styled("why", if b.suggestions.why_open { "Hide sources" } else { "Why this?" }, subtle_btn, .Bot(at, stamp, .Suggest(.ToggleWhy)))
+            v.describe(0u8, "Show the Blood context and Turbopuffer citations behind this suggestion")
+            v.space()
+            if b.suggestions.items.len() > 1 {
+                let idx = if b.suggestions.active < b.suggestions.items.len() { b.suggestions.active + 1 } else { 1 }
+                v.button_styled("next", "${idx}/${b.suggestions.items.len()} · Next", subtle_btn, .Bot(at, stamp, .Suggest(.Next)))
+            }
+            v.button_styled("use", if small { "Use" } else { "Tab · Use" }, use_style, .Bot(at, stamp, .Suggest(.Accept)))
+            v.button_styled("dismiss", "×", subtle_btn, .Bot(at, stamp, .Suggest(.Dismiss)))
+            v.describe(0u8, "Dismiss suggestion for this turn")
+        }
+
+        // Expandable "Why this?" provenance panel
+        if b.suggestions.why_open {
+            let panel = v.style(ui.Style {
+                bg: .Some(rgb(PAPER)), radius: 8.0, border_w: 1.0, border: .Some(rgb(LINE))
+            })
+            let panel_h = std.num.clamp(v.height() - 370.0, 80.0, 172.0)
+            let source_scroll_key = suggestion_source_scroll_key(b, v.width(), v.height())
+            v.scroll(source_scroll_key, ui.Box { h: .Fixed(panel_h),
+                w: .Fill, gap: 6.0, pad: ui.Insets.xy(10.0, 8.0), style: panel
+            }) { mut v =>
+                v.text_box("reason", item.why, .Fill, .Hug, body)
+                if item.sources.is_empty() {
+                    v.text("empty-src", "No external index citations matched; derived locally from this turn.", quiet)
+                }
+                for i in 0..item.sources.len() {
+                    let src = item.sources[i]
+                    let (bg, fg) = suggest_badge_colors(src.kind)
+                    v.col("src-${i}", ui.Box {
+                        w: .Fill, gap: 3.0, pad: ui.Insets.xy(8.0, 6.0), style: surface(mut v, CHROME, 6.0)
+                    }) { mut v =>
+                        v.row("head", ui.Box { w: .Fill, align: .Center, gap: 7.0 }) { mut v =>
+                            v.row("pill", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets.xy(7.0, 2.0), style: surface(mut v, bg, 5.0) }) { mut v =>
+                                v.text("l", src.label, label_style(mut v, 10.5, fg, true))
+                            }
+                            v.text("cite", fit(mut v, src.citation, std.num.max(100.0, width - 190.0), 11.5, true), label_style(mut v, 11.5, INK, true))
+                        }
+                        if !src.excerpt.is_empty() {
+                            v.text_box("excerpt", src.excerpt, .Fill, .Hug, quiet)
+                        }
+                    }
+                }
+                v.row("actions", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                    if !b.suggestions.turbo_ns.is_empty() {
+                        v.text("ns", fit(mut v, "Index: ${b.suggestions.turbo_ns}", std.num.max(90.0, width - 210.0), 11.0, false), quiet)
+                    }
+                    v.space()
+                    v.button_styled("insert", "Insert into draft", action_style(mut v, 0xeef4ff, LINK, 12.0, true), .Bot(at, stamp, .Suggest(.Accept)))
+                }
+            }
+        }
+    }
+}

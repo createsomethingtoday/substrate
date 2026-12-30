@@ -1,0 +1,173 @@
+namespace substrate
+
+// Inert UTF-8 subset: no binary/avatar or executable imports. ASCII paths
+// deliberately fail closed until NFC and locale folding are available here.
+fn import_transport_fold(value: str) -> str {
+    let out = ""
+    let lower = "abcdefghijklmnopqrstuvwxyz"
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b > 127 { return "" }
+        if b >= 65 && b <= 90 { out.push(lower[(b-65).to_u64()..(b-64).to_u64()]) }
+        else { out.push(value[i..i+1]) }
+    }
+    move out
+}
+
+fn import_transport_reserved(value: str) -> bool {
+    for byte in std.bytes.of_str(value) { if byte > 127 { return true } }
+    let parts = import_transport_fold(value).split(".")
+    let stem = parts[0]
+    if stem == "con" || stem == "prn" || stem == "aux" || stem == "nul" { return true }
+    stem.len() == 4 && (stem.starts_with("com") || stem.starts_with("lpt")) && stem.byte(3) >= 49 && stem.byte(3) <= 57
+}
+
+fn import_transport_name(value: str) -> bool {
+    if value.is_empty() || value.len() > 64 || import_transport_reserved(value) { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if !((b >= 97 && b <= 122) || (b >= 48 && b <= 57) || (i > 0 && b == 45)) { return false }
+    }
+    true
+}
+
+fn import_transport_path(value: str) -> bool {
+    if value.is_empty() || value.len() > 1024 { return false }
+    let segments = value.split("/")
+    if segments.len() > 16 { return false }
+    for segment in segments {
+        if segment.is_empty() || segment.len() > 255 || segment == "." || segment == ".." ||
+            segment.ends_with(".") || segment.ends_with(" ") || import_transport_reserved(segment) { return false }
+        for b in std.bytes.of_str(segment) {
+            if b < 32 || b > 126 || b == 92 || b == 58 || b == 42 || b == 63 || b == 34 || b == 60 || b == 62 || b == 124 { return false }
+        }
+    }
+    true
+}
+
+fn import_transport_role(path: str) -> str {
+    if path == "dev.orca.bot-sharing/bot.json" { return "manifest" }
+    if path == "SOUL.md" { return "soul" }
+    let parts = path.split("/")
+    if parts.len() == 2 && parts[0] == "memory" && parts[1].ends_with(".md") {
+        let topic = parts[1][0..parts[1].len()-3]
+        if import_transport_name(topic) { return "memory" }
+    }
+    if parts.len() >= 3 && parts[0] == "skills" && import_transport_name(parts[1]) { return "skill:${parts[1]}" }
+    ""
+}
+
+fn import_transport_id(value: str) -> bool {
+    if value.is_empty() || value.len() > 128 { return false }
+    for b in std.bytes.of_str(value) {
+        if !((b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 || b == 95) { return false }
+    }
+    true
+}
+
+fn import_transport_landing(value: str, maximum: u64) -> bool {
+    if value != value.trim() || value.len() > maximum { return false }
+    for b in std.bytes.of_str(value) { if b < 32 || b == 127 { return false } }
+    for i in 0..value.len() {
+        if value.byte(i) == 194 && i+1 < value.len() && value.byte(i+1) >= 128 && value.byte(i+1) <= 159 { return false }
+    }
+    // Reject invisible controls including C1, bidi and zero-width sequences.
+    for bad in ["\u{061c}","\u{0080}","\u{0085}","\u{009f}","\u{200b}","\u{200c}","\u{200d}","\u{200e}","\u{200f}","\u{2028}","\u{2029}","\u{202a}","\u{202b}","\u{202c}","\u{202d}","\u{202e}","\u{2060}","\u{2066}","\u{2067}","\u{2068}","\u{2069}","\u{feff}"] {
+        if value.contains(bad) { return false }
+    }
+    true
+}
+
+fn import_transport_identity(text: str) -> str {
+    output_digest(text.replace("\r\n","\n").replace("\r","\n"))
+}
+
+fn import_transport_row(path: str, role: str, identity: str) -> str {
+    "{\"path\":${std.json.encode(path)},\"role\":${std.json.encode(role)},\"executable\":false,\"classification\":\"text\",\"identitySha256\":${std.json.encode(identity)}}"
+}
+
+fn import_transport(raw: str, files: Vec<ImportFile>) -> bool {
+    if raw.len() > 1048576 || files.len() < 2 || files.len() > 512 { return false }
+    let v = try { std.json.decode<std.json.Value>(raw)? } catch { _ => return false }
+    if !unique_object_tree(v) || !history_object_size(v,10) || rpc_field(v,"schemaVersion").encode() != "1" ||
+        rpc_text(v,"kind") != "bot" || !import_transport_id(rpc_text(v,"packageId")) ||
+        !import_transport_id(rpc_text(v,"versionId")) || !import_transport_name(rpc_text(v,"name")) ||
+        rpc_text(v,"displayName").is_empty() || !import_transport_landing(rpc_text(v,"displayName"),80) ||
+        !rpc_has(v,"description") || rpc_field(v,"description").as_str().is_none() ||
+        !import_transport_landing(rpc_text(v,"description"),200) || !sub_digest(rpc_text(v,"botDigest")) { return false }
+    let created = rpc_text(v,"createdAt")
+    let valid_date = try { std.time.parse_rfc3339(created)?; true } catch { _ => false }
+    if !valid_date { return false }
+    let .List { items } = rpc_field(v,"files") else { return false }
+    if items.len() != files.len() { return false }
+    let previous = ""
+    let identities = "["
+    let total = 0u64
+    let soul = false
+    let manifest = false
+    for i in 0..items.len() {
+        let item = items[i]
+        let path = rpc_text(item,"path")
+        let role = import_transport_role(path)
+        if !history_object_size(item,7) || !import_transport_path(path) || role.is_empty() ||
+            (!previous.is_empty() && path <= previous) || rpc_text(item,"role") != role ||
+            rpc_field(item,"executable").encode() != "false" || rpc_text(item,"classification") != "text" { return false }
+        previous = path.clone()
+        let .Some(size) = rpc_field(item,"size").as_u64() else { return false }
+        if size > 4194304 || (role == "manifest" && size > 262144) { return false }
+        total += size
+        if total > 33554432 { return false }
+        let found = 0u64
+        for f in files {
+            if f.path == path {
+                found += 1
+                if f.text.contains("\u{0000}") || f.text.len() != size || output_digest(f.text) != rpc_text(item,"sha256") ||
+                    import_transport_identity(f.text) != rpc_text(item,"identitySha256") { return false }
+            }
+        }
+        if found != 1 { return false }
+        let folded = import_transport_fold(path)
+        for j in 0..i {
+            let other = import_transport_fold(rpc_text(items[j],"path"))
+            if folded == other || folded.starts_with("${other}/") || other.starts_with("${folded}/") { return false }
+        }
+        if i > 0 { identities.push(",") }
+        identities.push(import_transport_row(path,role,rpc_text(item,"identitySha256")))
+        if role == "manifest" { manifest = true }
+        if role == "soul" { soul = true }
+    }
+    identities.push("]")
+    soul && manifest && output_digest(identities) == rpc_text(v,"botDigest")
+}
+
+// Synthetic fixture builder. Sorting is local and bounded, with no I/O.
+fn import_sample_manifest(files: Vec<ImportFile>) -> str {
+    import_manifest(files,"synthetic-finch","synthetic-v1","bot-finch","Finch","Review drafts.")
+}
+
+fn import_manifest(files:Vec<ImportFile>,package_id:str,version:str,slug:str,name:str,purpose:str) -> str {
+    let order: Vec<ImportFile> = []
+    for f in files { order.push(ImportFile { path:f.path.clone(), text:f.text.clone() }) }
+    for i in 0..order.len() {
+        for j in i+1..order.len() {
+            if order[j].path < order[i].path {
+                let a = ImportFile { path:order[i].path.clone(), text:order[i].text.clone() }
+                order[i] = ImportFile { path:order[j].path.clone(), text:order[j].text.clone() }
+                order[j] = move a
+            }
+        }
+    }
+    let inventory = "["
+    let identities = "["
+    for i in 0..order.len() {
+        let f = order[i]
+        let role = import_transport_role(f.path)
+        let identity = import_transport_identity(f.text)
+        if i > 0 { inventory.push(","); identities.push(",") }
+        identities.push(import_transport_row(f.path,role,identity))
+        inventory.push("{\"path\":${std.json.encode(f.path)},\"role\":${std.json.encode(role)},\"size\":${f.text.len()},\"executable\":false,\"classification\":\"text\",\"sha256\":${std.json.encode(output_digest(f.text))},\"identitySha256\":${std.json.encode(identity)}}")
+    }
+    inventory.push("]")
+    identities.push("]")
+    "{\"schemaVersion\":1,\"kind\":\"bot\",\"packageId\":${std.json.encode(package_id)},\"versionId\":${std.json.encode(version)},\"name\":${std.json.encode(slug)},\"displayName\":${std.json.encode(name)},\"description\":${std.json.encode(purpose)},\"createdAt\":\"2026-12-24T00:00:00Z\",\"files\":${inventory},\"botDigest\":${std.json.encode(output_digest(identities))}}"
+}

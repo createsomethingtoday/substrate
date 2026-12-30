@@ -1,0 +1,60 @@
+namespace substrate
+
+test "cook original uploads are optional and pinned to local bot identities" {
+    provide {std.sys.Host,ui.WindowHost} {
+        let bot = activation_fixture()
+        let nib = activation_state(bot)
+        assert portrait_key(nib.desk.spaces[0].entry) == "local/nib"
+        let remote = Entry {key:"runtime:lab/bobbin",name:"Bobbin",summary:"",color:0}
+        assert portrait_key(remote) != "local/bobbin"
+        assert read_portrait(".","Kata","0000000000000000").is_none()
+        assert read_portrait(".blood/no-such-home","Nib","036f43b7be7da872").is_none()
+        let win = ui.Window.open(1120.0,740.0,"Portraits",.Light,.Headless {scale:.Scale1x})
+        defer win.close()
+        assert win.is_open()
+        let available = try {std.sys.Fs.lstat("portraits")?.kind is .Dir} catch { _ => false }
+        if available {
+            let s = cook_desk()
+            let art = load_portraits(s.desk,".",mut win)
+            assert art.len() == ARTWORK.len()
+            let single = load_portraits(nib.desk,".",mut win)
+            assert single.len() == 1 && single[0].name == "Nib"
+        }
+    }
+}
+
+test "cook portrait corner coverage clips without touching source pixels" {
+    let src = Vec.filled<u8>(96*96*4,255u8)
+    let tile = portrait_texture(src.view_of(),23.0)
+    let round = portrait_texture(src.view_of(),48.0)
+    assert tile[3] == 0 && round[3] == 0 && src[3] == 255
+    let edge = (10*96+10)*4+3
+    assert tile[edge] == 255 && round[edge] == 0
+    assert round[(48*96+48)*4+3] == 255
+}
+
+test "cook headless desktop installs Nib and keeps controls reachable after redraw" {
+    provide {std.sys.Host,ui.WindowHost} {
+        let s = activation_state(activation_fixture())
+        let runner = ui.app.Runner.open_headless<ui.app.Main,Msg>(.Scale1x)
+        defer runner.close()
+        runner.set_idle_wait_ms(0)
+        let base = std.sys.Fs.resolve(".")?
+        assert runner.next(mut s,shell,draw,on)
+        assert attach_portraits(mut runner,mut s,base)
+        assert runner.next(mut s,shell,draw,on)
+        let available = try {std.sys.Fs.lstat("portraits")?.kind is .Dir} catch {_ => false}
+        if available {
+            assert s.portraits.len() == 1
+            let row = ui.key("root").child("sidebar").child("entries-Bots").child("${s.desk.spaces[0].entry.key}--0").child("target")
+            let lease = runner.take_slot(0)
+            if move lease is .Some(slot) {
+                defer runner.restore_slot(0,move slot)
+                assert native_label(slot.session.scene,row.child("open")) == "Nib"
+                assert slot.session.scene.rect_of(row.child("content").child("original")).is_some()
+            } else {assert false}
+        }
+        assert host_press(mut runner,provider_button()) && runner.next(mut s,shell,draw,on)
+        assert s.service == .Some(.Codex) && s.bot.requests == 0 && !bot_watching(s.bot)
+    }
+}

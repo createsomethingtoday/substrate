@@ -1,0 +1,78 @@
+namespace substrate
+
+// Display only. Neither grant resolution nor filesystem paths consume labels.
+const CONNECTOR_MARKS:[str;12]=["slack","linear","google","notion","stripe","cloudflare","resend","composio","github","googlechrome","zendesk","mcp"]
+struct ConnectorMark {id:str,handle:ui.ImageId,w:f32,h:f32}
+
+fn connector_brand(label:str) -> str {
+    let raw=std.text.ascii_lower_str(label)
+    let key=if raw.starts_with("mcp · ") {raw["mcp · ".len()..raw.len()]} else {raw}
+    for id in CONNECTOR_MARKS {
+        if key==id {return id.clone()}
+        if key.starts_with("${id} (") && key.ends_with(")") {
+            let digits=key[id.len()+2..key.len()-1]
+            if digits.is_empty() || digits.len()>6 || digits.starts_with("0") {continue}
+            for c in digits.chars() {if c<48 || c>57 {return ""}}
+            return id.clone()
+        }
+    }
+    match key {
+        "google drive"=>"google"
+        "linear-live"=>"linear"
+        "chrome-devtools"=>"googlechrome"
+        "webflow-zendesk"=>"zendesk"
+        "host mcp servers"=>"mcp"
+        "runway"=>"runway"
+        _=>if raw.starts_with("mcp · ") {"mcp"} else {""}
+    }
+}
+
+fn connector_images(base:str,mut win:ui.Window) -> Vec<ConnectorMark> needs {std.sys.Fs,ui.WindowHost} {
+    let out=Vec.new<ConnectorMark>()
+    if base.is_empty() {return move out}
+    let folder="${base}/connectors"
+    if !(try {std.sys.Fs.lstat(folder)?.kind is .Dir} catch {_=>false}) {return move out}
+    for id in CONNECTOR_MARKS {
+        let decoded:Option<image.Image>=try {
+            let bytes=std.sys.Fs.read_regular_bounded_nofollow("${folder}/${id}.png",131072)?
+            .Some(image.png_decode(bytes.view_of(),image.Caps {max_pixels:16384,max_chunks:128},.Libpng)?)
+        } catch {_=>.None}
+        let .Some(src)=move decoded else {continue}
+        let w=src.w.to_f32()
+        let h=src.h.to_f32()
+        if w<1.0 || h<1.0 || w>128.0 || h>128.0 {continue}
+        let handle=win.upload_image(src.pixels.view_of(),src.w.to_u64(),src.h.to_u64())
+        let side=if w>h {w} else {h}
+        if !handle.is_none() {out.push(ConnectorMark {id:id.clone(),handle,w:w/side,h:h/side})}
+    }
+    move out
+}
+
+fn connector_mark(mut v:ui.View<Msg>,marks:Vec<ConnectorMark>,label:str) {
+    let id=connector_brand(label)
+    let tile=if id=="mcp" || id=="runway" {surface(mut v,INK,4.0)} else {v.style(ui.Style {})}
+    v.row("art",ui.Box {w:.Fixed(20.0),h:.Fixed(20.0),align:.Center,justify:.Center,style:tile}) {mut v =>
+        connector_glyph(mut v,marks,id)
+    }
+}
+
+fn connector_glyph(mut v:ui.View<Msg>,marks:Vec<ConnectorMark>,id:str) {
+    for mark in marks {
+        if mark.id!=id {continue}
+        let tile=v.style(ui.Style {})
+        v.image_styled("mark",ui.Size {w:20.0*mark.w,h:20.0*mark.h},mark.handle,tile)
+        v.decorative()
+        return
+    }
+    if id=="runway" {
+        v.text("initial","R",label_style(mut v,13.0,PAPER,true))
+    } else {workspace_icon(mut v,"doc.on.doc",20.0,if id=="mcp" {PAPER} else {MUTED})}
+    v.decorative()
+}
+
+fn connector_assignment(mut v:ui.View<Msg>,marks:Vec<ConnectorMark>,i:u64,label:str,body:ui.StyleId) {
+    v.row("assignment-${i}",ui.Box {w:.Fill,align:.Center,gap:9.0}) {mut v =>
+        connector_mark(mut v,marks,label)
+        v.text_box("connector-${i}",label,.Fill,.Hug,body)
+    }
+}

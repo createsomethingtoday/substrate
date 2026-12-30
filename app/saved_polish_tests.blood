@@ -1,0 +1,47 @@
+namespace substrate
+
+test "saved search polish selects the entire result and clears locally" {
+    provide {std.sys.Host,ui.WindowHost} {
+        let s = fleet_picker_fixture()
+        s.memory.draft = "Keep this"
+        s.saved = SavedSearch {open:true,term:"launch",query:"LAUNCH",hits:[SavedHit {index:0,key:"fleet/kata",id:"a",revision:1,line:0,excerpt:"Read the launch checklist."}]}
+        let scene = ui.Scene.open<Msg>(4096,550.0,460.0)
+        scene.prefer(.Instant)
+        frame(mut scene,s)
+        let root = ui.key("saved")
+        let row = root.child("matches-0").child("row-0")
+        let .Some(hit) = scene.rect_of(row.child("open")) else {assert false;return}
+        assert hit.w >= 480.0 && hit.h >= 54.0
+        assert click(mut scene,mut s,root.child("find").child("clear"))
+        assert s.saved.query.is_empty() && s.saved.hits.is_empty() && scene.focused() == saved_field()
+        assert s.memory.draft == "Keep this"
+    }
+}
+
+test "saved search unicode excerpt keeps the match in bounds and preserves multiline preview" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let s = fleet_picker_fixture()
+        let question = std.text.repeat("山🙂",32)
+        question.push("\nLaUnCh\t")
+        question.push(std.text.repeat("東京",32))
+        let excerpt = saved_excerpt(question,"launch")
+        s.saved = SavedSearch {open:true,term:"launch",query:"launch",hits:[SavedHit {index:0,key:"fleet/kata",id:"a",revision:1,line:0,excerpt:excerpt.clone()}]}
+        let scene = ui.Scene.open<Msg>(4096,550.0,460.0)
+        scene.prefer(.Instant)
+        frame(mut scene,s)
+        let root = ui.key("saved")
+        let row = root.child("matches-0").child("row-0")
+        let .Some(mark) = scene.rect_of(row.child("content").child("text").child("snippet").child("match")) else {assert false;return}
+        assert mark.x>72.0 && mark.x+mark.w<500.0 && mark.w>30.0
+        assert capture(s,"plan/cook-saved-long",550,460)
+        s.saved.detail = .Some(0)
+        s.saved.question = question.clone()
+        s.saved.reply = "All set."
+        scene.invalidate()
+        frame(mut scene,s)
+        assert native_label(scene,root.child("exchange-0").child("ask").child("message")) == question
+        event(mut scene,mut s,.Key {key:.Escape})
+        assert scene.focused() == row.child("open")
+    }
+}

@@ -1,0 +1,28 @@
+namespace substrate
+
+test "PNG rejects invalid dimensions and byte counts before allocation" {
+    assert frame_png(0,1,[]).is_none()
+    assert frame_png(4097,1,[]).is_none()
+    assert frame_png(1,1,[0u8,0,0]).is_none()
+}
+
+test "PNG checksums match published standard vectors" {
+    assert png_crc(b"123456789") == 3421780262u64
+    assert png_crc(b"IEND") == 2923585666u64
+}
+
+test "PNG reverses BGRA and unpremultiplies rounded alpha" {
+    assert png_straight(64u8,128u8) == 128u8
+    assert png_straight(255u8,0u8) == 0u8
+    assert png_straight(255u8,128u8) == 255u8
+    let .Some(bytes) = frame_png(1,1,[0u8,64,128,128]) else { assert false; return }
+    assert bytes[0] == 137u8 && bytes[1] == 80u8
+    assert bytes[16] == 0u8 && bytes[19] == 1u8
+    assert bytes[23] == 1u8 && bytes[24] == 8u8 && bytes[25] == 6u8
+    // IDAT begins after signature, IHDR and sRGB (8+25+13), then chunk header.
+    let n = bytes[46].to_u64()*16777216 + bytes[47].to_u64()*65536 + bytes[48].to_u64()*256 + bytes[49].to_u64()
+    assert n > 0 && n + 70 == bytes.len()
+    let rgba = std.compress.deflate.inflate_zlib(bytes[54..54+n], std.compress.deflate.Options { max_out: 5 })?
+    assert rgba.len() == 5 && rgba[0] == 0u8 && rgba[1] == 255u8 && rgba[2] == 128u8
+    assert rgba[3] == 0u8 && rgba[4] == 128u8
+}

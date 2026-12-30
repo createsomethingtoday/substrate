@@ -1,0 +1,546 @@
+namespace substrate
+
+// Interactive Phase 5 Webflow Template Review approval cards in Activity Inbox.
+// Enforces explicit two-step human confirmation bound to exact version_id +
+// draft_feedback digest + updated_s + service_token. Standing Hub sessions remain
+// strictly read-only; live creator-facing writes fail closed unless explicitly provisioned.
+
+const WF_DISMISSED_FILE: str = "webflow-review-dismissed-v1.json"
+
+@derive(Eq, std.Json)
+struct WfDismissedStore {
+    schema: u64 = 1
+    revision: u64 = 0
+    version_ids: Vec<str> = []
+}
+
+@derive(Eq)
+enum WfInboxOp {
+    Refresh,
+    ToggleExpand(str),
+    RecheckHold(str),
+    ArmDecision(str, WfDecisionAction, str),
+    CancelDecision,
+    VerifyDryRun(str, WfDecisionAction, str),
+    ConfirmWrite(str, WfDecisionAction, str),
+    DismissCase(str)
+}
+
+struct WfInboxState {
+    cases: Vec<WfReviewCase> = []
+    dismissed: Vec<str> = []
+    dismiss_pending: Vec<str> = []
+    dismiss_retry_ns: u64 = 0
+    invalidated_holds: Vec<str> = []
+    expanded: str = ""
+    armed_version: str = ""
+    armed_action: Option<WfDecisionAction> = .None
+    armed_digest: str = ""
+    pending_hold: str = ""
+    notice: str = ""
+    dirty: bool = true
+}
+
+fn wf_case_binding_digest(c: WfReviewCase, action: WfDecisionAction) -> str {
+    let act = match action { .RequestChanges => "changes-requested", .Approve => "approve" }
+    let parts: Vec<str> = [
+        c.version_id.clone(),
+        c.asset_id.clone(),
+        act,
+        c.starting_status.clone(),
+        c.draft_feedback.clone(),
+        c.confirmed_findings.clone(),c.manual_checks.clone(),c.editorial_suggestions.clone(),
+        c.recommendation.clone(),c.rubric_coverage.clone(),c.designer_status.clone(),c.evidence_summary.clone(),
+        std.json.encode(c.validation_complete),std.json.encode(c.designer_artifacts),c.designer_summary.clone(),
+        "${c.updated_s}",
+        if c.hold_note_verified { "hv1" } else { "hv0" },
+        if c.has_hold_note { "hh1" } else { "hh0" }
+    ]
+    output_digest(std.json.encode(parts))
+}
+
+fn wf_dismissed_load_strict(dir: str) -> Option<WfDismissedStore> needs { std.sys.Fs } {
+    let path = "${dir}/${WF_DISMISSED_FILE}"
+    if !auto_path_safe(path) { return .None }
+    let exists = try { std.sys.Fs.lstat(path)?; true } catch {
+        std.sys.IoError { kind: .NotFound, .. } => false
+        _ => return .None
+    }
+    if !exists { return .Some(WfDismissedStore {}) }
+    let .Some(raw) = auto_read_bounded(dir, WF_DISMISSED_FILE) else { return .None }
+    if raw.trim().is_empty() { return .None }
+    let tree = try { std.json.decode<std.json.Value>(raw)? } catch { _ => return .None }
+    if !(tree is .Object {..}) || !unique_object_tree(tree) { return .None }
+    try {
+        let st = std.json.decode<WfDismissedStore>(raw)?
+        if st.schema == 1 { .Some(move st) } else { .None }
+    } catch { _ => .None }
+}
+
+fn wf_dismissed_load(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let .Some(dir) = auto_resolve_dir(root, false) else { return [] }
+    match wf_dismissed_load_strict(dir) {
+        .Some(st) => st.version_ids
+        .None => []
+    }
+}
+
+fn wf_dismissed_add(root: str, version_id: str) -> bool needs { std.sys.Fs } {
+    if !wf_record_id_valid(version_id) { return false }
+    let .Some(dir) = auto_resolve_dir(root, true) else { return false }
+    let lock = "${dir}/wf-review.flock"
+    if !auto_path_safe(lock) { return false }
+    try {
+        std.sys.Fs.with_lock(lock, .Exclusive) {
+            let .Some(curr) = wf_dismissed_load_strict(dir) else { return false }
+            let next_ids = curr.version_ids.clone()
+            if !next_ids.contains(version_id) { next_ids.push(version_id.clone()) }
+            while next_ids.len() > 128 { let _ = try next_ids.remove(0) }
+            let updated = WfDismissedStore { schema: 1, revision: curr.revision + 1, version_ids: move next_ids }
+            let path = "${dir}/${WF_DISMISSED_FILE}"
+            if !auto_path_safe(path) { return false }
+            std.sys.Fs.write_atomic(path, std.bytes.of_str("${std.json.encode(updated)}\n"))?
+            true
+        }?
+    } catch { _ => false }
+}
+
+fn wf_inbox_active_cases(st: WfInboxState) -> Vec<WfReviewCase> {
+    let out: Vec<WfReviewCase> = []
+    for c in st.cases {
+        if !st.dismissed.contains(c.version_id) {
+            out.push(c.clone())
+        }
+    }
+    move out
+}
+
+fn wf_inbox_count(s: State) -> u64 {
+    wf_inbox_active_cases(s.wf_inbox).len()
+}
+
+fn wf_inbox_find_case(st: WfInboxState, version_id: str) -> Option<WfReviewCase> {
+    for c in st.cases {
+        if c.version_id == version_id && !st.dismissed.contains(c.version_id) {
+            return .Some(c.clone())
+        }
+    }
+    .None
+}
+
+fn wf_inbox_sync(mut s: State, root: str) needs { std.sys.Fs } {
+    if !s.wf_inbox.dirty { return }
+    s.wf_inbox.dirty = false
+    let loaded = wf_review_load_cases(root)
+    let dismissed = wf_dismissed_load(root)
+    for pending in s.wf_inbox.dismiss_pending {
+        if !dismissed.contains(pending) { dismissed.push(pending.clone()) }
+    }
+    let cases = loaded.cases
+    // Never allow a reload/refresh to restore stale hold_note_verified=true after an in-flight or failed re-check.
+    for i in 0..cases.len() {
+        cases[i]=wf_review_display(cases[i])
+        if s.wf_inbox.invalidated_holds.contains(cases[i].version_id) {
+            wf120_apply_hold(mut cases[i], WfHoldCheck { verified: false })
+        }
+    }
+    s.wf_inbox.cases = move cases
+    s.wf_inbox.dismissed = move dismissed
+    // Invalidate armed confirmation if the underlying case changed or vanished.
+    if !s.wf_inbox.armed_version.is_empty() {
+        let valid = false
+        if wf_inbox_find_case(s.wf_inbox, s.wf_inbox.armed_version) is .Some(c) {
+            if s.wf_inbox.armed_action is .Some(act) {
+                if wf_case_binding_digest(c, act) == s.wf_inbox.armed_digest { valid = true }
+            }
+        }
+        if !valid {
+            s.wf_inbox.armed_version = ""
+            s.wf_inbox.armed_action = .None
+            s.wf_inbox.armed_digest = ""
+        }
+    }
+}
+
+fn wf_inbox_invalidate_hold_mem(mut s: State, vid: str) {
+    if !vid.is_empty() && !s.wf_inbox.invalidated_holds.contains(vid) {
+        s.wf_inbox.invalidated_holds.push(vid.clone())
+    }
+    for i in 0..s.wf_inbox.cases.len() {
+        if s.wf_inbox.cases[i].version_id == vid {
+            wf120_apply_hold(mut s.wf_inbox.cases[i], WfHoldCheck { verified: false })
+        }
+    }
+    if s.wf_inbox.armed_version == vid {
+        s.wf_inbox.armed_version = ""
+        s.wf_inbox.armed_action = .None
+        s.wf_inbox.armed_digest = ""
+    }
+}
+
+fn wf_inbox_clear_invalidated_hold(mut s: State, vid: str) {
+    let kept: Vec<str> = []
+    for item in s.wf_inbox.invalidated_holds {
+        if item != vid { kept.push(item.clone()) }
+    }
+    s.wf_inbox.invalidated_holds = move kept
+}
+
+fn wf_inbox_fail_hold(mut s: State, root: str, vid: str, msg: str) needs { std.sys.Fs, std.sys.Clock } {
+    s.wf_inbox.pending_hold = ""
+    wf_inbox_invalidate_hold_mem(mut s, vid)
+    let persisted = wf_review_update_hold(root, vid, WfHoldCheck { verified: false, has_hold: false, note: msg.clone() }, auto_now_s())
+    if persisted { s.wf_inbox.dirty = true }
+    s.wf_inbox.notice = msg.clone()
+    s.refresh = true
+}
+
+fn wf_inbox_action(mut s: State, stamp: u64, op: WfInboxOp, mut cmds: ui.Cmds<Msg>) {
+    if stamp != s.service_token || !s.inbox.open { return }
+    s.refresh = true
+    match op {
+        .Refresh => {
+            s.wf_inbox.dirty = true
+            s.wf_inbox.notice = ""
+        }
+        .ToggleExpand(vid) => {
+            if !wf_record_id_valid(vid) { return }
+            s.wf_inbox.expanded = if s.wf_inbox.expanded == vid { "" } else { vid.clone() }
+        }
+        .RecheckHold(vid) => {
+            if !wf_record_id_valid(vid) || !s.wf_inbox.pending_hold.is_empty() { return }
+            if wf_inbox_find_case(s.wf_inbox, vid).is_none() { return }
+            wf_inbox_invalidate_hold_mem(mut s, vid)
+            s.wf_inbox.pending_hold = vid.clone()
+            s.wf_inbox.armed_version = ""
+            s.wf_inbox.armed_action = .None
+            s.wf_inbox.armed_digest = ""
+            s.wf_inbox.notice = "Re-checking live review comments via Blood-native Hub…"
+        }
+        .ArmDecision(vid, act, digest) => {
+            if !s.wf_inbox.pending_hold.is_empty() { return }
+            let .Some(c) = wf_inbox_find_case(s.wf_inbox, vid) else { return }
+            if wf_case_binding_digest(c, act) != digest { return }
+            let plan = wf_review_evaluate_gate(c, act)
+            if !plan.allowed {
+                s.wf_inbox.notice = "Blocked: ${plan.reason}"
+                return
+            }
+            s.wf_inbox.expanded = vid.clone()
+            s.wf_inbox.armed_version = vid.clone()
+            s.wf_inbox.armed_action = .Some(act)
+            s.wf_inbox.armed_digest = digest.clone()
+            s.wf_inbox.notice = ""
+            cmds.focus(ui.key("inbox").child("list").child("wf-case-${vid}").child("arm-panel").child("arm-actions").child("cancel"))
+        }
+        .CancelDecision => {
+            s.wf_inbox.armed_version = ""
+            s.wf_inbox.armed_action = .None
+            s.wf_inbox.armed_digest = ""
+            s.wf_inbox.notice = "Phase 5 decision cancelled. Nothing was sent."
+        }
+        .VerifyDryRun(vid, act, digest) => {
+            if !s.wf_inbox.pending_hold.is_empty() { return }
+            let .Some(c) = wf_inbox_find_case(s.wf_inbox, vid) else { return }
+            if s.wf_inbox.armed_version != vid || s.wf_inbox.armed_action != .Some(act) ||
+                s.wf_inbox.armed_digest != digest || wf_case_binding_digest(c, act) != digest {
+                s.wf_inbox.notice = "Case state changed. Re-open confirmation before verifying."
+                return
+            }
+            let plan = wf_review_evaluate_gate(c, act)
+            s.wf_inbox.notice = if plan.allowed {
+                "Dry-run gate PASSED (${plan.steps.len()} ordered steps ready for ${c.name} / ${vid}). No creator write sent."
+            } else {
+                "Dry-run gate BLOCKED: ${plan.reason}"
+            }
+        }
+        .ConfirmWrite(vid, act, digest) => {
+            if !s.wf_inbox.pending_hold.is_empty() { return }
+            let .Some(c) = wf_inbox_find_case(s.wf_inbox, vid) else { return }
+            if s.wf_inbox.armed_version != vid || s.wf_inbox.armed_action != .Some(act) ||
+                s.wf_inbox.armed_digest != digest || wf_case_binding_digest(c, act) != digest {
+                s.wf_inbox.notice = "Stale confirmation rejected. Re-arm Phase 5 after reviewing latest state."
+                return
+            }
+            let plan = wf_review_evaluate_gate(c, act)
+            s.wf_inbox.armed_version = ""
+            s.wf_inbox.armed_action = .None
+            s.wf_inbox.armed_digest = ""
+            if !plan.allowed {
+                s.wf_inbox.notice = "Phase 5 write blocked: ${plan.reason}"
+                return
+            }
+            // Standing Hub sessions are strictly read_only; fail closed without firing creator emails.
+            s.wf_inbox.notice = "Gate verified for ${c.name} (${vid}), but live creator-facing write is held: standing Hub session is read_only. Authorize a scoped read_write session before executing ${plan.target_status}."
+        }
+        .DismissCase(vid) => {
+            if !wf_record_id_valid(vid) { return }
+            if !s.wf_inbox.dismissed.contains(vid) { s.wf_inbox.dismissed.push(vid.clone()) }
+            if !s.wf_inbox.dismiss_pending.contains(vid) { s.wf_inbox.dismiss_pending.push(vid.clone()) }
+            if s.wf_inbox.armed_version == vid {
+                s.wf_inbox.armed_version = ""
+                s.wf_inbox.armed_action = .None
+                s.wf_inbox.armed_digest = ""
+            }
+            if s.wf_inbox.expanded == vid { s.wf_inbox.expanded = "" }
+            s.wf_inbox.notice = "Dismissed ${vid} from Inbox."
+        }
+    }
+}
+
+// Non-blocking background hold-note re-check runner for Inbox cards.
+fn wf_inbox_tick(mut jobs: Vec<HostJob>, mut s: State, exe: str, root: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    // Persist queued dismissals with retry backoff and visible error on failure.
+    if !s.wf_inbox.dismiss_pending.is_empty() {
+        let now_ns = std.sys.Clock.now()
+        if s.wf_inbox.dismiss_retry_ns == 0 || now_ns >= s.wf_inbox.dismiss_retry_ns {
+            let pending = std.mem.take(mut s.wf_inbox.dismiss_pending)
+            let failed: Vec<str> = []
+            for vid in move pending {
+                if !wf_dismissed_add(root, vid) {
+                    failed.push(vid.clone())
+                }
+            }
+            if !failed.is_empty() {
+                s.wf_inbox.dismiss_retry_ns = now_ns + 5_000_000_000u64
+                s.wf_inbox.notice = "Could not persist dismissal for ${failed[0]}; will retry."
+                s.wf_inbox.dismiss_pending = move failed
+                s.refresh = true
+            } else {
+                s.wf_inbox.dismiss_retry_ns = 0
+            }
+        }
+    }
+    let want = s.wf_inbox.pending_hold.clone()
+    if want.is_empty() {
+        if !jobs.is_empty() { host_stop(mut jobs) }
+        return
+    }
+    if jobs.is_empty() {
+        // Persist hold invalidation on disk as soon as re-check starts (fail closed).
+        let _ = wf_review_update_hold(root, want, WfHoldCheck { verified: false, has_hold: false, note: "Hold re-check in progress." }, auto_now_s())
+        let resolved_exe = try { std.sys.Fs.resolve(exe)? } catch { _ => "" }
+        if resolved_exe.is_empty() {
+            wf_inbox_fail_hold(mut s, root, want, "Could not resolve Substrate binary for hold re-check; verification cleared.")
+            return
+        }
+        let .Some(home) = sub_user_home() else {
+            wf_inbox_fail_hold(mut s, root, want, "HOME unavailable for hold re-check; verification cleared.")
+            return
+        }
+        let user = wf_claude_user(home)
+        let env: Vec<str> = [
+            "HOME=${home}",
+            "PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+            "LC_ALL=en_US.UTF-8",
+            "NO_COLOR=1"
+        ]
+        if !user.is_empty() { env.push("USER=${user}") }
+        let cmd = std.sys.command(resolved_exe)
+        cmd.cwd = "/var/empty"
+        cmd.env = .Some(move env)
+        cmd.args = ["--webflow-hold-check", want.clone()]
+        let child = try {
+            std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true })?
+        } catch {
+            _ => {
+                wf_inbox_fail_hold(mut s, root, want, "Could not launch live hold re-check; verification cleared.")
+                return
+            }
+        }
+        jobs.push(HostJob { child: move child, key: want, started: std.sys.Clock.now() })
+        return
+    }
+    let now = std.sys.Clock.now()
+    if now < jobs[0].started || now - jobs[0].started > 45_000_000_000u64 {
+        let vid = jobs[0].key.clone()
+        host_stop(mut jobs)
+        wf_inbox_fail_hold(mut s, root, vid, "Live hold re-check timed out; verification cleared.")
+        return
+    }
+    if !jobs[0].eof {
+        let bytes = std.bytes.Bytes.new()
+        let n = try { jobs[0].child.read_stdout_within(mut bytes, 0)? } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => return
+            _ => {
+                let vid = jobs[0].key.clone()
+                host_stop(mut jobs)
+                wf_inbox_fail_hold(mut s, root, vid, "Live hold re-check read failed; verification cleared.")
+                return
+            }
+        }
+        if n + jobs[0].data.len() > 16384 {
+            let vid = jobs[0].key.clone()
+            host_stop(mut jobs)
+            wf_inbox_fail_hold(mut s, root, vid, "Live hold re-check output too large; verification cleared.")
+            return
+        }
+        if n > 0 { for b in bytes.view_of() { jobs[0].data.push(b) }; return }
+        jobs[0].eof = true
+    }
+    let status = try { jobs[0].child.wait_within(0)? } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => return
+        _ => {
+            let vid = jobs[0].key.clone()
+            host_stop(mut jobs)
+            wf_inbox_fail_hold(mut s, root, vid, "Live hold re-check wait failed; verification cleared.")
+            return
+        }
+    }
+    let .Some(exit) = status else { return }
+    let vid = jobs[0].key.clone()
+    let raw = try { std.text.from_utf8(jobs[0].data)? } catch { _ => "" }
+    host_stop(mut jobs)
+    s.wf_inbox.pending_hold = ""
+    if exit == .Code(0u8) {
+        let trimmed = raw.trim()
+        let tree_ok = try {
+            let v = std.json.decode<std.json.Value>(trimmed)?
+            (v is .Object {..}) && unique_object_tree(v)
+        } catch { _ => false }
+        let parsed: Option<WfHoldCheck> = if tree_ok {
+            try { Option.Some(std.json.decode<WfHoldCheck>(trimmed)?) } catch { _ => Option.None }
+        } else { Option.None }
+        if parsed is .Some(hc) {
+            let saved = wf_review_update_hold(root, vid, hc, auto_now_s())
+            if saved {
+                if hc.verified { wf_inbox_clear_invalidated_hold(mut s, vid) }
+                else { wf_inbox_invalidate_hold_mem(mut s, vid) }
+                s.wf_inbox.dirty = true
+                s.wf_inbox.notice = hc.note.clone()
+                s.refresh = true
+                return
+            }
+            wf_inbox_fail_hold(mut s, root, vid, "Live hold re-check could not be persisted; verification cleared.")
+            return
+        }
+    }
+    wf_inbox_fail_hold(mut s, root, vid, "Live hold re-check failed closed for ${vid}; verification cleared.")
+}
+
+fn wf_inbox_view(s: State, mut v: ui.View<Msg>, stamp: u64, filter: InboxFilter) {
+    if filter != .All && filter != .Attention { return }
+    let cases = wf_inbox_active_cases(s.wf_inbox)
+    if cases.is_empty() { return }
+    let strong = label_style(mut v, 15.0, INK, true)
+    let meta = label_style(mut v, 12.5, 0x4d5864, false)
+    let body = label_style(mut v, 13.0, BODY, false)
+    let quiet_btn = action_style(mut v, PAPER, BODY, 12.0, true)
+    let primary_btn = v.style(ui.Style {
+        bg: .Some(rgb(INK)), color: .Some(rgb(PAPER)),
+        hover_bg: .Some(rgb(0x164b96)), pressed_bg: .Some(rgb(0x0f366e)),
+        radius: 7.0, font: font(12.0, true), pad: ui.Insets.xy(10.0, 5.0)
+    })
+    let disabled_btn = v.style(ui.Style {
+        bg: .Some(rgb(WASH)), color: .Some(rgb(MUTED)),
+        border_w: 1.0, border: .Some(rgb(0xe4e4e7)),
+        radius: 7.0, font: font(12.0, true), pad: ui.Insets.xy(10.0, 5.0)
+    })
+    let card_style = v.style(ui.Style { bg: .Some(rgb(CHROME)), radius: 10.0, border_w: 1.0, border: .Some(rgb(0xdbe1ea)) })
+    let inner_card = v.style(ui.Style { bg: .Some(rgb(PAPER)), radius: 8.0, border_w: 1.0, border: .Some(rgb(0xe4e4e7)) })
+
+    v.row("wf-heading", ui.Box { align: .Center, gap: 8.0, pad: ui.Insets { left: 8.0, right: 8.0, top: 10.0, bottom: 4.0 } }) { mut v =>
+        v.text("title", "Webflow template reviews (Phase 5 gate)", strong)
+        v.space()
+        v.button_styled("wf-refresh", "Refresh", action_style(mut v, WASH, LINK, 12.0, true), .WfInbox(stamp, .Refresh))
+    }
+    if !s.wf_inbox.notice.is_empty() {
+        v.text_box("wf-notice", s.wf_inbox.notice, .Fill, .Hug, label_style(mut v, 12.5, LINK, true))
+    }
+    for c in cases {
+        let vid = c.version_id.clone()
+        let cr_plan = wf_review_evaluate_gate(c, .RequestChanges)
+        let app_plan = wf_review_evaluate_gate(c, .Approve)
+        let cr_digest = wf_case_binding_digest(c, .RequestChanges)
+        let app_digest = wf_case_binding_digest(c, .Approve)
+        let expanded = s.wf_inbox.expanded == vid
+        let coverage=if c.rubric_coverage=="published_site_plus_ego_designer" {"Designer panels checked"} else {"Designer review pending"}
+        let armed = s.wf_inbox.armed_version == vid && s.wf_inbox.armed_action.is_some()
+        let hold_ok = c.hold_note_verified && !c.has_hold_note
+        let hold_label = if c.has_hold_note { "OWNER HOLD" } else if c.hold_note_verified { "No comment hold" } else { "Hold unverified" }
+        let hold_fg = if hold_ok { 0x11654c } else { ALERT }
+        let hold_bg = if hold_ok { 0xe4f5ee } else { 0xffeee5 }
+        let checking = s.wf_inbox.pending_hold == vid
+
+        v.col("wf-case-${vid}", ui.Box { w: .Fill, gap: 6.0, pad: ui.Insets.xy(11.0, 9.0), style: card_style }) { mut v =>
+            v.row("top", ui.Box { w: .Fill, align: .Center, gap: 7.0 }) { mut v =>
+                v.text("name", if c.name.is_empty() { vid.clone() } else { c.name.clone() }, label_style(mut v, 14.5, INK, true))
+                v.row("hold-pill", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets.xy(7.0, 2.5), style: surface(mut v, hold_bg, 6.0) }) { mut v =>
+                    v.text("hl", hold_label, label_style(mut v, 11.0, hold_fg, true))
+                }
+                if c.is_new_asset {
+                    v.row("new-pill", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets.xy(7.0, 2.5), style: surface(mut v, 0xeef4ff, 6.0) }) { mut v =>
+                        v.text("nl", "New Asset", label_style(mut v, 11.0, LINK, true))
+                    }
+                }
+                v.space()
+                v.button_styled("toggle", if expanded { "Hide" } else { "Inspect" }, quiet_btn, .WfInbox(stamp, .ToggleExpand(vid.clone())))
+                v.button_styled("dismiss", "Dismiss", action_style(mut v, CHROME, MUTED, 12.0, false), .WfInbox(stamp, .DismissCase(vid.clone())))
+            }
+            v.text_box("meta", "${c.starting_status} · ${vid} · ${coverage}${if !c.designer_artifacts.is_empty() { " · ${c.designer_artifacts.len()} captures" } else { "" }}", .Fill, .Hug, meta)
+            if !c.designer_summary.is_empty() {
+                v.text_box("designer", shorten(c.designer_summary, 220), .Fill, .Hug, meta)
+            }
+            if expanded {
+                v.col("detail", ui.Box { w: .Fill, gap: 5.0, pad: ui.Insets.xy(10.0, 8.0), style: inner_card }) { mut v =>
+                    if !c.confirmed_findings.is_empty() {
+                        v.text_box("findings", "Review evidence\n${wf_review_citations(c.confirmed_findings)}", .Fill, .Hug, body)
+                    }
+                    if !c.editorial_suggestions.is_empty() {
+                        v.text_box("editorial", "Private suggestions\n${c.editorial_suggestions}", .Fill, .Hug, body)
+                    }
+                    if !c.manual_checks.is_empty() {
+                        v.text_box("manual", "Needs review\n${c.manual_checks}", .Fill, .Hug, body)
+                    }
+                    v.text("fb-head", "Creator feedback draft", label_style(mut v, 12.0, INK, true))
+                    v.text_box("fb-body", if c.draft_feedback.is_empty() { "(No draft feedback)" } else { c.draft_feedback.clone() }, .Fill, .Hug, body)
+                    if !app_plan.allowed {
+                        v.text_box("app-block", "Approve gate: ${app_plan.reason}", .Fill, .Hug, label_style(mut v, 12.0, ALERT, false))
+                    }
+                    if !cr_plan.allowed {
+                        v.text_box("cr-block", "Changes Requested gate: ${cr_plan.reason}", .Fill, .Hug, label_style(mut v, 12.0, ALERT, false))
+                    }
+                }
+            }
+            v.row("actions", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                if checking {
+                    v.text("checking", "Checking live comments…", label_style(mut v, 12.0, LINK, true))
+                } else {
+                    v.button_styled("recheck", "Re-check hold", quiet_btn, .WfInbox(stamp, .RecheckHold(vid.clone())))
+                }
+                v.space()
+                if cr_plan.allowed {
+                    v.button_styled("cr", "Changes Requested…", primary_btn, .WfInbox(stamp, .ArmDecision(vid.clone(), .RequestChanges, cr_digest.clone())))
+                } else {
+                    v.button_styled("cr-dis", "Changes Requested", disabled_btn, .Locked)
+                    v.describe(ui.DISABLED, cr_plan.reason)
+                }
+                if app_plan.allowed {
+                    v.button_styled("app", "Approve…", primary_btn, .WfInbox(stamp, .ArmDecision(vid.clone(), .Approve, app_digest.clone())))
+                } else {
+                    v.button_styled("app-dis", "Approve", disabled_btn, .Locked)
+                    v.describe(ui.DISABLED, app_plan.reason)
+                }
+            }
+            if armed {
+                if s.wf_inbox.armed_action is .Some(act) {
+                    let plan = wf_review_evaluate_gate(c, act)
+                    let dig = s.wf_inbox.armed_digest.clone()
+                    v.col("arm-panel", ui.Box { w: .Fill, gap: 5.0, pad: ui.Insets.xy(10.0, 8.0), style: surface(mut v, 0xfff8eb, 8.0) }) { mut v =>
+                        v.text("arm-title", "Confirm Phase 5 disposition: ${plan.target_status}", label_style(mut v, 13.0, 0x87511c, true))
+                        for i in 0..plan.steps.len() {
+                            v.text_box("step-${i}", plan.steps[i], .Fill, .Hug, meta)
+                        }
+                        v.row("arm-actions", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                            v.button_styled("cancel", "Cancel", quiet_btn, .WfInbox(stamp, .CancelDecision))
+                            v.space()
+                            v.button_styled("dry", "Verify Gate (Dry-Run)", quiet_btn, .WfInbox(stamp, .VerifyDryRun(vid.clone(), act, dig.clone())))
+                            v.button_styled("confirm", "Confirm Phase 5 Write", primary_btn, .WfInbox(stamp, .ConfirmWrite(vid.clone(), act, dig)))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

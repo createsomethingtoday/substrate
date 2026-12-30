@@ -1,0 +1,38 @@
+namespace substrate
+
+// Real statistical benchmarks runnable via `blood bench -k 'team_'`.
+// Zero needs/fails/requires/generics so Blood's bench harness measures hot paths directly.
+
+pub fn bench_team_topology_6_nodes(mut b:std.perf.Bencher) -> u64 {
+    let statuses:[u8;6] = [TOPO_REPLIED,TOPO_CTX,TOPO_WORKING,TOPO_QUEUED,TOPO_QUEUED,TOPO_QUEUED]
+    let acc=0u64
+    while b.step() {
+        let ctx=ui.canvas.Ctx.new(ui.Rect.new(0.0,0.0,640.0,126.0),1_000_000_000u64)
+        draw_team_topology(mut ctx,640.0,126.0,6u64,0u64,2u64,statuses,false)
+        acc=acc.wrapping_add(ctx.len())
+    }
+    acc
+}
+
+pub fn bench_team_trace_bar_6_nodes(mut b:std.perf.Bencher) -> u64 {
+    let statuses:[u8;6] = [TOPO_REPLIED,TOPO_REPLIED,TOPO_FAILED,TOPO_REPLIED,TOPO_REPLIED,TOPO_REPLIED]
+    let acc=0u64
+    while b.step() {
+        let ctx=ui.canvas.Ctx.new(ui.Rect.new(0.0,0.0,640.0,10.0),1_000_000_000u64)
+        draw_team_trace_bar(mut ctx,640.0,10.0,6u64,statuses,true,false)
+        acc=acc.wrapping_add(ctx.len())
+    }
+    acc
+}
+
+pub fn bench_team_router_6_specialists(mut b:std.perf.Bencher) -> u64 {
+    let sample="approved, dispatch flick, nib, loupe, scout, bobbin, and pennant for the building substrate with blood launch campaign"
+    let acc=0u64
+    while b.step() {
+        let coord=team_coordination_signal(sample)
+        let ok=team_is_approval(sample)
+        if coord {acc=acc.wrapping_add(1u64)}
+        if ok {acc=acc.wrapping_add(2u64)}
+    }
+    acc
+}

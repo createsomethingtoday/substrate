@@ -1,0 +1,34 @@
+namespace substrate
+
+fn panel_motion_frame(mut scene:ui.Scene<Msg>,mut s:State,ms:u64) {
+    scene.input_with(mut s,.Tick {now_ns:ms*1000000},float_view,dispatch)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(s,mut sh,ui.OutlineText {},float_view)
+}
+
+test "floating activity signal settles without changing the open button" {
+    for pref in [ui.MotionPref.Full,.Reduced,.Instant] {
+        let s = inbox_fixture()
+        let id = s.parked[1].bot.session
+        let row = ui.key("floating").child("list").child("row-${id}")
+        let mark = row.child("signal").child("mark")
+        let scene = ui.Scene.open<Msg>(512,344.0,296.0)
+        scene.prefer(pref)
+        panel_motion_frame(mut scene,mut s,1)
+        let .Some(start) = scene.rect_of(mark) else {assert false;return}
+        let .Some(button) = scene.rect_of(row.child("open")) else {assert false;return}
+        s.parked[1].bot.stage = .Completed
+        s.parked[1].unread = true
+        scene.invalidate()
+        panel_motion_frame(mut scene,mut s,2)
+        panel_motion_frame(mut scene,mut s,50)
+        let .Some(mid) = scene.rect_of(mark) else {assert false;return}
+        assert scene.rect_of(row.child("open")) == .Some(button)
+        panel_motion_frame(mut scene,mut s,1100)
+        panel_motion_frame(mut scene,mut s,1200)
+        let .Some(end) = scene.rect_of(mark) else {assert false;return}
+        assert start.w > end.w && !scene.wants_frame_now()
+        if pref == .Full {assert mid.w > end.w && mid.w < start.w}
+        else {assert mid.w == end.w}
+    }
+}

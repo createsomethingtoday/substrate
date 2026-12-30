@@ -1,0 +1,100 @@
+namespace substrate
+
+// Uses only the denied-network peer pipe. No host runner or local search is called.
+test "CTX pair and CTX then command require fresh execution and disclosure decisions" {
+    provide {std.sys.Host} {
+        if std.sys.Env.var("SUBSTRATE_HOST_PEER")!=.Some("1") {return}
+        for mixed in [false,true] {
+            let s = fleet_live_fixture()
+            s.fleet[0].connectors = []
+            s.memory = FleetMemory {}
+            s.ctx_default = true
+            let cmds = ui.Cmds.new<Msg>()
+            if mixed {on(mut s,.Fleet(.Host),mut cmds)}
+            on(mut s,.Fleet(.Continue),mut cmds)
+            fleet_probe_action(mut s,.Connect)
+            let .Some(c) = s.bot.fleet_context else {assert false;return}
+            assert s.memory.host && s.memory.ctx_only==(!mixed) && c.provider=="host" && c.channels==(if mixed {HOST_MARK} else {CTX_MARK})
+            let pool = Vec.new<BotWorker>()
+            defer bot_shutdown(move pool)
+            let prompt = if mixed {CTX_COMMAND_PROMPT} else {CTX_PAIR_PROMPT}
+            let cmd = bot_fixture_command(std.sys.Fs.resolve(".blood/host-candidate")?,if mixed {"ctx-command"} else {"ctx-pair"})
+            assert cmd.program==SUB_SANDBOX && cmd.args[1].contains("(deny network*)")
+            assert bot_child(mut pool,s.bot,cmd,"")
+            let budget = bot_begin()
+            let sent = false
+            let decisions = 0u64
+            let prior_execution = ""
+            let prior_disclosure = ""
+            while bot_left(budget)>18_000_000_000 && s.bot.stage!=.Completed {
+                bot_pump(mut pool[0],mut s,BotAccess {desktop:true})
+                assert s.bot.stage!=.Failed && s.bot.stage!=.Cancelled
+                if s.bot.stage==.Checked {fleet_probe_action(mut s,.StartChat)}
+                if s.bot.stage==.Ready {
+                    assert !sent
+                    sent = true
+                    fleet_probe_action(mut s,.Draft(prompt.clone()))
+                    let revision = s.bot.revision
+                    fleet_probe_action(mut s,.Submit(revision))
+                }
+                if !s.bot.read_request.is_empty() && s.bot.read_choice.is_none() {
+                    assert sent && decisions<2 && s.bot.requests==1 && host_decision_matches(pool[0],s.bot)
+                    assert pool[0].wire.tool.channels==(if mixed {HOST_MARK} else {CTX_MARK})
+                    assert s.bot.host_kind==(if mixed && decisions==1 {"mac_command"} else {"ctx_search"})
+                    assert s.bot.ctx_followup==(decisions==1)
+                    assert s.bot.host_input==(if decisions==0 {CTX_PAIR_FIRST} else if mixed {CTX_COMMAND_INPUT} else {CTX_PAIR_SECOND})
+                    assert s.bot.host_output.is_empty() && pool[0].wire.tool.output.is_empty()
+                    // Simulate 200 seconds of review on each approval. The
+                    // dispatch clock keeps advancing even when a phase changes.
+                    let .Some(phase) = s.bot.host_phase else {assert false;return}
+                    pool[0].wall -= 200_000_000_000
+                    s.bot.host_phase = .Some(BotBudget {mono:phase.mono,wall:phase.wall-200_000_000_000})
+                    bot_pump(mut pool[0],mut s,BotAccess {desktop:true})
+                    assert s.bot.stage==.Sending && s.bot.requests==1 && s.bot.read_choice.is_none()
+                    let execution = s.bot.read_request.clone()
+                    if decisions==1 {
+                        assert execution!=prior_execution && execution!=prior_disclosure
+                        fleet_probe_action(mut s,.ReadDecision(prior_execution.clone(),true))
+                        assert s.bot.read_choice.is_none()
+                        fleet_probe_action(mut s,.ReadDecision(prior_disclosure.clone(),true))
+                        assert s.bot.read_choice.is_none()
+                    }
+                    fleet_probe_action(mut s,.ReadDecision(execution.clone(),true))
+                    assert s.bot.read_choice==.Some(true)
+                    // Inject the synthetic execution result and rotate the disclosure key,
+                    // exactly as host_execute does, without executing a host capability.
+                    let output = if decisions==0 {CTX_PAIR_RESULT} else if mixed {"Synthetic command result withheld"} else {"Synthetic second CTX result withheld"}
+                    s.bot.host_output = output.clone()
+                    pool[0].wire.tool.output = output
+                    s.bot.read_choice = .None
+                    s.bot.read_request = fleet_read_key(pool[0])
+                    s.bot.host_phase = .Some(bot_begin())
+                    let disclosure = s.bot.read_request.clone()
+                    assert disclosure!=execution
+                    fleet_probe_action(mut s,.ReadDecision(execution.clone(),true))
+                    assert s.bot.read_choice.is_none()
+                    if decisions==1 {
+                        fleet_probe_action(mut s,.ReadDecision(prior_disclosure.clone(),true))
+                        assert s.bot.read_choice.is_none()
+                    }
+                    fleet_probe_action(mut s,.ReadDecision(disclosure.clone(),decisions==0))
+                    assert s.bot.read_choice==.Some(decisions==0)
+                    prior_execution = execution
+                    prior_disclosure = disclosure
+                    decisions += 1
+                }
+                std.sys.Clock.sleep(std.time.millis(12))
+            }
+            assert sent && decisions==2 && s.bot.stage==.Completed
+            assert s.bot.requests==1 && s.bot.completions==1 && s.bot.acknowledged && s.bot.started && !s.bot.uncertain
+            assert s.bot.issue==.None && s.bot.retry_cause==.None && s.bot.lines.len()==2
+            assert s.bot.lines[0].body==prompt && s.bot.lines[1].body==FLEET_LIVE_TEXT
+            assert !s.bot.ctx_followup && s.bot.host_output.is_empty() && s.bot.read_request.is_empty() && s.bot.read_choice.is_none()
+            assert pool[0].wire.phase==.Complete && pool[0].wire.requests==1 && pool[0].wire.tool.done
+            assert pool[0].wire.tool.request_ids.len()==2 && pool[0].wire.tool.item_ids.len()==2
+            assert pool[0].wire.tool.declined && fleet_tool_settled(pool[0].wire)
+            assert bot_drain(mut pool[0],mut s.bot,budget)
+            assert bot_reap(mut pool) && pool.is_empty()
+        }
+    }
+}

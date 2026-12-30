@@ -1,0 +1,32 @@
+namespace substrate
+
+// Watch whole directories so a newly added account component is detected.
+// Keep the original contract byte-for-byte compatible with prior handoffs.
+const CONNECTION_ROOTS: [str;3] = ["src/main/codex-accounts","src/main/codex/app-server","src/main/codex/configuration/homes"]
+
+fn connection_roots_ok(extra: std.json.Value) -> bool {
+    let .Object {keys,..} = extra else { return false }
+    if keys.len() != 4 || !unique_object_tree(extra) { return false }
+    for rev in [UP_BASE,UP_MAIN,UP_FORK,UP_NEW] {
+        let row = rpc_field(extra,rev)
+        let .Object {keys:paths,..} = row else { return false }
+        if paths.len() != CONNECTION_ROOTS.len() { return false }
+        for path in CONNECTION_ROOTS { if !up_oid(rpc_text(row,path)) { return false } }
+    }
+    true
+}
+
+fn up_contract(core: std.json.Value, rev: str, extra: std.json.Value) -> std.json.Value fails { std.Malformed } {
+    let prior = up_field(core,rev)?
+    if extra is .Null { return move prior }
+    let .Object {keys:given,values:ids} = prior else { fail std.Malformed {at:0} }
+    let keys = given.clone()
+    let values = ids.clone()
+    let row = up_field(extra,rev)?
+    for path in CONNECTION_ROOTS {
+        if rpc_has(prior,path) { fail std.Malformed {at:0} }
+        keys.push(path.clone())
+        values.push(up_field(row,path)?)
+    }
+    .Object {keys:move keys,values:move values}
+}

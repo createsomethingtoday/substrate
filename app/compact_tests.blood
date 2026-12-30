@@ -1,0 +1,153 @@
+namespace substrate
+
+fn compact_fixture() -> State {
+    let s = fleet_picker_fixture()
+    s.fleet_tab = 4
+    history_meter_session(mut s)
+    for n in 0..3u64 {history_meter_turn(mut s,100*(n+1))}
+    s.bot.lines[0].body = "What are the goals for this week?"
+    s.bot.lines[1].body = "Ship the release candidate and collect feedback."
+    s.bot.lines[2].body = "Which file should I review?"
+    s.bot.lines[3].body = "Read the launch checklist."
+    s.bot.lines[4].body = "Who owns the final review?"
+    s.bot.lines[5].body = "Canon reviews the creative direction. Loupe checks readiness."
+    s.bot.usage.total = .Some(496200)
+    s.bot.usage.used = 235520
+    s.bot.usage.window = 256000
+    s.bot.draft = "Show me the next step."
+    move s
+}
+
+fn compact_event(mut s:State,action:CompactAction) {
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s,.Compact(s.service_token,s.compact.epoch,action.clone()),mut cmds)
+}
+
+test "context budget order exact bytes escaped unicode reset oversize and stale confirmation" {
+    let s = compact_fixture()
+    s.bot.lines[1].body = "Café 東京\n\"dialogue\""
+    s.bot.lines[3].body = std.text.repeat("界",3000)
+    compact_event(mut s,.Open)
+    let stamp = s.service_token
+    let epoch = s.compact.epoch
+    compact_event(mut s,.Toggle(2))
+    compact_event(mut s,.Toggle(0))
+    let .Some(text) = compact_history(s.compact) else {assert false;return}
+    assert text.len() == s.compact.bytes && text.len() <= CARRY_LIMIT
+    let lines = compact_lines(s.compact)
+    assert lines[1].body == s.bot.lines[1].body && lines[3].body == s.bot.lines[5].body
+    assert lines[3].id == 4 && lines[3].parent == 3
+    compact_event(mut s,.Toggle(1))
+    assert !s.compact.note.is_empty() && compact_history(s.compact) == .Some(text.clone())
+    compact_event(mut s,.Toggle(2))
+    assert s.compact.bytes == s.compact.sizes[0]
+    compact_event(mut s,.Reset)
+    assert compact_history(s.compact) == .Some("") && s.compact.bytes == 0
+    compact_event(mut s,.Cancel)
+    compact_event(mut s,.Open)
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s,.Compact(stamp,epoch,.Check),mut cmds)
+    assert s.compact.chat.stage == .Closed && s.bot.draft == "Show me the next step."
+    compact_event(mut s,.Cancel)
+    s.bot.stage = .Sending
+    compact_event(mut s,.Open)
+    assert !s.compact.open
+}
+
+test "context budget saved branch survives restart without editing the original or duplicating meters" {
+    provide {std.sys.Host} {
+        let root = sub_scratch()?
+        defer {let _ = try std.sys.Fs.remove_tree(root)}
+        let key = "fleet/kata"
+        let chat = fleet_resume_example()
+        chat.meters.push(UsageStamp {first:1,turn:16,total:43000})
+        chat.lines[1].body = std.text.repeat("x",90000)
+        let original = std.json.encode(chat)
+        let a = FleetArchive {chats:[chat.clone()]}
+        assert archive_save(root,key,mut a)
+        let s = fleet_picker_fixture()
+        s.fleet_tab = 4
+        memory_action(mut s,key,.Browse)
+        memory_disk(mut s,root)
+        memory_action(mut s,key,.Read(chat.id.clone()))
+        compact_event(mut s,.Saved(key.clone(),chat.id.clone()))
+        assert s.compact.open && fleet_resume_context(chat).is_empty()
+        compact_event(mut s,.Toggle(15))
+        compact_event(mut s,.Stage)
+        assert s.fleet_tab == 4 && s.memory.active.is_empty() && s.memory.saving && s.memory.prior.len() == 2
+        assert s.memory.resume.contains("Answer 15") && !s.memory.resume.contains("Question 0")
+        history_meter_session(mut s)
+        assert s.bot.requests == 0
+        history_meter_turn(mut s,250)
+        memory_commit(mut s,root)
+        let .Some(reloaded) = archive_load(root,key) else {assert false;return}
+        assert reloaded.chats.len() == 2 && std.json.encode(reloaded.chats[1]) == original
+        assert reloaded.chats[0].id != chat.id && reloaded.chats[0].lines.len() == 4
+        assert reloaded.chats[0].meters.len() == 1 && reloaded.chats[0].meters[0].first == 2
+        assert reloaded.chats[0].meters[0].total == 250
+    }
+}
+
+test "context budget native review escape and compact screens" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let s = compact_fixture()
+        let scene = ui.Scene.open<Msg>(4096,550.0,460.0)
+        frame(mut scene,s)
+        let open = bot_page().child("bot-input").child("budget").child("compact")
+        assert click(mut scene,mut s,open) && s.compact.open
+        let root = ui.key("compact")
+        assert scene.focused() == root.child("top").child("cancel")
+        let list = root.child("list-${s.compact.epoch}-0")
+        assert click(mut scene,mut s,list.child("pair-2").child("toggle"))
+        assert s.compact.pairs == 1
+        assert capture(s,"plan/cook-context-pick",550,460)
+        assert capture(s,"plan/cook-context-pick",910,600)
+        event(mut scene,mut s,.Key {key:.Escape})
+        assert !s.compact.open && scene.focused() == usage_button() && s.bot.requests == 3
+        assert capture(s,"plan/cook-context-alert",550,460)
+        s.bot.usage_open = true
+        assert capture(s,"plan/cook-context-detail",550,460)
+        compact_event(mut s,.Open)
+        compact_event(mut s,.Toggle(2))
+        compact_event(mut s,.Check)
+        s.compact.chat.stage = .Checked
+        assert capture(s,"plan/cook-context-review",550,460)
+        s.compact.chat.stage = .Failed
+        s.compact.chat.issue = .Transport
+        assert capture(s,"plan/cook-context-failure",550,460)
+    }
+}
+
+test "context budget accepts the exact boundary and rejects one byte more" {
+    let s = compact_fixture()
+    s.bot.lines[1].body = "x"
+    compact_event(mut s,.Open)
+    let cap = CARRY_LIMIT-s.compact.sizes[0]+1
+    compact_event(mut s,.Cancel)
+    s.bot.lines[1].body = std.text.repeat("x",cap)
+    compact_event(mut s,.Open)
+    compact_event(mut s,.Toggle(0))
+    assert s.compact.bytes == CARRY_LIMIT && compact_history(s.compact).is_some()
+    compact_event(mut s,.Toggle(1))
+    assert s.compact.pairs == 1 && s.compact.bytes == CARRY_LIMIT
+    compact_event(mut s,.Cancel)
+    s.bot.lines[1].body.push("x")
+    compact_event(mut s,.Open)
+    compact_event(mut s,.Toggle(0))
+    assert s.compact.pairs == 0 && s.compact.bytes == 0 && !s.compact.note.is_empty()
+}
+
+test "context budget confirmation cannot reuse a changed draft or role" {
+    let s = compact_fixture()
+    compact_event(mut s,.Open)
+    compact_event(mut s,.Toggle(1))
+    s.bot.draft = "Changed outside the plan"
+    compact_event(mut s,.Check)
+    assert s.compact.chat.stage == .Closed
+    compact_event(mut s,.Cancel)
+    compact_event(mut s,.Open)
+    s.fleet[0].soul = "Changed"
+    compact_event(mut s,.Check)
+    assert s.compact.chat.stage == .Closed
+}

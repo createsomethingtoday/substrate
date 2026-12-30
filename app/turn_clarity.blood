@@ -1,0 +1,166 @@
+namespace substrate
+
+// Turn clarity: keep thinking time visible and name a running tool in plain
+// words. Every command label is a fixed literal. Command text, queries and
+// tool names supplied by the model are never copied into a label.
+
+struct ThinkTimer {
+    active: bool = false
+    started_ns: u64 = 0
+    last_ms: u64 = 0
+}
+
+fn think_start(mut t: ThinkTimer, now_ns: u64) {
+    if t.active { return }
+    t.active = true
+    t.started_ns = now_ns
+    t.last_ms = 0
+}
+
+// A clock that reads earlier than the start counts as no elapsed time.
+fn think_elapsed_ms(t: ThinkTimer, now_ns: u64) -> u64 {
+    if !t.active { return t.last_ms }
+    if now_ns < t.started_ns { return 0u64 }
+    (now_ns - t.started_ns) / 1000000u64
+}
+
+fn think_stop(mut t: ThinkTimer, now_ns: u64) -> u64 {
+    let ms = think_elapsed_ms(t, now_ns)
+    t.last_ms = ms
+    t.active = false
+    ms
+}
+
+fn think_reset(mut t: ThinkTimer) {
+    t.active = false
+    t.started_ns = 0
+    t.last_ms = 0
+}
+
+fn format_duration_brief(ms: u64) -> str {
+    if ms < 1000 { return "<1s" }
+    if ms < 60000 { return "${ms / 1000}s" }
+    let mins = ms / 60000
+    let rem_s = (ms % 60000) / 1000
+    if rem_s > 0 { "${mins}m ${rem_s}s" } else { "${mins}m" }
+}
+
+fn think_live_label(t: ThinkTimer, now_ns: u64) -> str {
+    if !t.active { return "" }
+    let ms = think_elapsed_ms(t, now_ns)
+    if ms < 1000 { return "Thinking…" }
+    "Thinking · ${format_duration_brief(ms)}"
+}
+
+fn think_done_label(ms: u64) -> str {
+    if ms == 0 { return "" }
+    "Thought for ${format_duration_brief(ms)}"
+}
+
+// A chained, redirected or substituted command has effects that its first
+// word does not show, so it gets only the general label.
+fn command_word_compound(word: str) -> bool {
+    word.contains(";") || word.contains("&") || word.contains("|") || word.contains(">") ||
+        word.contains("<") || word.contains("`") || word.contains(r#"$"#) ||
+        word.contains("\n") || word.contains("\r")
+}
+
+fn command_git_label(words: Vec<str>, first: u64) -> str {
+    if first + 1 >= words.len() { return "Running Git command" }
+    let sub = words[first + 1].clone()
+    if sub == "status" { return "Checking Git status" }
+    if sub == "diff" { return "Inspecting Git diff" }
+    if sub == "log" { return "Reading Git history" }
+    if sub != "branch" { return "Running Git command" }
+    // A name or an unlisted flag can create, move or delete a branch.
+    for i in first + 2..words.len() {
+        let flag = words[i].clone()
+        if !(flag == "-a" || flag == "-r" || flag == "-v" || flag == "-vv" || flag == "--list" || flag == "--show-current") {
+            return "Running Git command"
+        }
+    }
+    "Checking Git branches"
+}
+
+fn command_blood_label(sub: str) -> str {
+    if sub == "test" { return "Running Blood tests" }
+    if sub == "check" { return "Type-checking Blood package" }
+    if sub == "build" { return "Building Blood binary" }
+    if sub == "lint" { return "Linting Blood package" }
+    "Running Blood CLI"
+}
+
+// True when find or sed is asked to change files or start another program.
+fn command_changes_files(words: Vec<str>, first: u64) -> bool {
+    let program = words[first].clone()
+    for i in first + 1..words.len() {
+        let arg = words[i].clone()
+        if program == "find" && (arg == "-delete" || arg == "-exec" || arg == "-execdir" || arg == "-ok" || arg == "-okdir") { return true }
+        if program == "sed" && (arg.starts_with("-i") || arg.starts_with("--in-place")) { return true }
+    }
+    false
+}
+
+fn command_label(input: str) -> str {
+    let general = "Running shell command"
+    // The host runner refuses longer input, so do not scan it.
+    if input.len() > 512 { return general }
+    let text = input.trim().clone()
+    let words: Vec<str> = []
+    for part in text.split(" ") {
+        if !part.is_empty() { words.push(part.clone()) }
+    }
+    // Only one plain `cd DIR &&` prefix is removed.
+    let cd = words.len() > 3 && words[0] == "cd" && words[2] == "&&"
+    for i in 0..words.len() {
+        if !(cd && i == 2) && command_word_compound(words[i]) { return general }
+    }
+    let first: u64 = if cd { 3 } else { 0 }
+    while first < words.len() && (words[first] == "env" || words[first].contains("=")) { first += 1 }
+    if first >= words.len() { return general }
+    let program = words[first].clone()
+    let sub = if first + 1 < words.len() { words[first + 1].clone() } else { "" }
+
+    if program == "pwd" { return "Checking working directory" }
+    if program == "uname" || program == "sw_vers" { return "Checking macOS system info" }
+    if program == "date" { return "Checking local time" }
+    if program == "git" { return command_git_label(words, first) }
+    if program == "blood" { return command_blood_label(sub) }
+    if program == "vitest" || ((program == "pnpm" || program == "npm") && sub == "test") { return "Running test suite" }
+    if program == "tsc" || (program == "pnpm" && sub == "check") { return "Running type check" }
+    if program == "pnpm" && sub == "build" { return "Building project" }
+    if program == "npm" && sub == "run" && first + 2 < words.len() && words[first + 2] == "build" { return "Building project" }
+    if command_changes_files(words, first) { return general }
+    if program == "ls" || program == "find" || program == "tree" { return "Listing workspace files" }
+    if program == "rg" || program == "grep" { return "Searching files" }
+    if program == "cat" || program == "head" || program == "tail" || program == "sed" || program == "wc" { return "Reading local file" }
+    if program == "curl" || program == "gh" { return "Querying remote service" }
+    general
+}
+
+fn describe_running_command(host_kind: str, host_input: str) -> str {
+    if host_kind.is_empty() { return "" }
+    if host_kind == "ctx_search" { return "Searching local CTX index" }
+    if host_kind == "turbopuffer_search" { return "Searching repository index" }
+    if host_kind == "save_memory" { return "Reviewing workspace rule" }
+    if host_kind == "mac_screen" { return "Capturing main display" }
+    if host_kind == "mac_pointer" {
+        return if host_input.starts_with("click ") { "Preparing screen click" } else { "Preparing pointer move" }
+    }
+    if host_kind == "ask_teammate" { return "Consulting specialist team" }
+    if host_kind == "mac_command" { return command_label(host_input) }
+    "Running tool"
+}
+
+// A tool that still waits for the operator's decision is not running, so it
+// keeps the ordinary status.
+fn bot_activity_status(b: BotChat, think: ThinkTimer, now_ns: u64) -> str {
+    if b.stage != .Sending || b.recovering_stream { return bot_status(b) }
+    let cleared = b.read_request.is_empty() || b.auto_working || b.read_choice == .Some(true)
+    if !b.host_kind.is_empty() && cleared { return describe_running_command(b.host_kind, b.host_input) }
+    if b.reasoning {
+        let label = think_live_label(think, now_ns)
+        if !label.is_empty() { return move label }
+    }
+    bot_status(b)
+}

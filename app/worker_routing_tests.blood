@@ -1,0 +1,138 @@
+namespace substrate
+
+fn worker_routing_catalog() -> DailyCatalog {
+    DailyCatalog {ready:true,models_done:true,models:[
+        DailyModel {id:"fixture-default",label:"Default",default_effort:"medium",efforts:["medium"],is_default:true},
+        DailyModel {id:"fixture-mini",label:"Mini",default_effort:"low",efforts:["low"],is_default:false},
+        DailyModel {id:"fixture-astra",label:"Astra",default_effort:"high",efforts:["high"],is_default:false}
+    ]}
+}
+
+test "worker routing uses eligible catalog models and preserves explicit choices" {
+    let c = worker_routing_catalog()
+    assert worker_model_config(c,DailyConfig {},"Summarize this short note").model == "fixture-mini"
+    let creative = worker_model_config(c,DailyConfig {},"Design a creative campaign")
+    assert creative.model == "fixture-astra" && creative.effort == "high"
+    let explicit = DailyConfig {model:"fixture-default",effort:"medium"}
+    assert worker_model_config(c,explicit,"Design a campaign") == explicit
+    let missing = DailyConfig {model:"not-in-this-account"}
+    assert worker_model_config(c,missing,"Design a campaign") == missing
+    assert !daily_matches(c,missing)
+    let invalid = DailyConfig {model:"fixture-mini",effort:"high"}
+    assert worker_model_config(c,invalid,"Design a campaign") == invalid
+    assert !daily_matches(c,invalid)
+    assert worker_model_config(DailyCatalog {},DailyConfig {},"Design a campaign") == (DailyConfig {})
+    c.failed = true
+    assert worker_model_config(c,DailyConfig {},"Design a campaign") == (DailyConfig {})
+}
+
+test "worker routing falls back to account models without inventing Astra" {
+    let c = worker_routing_catalog()
+    c.models = [c.models[0].clone()]
+    assert worker_model_config(c,DailyConfig {},"Design a creative campaign").model == "fixture-default"
+    c.models = [DailyModel {id:"unusable",label:"Astra",default_effort:"unknown",efforts:["unknown"],is_default:true}]
+    assert worker_model_config(c,DailyConfig {},"Design a campaign") == (DailyConfig {})
+    c.models.clear()
+    assert worker_model_config(c,DailyConfig {},"Simple task") == (DailyConfig {})
+}
+
+test "delegated routing waits for its own catalog and keeps task and permissions bound" {
+    let s = parallel_fixture()
+    s.bot.catalog = worker_routing_catalog()
+    s.bot.draft = "Design a creative campaign"
+    parallel_act(mut s,.Show)
+    parallel_act(mut s,.Delegate)
+    assert s.aside.chat.discover && !s.aside.chat.catalog.ready
+    assert s.aside.chat.config == (DailyConfig {}) && worker_bound(s)
+    parallel_act(mut s,.Check)
+    s.aside.chat.stage = .Checked
+    s.aside.chat.account_checked = true
+    parallel_act(mut s,.Start)
+    assert s.aside.chat.stage == .Checked
+    s.aside.chat.catalog = worker_routing_catalog()
+    worker_select(mut s.aside)
+    assert s.aside.chat.config.model == "fixture-astra" && worker_bound(s)
+    let .Some(context) = s.aside.chat.fleet_context else {assert false;return}
+    assert context.worker && worker_valid(context) && context.history.is_empty() && context.channels.is_empty()
+    assert s.bot.config == (DailyConfig {}) && s.bot.draft == s.aside.task
+    parallel_act(mut s,.Start)
+    assert s.aside.chat.stage == .Starting
+    s.aside.chat.config.model = "not-in-this-account"
+    assert !worker_bound(s)
+}
+
+test "delegated explicit model is captured and unavailable choices block start" {
+    let s = parallel_fixture()
+    s.bot.config = DailyConfig {model:"not-in-this-account"}
+    parallel_act(mut s,.Show)
+    parallel_act(mut s,.Delegate)
+    s.bot.config = DailyConfig {}
+    parallel_act(mut s,.Check)
+    s.aside.chat.stage = .Checked
+    s.aside.chat.account_checked = true
+    s.aside.chat.catalog = worker_routing_catalog()
+    worker_select(mut s.aside)
+    assert s.aside.chat.config.model == "not-in-this-account" && worker_bound(s)
+    parallel_act(mut s,.Start)
+    assert s.aside.chat.stage == .Checked && !daily_can_start(s.aside.chat)
+}
+
+test "worker routing honors completed recommendations without changing the task or auto launching" {
+    let s = parallel_fixture()
+    s.autonomous = true
+    s.bot.catalog = worker_routing_catalog()
+    s.bot.stage = .Checked
+    s.preferences.push(DailyPreference {key:s.bot.key.clone(),config:DailyConfig {}})
+    select_primary_model(mut s)
+    assert s.bot.config.model=="fixture-astra"
+    s.bot.stage = .Completed
+    s.bot.completions = 1
+    s.bot.lines.push(Line {id:2,author:s.bot.name.clone(),body:"Summarize the notes.\nWorker model: fast"})
+    s.bot.draft = "Review this design"
+    parallel_act(mut s,.Show)
+    parallel_act(mut s,.Delegate)
+    assert s.aside.recommendation=="fast" && s.aside.task==s.bot.draft && s.aside.chat.requests==0
+    assert worker_model_config(s.bot.catalog,s.aside.preference,s.aside.task,s.aside.recommendation).model=="fixture-mini"
+    s.bot.lines[1].body = "Worker model: unlisted"
+    assert worker_recommendation(s.bot).is_empty()
+}
+
+fn astra_primary_fixture() -> State {
+    let s=parallel_fixture()
+    s.autonomous=true
+    s.daily_enabled=true
+    s.bot.stage=.Checked
+    s.bot.catalog=worker_routing_catalog()
+    s.bot.catalog.models.push(DailyModel {id:"gpt-6.3-astra",label:"GPT-6.3 Astra",default_effort:"high",efforts:["high","medium"],is_default:false})
+    move s
+}
+
+test "primary Astra 6.3 Medium wins across catalog order and reaches the turn" {
+    provide {ui.WindowHost,std.sys.Host} {
+        let s=astra_primary_fixture()
+        select_primary_model(mut s)
+        assert s.bot.config.model=="gpt-6.3-astra"
+        assert s.bot.config.effort=="medium" && s.daily==s.bot.config
+        let wire=ChatWire {phase:.Ready,thread:"primary_test"}
+        let .Some(raw)=daily_launch_send(mut wire,"hello",s.bot.config) else {assert false;return}
+        assert raw.contains("\"model\":\"gpt-6.3-astra\",\"effort\":\"medium\"")
+        assert worker_model_config(s.bot.catalog,worker_preference(s),"Summarize notes").model=="fixture-mini"
+        s.bot.stage=.Sending
+        assert capture(s,"plan/primary-astra",1120,740)
+    }
+}
+
+test "primary Astra 6.3 Medium respects choices and supported efforts" {
+    let s=astra_primary_fixture()
+    s.preferences.push(DailyPreference {key:s.bot.key.clone(),config:DailyConfig {},explicit:true})
+    select_primary_model(mut s)
+    assert s.bot.config.model.is_empty()
+    s.preferences.clear()
+    s.bot.config=DailyConfig {model:"fixture-mini",effort:"low"}
+    select_primary_model(mut s)
+    assert s.bot.config.model=="fixture-mini" && s.bot.config.effort=="low"
+    s.bot.config=DailyConfig {}
+    s.bot.catalog.models[3].efforts=["high"]
+    select_primary_model(mut s)
+    assert daily_matches(s.bot.catalog,s.bot.config) && s.bot.config.effort=="high"
+}

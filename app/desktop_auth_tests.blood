@@ -1,0 +1,38 @@
+namespace substrate
+
+test "linear desktop read-only authorize URL binds callback and separates provider clients" {
+    let redirect = "http://127.0.0.1:45873/oauth2callback"
+    let verifier = std.text.repeat("a",64)
+    let url = linear_browser_url("fixture",redirect,"state-value",verifier)
+    assert url.starts_with("https://linear.app/oauth/authorize?client_id=fixture&")
+    assert url.contains("&redirect_uri=http%3A%2F%2F127.0.0.1%3A45873%2Foauth2callback&")
+    assert url.contains("&scope=read&state=state-value&code_challenge=")
+    assert url.ends_with("&code_challenge_method=S256") && !url.contains(verifier)
+    assert desktop_binding("linear","fixture") != desktop_binding("google","fixture")
+    for provider in ["slack","notion"] {
+        let s = access_fixture()
+        s.fleet[0].connectors = ["Slack","Notion"]
+        grant_action(mut s,provider,.Browser)
+        assert s.memory.access.pending.is_none()
+    }
+}
+
+test "linear desktop reads only private registration file without client secret" {
+    provide {std.sys.Host,std.os.Libc} {
+        let home = sub_scratch()?
+        defer {let _ = try std.sys.Fs.remove_tree(home)}
+        let dir = "${home}/Library/Application Support/Substrate Blood"
+        std.sys.Fs.make_dir_all(dir)?
+        let path = "${dir}/linear-client-id"
+        std.sys.Fs.write_atomic(path,std.bytes.of_str("abc123456789abcdef\n"))?
+        let mode = std.sys.command("/bin/chmod")
+        mode.args = ["600",path.clone()]
+        let _ = std.sys.Process.run(mode)?
+        let .Some(client) = desktop_client(home,"linear") else {assert false;return}
+        assert client.id == "abc123456789abcdef" && client.secret.is_empty()
+        assert desktop_client(home,"google").is_none()
+        mode.args = ["644",path.clone()]
+        let _ = std.sys.Process.run(mode)?
+        assert desktop_client(home,"linear").is_none()
+    }
+}

@@ -1,0 +1,84 @@
+namespace substrate
+
+test "daily default preserves exact role opening and turn wire" {
+    let opening = ChatWire {phase:.Checked}
+    assert daily_launch_open(mut opening,"local/kata",DailyConfig {}) == .Some(bot_opening("local/kata"))
+    let original = ChatWire {phase:.Ready,thread:"daily_test"}
+    let configured = ChatWire {phase:.Ready,thread:"daily_test"}
+    assert daily_launch_send(mut configured,"hello",DailyConfig {}) == chat_wire_send(mut original,"hello")
+    assert configured.phase == original.phase && configured.requests == original.requests
+}
+
+test "daily model opening keeps local role and safety envelope" {
+    let wire = ChatWire {phase:.Checked}
+    let .Some(raw) = daily_launch_open(mut wire,"local/kata",DailyConfig {model:"gpt-6.1-sol",effort:"high"}) else { assert false; return }
+    assert raw == bot_opening("local/kata").replace("\"params\":{","\"params\":{\"model\":\"gpt-6.1-sol\",")
+    assert wire.phase == .Opening
+    assert raw.contains("\"ephemeral\":true") && raw.contains("\"sandbox\":\"read-only\"")
+    assert raw.contains("\"approvalPolicy\":\"on-request\"")
+}
+
+test "daily turn applies model and effort without altering prompt or request identity" {
+    let wire = ChatWire {phase:.Ready,thread:"daily_test"}
+    let original = ChatWire {phase:.Ready,thread:"daily_test"}
+    let .Some(expected) = chat_wire_send(mut original,"quoted \"text\"\nnext") else { assert false; return }
+    let .Some(raw) = daily_launch_send(mut wire,"quoted \"text\"\nnext",DailyConfig {model:"gpt-6.1-sol",effort:"high"}) else { assert false; return }
+    assert raw == expected.replace("\"params\":{","\"params\":{\"model\":\"gpt-6.1-sol\",\"effort\":\"high\",")
+    assert wire.pending == original.pending && wire.sent_digest == original.sent_digest
+    assert wire.requests == 1 && !raw.contains("\n")
+}
+
+test "daily invalid or unsupported config does not advance wire state" {
+    for config in [DailyConfig {agent:.Claude},DailyConfig {model:"bad\nmodel"},DailyConfig {effort:"invalid"}] {
+        let opening = ChatWire {phase:.Checked}
+        assert daily_launch_open(mut opening,"local/kata",config).is_none()
+        assert opening.phase == .Checked
+        let turn = ChatWire {phase:.Ready,thread:"daily_test"}
+        assert daily_launch_send(mut turn,"hello",config).is_none()
+        assert turn.phase == .Ready && turn.requests == 0
+    }
+    let opening = ChatWire {phase:.Checked}
+    assert daily_launch_open(mut opening,"unknown",DailyConfig {model:"gpt-6.1-sol"}).is_none()
+    assert opening.phase == .Checked
+}
+
+test "daily role-only opening encodes custom text and keeps mandatory safety suffix" {
+    let config = DailyConfig {role:"You edit \"drafts\". Keep backslash \\ literal."}
+    let wire = ChatWire {phase:.Checked}
+    let .Some(raw) = daily_launch_open(mut wire,"local/kata",config) else { assert false; return }
+    let rejected = ChatWire {phase:.Checked}
+    assert daily_launch_open(mut rejected,"local/kata",DailyConfig {role:"two\nlines"}).is_none()
+    assert rejected.phase == .Checked
+    let frame = std.json.decode<std.json.Value>(raw)?
+    let params = rpc_field(frame,"params")
+    let instruction = rpc_text(params,"developerInstructions")
+    assert instruction == "${config.role} This is a temporary, text-only conversation. Follow the user's requested reply format exactly. Never call tools, browse, read files or claim access to saved work, other chats or private bot context."
+    assert !rpc_has(params,"model") && !raw.contains("\n")
+    assert rpc_text(params,"sandbox") == "read-only"
+    assert rpc_text(params,"approvalPolicy") == "on-request"
+    assert rpc_field(params,"ephemeral").as_bool() == .Some(true)
+    assert wire.phase == .Opening
+}
+
+test "daily custom role and model remain separate JSON fields" {
+    let wire = ChatWire {phase:.Checked}
+    let config = DailyConfig {role:"Explain the literal text: \"params\":{",model:"gpt-6.1-sol"}
+    let .Some(raw) = daily_launch_open(mut wire,"local/kata",config) else { assert false; return }
+    let frame = std.json.decode<std.json.Value>(raw)?
+    let params = rpc_field(frame,"params")
+    assert rpc_text(params,"model") == config.model
+    assert rpc_text(params,"developerInstructions").contains(config.role)
+    assert rpc_text(frame,"method") == "thread/start"
+}
+
+test "daily configured model must match opening acknowledgement before ready" {
+    let wire = ChatWire {phase:.Opening}
+    let config = DailyConfig {model:"gpt-6.1-sol"}
+    assert daily_launch_ack(wire,config,"{\"id\":3,\"result\":{\"model\":\"gpt-6.1-sol\"}}")
+    assert !daily_launch_ack(wire,config,"{\"id\":3,\"result\":{\"model\":\"other-model\"}}")
+    assert !daily_launch_ack(wire,config,"{\"id\":3,\"result\":{}}")
+    assert daily_launch_ack(wire,DailyConfig {},"{\"id\":3,\"result\":{}}")
+    assert daily_launch_ack(wire,config,"{\"method\":\"thread/started\",\"params\":{}}")
+    assert daily_launch_ack(wire,config,"{\"id\":3,\"error\":{\"code\":-1}}")
+    assert wire.phase == .Opening
+}

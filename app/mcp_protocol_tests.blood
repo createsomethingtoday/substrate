@@ -1,0 +1,130 @@
+namespace substrate
+
+fn mcp_test_ready() -> str {
+    r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"fixture","version":"1"}}}"#
+}
+fn mcp_test_page() -> str {
+    r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"demo.status","description":"Read status","inputSchema":{"type":"object","properties":{"project":{"type":"string"}}}}],"nextCursor":"page-2"}}"#
+}
+fn mcp_test_result() -> str {
+    r#"{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"Six editors"},{"type":"text","text":"Café table"}],"isError":false}}"#
+}
+
+test "MCP requests use JSON-RPC lifecycle pagination and inert raw arguments" {
+    let init = std.json.decode<std.json.Value>(mcp_initialize())?
+    assert rpc_text(init,"jsonrpc") == "2.0" && rpc_field(init,"id").as_u64() == .Some(1)
+    assert rpc_text(init,"method") == "initialize"
+    let params = rpc_field(init,"params")
+    assert rpc_text(params,"protocolVersion") == "2025-06-18"
+    assert rpc_field(params,"capabilities").encode() == "{}"
+    let notice = std.json.decode<std.json.Value>(mcp_initialized())?
+    assert rpc_text(notice,"jsonrpc") == "2.0" && !rpc_has(notice,"id")
+    assert rpc_text(notice,"method") == "notifications/initialized"
+    let first = std.json.decode<std.json.Value>(mcp_list(2,""))?
+    assert rpc_text(first,"method") == "tools/list" && rpc_field(first,"params").encode() == "{}"
+    let next = std.json.decode<std.json.Value>(mcp_list(7,"page\"two"))?
+    assert rpc_text(rpc_field(next,"params"),"cursor") == "page\"two"
+    let call = std.json.decode<std.json.Value>(mcp_call(8,"demo.status",r#"{"project":"sample","nested":{"value":true}}"#))?
+    assert rpc_text(call,"method") == "tools/call" && rpc_field(call,"id").as_u64() == .Some(8)
+    let input = rpc_field(call,"params")
+    assert rpc_text(input,"name") == "demo.status"
+    assert rpc_text(rpc_field(input,"arguments"),"project") == "sample"
+    for args in ["null","[]","true","4","{","{\"x\":1,\"x\":2}","{\"nested\":{\"x\":1,\"x\":2}}",r#"{"x":"bad\u001btext"}"#] {
+        assert mcp_call(3,"demo.status",args).is_empty()
+    }
+    assert mcp_list(1,"").is_empty() && mcp_call(1,"demo.status","{}").is_empty()
+    assert mcp_call(2,"","{}").is_empty() && mcp_call(2,"bad\nname","{}").is_empty()
+}
+
+test "MCP readiness requires exact negotiated version tools capability and server identity" {
+    let good = mcp_test_ready()
+    assert mcp_ready(good)
+    assert mcp_ready(good.replace("\"listChanged\":false","\"listChanged\":true"))
+    for pair in [
+        ("2025-06-18","2024-11-05"),("\"2.0\"","\"1.0\""),("\"id\":1","\"id\":2"),
+        ("\"id\":1","\"id\":\"1\""),("\"id\":1","\"id\":1,\"id\":1"),
+        ("\"tools\":{\"listChanged\":false}","\"resources\":{}"),
+        ("\"listChanged\":false","\"listChanged\":\"false\""),
+        ("\"name\":\"fixture\"","\"name\":true"),("\"version\":\"1\"","\"version\":1"),
+        ("\"result\":","\"error\":{},\"result\":"),
+        ("\"result\":","\"method\":\"initialize\",\"result\":"),
+        ("\"protocolVersion\":","\"protocolVersion\":\"bad\",\"protocolVersion\":")
+    ] {
+        let (before,after) = pair
+        let bad = good.replace(before,after)
+        assert bad != good && !mcp_ready(bad)
+    }
+    for bad in ["", "[]", "null", "{", "{}"] { assert !mcp_ready(bad) }
+}
+
+test "MCP tool discovery preserves schemas cursors and optional descriptions" {
+    let good = mcp_test_page()
+    let .Some(page) = mcp_page(good,2) else { assert false; return }
+    assert page.tools.len() == 1 && page.cursor == "page-2"
+    assert page.tools[0].name == "demo.status" && page.tools[0].description == "Read status"
+    let schema = std.json.decode<std.json.Value>(page.tools[0].schema)?
+    assert rpc_text(rpc_field(rpc_field(schema,"properties"),"project"),"type") == "string"
+    let final = good.replace(",\"nextCursor\":\"page-2\"","").replace("\"description\":\"Read status\",","")
+    let .Some(last) = mcp_page(final,2) else { assert false; return }
+    assert last.cursor.is_empty() && last.tools[0].description.is_empty()
+    assert mcp_page(r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}"#,2).is_some()
+    for pair in [
+        ("\"id\":2","\"id\":3"),("\"2.0\"","null"),
+        ("\"name\":\"demo.status\"","\"name\":false"),("demo.status",""),
+        ("Read status","bad\\u001btext"),("Read status","bad\\u202etext"),
+        ("\"description\":\"Read status\"","\"description\":null"),
+        ("\"type\":\"object\"","\"type\":\"array\""),
+        ("\"type\":\"string\"","\"type\":\"string\",\"type\":\"number\""),
+        ("\"nextCursor\":\"page-2\"","\"nextCursor\":null"),
+        ("\"nextCursor\":\"page-2\"","\"nextCursor\":\"\""),
+        ("\"tools\":[","\"tools\":false,\"discard\":["),
+        ("\"result\":","\"error\":{},\"result\":")
+    ] {
+        let (before,after) = pair
+        let bad = good.replace(before,after)
+        assert bad != good && mcp_page(bad,2).is_none()
+    }
+    let row = r#"{"name":"same","inputSchema":{"type":"object"}}"#
+    assert mcp_page("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[${row},${row}]}}",2).is_none()
+}
+
+test "MCP results accept multiple inert text blocks and reject errors or unsupported content" {
+    let good = mcp_test_result()
+    assert mcp_result(good,3) == .Some("Six editors\nCafé table")
+    assert mcp_result(good.replace(",\"isError\":false",""),3).is_some()
+    for pair in [
+        ("\"id\":3","\"id\":4"),("\"id\":3","\"id\":\"3\""),
+        ("\"isError\":false","\"isError\":true"),("\"isError\":false","\"isError\":\"false\""),
+        ("\"isError\":false","\"isError\":false,\"isError\":false"),
+        ("\"isError\":false","\"isError\":false,\"structuredContent\":{}"),
+        ("\"type\":\"text\"","\"type\":\"image\""),
+        ("\"text\":\"Six editors\"","\"text\":12"),
+        ("Six editors","bad\\u0000text"),("Six editors","bad\\u009btext"),
+        ("Six editors","bad\\u001btext"),("Six editors","bad\\u2066text"),
+        ("\"result\":","\"error\":{\"code\":-1,\"message\":\"failed\"},\"result\":")
+    ] {
+        let (before,after) = pair
+        let bad = good.replace(before,after)
+        assert bad != good && mcp_result(bad,3).is_none()
+    }
+    assert mcp_result(good.replace("Six editors","line one\\nline two\\tindent"),3).is_some()
+    assert mcp_result(r#"{"jsonrpc":"2.0","id":3,"result":{"content":[]}}"#,3).is_none()
+}
+
+test "MCP bounded names descriptions cursors and total result bytes" {
+    let block = ""
+    for _ in 0..128u64 { block.push("x") }
+    assert !mcp_call(3,block,"{}").is_empty() && mcp_call(3,"${block}x","{}").is_empty()
+    let kilo = "${block}${block}${block}${block}${block}${block}${block}${block}"
+    assert !mcp_list(2,kilo).is_empty() && mcp_list(2,"${kilo}x").is_empty()
+    let four = "${kilo}${kilo}${kilo}${kilo}"
+    assert mcp_page(mcp_test_page().replace("Read status",four),2).is_some()
+    assert mcp_page(mcp_test_page().replace("Read status","${four}x"),2).is_none()
+    let full = "${four}${four}${four}${four}"
+    let wire = "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(full)}}]}}"
+    let .Some(text) = mcp_result(wire,3) else { assert false; return }
+    assert text.len() == 16384
+    assert mcp_result(wire.replace(full,"${full}x"),3).is_none()
+    let combined = mcp_test_result().replace("Six editors",full)
+    assert mcp_result(combined,3).is_none()
+}

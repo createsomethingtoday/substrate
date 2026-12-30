@@ -1,0 +1,99 @@
+namespace substrate
+
+fn stream_fixture(mut s:State,ms:u64) {
+    let chunks = ["Start with ","the **team brief**, ","then check ","the details ","before sharing.","\n\n- **Canon** ","reviews the ","visual direction ","and the final presentation.","\n- **Loupe** checks ","the build ","and flags anything ","that needs a fix.","\n- **Linear** ","keeps decisions ","with each task.","\n\nI’d start ","with the handoff ","that’s due first."]
+    let body = ""
+    for i in 0..chunks.len() {
+        if ms >= i*190 {body.push(chunks[i])}
+    }
+    s.bot.lines[1].body = move body
+    s.bot.stage = if ms < 3800 {.Sending} else {.Completed}
+    s.bot.uncertain = ms < 3800
+    s.bot.elapsed_replies = []
+    if ms >= 3800 {record_reply_time(mut s.bot,0,3800000000)}
+    stream_step(mut s,ms)
+}
+
+test "stream motion settling leaves the full native message unchanged" {
+    let s = markdown_fixture("")
+    stream_fixture(mut s,0)
+    assert ink_progress(s.ink,0) < 1.0
+    assert s.bot.lines[1].body == "Start with "
+    stream_fixture(mut s,180)
+    assert ink_progress(s.ink,0) > 0.5
+    stream_fixture(mut s,250)
+    assert ink_progress(s.ink,0) < 1.0 && ink_progress(s.ink,22) == 1.0
+    stream_fixture(mut s,3800)
+    assert s.ink.batches.is_empty()
+    assert reply_text(s,reply_target(s,s.bot.lines[1])) == .Some(s.bot.lines[1].body.clone())
+}
+
+test "stream motion stable prefixes do not relight across bold boundaries" {
+    let s = markdown_fixture("")
+    stream_fixture(mut s,0)
+    stream_fixture(mut s,INK_MS+10)
+    let scene = ui.Scene.open<Msg>(2048,910.0,600.0)
+    frame(mut scene,s)
+    let answer = bot_page().child("bot-lines-${s.bot.session}-2").child("reply-2").child("answer")
+    let row = answer.child("item-0").child("text").child("row-0")
+    assert native_label(scene,row.child("run-0")).trim() == "Start with"
+}
+
+test "stream motion sleeps between bursts and never hides interrupted or reduced text" {
+    let s = markdown_fixture("")
+    s.instant_ink = true
+    stream_fixture(mut s,0)
+    assert s.ink.batches.is_empty() && s.bot.lines[1].body == "Start with "
+    s.instant_ink = false
+    stream_fixture(mut s,10)
+    assert !s.ink.batches.is_empty()
+    s.refresh = false
+    stream_step(mut s,11)
+    assert !s.refresh
+    stream_step(mut s,10+INK_MS)
+    assert s.ink.batches.is_empty() && s.refresh
+    s.refresh = false
+    stream_step(mut s,800)
+    assert !s.refresh
+    s.bot.lines[1].body.push("an update.")
+    stream_step(mut s,900)
+    assert s.ink.batches.len() == 1
+    assert ink_progress(s.ink,0) == 0.0 && ink_progress(s.ink,14) == 1.0
+    s.bot.stage = .Stopping
+    stream_step(mut s,910)
+    assert s.ink.line == 0 && s.bot.lines[1].body == "Start with an update."
+}
+
+test "stream motion keeps complex text whole and caps burst work" {
+    assert !wave_letters("日本語") && !wave_letters("🧑🏽‍💻") && !wave_letters("résumé")
+    assert wave_letters("Canon")
+    let s = markdown_fixture("")
+    stream_fixture(mut s,0)
+    for i in 1..100u64 {
+        s.bot.lines[1].body.push("a")
+        stream_step(mut s,i)
+        assert s.ink.batches.len() <= 24
+    }
+    for _ in 0..900u64 {s.bot.lines[1].body.push("long text ")}
+    stream_step(mut s,110)
+    assert s.ink.batches.is_empty() && s.bot.lines[1].body.len() > 8192
+}
+
+test "stream motion glyphs retain accessible words and draft through interruption" {
+    let s = markdown_fixture("")
+    s.bot.draft = "My next question"
+    stream_fixture(mut s,0)
+    let scene = ui.Scene.open<Msg>(2048,550.0,460.0)
+    frame(mut scene,s)
+    let answer = bot_page().child("bot-lines-${s.bot.session}-2").child("reply-2").child("answer")
+    let group = answer.child("item-0").child("text").child("row-0").child("run-0")
+    assert native_label(scene,group.child("source")) == "Start with "
+    assert native_label(scene,group.child("pos-0").child("letter")).is_empty()
+    assert inside_output(scene,bot_page(),bot_field())
+    s.bot.stage = .Cancelled
+    stream_step(mut s,50)
+    scene.invalidate()
+    frame(mut scene,s)
+    assert native_label(scene,answer) == "Start with "
+    assert s.bot.draft == "My next question"
+}

@@ -1,0 +1,117 @@
+namespace substrate
+
+@derive(Copy, Eq)
+enum AccountRecordKind { Missing, Invalid, Simulation, Saved }
+
+struct AccountHistory {
+    kind: AccountRecordKind = .Missing
+    when: str = ""
+    outcome: AccountOutcome = .Pending
+}
+
+// Only this vocabulary and a validated UTC timestamp reach the desk.
+// No strings supplied by a provider or by an unchecked file are displayed.
+fn account_summary(o: AccountOutcome) -> str {
+    match o {
+        .Confirmed => "Codex confirmed a ChatGPT sign-in."
+        .SignedOut => "Codex reported no signed-in account."
+        .OtherAuth => "Codex reported a different sign-in method."
+        .ClientUnavailable => "The required Codex client could not be verified."
+        .NoLocalProfile => "The existing file sign-in was unavailable."
+        .Setup => "The isolated workspace could not be prepared."
+        .Launch => "The standalone Codex client could not start."
+        .StartupBusy => "Codex was busy during startup."
+        .StartupFailure => "Codex could not finish startup."
+        .AccountBusy => "Codex was busy during the account check."
+        .AccountFailure => "Codex could not confirm the account."
+        .WorkspaceFailure => "Codex could not look up your workspace."
+        .WorkspaceDenied => "Access to the workspace list was denied."
+        .WorkspaceTimeout => "The workspace lookup timed out."
+        .WorkspaceMissing => "The selected workspace was missing."
+        .WorkspacePolicy => "Codex required a government workspace."
+        .Authentication => "Codex could not verify the sign-in."
+        .Changed => "An account change interrupted the check."
+        .Capacity => "The check reached a limit."
+        .Network => "Codex reported a connection problem."
+        .Blocked => "The check stopped at a tool request."
+        .Retry => "Codex requested a retry. The check stopped."
+        .Protocol => "The reply format could not be verified."
+        .Incomplete => "Codex stopped before answering."
+        .Truncated => "The final reply was incomplete."
+        .Timeout => "The account check timed out."
+        .Transport => "The connection closed unexpectedly."
+        .UncleanExit => "Codex did not close cleanly."
+        .Cleanup => "Temporary workspace cleanup is unconfirmed."
+        .Display => "The desk could not verify the result."
+        .Pending => "The result is unavailable."
+    }
+}
+
+fn account_title(k: AccountRecordKind) -> str {
+    match k {
+        .Saved => "Saved sign-in check"
+        .Simulation => "Sample sign-in check"
+        _ => "Sign-in record unavailable"
+    }
+}
+
+fn account_record_view(s: State, mut v: ui.View<Msg>, small: bool) {
+    let h = s.account_record
+    let absent = h.kind != .Simulation && h.kind != .Saved
+    let title = label_style(mut v,if small { 15.0 } else { 18.0 },INK,true)
+    let normal = label_style(mut v,if small { 13.5 } else { 15.0 },BODY,false)
+    let quiet = label_style(mut v,12.5,MUTED,false)
+    let back = action_style(mut v,PAPER,LINK,12.5,false)
+    let card = surface(mut v,CHROME,9.0)
+    let pad: f32 = if small { 10.0 } else { 18.0 }
+    v.col("detail",ui.Box {w:.Fill,pad:ui.Insets.xy(pad,pad),gap:if small { 5.0 } else { 10.0 },style:card}) { mut v =>
+        v.text_box("title",account_title(h.kind),.Fill,.Hug,title)
+        if !absent { v.text("stamp",h.when,quiet) }
+        let label = if absent { "The check is incomplete or the saved data changed." } else { account_summary(h.outcome) }
+        v.text_box("record",label,.Fill,.Hug,normal)
+        if !absent {
+            let effect = if h.kind == .Simulation { "Offline example. No account was used." }
+                else { "No chat opened. No role or message was sent." }
+            v.text_box("effect",effect,.Fill,.Hug,quiet)
+        }
+        separator(mut v,"earlier-line",false)
+        v.text("earlier","Earlier chat tests",quiet)
+        if s.saved_probe == .TurnError && s.saved_chat == .NotSent {
+            v.text_box("previous","1. Thread opened. No turn confirmed.\n2. Turn started. No reply confirmed.\n3. Sign-in unconfirmed. No message sent.",.Fill,.Hug,normal)
+        } else {
+            v.text_box("previous","Earlier test records unavailable.",.Fill,.Hug,normal)
+        }
+    }
+    v.text_box("explain","History only. This view can’t confirm your current sign-in.",.Fill,.Hug,quiet)
+    v.button_styled("records",if s.bot.review_earlier { "Back to latest check" } else { "Back to connection" },back,.Bot(current(s.desk),s.service_token,.Records))
+}
+
+fn account_time(value: str) -> str {
+    if value.len() < 20 || !value.ends_with("Z") { return "" }
+    try {
+        let stamp = std.time.parse_rfc3339(value)?
+        if std.time.format_rfc3339(stamp) != value { return "" }
+        "${value[0..10]} ${value[11..16]} UTC"
+    } catch { _ => "" }
+}
+
+// The snapshot uses only the saved record. It never takes a provider or
+// environment capability, and it always uses an offscreen Metal window.
+fn account_render_record() -> u8 needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost } {
+    let h = account_saved()
+    if h.kind != .Saved { return 2u8 }
+    try {
+        let s = State {desk:new_desk(),bot:BotChat {enabled:true},saved_chat:connection_saved(),
+            saved_probe:match sub_saved() { .Some(p) => p, .None => .EvidenceMissing },account_record:h.clone()}
+        new_chat(mut s.desk)
+        let at = current(s.desk)
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s,.Service(at,0,.Open),mut cmds)
+        let stamp = s.service_token
+        on(mut s,.Bot(at,stamp,.Records),mut cmds)
+        if !s.bot.review_records || s.bot.at.is_some() || bot_watching(s.bot) || live_count(s.desk) != 0 { return 2u8 }
+        if !account_pictures(s,.Record) { return 3u8 }
+        up_print("Saved account check rendered offscreen at three sizes. No new request.")?
+        0u8
+    } catch { _ => 3u8 }
+}

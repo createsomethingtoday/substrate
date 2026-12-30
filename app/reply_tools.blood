@@ -1,0 +1,186 @@
+namespace substrate
+
+@derive(Copy,Eq) enum ReplyTool {Copy,Quote,Branch,Prompt,Thread,More,AskBot,AttachTo,SavePrompt}
+@derive(Copy,Eq) struct ReplyTarget {
+    kind:ReplyTool=.Copy
+    visit:Visit
+    stamp:u64
+    bot:bool
+    id:u64
+}
+
+// No prompt or provider capability travels in an action. A stale action
+// must still refer to the same visible, completed assistant message.
+fn reply_target(s:State,line:Line) -> ReplyTarget {
+    ReplyTarget {visit:current(s.desk),stamp:s.service_token,bot:bot_visible(s),id:line.id}
+}
+
+fn reply_text(s:State,t:ReplyTarget) -> Option<str> {
+    if current(s.desk) != t.visit || s.service_token != t.stamp || t.bot != bot_visible(s) ||
+        s.review.is_some() || s.log.is_some() || s.history.stage != .Closed || s.service.is_some() ||
+        s.form.visible || s.package_preview.is_some() || s.activation_review {return .None}
+    let c = s.desk.spaces[t.visit.space].chats[t.visit.chat]
+    if t.bot {
+        if s.bot.leaving || s.bot.stage != .Completed || s.bot.uncertain {return .None}
+        for item in s.bot.lines {
+            if item.id == t.id && !item.author.is_empty() {return .Some(item.body.clone())}
+        }
+    } else if !active_chat(c) && c.pending == 0 && c.opening.is_none() {
+        // Local journal only. Archived tool inputs never become reply actions.
+        for item in c.lines {
+            if item.id == t.id && !item.author.is_empty() {return .Some(item.body.clone())}
+        }
+    }
+    .None
+}
+
+fn reply_icon(mut v:ui.View<Msg>,key:str,label:str,icon:str,active:bool,move msg:Msg) {
+    let style = v.style(ui.Style {
+        bg:.Some(if active {rgb(ACTIVE)} else {ui.Color.clear()}),hover_bg:.Some(rgb(WASH)),
+        pressed_bg:.Some(rgb(ACTIVE)),color:.Some(ui.Color.clear()),font:font(1.0,false),
+        radius:5.0,pad:ui.Insets.zero()
+    })
+    v.stack(key,ui.Box {w:.Fixed(24.0),h:.Fixed(24.0)}) {mut v =>
+        let hover = v.is_hovered(v.scope_id().child("action"))
+        v.button_box("action",label,.Fill,.Fill,style,move msg)
+        if active {v.describe(ui.SELECTED,"")}
+        v.system_symbol("icon",icon,24.0,14.0,2,.Color(rgb(if active || hover {INK} else {0x6b7280})))
+        v.decorative()
+    }
+}
+
+fn reply_tools(s:State,mut v:ui.View<Msg>,line:Line,earlier:bool,latest:bool = true,settle:f32 = 1.0) {
+    let t = reply_target(s,line)
+    if reply_text(s,t).is_none() {return}
+    let can_fork = t.bot && branch_can_fork(s) && branch_reply_index(s.bot,line.id).is_some()
+    let expanded = can_fork && s.bot.reply_menu == line.id
+    let row_style = v.style(ui.Style {bg:.Some(motion_mix(CHROME,PAPER,std.num.clamp(settle,0.0,1.0))),radius:6.0})
+    v.row("actions-${line.id}",ui.Box {h:.Fixed(26.0),align:.Center,gap:4.0,pad:ui.Insets {top:2.0},style:row_style}) {mut v =>
+        reply_icon(mut v,"copy","Copy reply","doc.on.doc",false,.Reply(t,.Copy))
+        if t.bot && latest && line.id==s.bot.lines[s.bot.lines.len()-1].id {
+            let hover = v.is_hovered(v.scope_id().child("thread"))
+            let thread = v.style(ui.Style {color:.Some(rgb(if hover {INK} else {0x6b7280})),hover_bg:.Some(rgb(WASH)),
+                pressed_bg:.Some(rgb(ACTIVE)),font:font(12.5,false),radius:5.0,pad:ui.Insets.xy(6.0,3.0)})
+            v.button_box("thread","Copy thread",.Hug,.Fixed(24.0),thread,.Reply(t,.Thread))
+        }
+        if !t.bot || s.bot.requests < turn_limit(s.bot) {
+            reply_icon(mut v,"quote","Quote in draft","arrowshape.turn.up.left",false,.Reply(t,.Quote))
+        }
+        if !t.bot {
+            reply_icon(mut v,"branch","Quote in new local chat","arrow.triangle.branch",false,.Reply(t,.Branch))
+        } else if can_fork {
+            reply_icon(mut v,"branch","Branch from here","arrow.triangle.branch",false,.Reply(t,.Branch))
+            reply_icon(mut v,"more","More response actions","ellipsis",expanded,.Reply(t,.More))
+        }
+        if latest && earlier {reply_icon(mut v,"previous","Earlier messages","arrow.up",false,.Older)}
+        if latest && s.page > 0 {reply_icon(mut v,"tail","Latest messages","arrow.down",false,.Latest)}
+        if t.bot {
+            for time in s.bot.elapsed_replies {
+                if time.line == line.id {
+                    let age = relative_age(s.observed_at,time.received)
+                    if !age.is_empty() {
+                        let text = if age == "now" {"Just now"} else {"${age} ago"}
+                        v.text("received",text,label_style(mut v,13.5,MUTED,false))
+                    }
+                }
+            }
+        }
+    }
+    if expanded {
+        let chip = action_style(mut v,PAPER,MUTED,12.5,false)
+        v.row("more-${line.id}",ui.Box {align:.Center,gap:6.0}) {mut v =>
+            v.button_styled("ask-bot","Ask another bot",chip,.Reply(t,.AskBot))
+            v.button_styled("attach-to","Attach to chat",chip,.Reply(t,.AttachTo))
+            v.button_styled("save-prompt","Save prompt",chip,.Reply(t,.SavePrompt))
+        }
+    }
+}
+
+fn reply_action(mut s:State,t:ReplyTarget,tool:ReplyTool,mut cmds:ui.Cmds<Msg>) {
+    if tool==.Thread || tool==.Prompt {
+        let target=t.clone();target.kind=tool
+        if valid_clip_target(s,target) {s.copy_target=.Some(target)}
+        return
+    }
+    if tool==.SavePrompt {
+        let check=t.clone();check.kind=.Prompt
+        let allowed=valid_clip_target(s,check) || reply_text(s,t).is_some()
+        if !t.bot || !s.fleet_session || !allowed {return}
+        let body=branch_exchange_prompt(s.bot,t.id)
+        if !body.is_empty() {branch_action(mut s,t.stamp,s.branch.epoch,.SavePrompt(body),mut cmds)}
+        return
+    }
+    let .Some(body) = reply_text(s,t) else {return}
+    if tool == .Copy {s.copy_target = .Some(t);return}
+    if tool == .More {
+        if t.bot && branch_can_fork(s) {
+            s.bot.reply_menu = if s.bot.reply_menu == t.id {0u64} else {t.id}
+            s.refresh = true
+        }
+        return
+    }
+    if tool == .AskBot {
+        if t.bot {branch_action(mut s,t.stamp,s.branch.epoch,.OpenAsk(t.id),mut cmds)}
+        return
+    }
+    if tool == .AttachTo {
+        if t.bot {branch_action(mut s,t.stamp,s.branch.epoch,.OpenAttach(t.id),mut cmds)}
+        return
+    }
+    if t.bot && tool == .Branch {
+        branch_from_reply(mut s,t.id,mut cmds)
+        return
+    }
+    if t.bot && (s.bot.verification_done || s.bot.requests >= turn_limit(s.bot) || s.bot.oversized) {return}
+    let original = if tool == .Branch {""} else if t.bot {s.bot.draft.clone()}
+        else {s.desk.spaces[t.visit.space].chats[t.visit.chat].draft.clone()}
+    let cited = body.replace("\n","\n> ")
+    let text = "> ${cited}\n\n${original}"
+    if text.len() > MAX_INPUT {s.notice = "This quote won’t fit. Copy the reply instead.";return}
+    if t.bot {
+        bot_action(mut s,t.visit,t.stamp,.Draft(text.clone()),mut cmds)
+        cmds.focus(bot_field())
+        return
+    }
+    if tool == .Branch {
+        new_chat(mut s.desk)
+        if current(s.desk) == t.visit {s.notice = "Chat limit reached in this workspace.";return}
+        remember(mut s,t.visit)
+    }
+    draft(mut s.desk,text)
+    cmds.focus(composer_id(current(s.desk)))
+    s.dirty = true
+}
+
+// Clipboard IO exists only on the interactive path. Headless captures
+// and reducer tests do not touch the system pasteboard.
+fn flush_reply_copy<W: std.Storable>(mut s:State,mut runner:ui.app.Runner<W,Msg>) needs {ui.WindowHost} {
+    if s.console.copy_pending {
+        s.console.copy_pending = false
+        let text = s.console.output.clone()
+        let lease = runner.take_slot(0)
+        if move lease is .Some(slot) {
+            defer runner.restore_slot(0,move slot)
+            if !slot.sh.clipboard_write(text) { s.console.notice = "Copy failed." }
+            s.refresh = true
+        }
+    }
+    if !s.code_copy_pending.is_empty() {
+        let text = s.code_copy_pending.clone()
+        s.code_copy_pending = ""
+        let lease = runner.take_slot(0)
+        if move lease is .Some(slot) {
+            defer runner.restore_slot(0,move slot)
+            let _ = slot.sh.clipboard_write(text)
+            s.refresh = true
+        }
+    }
+    let .Some(t) = s.copy_target else {return}
+    s.copy_target = .None
+    let .Some(text)=prepare_clip(mut s,t) else {return}
+    let lease = runner.take_slot(0)
+    if move lease is .Some(slot) {
+        defer runner.restore_slot(0,move slot)
+        if !slot.sh.clipboard_write(text) {s.notice="Copy failed.";if t.bot {s.bot.clip_note="Copy failed."}} else if t.bot {s.bot.clip_note=if t.kind==.Thread {"Thread copied · ⌘V in another chat in this window"} else {"Copied"}};s.refresh=true
+    }
+}

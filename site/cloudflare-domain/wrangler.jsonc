@@ -1,0 +1,30 @@
+{
+  "$schema": "../../../node_modules/wrangler/config-schema.json",
+  "name": "substrate-landing-domain",
+  "main": "worker.ts",
+  "compatibility_date": "2025-11-15",
+  "routes": [
+    {
+      "pattern": "substrate.createsomething.agency",
+      "custom_domain": true
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "ASSETS_BUCKET",
+      "bucket_name": "create-something-assets"
+    }
+  ],
+  "kv_namespaces": [
+    {
+      "binding": "TRACKING_KV",
+      "id": "bcb39a6258fe49b79da9dc9b09440934"
+    }
+  ],
+  "vars": {
+    "WEBFLOW_ORIGIN": "https://substrate-landing.webflow.io",
+    "RELEASE_OBJECT_KEY": "substrate/Substrate-Blood-138.zip",
+    "RELEASE_SHA256": "abab0c1bdb16c537f00ba3cdb58d018219bc57486fadfb7bdb8a87b5de406e40",
+    "RELEASE_BUILD": "138"
+  }
+}

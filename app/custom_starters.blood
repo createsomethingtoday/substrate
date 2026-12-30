@@ -1,0 +1,33 @@
+namespace substrate
+
+// These are editable role text only. They do not grant skills, access or tools.
+fn custom_starter_role(index:u64) -> str {
+    if index==0 {return "Help me explore design directions, review interfaces for clarity and accessibility, and turn feedback into practical next steps. Ask about the audience and constraints before proposing changes."}
+    if index==1 {return "Help me understand code, investigate bugs, and plan small, testable changes. Explain tradeoffs, check assumptions, and verify results before calling work complete."}
+    if index==2 {return "Help me research questions, compare sources, and summarize findings with clear citations. Separate evidence from assumptions, flag uncertainty, and suggest useful next questions."}
+    ""
+}
+
+fn custom_apply_starter(mut s:State,index:u64) {
+    if s.custom.copying || !s.custom.open || !s.custom.ready || !s.custom.id.is_empty() || s.custom.pending || !s.custom.role.is_empty() {return}
+    let role = custom_starter_role(index)
+    if role.is_empty() {return}
+    s.custom.role = role
+    s.custom.note = ""
+    s.refresh = true
+}
+
+fn custom_starters(s:State,mut v:ui.View<Msg>) {
+    if !s.custom.id.is_empty() {return}
+    let style = action_style(mut v,CHROME,if s.custom.role.is_empty() {INK} else {MUTED},12.5,false)
+    v.col("starters",ui.Box {gap:6.0}) {mut v =>
+        v.text_box("guidance",if s.custom.role.is_empty() {"Choose a starter or write your own role."} else {"Clear the role to choose another starter."},.Fill,.Hug,label_style(mut v,12.5,MUTED,false))
+        v.row("choices",ui.Box {gap:6.0,align:.Center}) {mut v =>
+            for i in 0..3u64 {
+                let name = if i==0 {"Design"} else if i==1 {"Engineering"} else {"Research"}
+                v.button_styled("starter-${i}",name,style,.Fleet(.Custom(s.service_token,.Starter(i))))
+                v.describe(if s.custom.role.is_empty() {0u8} else {ui.DISABLED},"${name} starter. Fills an empty role. Existing text is kept.")
+            }
+        }
+    }
+}

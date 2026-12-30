@@ -1,0 +1,32 @@
+namespace substrate
+
+test "mention transcript preserves exact text and neutral unknown tokens" {
+    let s=team_picker_ready_fixture()
+    let raw="  @Loupe,  hello 世界\n@Flick! @Unknown sample@example.com\tend  "
+    let runs=mention_runs(s,raw)
+    let joined=""
+    let colored=0u64
+    for run in runs {
+        joined.push(run.text)
+        if run.color.is_some() {colored+=1;assert run.text=="@Loupe," || run.text=="@Flick!"}
+    }
+    assert joined==raw && colored==2
+    assert mention_runs(s,"sample@example.com @Unknown")[0].color.is_none()
+}
+
+
+test "mention transcript wraps with exact accessible readback and unchanged copy source" {
+    let raw="@Loupe,  check the draft with @Flick! before sharing the source brief.\n  Preserve this spacing."
+    for width in [550.0f32,1120.0f32] {
+        let s=markdown_fixture("Ready.")
+        s.bot.lines[0].body=raw.clone()
+        let scene=ui.Scene.open<Msg>(4096,width,740.0)
+        frame(mut scene,s)
+        let note=bot_page().child("bot-lines-${s.bot.session}-2").child("post-1").child("bubble").child("note")
+        assert scene.rect_of(note.child("row-0")).is_some()
+        assert scene.a11y.speak(note).contains(raw)
+        let target=reply_target(s,s.bot.lines[0])
+        target.kind=.Prompt
+        assert prepare_clip(mut s,target)==.Some(raw.clone())
+    }
+}

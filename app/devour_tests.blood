@@ -1,0 +1,81 @@
+namespace substrate
+
+test "devour rejects untyped outbox data and stale or future beats" {
+    for name in ["dv.1.2.progress.3.extra","dv.0.2.progress.3","dv.1.2.prompt.3","dv.1.2.failed.03","dv.1.2.failed.-1","dv.1.2.failed.3\n","dv.1.2.failed.18446744073709551616"] {
+        assert devour_parse(name).is_none()
+    }
+    let .Some(r)=devour_parse("dv.1.2.launch-failed.0") else {assert false;return}
+    assert devour_body(r).contains("id=2 event=launch-failed value=0")
+    assert devour_body(r).contains("error")
+    assert !devour_fresh(2,1)
+    assert !devour_fresh(1,15_000_000_001)
+    assert devour_fresh(1,15_000_000_000)
+    assert devour_outcome("uncertain")==.ScheduledUncertain
+    assert devour_outcome("other")==.ScheduledUncertain
+    assert devour_outcome("no_reply")==.ScheduledOk
+    assert devour_outcome("skipped_precheck")==.ScheduledSkipped
+    assert devour_outcome("timeout")==.ScheduledFailed
+}
+
+test "devour exclusive queue creation cannot replace an earlier event and caps disk use" {
+    provide {std.sys.Host} {
+        let root=auto_test_dir("devour")
+        std.sys.Fs.create_dir_mode(root,448u32)?
+        defer {let _=try std.sys.Fs.remove_tree(root)}
+        assert devour_queue(root,1,2,.Progress,3)
+        assert !devour_queue(root,1,2,.Progress,3)
+        for i in 1..258 {
+            let fd=std.sys.Fs.open("${root}/f${i}",.CreateNew)?
+            std.sys.Fs.close_quiet(move fd)
+        }
+        assert !devour_queue(root,2,2,.Progress,4)
+    }
+}
+
+test "devour synthetic schedule uses actual tick and persisted result" {
+    provide {std.sys.Host} {
+        if std.sys.Env.var("SUBSTRATE_DEVOUR_TEST")!=.Some("1") {return}
+        let root=auto_test_dir("devour-tick")
+        let path="${root}-m.json"
+        defer {let _=try std.sys.Fs.remove_tree(root);let _=try std.sys.Fs.remove(path)}
+        let job=AutomationJob {id:"pilot-clock",name:"Private fixture",bot_id:"b1",bot_name:"Canon",
+            schedule:"* * * * *",timezone:"America/Chicago",execution_mode:"script_only",
+            script_cmd:"echo private-fixture-canary",results_to:"none"}
+        let manifest=AutomationManifest {schema:1,jobs:[job.clone()]}
+        std.sys.Fs.write_atomic(path,std.bytes.of_str("${std.json.encode(manifest)}\n"))?
+        let now=auto_now_s()-61
+        assert auto_import_manifest(root,path,now)==.Some((1u64,0u64))
+        assert auto_toggle_job(root,job.id,true,now).is_some()
+        assert auto_cli_tick(root,[])==0
+        let .Some(reg)=auto_load_registry_exact(root) else {assert false;return}
+        assert reg.jobs[0].last_status=="completed"
+    }
+}
+
+test "devour team dispatch rejection uses launcher and never reaches account access" {
+    provide {std.sys.Host} {
+        let batch=TeamBatch {jobs:[TeamJob {child:BotChat {stage:.Connecting}}]}
+        let kids=Vec.new<BotWorker>()
+        team_start(mut batch,mut kids,"",true)
+        assert kids.is_empty()
+        assert batch.jobs[0].child.stage==.Failed
+        if devour_enabled() {assert batch.jobs[0].devour.terminal}
+        else {assert batch.jobs[0].devour.id==0}
+        bot_shutdown(move kids)
+    }
+}
+
+test "devour refused connection returns failure without SIGPIPE and preserves queued receipt" {
+    provide {std.sys.Host} {
+        let root=auto_test_dir("devour-refused")
+        std.sys.Fs.create_dir_mode(root,448u32)?
+        defer {let _=try std.sys.Fs.remove_tree(root)}
+        let listener=std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(2130706433),0),std.sys.ListenOptions {})?
+        let port=try {std.sys.Net.local_port(listener)?} catch {_ => 0u16}
+        std.sys.Net.close_quiet(move listener)
+        assert port>0
+        assert devour_queue(root,1,2,.Progress,3)
+        assert !devour_drain(root,port)
+        assert std.sys.Fs.exists("${root}/dv.1.2.progress.3")?
+    }
+}

@@ -1,0 +1,147 @@
+namespace substrate
+
+fn run_dialogue(mut pool: Vec<Worker>, mut s: State, exe: str, provider: Provider, prompt: str) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    draft(mut s.desk, "${provider_command(provider)} ${prompt}")
+    if submit(mut s.desk) != .Started { return false }
+    drain_processes(mut pool, mut s, exe)
+}
+
+test "both providers stream a reply without repeating the final snapshot or running text as commands" {
+    provide { std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let workers = Vec.new<Worker>()
+        defer shutdown(move workers)
+        let s = State { desk: new_desk() }
+        for provider in [Provider.Script, .Codex] {
+            new_chat(mut s.desk)
+            let prompt = "/task Leave this as text ☕"
+            let here = current(s.desk)
+            assert start_turn(mut s.desk, prompt, provider) == .Started
+            let updates = 0u64
+            let previous = ""
+            for _ in 0..180u64 {
+                pump_once(mut workers, mut s, exe)
+                let c = s.desk.spaces[here.space].chats[here.chat]
+                if !running(c) { break }
+                let .Some(p) = replay(c.turns[0]) else { assert false; return }
+                if !p.text.is_empty() && p.text != previous {
+                    updates += 1
+                    previous = p.text.clone()
+                }
+            }
+            let c = s.desk.spaces[here.space].chats[here.chat]
+            assert updates >= 2 && c.turns[0].end == .Complete && workers.is_empty()
+            assert c.lines[1].body.split(prompt).len() == 2
+            assert c.lines[1].author == provider_name(provider)
+            assert s.desk.items.is_empty() && valid_desk(s.desk)
+            new_chat(mut s.desk)
+            assert run_dialogue(mut workers, mut s, exe, provider, "fail")
+            let at = current(s.desk)
+            assert s.desk.spaces[at.space].chats[at.chat].turns[0].end == .Failed
+            assert valid_desk(s.desk)
+        }
+    }
+}
+
+test "both providers require explicit single-use decisions and preserve receipts across replay and restart" {
+    provide { std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let pool = Vec.new<Worker>()
+        defer shutdown(move pool)
+        let (pid, seed) = std.sys.Fs.temp_seed("providers")
+        let root = ".blood/providers-${pid}-${seed}"
+        std.sys.Fs.create_dir_mode(root, 448u32)?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let s = State { desk: new_desk(), local: true }
+        for provider in [Provider.Script, .Codex] {
+            for allow in [false, true] {
+                new_chat(mut s.desk)
+                let at = current(s.desk)
+                let count = s.desk.items.len()
+                assert start_turn(mut s.desk, "task Verify café", provider) == .Started
+                let .Some(tool) = await_request(mut pool, mut s, exe, at, root) else { assert false; return }
+                assert tool.text == "Verify café" && tool.tool == TOOL_NAME
+                let forged = tool.clone()
+                forged.text = "Another item"
+                decide_tool(mut s, forged, true)
+                assert s.vote.is_none()
+                assert save_desk(s.desk, root)
+                let .Some(interrupted) = load_desk(root) else { assert false; return }
+                assert live_count(interrupted) == 0 && interrupted.items.len() == count
+                assert interrupted.spaces[at.space].chats[at.chat].turns[0].end == .Interrupted
+                decide_tool(mut s, tool, allow)
+                decide_tool(mut s, tool, !allow)
+                pump_workers(mut pool, mut s, exe, std.sys.Clock.now(), root)
+                assert !s.save_failed && s.vote.is_none()
+                if allow {
+                    let .Some(disk) = load_desk(root) else { assert false; return }
+                    assert disk.items.len() == count + 1 && disk.items[count].origin == tool.run
+                }
+                assert drain_processes(mut pool, mut s, exe)
+                let t = s.desk.spaces[at.space].chats[at.chat].turns[0]
+                assert t.end == .Complete && t.provider == provider
+                assert (if allow { t.item == .Some(count) } else { t.item.is_none() })
+                let .Some(p) = replay(t) else { assert false; return }
+                let .Some(decision) = p.decision else { assert false; return }
+                assert decision.kind == (if allow { PacketType.Allow } else { PacketType.Deny })
+                assert p.text.contains(if allow { "Added" } else { "Denied" })
+                let snapshot = std.json.encode(s.desk)
+                for frame in 0..t.events.len() { assert replay_frame(t, frame).is_some() }
+                decide_tool(mut s, tool, true)
+                assert s.vote.is_none() && std.json.encode(s.desk) == snapshot
+                assert save_desk(s.desk, root)
+                let .Some(back) = load_desk(root) else { assert false; return }
+                assert std.json.encode(back) == snapshot
+                s.desk = move back
+            }
+        }
+        assert s.desk.items.len() == 2 && pool.is_empty()
+    }
+}
+
+test "both providers can stop independently when two host-qualified requests are pending" {
+    provide { std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let pool = Vec.new<Worker>()
+        defer shutdown(move pool)
+        for pair in [(Provider.Script, Provider.Codex), (.Codex, .Script), (.Codex, .Codex)] {
+            // Both Codex peers reuse tool, message and RPC IDs on different threads.
+            let (first, second) = pair
+            let s = State { desk: new_desk() }
+            open_space(mut s.desk, "local/bobbin")
+            let local = current(s.desk)
+            assert start_turn(mut s.desk, "task Same title", first) == .Started
+            open_space(mut s.desk, "runtime:lab/bobbin")
+            let lab = current(s.desk)
+            assert start_turn(mut s.desk, "task Same title", second) == .Started
+            let .Some(one) = await_request(mut pool, mut s, exe, local) else { assert false; return }
+            let .Some(two) = await_request(mut pool, mut s, exe, lab) else { assert false; return }
+            assert approval_count(s.desk) == 2 && pool.len() == 2
+            let pid = pool[0].child.pid()
+            assert pool[0].at == local
+            decide_tool(mut s, one, true)
+            assert s.vote.is_none()
+            open_space(mut s.desk, "local/bobbin")
+            stop_pending(mut s.desk)
+            decide_tool(mut s, one, true)
+            assert s.vote.is_none()
+            for _ in 0..120u64 {
+                pump_once(mut pool, mut s, exe)
+                if pool.len() < 2 { break }
+            }
+            assert pool.len() == 1 && pool[0].at == lab && reaped(pid)
+            let stopped = s.desk.spaces[local.space].chats[local.chat].turns[0]
+            assert stopped.end == .Cancelled
+            if first == .Codex {
+                let .Some(view) = replay(stopped) else { assert false; return }
+                assert view.stopping && view.accepted && view.stopped
+            }
+            assert s.desk.items.is_empty() && next_run(s.desk) == .Some(lab)
+            open_space(mut s.desk, "runtime:lab/bobbin")
+            decide_tool(mut s, two, true)
+            assert drain_processes(mut pool, mut s, exe)
+            assert s.desk.items.len() == 1 && s.desk.items[0].owner == "runtime:lab/bobbin"
+            assert valid_desk(s.desk)
+        }
+    }
+}

@@ -1,0 +1,213 @@
+namespace substrate
+
+@derive(Eq, std.Json)
+struct ClaudeModelEntry {
+    id: str
+    label: str = ""
+    family: str = ""
+    default_model: bool = false
+}
+
+@derive(Eq, std.Json)
+struct ClaudeModelCatalog {
+    revision: u64 = 0
+    source: str = "builtin"
+    models: Vec<ClaudeModelEntry> = []
+}
+
+const CLAUDE_MODELS_LEAF:str = "claude-models-v1.json"
+const CLAUDE_MODELS_BYTES:u64 = 65536
+const CLAUDE_MODELS_LIMIT:u64 = 64
+
+// Return the family only for a complete, versioned ID. Subsequent segments
+// may include snapshot dates or provider suffixes, never CLI arguments.
+fn claude_model_family(model:str) -> str {
+    if model.len()<10 || model.len()>96 || !model.starts_with("claude-") ||
+        model.ends_with("-") || model.contains("--") {return ""}
+    for b in std.bytes.of_str(model) {
+        if b!=45 && !(b>=48 && b<=57) && !(b>=97 && b<=122) {return ""}
+    }
+    let parts=model.split("-")
+    if parts.len()<3 || parts[2].is_empty() {return ""}
+    let first=std.bytes.of_str(parts[2])[0]
+    if first<48 || first>57 {return ""}
+    match parts[1] {
+        "opus" | "sonnet" | "haiku" | "fable" | "mythos" => parts[1].clone()
+        _ => ""
+    }
+}
+
+fn claude_model_id_valid(model:str) -> bool { !claude_model_family(model).is_empty() }
+
+// Syntax only. The transport still checks account, executable and reply identity.
+fn claude_model_dynamic(model:str) -> bool { claude_model_id_valid(model) }
+
+fn claude_builtin_models() -> Vec<ClaudeModelEntry> {
+    [
+        ClaudeModelEntry {id:"claude-opus-5-6",label:"Claude Opus 5.6",family:"opus"},
+        ClaudeModelEntry {id:"claude-sonnet-5-6",label:"Claude Sonnet 5.6",family:"sonnet"},
+        ClaudeModelEntry {id:"claude-opus-5-5",label:"Claude Opus 5.5",family:"opus"},
+        ClaudeModelEntry {id:"claude-sonnet-5-5",label:"Claude Sonnet 5.5",family:"sonnet"},
+        ClaudeModelEntry {id:"claude-fable-5-2",label:"Claude Fable 5.2",family:"fable"},
+        ClaudeModelEntry {id:"claude-haiku-5-5",label:"Claude Haiku 5.5",family:"haiku"}
+    ]
+}
+
+fn claude_models_contain(models:Vec<ClaudeModelEntry>,id:str) -> bool {
+    for entry in models {if entry.id==id {return true}}
+    false
+}
+
+fn claude_model_allowed(model:str,catalog:ClaudeModelCatalog) -> bool {
+    claude_model_id_valid(model) && claude_models_contain(catalog.models,model)
+}
+
+fn claude_model_label(model:str,catalog:ClaudeModelCatalog) -> str {
+    for entry in catalog.models {
+        if entry.id==model && single_line(entry.label,160) {return entry.label.clone()}
+    }
+    for entry in claude_builtin_models() {
+        if entry.id==model {return entry.label.clone()}
+    }
+    model.clone()
+}
+
+fn claude_models_parse_json(raw:str) -> Option<ClaudeModelCatalog> {
+    if raw.is_empty() || raw.len()>CLAUDE_MODELS_BYTES {return .None}
+    let frame=try {std.json.decode<std.json.Value>(raw)?} catch {_=>return .None}
+    if !unique_object_tree(frame) || !claude_clean_tree(frame) {return .None}
+    let cli=rpc_has(frame,"models")
+    if cli==rpc_has(frame,"data") {return .None}
+    let key=if cli {"models"} else {"data"}
+    let .List {items}=rpc_field(frame,key) else {return .None}
+    if items.len()==0 || items.len()>CLAUDE_MODELS_LIMIT {return .None}
+    let cat=ClaudeModelCatalog {source:"cli"}
+    for i in 0..items.len() {
+        let row=items[i]
+        let id=""
+        let label=""
+        if row.as_str() is .Some(value) {
+            if !cli {return .None}
+            id=value.clone()
+        } else {
+            id=rpc_text(row,"id")
+            if rpc_has(row,"displayName") && rpc_has(row,"display_name") {return .None}
+            for field in ["displayName","display_name"] {
+                if rpc_has(row,field) {
+                    let .Some(name)=rpc_field(row,field).as_str() else {return .None}
+                    if !name.is_empty() && !single_line(name,160) {return .None}
+                    label=name.clone()
+                }
+            }
+        }
+        let family=claude_model_family(id)
+        if family.is_empty() {return .None}
+        if !claude_models_contain(cat.models,id) {
+            cat.models.push(ClaudeModelEntry {id:move id,label:move label,family:move family})
+        }
+    }
+    .Some(move cat)
+}
+
+// Keep provider order and metadata. The 64-row discovery limit does not
+// consume space reserved for missing builtins.
+fn claude_models_merge(discovered:Option<ClaudeModelCatalog>) -> ClaudeModelCatalog {
+    let cat=ClaudeModelCatalog {}
+    if discovered is .Some(found) {
+        cat.revision=found.revision
+        cat.source=found.source.clone()
+        for entry in found.models {
+            if claude_model_id_valid(entry.id) && !claude_models_contain(cat.models,entry.id) {
+                cat.models.push(entry.clone())
+            }
+        }
+    }
+    for entry in claude_builtin_models() {
+        if !claude_models_contain(cat.models,entry.id) {cat.models.push(entry.clone())}
+    }
+    move cat
+}
+
+fn claude_models_valid(cat:ClaudeModelCatalog) -> bool {
+    if cat.models.is_empty() || (cat.source!="cli" && cat.source!="builtin") {return false}
+    let baseline=claude_builtin_models()
+    if cat.models.len()>CLAUDE_MODELS_LIMIT+baseline.len() {return false}
+    let extra=0u64
+    let seen:Vec<str> = []
+    for entry in cat.models {
+        let family=claude_model_family(entry.id)
+        if family.is_empty() || (!entry.family.is_empty() && entry.family!=family) ||
+            (!entry.label.is_empty() && !single_line(entry.label,160)) || seen.contains(entry.id) {return false}
+        seen.push(entry.id.clone())
+        if !claude_models_contain(baseline,entry.id) {extra+=1}
+    }
+    extra<=CLAUDE_MODELS_LIMIT
+}
+
+// Classify a private store file on case-insensitive filesystems (APFS):
+// 0 = confirmed absent, 1 = canonical regular file present, -1 = alias/symlink/error.
+fn store_leaf_state(root:str,leaf:str) -> i64 needs {std.sys.Fs} {
+    try {
+        let wanted = std.text.ascii_lower_str(leaf)
+        let exact = false
+        for entry in std.sys.Fs.list(root)? {
+            if std.text.ascii_lower_str(entry.name) == wanted {
+                if entry.name != leaf {return -1}
+                exact = true
+            }
+        }
+        let path = "${root}/${leaf}"
+        let stat_ok = try {
+            let info = std.sys.Fs.lstat(path)?
+            if info.kind is .File {1i64} else {-1i64}
+        } catch {
+            std.sys.IoError {kind:.NotFound,..} => 0i64
+            _ => -1i64
+        }
+        if exact {return if stat_ok == 1 {1} else {-1}}
+        if stat_ok != 0 {return -1}
+        0
+    } catch {_ => -1}
+}
+
+// root is the caller's private .substrate-blood directory.
+fn claude_models_load(root:str) -> Option<ClaudeModelCatalog> needs {std.sys.Fs} {
+    if !archive_directory(root) {return .None}
+    if store_leaf_state(root,CLAUDE_MODELS_LEAF) != 1 {return .None}
+    try {
+        let raw=std.sys.Fs.read_regular_bounded_nofollow("${root}/${CLAUDE_MODELS_LEAF}",CLAUDE_MODELS_BYTES)?.to_str()?
+        let cat=std.json.decode<ClaudeModelCatalog>(raw)?
+        if cat.revision==0 || !claude_models_valid(cat) || raw!="${std.json.encode(cat)}\n" {return .None}
+        .Some(move cat)
+    } catch {_=>.None}
+}
+
+// Refresh against the revision that was loaded. A missing file starts at
+// zero. An existing, unreadable, or case-aliased directory entry is never treated as missing.
+fn claude_models_save(root:str,mut cat:ClaudeModelCatalog) -> bool needs {std.sys.Fs} {
+    if !claude_models_valid(cat) || cat.revision==18446744073709551615u64 {return false}
+    let next=cat.clone()
+    next.revision+=1
+    let raw="${std.json.encode(next)}\n"
+    if raw.len()>CLAUDE_MODELS_BYTES {return false}
+    try {
+        if !std.sys.Fs.exists(root)? {std.sys.Fs.create_dir_mode(root,448u32)?}
+        if !archive_directory(root) {return false}
+        let lock="${root}/${CLAUDE_MODELS_LEAF}.lock"
+        std.sys.Fs.create_dir_mode(lock,448u32)?
+        defer {let _=try std.sys.Fs.remove_tree(lock)}
+        let leaf_state = store_leaf_state(root,CLAUDE_MODELS_LEAF)
+        if leaf_state < 0 {return false}
+        let revision=0u64
+        if leaf_state == 1 {
+            let .Some(current)=claude_models_load(root) else {return false}
+            revision=current.revision
+        }
+        if revision!=cat.revision {return false}
+        std.sys.Fs.write_atomic("${root}/${CLAUDE_MODELS_LEAF}",std.bytes.of_str(raw))?
+        let .Some(saved)=claude_models_load(root) else {return false}
+        if saved!=next {return false}
+        cat.revision=saved.revision
+        true
+    } catch {_=>false}
+}

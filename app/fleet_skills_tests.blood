@@ -1,0 +1,51 @@
+namespace substrate
+
+test "fleet skills preserve exact text and sorted bot-relative paths across all roots" {
+    provide { std.sys.Host } {
+        let root = sub_scratch()?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let .Some(empty) = fleet_skills(root) else { assert false; return }
+        assert empty.len() == 0
+        for dir in ["skills","skills/z","skills/z/.claude","skills/z/.claude/sub","skills/.git",
+                    ".agents",".agents/skills",".agents/skills/a",".claude",".claude/skills",".claude/skills/b","other"] {
+            std.sys.Fs.create_dir_mode("${root}/${dir}",448u32)?
+        }
+        let text = "  café\r\nline two  \n\n"
+        for dir in ["skills/z","skills/z/.claude/sub","skills/.git",".agents/skills/a",".claude/skills/b","other",".claude"] {
+            std.sys.write_text("${root}/${dir}/SKILL.md",text)?
+        }
+        std.sys.Fs.symlink("${root}/skills/z","${root}/.agents/skills/alias")?
+        std.sys.Fs.symlink("${root}/other/SKILL.md","${root}/skills/SKILL.md")?
+        std.sys.Fs.write("${root}/skills/z/README.md",Vec.filled<u8>(1,255u8))?
+        let .Some(found) = fleet_skills(root) else { assert false; return }
+        assert found.len() == 4
+        assert found[0].path == ".agents/skills/a/SKILL.md" && !found[0].nested
+        assert found[1].path == ".claude/skills/b/SKILL.md" && !found[1].nested
+        assert found[2].path == "skills/z/.claude/sub/SKILL.md" && found[2].nested
+        assert found[3].path == "skills/z/SKILL.md" && !found[3].nested
+        for skill in found { assert skill.body == text }
+    }
+}
+
+test "fleet skills reject linked bot ancestors and invalid or oversized skill text" {
+    provide { std.sys.Host } {
+        let root = sub_scratch()?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        for dir in ["bots","bots/demo","bots/demo/skills","bots/demo/skills/a","outside","outside/skills"] {
+            std.sys.Fs.create_dir_mode("${root}/${dir}",448u32)?
+        }
+        let bot = "${root}/bots/demo"
+        std.sys.Fs.symlink("${root}/bots","${root}/alias")?
+        assert fleet_skills("${root}/alias/demo") is .None
+        assert fleet_skills("${root}/bots/../bots/demo") is .None
+        std.sys.Fs.symlink("${root}/outside","${bot}/.claude")?
+        std.sys.write_text("${root}/outside/skills/SKILL.md","outside")?
+        let .Some(empty) = fleet_skills(bot) else { assert false; return }
+        assert empty.len() == 0
+        let file = "${bot}/skills/a/SKILL.md"
+        std.sys.Fs.write(file,Vec.filled<u8>(1,255u8))?
+        assert fleet_skills(bot) is .None
+        std.sys.Fs.write(file,Vec.filled<u8>(1048577,97u8))?
+        assert fleet_skills(bot) is .None
+    }
+}

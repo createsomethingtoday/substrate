@@ -1,0 +1,116 @@
+namespace substrate
+
+// Orca's deterministic gzip writer emits stored DEFLATE blocks. Deliberately
+// reject other gzip envelopes rather than delegate decompression to a process.
+const IMPORT_ARCHIVE_MAX: u64 = 8388608
+const IMPORT_FILE_MAX: u64 = 1048576
+const IMPORT_FILE_COUNT: u64 = 256
+
+fn import_le(data: [u8]) -> u64 {
+    let value = 0u64
+    let shift = 0u64
+    for b in data { value = value | (b.to_u64() << shift); shift += 8 }
+    value
+}
+
+fn import_zero(data: [u8]) -> bool {
+    for b in data { if b != 0 { return false } }
+    true
+}
+
+fn import_gzip(data: [u8]) -> Option<Vec<u8>> {
+    if data.len() < 23 || data.len() > IMPORT_ARCHIVE_MAX { return .None }
+    if data[0] != 31 || data[1] != 139 || data[2] != 8 || data[3] != 0 { return .None }
+    let out: Vec<u8> = []
+    let at = 10u64
+    loop {
+        if at + 5 > data.len() - 8 { return .None }
+        let flag = data[at]
+        if flag != 0 && flag != 1 { return .None }
+        let count = import_le(data[at + 1..at + 3])
+        let inverse = import_le(data[at + 3..at + 5])
+        if count + inverse != 65535 || count > IMPORT_ARCHIVE_MAX - out.len() { return .None }
+        at += 5
+        if count > data.len() - 8 - at { return .None }
+        for b in data[at..at + count] { out.push(b) }
+        at += count
+        if flag == 1 { break }
+    }
+    if at + 8 != data.len() { return .None }
+    if import_le(data[at..at + 4]) != std.hash.crc32(out).to_u64() || import_le(data[at + 4..at + 8]) != out.len() { return .None }
+    .Some(move out)
+}
+
+fn import_octal(data: [u8]) -> Option<u64> {
+    let value = 0u64
+    let ended = false
+    for b in data {
+        if b == 0 || b == 32 { ended = true }
+        else {
+            if ended || b < 48 || b > 55 { return .None }
+            value = value * 8 + b.to_u64() - 48
+        }
+    }
+    .Some(value)
+}
+
+fn import_field(data: [u8]) -> Option<str> {
+    let end = 0u64
+    while end < data.len() && data[end] != 0 { end += 1 }
+    if !import_zero(data[end..data.len()]) { return .None }
+    try { .Some(std.text.from_utf8_slice(data[0..end])?) } catch { _ => .None }
+}
+
+fn import_safe_path(path: str) -> bool {
+    if path.is_empty() || path.len() > 255 || path.starts_with("/") || path.contains("\\") || path.contains(":") { return false }
+    for c in path.chars() { if c < 32 || c == 127 { return false } }
+    for part in path.split("/") { if part.is_empty() || part == "." || part == ".." { return false } }
+    true
+}
+
+// Returns reviewed text bytes, including both manifests. Manifest semantics and
+// declared identities belong to the caller; nothing is extracted to disk here.
+fn import_archive(data: [u8]) -> Option<Vec<ImportFile>> {
+    let .Some(tar) = import_gzip(data) else { return .None }
+    if tar.len() % 512 != 0 { return .None }
+    let files: Vec<ImportFile> = []
+    let seen = Set.new<str>()
+    let at = 0u64
+    let bot = false
+    let transport = false
+    while at + 512 <= tar.len() {
+        let h = tar[at..at + 512]
+        if import_zero(h) {
+            if tar.len() - at < 1024 || !import_zero(tar[at..tar.len()]) || !bot || !transport { return .None }
+            return .Some(move files)
+        }
+        if files.len() >= IMPORT_FILE_COUNT || h[156] != 48 || !import_zero(h[157..257]) { return .None }
+        if h[257] != 117 || h[258] != 115 || h[259] != 116 || h[260] != 97 || h[261] != 114 || h[262] != 0 || h[263] != 48 || h[264] != 48 { return .None }
+        let .Some(check) = import_octal(h[148..156]) else { return .None }
+        let sum = 0u64
+        for i in 0u64..512 { sum += if i >= 148 && i < 156 { 32u64 } else { h[i].to_u64() } }
+        if sum != check { return .None }
+        let .Some(name) = import_field(h[0..100]) else { return .None }
+        let .Some(prefix) = import_field(h[345..500]) else { return .None }
+        let path = if prefix.is_empty() { name.clone() } else { "${prefix}/${name}" }
+        if !import_safe_path(path) || seen.contains(path) { return .None }
+        let .Some(mode) = import_octal(h[100..108]) else { return .None }
+        if mode != 420 { return .None }
+        let .Some(size) = import_octal(h[124..136]) else { return .None }
+        if size > IMPORT_FILE_MAX { return .None }
+        at += 512
+        let padded = ((size + 511) / 512) * 512
+        if padded > tar.len() - at || !import_zero(tar[at + size..at + padded]) { return .None }
+        let text = try { std.text.from_utf8_slice(tar[at..at + size])? } catch { _ => return .None }
+        for c in text.chars() { if (c < 32 && c != 9 && c != 10 && c != 13) || c == 127 { return .None } }
+        if path == IMPORT_BOT { bot = true }
+        if path == "dev.orca.bot-sharing/manifest.json" {
+            if !files.is_empty() { return .None }
+            transport = true
+        }
+        seen.insert(path.clone())
+        files.push(ImportFile { path: move path, text: move text })
+        at += padded
+    }
+    .None
+}

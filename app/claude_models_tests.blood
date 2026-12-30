@@ -1,0 +1,157 @@
+namespace substrate
+
+test "Claude models accept versioned known families and reject aliases or argument fragments" {
+    for id in ["claude-opus-5-6","claude-sonnet-5-6","claude-haiku-5-5","claude-fable-5-2",
+        "claude-opus-4-6-20260301","claude-mythos-1","claude-sonnet-6a-preview"] {
+        assert claude_model_id_valid(id) && claude_model_dynamic(id)
+    }
+    for id in ["","opus","sonnet","latest","claude-latest","--foo","--model","-claude-opus-5",
+        "claude-Opus-5","CLAUDE-opus-5","claude-opus-5 ","claude-opus-5 --foo","claude-opus-5\n",
+        "claude-opus-5--model","claude--opus-5","claude-opus--5","claude-opus-5-","claude-opus-5/../x",
+        "claude-opus-5\\x","claude-opus-5;id","claude-opus-5|cat","claude-opus-5.6","claude-opus-5_6",
+        "claude-other-1","claude-opusx-5","claude-opus","claude-opus-","claude-opus-v5",
+        "claude-opus-latest-5","claude-sonnet-５","claude-sonnet-5-é"] {
+        assert !claude_model_id_valid(id) && !claude_model_dynamic(id)
+    }
+    let limit="claude-opus-1${std.text.repeat("a",83)}"
+    assert limit.len()==96 && claude_model_id_valid(limit)
+    assert !claude_model_id_valid("${limit}a")
+}
+
+test "Claude models decode CLI and API names and keep first occurrence per ID" {
+    let raw=r#"{"models":[{"id":"claude-mythos-7","displayName":"Mythos Seven"},{"id":"claude-mythos-7","displayName":"Second"},{"id":"claude-opus-5-6"}]}"#
+    let .Some(cat)=claude_models_parse_json(raw) else {assert false;return}
+    assert cat.source=="cli" && cat.revision==0 && cat.models.len()==2
+    assert cat.models[0].family=="mythos" && cat.models[1].family=="opus"
+    assert claude_model_label("claude-mythos-7",cat)=="Mythos Seven"
+    assert claude_model_label("claude-opus-5-6",cat)=="Claude Opus 5.6"
+    let api=r#"{"data":[{"id":"claude-haiku-6-1","display_name":"Haiku 6.1","type":"model"}],"has_more":false}"#
+    let .Some(page)=claude_models_parse_json(api) else {assert false;return}
+    assert page.source=="cli" && page.models.len()==1 && page.models[0].label=="Haiku 6.1"
+    let ids=r#"{"models":["claude-fable-6","claude-fable-6","claude-sonnet-5-6"]}"#
+    let .Some(list)=claude_models_parse_json(ids) else {assert false;return}
+    assert list.models.len()==2 && list.models[1].id=="claude-sonnet-5-6"
+    assert claude_model_label("claude-fable-6",list)=="claude-fable-6"
+}
+
+test "Claude models reject malformed ambiguous invalid and unsafe discovery frames" {
+    for raw in ["","{","null","[]","{}",r#"{"models":[]}"#,r#"{"data":[]}"#,r#"{"models":true}"#,
+        r#"{"models":["claude-opus-5-6","--foo"]}"#,r#"{"models":[{"id":"claude-unknown-5"}]}"#,
+        r#"{"models":[{}]}"#,r#"{"models":[null]}"#,r#"{"models":[{"id":123}]}"#,
+        r#"{"models":["claude-opus-5"],"data":[]}"#,r#"{"models":[],"models":["claude-opus-5"]}"#,
+        r#"{"data":[{"id":"claude-opus-5","id":"claude-opus-6"}]}"#,
+        r#"{"models":[{"id":"claude-opus-5","displayName":"a\nb"}]}"#,
+        r#"{"models":["claude-opus-5"],"error":null}"#,r#"{"data":[{"id":"claude-opus-5","tool_use":{}}]}"#,
+        r#"{"models":["claude-opus-5"],"nested":[{"type":"tool_use"}]}"#] {
+        assert claude_models_parse_json(raw).is_none()
+    }
+    let ok=r#"{"models":["claude-opus-5"]}"#
+    let limit="${ok}${std.text.repeat(" ",65536-ok.len())}"
+    assert claude_models_parse_json(limit).is_some()
+    assert claude_models_parse_json("${limit} ").is_none()
+}
+
+test "Claude models preserve discovery priority and require membership for catalog selection" {
+    let base=claude_models_merge(.None)
+    assert base.source=="builtin" && base.models.len()==6
+    for id in ["claude-opus-5-6","claude-sonnet-5-6","claude-opus-5-5",
+        "claude-sonnet-5-5","claude-fable-5-2","claude-haiku-5-5"] {
+        assert claude_model_allowed(id,base)
+    }
+    assert claude_model_dynamic("claude-opus-8") && !claude_model_allowed("claude-opus-8",base)
+    let raw=r#"{"models":[{"id":"claude-opus-8"},{"id":"claude-sonnet-5-5","displayName":"Pinned Sonnet"}]}"#
+    let .Some(found)=claude_models_parse_json(raw) else {assert false;return}
+    found.revision=4
+    found.models.push(ClaudeModelEntry {id:"claude-opus-8"})
+    found.models.push(ClaudeModelEntry {id:"--foo"})
+    assert !claude_model_allowed("--foo",found)
+    let cat=claude_models_merge(.Some(move found))
+    assert cat.source=="cli" && cat.revision==4 && cat.models.len()==7
+    assert cat.models[0].id=="claude-opus-8" && cat.models[1].id=="claude-sonnet-5-5"
+    assert cat.models[2].id==base.models[0].id && claude_model_allowed("claude-opus-8",cat)
+    assert claude_model_label("claude-sonnet-5-5",cat)=="Pinned Sonnet"
+    for entry in base.models {assert claude_model_allowed(entry.id,cat)}
+    assert claude_models_merge(.Some(cat.clone()))==cat
+}
+
+test "Claude models bound discovery before deduplication and retain all fallbacks at capacity" {
+    let ids:Vec<str> = []
+    for i in 0..64 {ids.push("claude-mythos-${i}")}
+    let raw="{\"models\":${std.json.encode(ids)}}"
+    let .Some(found)=claude_models_parse_json(raw) else {assert false;return}
+    assert found.models.len()==64
+    let merged=claude_models_merge(.Some(move found))
+    assert merged.models.len()==70 && claude_models_valid(merged)
+    assert claude_model_allowed("claude-mythos-63",merged) && claude_model_allowed("claude-haiku-5-5",merged)
+    ids.push("claude-mythos-0")
+    assert claude_models_parse_json("{\"models\":${std.json.encode(ids)}}").is_none()
+}
+
+test "Claude models persist canonical revisions and refuse stale writers or a held lock" {
+    provide {std.sys.Host} {
+        let root=sub_scratch()?
+        defer {let _=try std.sys.Fs.remove_tree(root)}
+        let data="${root}/.substrate-blood"
+        let path="${data}/claude-models-v1.json"
+        let cat=claude_models_merge(claude_models_parse_json(r#"{"models":["claude-mythos-7"]}"#))
+        assert claude_models_load(data).is_none()
+        assert claude_models_save(data,mut cat) && cat.revision==1
+        assert sub_artifact(path)?=="${std.json.encode(cat)}\n"
+        let .Some(saved)=claude_models_load(data) else {assert false;return}
+        assert saved==cat && claude_model_allowed("claude-mythos-7",saved)
+        saved.models[0].label="Mythos Seven"
+        assert claude_models_save(data,mut saved) && saved.revision==2
+        assert !claude_models_save(data,mut cat) && cat.revision==1
+        std.sys.Fs.create_dir_mode("${path}.lock",448u32)?
+        assert !claude_models_save(data,mut saved) && saved.revision==2
+        assert claude_models_load(data)==.Some(saved.clone())
+    }
+}
+
+test "Claude models reject corrupt noncanonical oversized and invalid cache files" {
+    provide {std.sys.Host} {
+        let root=sub_scratch()?
+        defer {let _=try std.sys.Fs.remove_tree(root)}
+        let path="${root}/${CLAUDE_MODELS_LEAF}"
+        let cat=claude_models_merge(.None)
+        let zero="${std.json.encode(cat)}\n"
+        assert claude_models_save(root,mut cat)
+        let bad=cat.clone()
+        bad.models[0].id="--model"
+        assert !claude_models_save(root,mut bad)
+        let dupe=cat.clone()
+        dupe.models.push(cat.models[0].clone())
+        assert !claude_models_save(root,mut dupe)
+        for raw in ["{",zero.clone(),std.json.encode(cat),"${std.json.encode(bad)}\n",
+            "${std.json.encode(dupe)}\n",std.text.repeat("x",65537)] {
+            std.sys.write_text(path,raw)?
+            assert claude_models_load(root).is_none() && !claude_models_save(root,mut cat)
+            assert std.sys.Fs.read_text(path)?==raw
+        }
+    }
+}
+
+test "Claude models refuse symlinked roots and valid or dangling symlinked caches" {
+    provide {std.sys.Host} {
+        let root=sub_scratch()?
+        defer {let _=try std.sys.Fs.remove_tree(root)}
+        let data="${root}/private"
+        let alias="${root}/alias"
+        let path="${data}/${CLAUDE_MODELS_LEAF}"
+        let cat=claude_models_merge(.None)
+        assert claude_models_save(data,mut cat)
+        std.sys.Fs.symlink(data,alias)?
+        assert claude_models_load(alias).is_none() && !claude_models_save(alias,mut cat)
+        std.sys.Fs.remove(path)?
+        let outside="${root}/outside"
+        let raw="${std.json.encode(cat)}\n"
+        std.sys.write_text(outside,raw)?
+        std.sys.Fs.symlink(outside,path)?
+        assert claude_models_load(data).is_none() && !claude_models_save(data,mut cat)
+        assert sub_artifact(outside)?==raw
+        std.sys.Fs.remove(outside)?
+        cat.revision=0
+        assert claude_models_load(data).is_none() && !claude_models_save(data,mut cat)
+        assert !std.sys.Fs.exists(outside)?
+    }
+}

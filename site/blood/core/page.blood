@@ -1,0 +1,540 @@
+namespace substrate_landing_core
+
+pub struct RenderContext {
+    pub canonical_url: str,
+    pub download_url: str,
+    pub monorepo_stars: i64,
+    pub monorepo_forks: i64,
+    pub blood_stars: i64,
+    pub blood_forks: i64,
+    pub tracked_views: i64,
+    pub tracked_downloads: i64,
+    pub active_screen: str,
+}
+
+pub fn opt_str_or(obj: std.json.Value, key: str, fallback: str) -> str {
+    let .Some(v) = obj.get_view(key) else { return fallback.clone() }
+    match v.as_str() {
+        .Some(s) => if s.len() > 0u64 { s } else { fallback.clone() },
+        .None => fallback.clone(),
+    }
+}
+
+pub fn opt_i64_or(obj: std.json.Value, key: str, fallback: i64) -> i64 {
+    let .Some(v) = obj.get_view(key) else { return fallback }
+    match v.as_i64() {
+        .Some(n) => n,
+        .None => fallback,
+    }
+}
+
+fn parse_render_context(raw_json: str) -> RenderContext {
+    let base = RenderContext {
+        canonical_url: CANONICAL_URL,
+        download_url: "/api/download",
+        monorepo_stars: MONOREPO_STARS_DEFAULT,
+        monorepo_forks: MONOREPO_FORKS_DEFAULT,
+        blood_stars: BLOOD_STARS_DEFAULT,
+        blood_forks: BLOOD_FORKS_DEFAULT,
+        tracked_views: 0,
+        tracked_downloads: 0,
+        active_screen: "agent-shell",
+    }
+    if raw_json.len() == 0u64 {
+        return base
+    }
+    let val = try { std.json.Value.parse(raw_json)? } catch {
+        std.json.Bad { .. } => return base,
+    }
+    if !val.is_object() {
+        return base
+    }
+    RenderContext {
+        canonical_url: opt_str_or(val, "canonicalUrl", CANONICAL_URL),
+        download_url: opt_str_or(val, "downloadUrl", "/api/download"),
+        monorepo_stars: opt_i64_or(val, "monorepoStars", MONOREPO_STARS_DEFAULT),
+        monorepo_forks: opt_i64_or(val, "monorepoForks", MONOREPO_FORKS_DEFAULT),
+        blood_stars: opt_i64_or(val, "bloodStars", BLOOD_STARS_DEFAULT),
+        blood_forks: opt_i64_or(val, "bloodForks", BLOOD_FORKS_DEFAULT),
+        tracked_views: opt_i64_or(val, "trackedViews", 0),
+        tracked_downloads: opt_i64_or(val, "trackedDownloads", 0),
+        active_screen: opt_str_or(val, "activeScreen", "agent-shell"),
+    }
+}
+
+pub fn push_github_icon(mut b: std.bytes.Bytes) {
+    b.push_str("<svg viewBox=\"0 0 16 16\" fill=\"currentColor\" aria-hidden=\"true\"><path d=\"M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z\"/></svg>")
+}
+
+pub fn push_star_icon(mut b: std.bytes.Bytes) {
+    b.push_str("<svg viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.4\" aria-hidden=\"true\"><path d=\"M8 1.75l1.95 3.95 4.35.63-3.15 3.07.74 4.34L8 11.7l-3.89 2.04.74-4.34L1.7 6.33l4.35-.63L8 1.75z\" stroke-linejoin=\"round\"/></svg>")
+}
+
+pub fn push_fork_icon(mut b: std.bytes.Bytes) {
+    b.push_str("<svg viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.4\" aria-hidden=\"true\"><circle cx=\"4.5\" cy=\"3.5\" r=\"1.6\"/><circle cx=\"11.5\" cy=\"3.5\" r=\"1.6\"/><circle cx=\"8\" cy=\"12.5\" r=\"1.6\"/><path d=\"M4.5 5.1v1.7c0 1.2.9 2.1 2.1 2.1h2.8c1.2 0 2.1-.9 2.1-2.1V5.1M8 8.9v2\" stroke-linecap=\"round\"/></svg>")
+}
+
+pub fn push_download_icon(mut b: std.bytes.Bytes) {
+    b.push_str("<svg viewBox=\"0 0 16 16\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.6\" aria-hidden=\"true\"><path d=\"M8 2.2v8.1m0 0l3.1-3.1M8 10.3L4.9 7.2M2.5 12.8h11\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>")
+}
+
+fn push_telemetry_beacon(mut b: std.bytes.Bytes) {
+    // All UI interactivity (live hero app, agent machine, copy buttons, tabs, theme switcher)
+    // is driven by anomalyco/blood-web (blood-boot.min.js + blood-tap.min.js + substrate-islands.wasm).
+    // This tiny beacon records first-party aggregate counters to /api/track with 0 cookies.
+    b.push_str(r#"<script>
+(function(){
+  function send(ev,tgt){
+    try{
+      var p=JSON.stringify({event:ev,target:tgt||"",path:location.pathname||"/",referrerHost:document.referrer?(new URL(document.referrer).hostname||""):"",arch:"macos-arm64",build:138});
+      if(navigator.sendBeacon){navigator.sendBeacon("/api/track",new Blob([p],{type:"application/json"}));}
+      else{fetch("/api/track",{method:"POST",headers:{"content-type":"application/json"},body:p,keepalive:true}).catch(function(){});}
+    }catch(_){}
+  }
+  send("page_view","landing");
+  document.addEventListener("click",function(e){
+    var el=e.target&&e.target.closest?e.target.closest("[data-track-event]"):null;
+    if(el){send(el.getAttribute("data-track-event"),el.getAttribute("data-track-target")||"");}
+  });
+})();
+</script>"#)
+}
+
+pub fn render_landing_page(raw_ctx_json: str) -> str {
+    let ctx = parse_render_context(raw_ctx_json)
+    let screens = showcase_screens()
+    let hero_island_html = substrate_islands.render_hero_ssr()
+    let machine_island_html = substrate_islands.render_machine_ssr()
+
+    let blood_stars_txt = format_count(ctx.blood_stars)
+    let blood_forks_txt = format_count(ctx.blood_forks)
+    let mono_stars_txt = format_count(ctx.monorepo_stars)
+    let mono_forks_txt = format_count(ctx.monorepo_forks)
+    let show_mono_counts = ctx.monorepo_stars >= 10
+    let tests_txt = format_count(NATIVE_TEST_COUNT)
+
+    let verify_cmd = "shasum -a 256 Substrate-Blood-138.zip && spctl --assess --type execute --verbose \"Substrate Blood.app\""
+
+    let b = std.bytes.Bytes.new()
+    b.push_str("<!doctype html>\n<html lang=\"en\" data-theme=\"dark\">\n<head>\n")
+    b.push_str("<meta charset=\"utf-8\" />\n")
+    b.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n")
+    b.push_str("<title>Substrate · Native macOS Agent Workspace, Written in Blood</title>\n")
+    b.push_str("<meta name=\"description\" content=\"Download Substrate Blood 138 (Blood v0.0.26) for macOS Apple Silicon. A native Metal agent workspace written in Blood with live Business Spaces, @ mentions, visual automations, Orca and OpenBot migration, and a 24-bit terminal.\" />\n")
+    b.push_str("<link rel=\"canonical\" href=\"")
+    push_html_escaped(mut b, ctx.canonical_url)
+    b.push_str("\" />\n")
+    b.push_str("<link rel=\"alternate\" type=\"text/plain\" href=\"/llms.txt\" title=\"Substrate AI-First Docs (llms.txt)\" />\n")
+    b.push_str("<link rel=\"preload\" href=\"/bw/substrate-islands.wasm\" as=\"fetch\" type=\"application/wasm\" crossorigin />\n")
+    b.push_str("<meta property=\"og:type\" content=\"website\" />\n")
+    b.push_str("<meta property=\"og:title\" content=\"Substrate · Your local agent fleet, written in Blood\" />\n")
+    b.push_str("<meta property=\"og:description\" content=\"Native Metal agent workspace compiled on Blood v0.0.26. Apple-notarized Build 138 for macOS Apple Silicon with interactive blood-web WASM demo.\" />\n")
+    b.push_str("<meta property=\"og:url\" content=\"")
+    push_html_escaped(mut b, ctx.canonical_url)
+    b.push_str("\" />\n")
+    b.push_str("<meta property=\"og:image\" content=\"")
+    push_html_escaped(mut b, ctx.canonical_url)
+    b.push_str("/screens/agent-shell.png\" />\n")
+    b.push_str("<link rel=\"icon\" type=\"image/png\" href=\"/brand/canon-128.png\" />\n")
+    b.push_str("<style>")
+    b.push_str(render_styles())
+    b.push_str("</style>\n")
+    // anomalyco/blood-web Tier 1 (blood-tap) + Tier 2 (blood-boot) zero-user-JS runtimes
+    b.push_str("<script defer src=\"/bw/blood-tap.min.js\"></script>\n")
+    b.push_str("<script type=\"module\" src=\"/bw/blood-boot.min.js\"></script>\n")
+    b.push_str("</head>\n<body>\n")
+
+    b.push_str("<a class=\"skip-link\" href=\"#main\">Skip to content</a>\n")
+
+    // Sticky Obsidian Studio Header
+    b.push_str("<header class=\"site-header\">\n<div class=\"wrap nav-bar\">\n")
+    b.push_str("<a class=\"brand\" href=\"#top\">\n")
+    b.push_str("<img src=\"/brand/canon-128.png\" alt=\"\" width=\"26\" height=\"26\" />\n")
+    b.push_str("<span>Substrate</span>\n")
+    b.push_str("<span class=\"brand-version\">Build ")
+    b.push_str("${BUILD_NUMBER}")
+    b.push_str("</span>\n</a>\n")
+
+    b.push_str("<nav class=\"nav-links\" aria-label=\"Primary\">\n")
+    b.push_str("<a href=\"#teammates\">Teammates</a>\n")
+    b.push_str("<a href=\"#machine\">Agent machine</a>\n")
+    b.push_str("<a href=\"#screens\">Metal captures</a>\n")
+    b.push_str("<a href=\"#compare\">Compare</a>\n")
+    b.push_str("<a href=\"#verify\">Verify</a>\n")
+    b.push_str("<a href=\"/docs\">Docs</a>\n")
+    b.push_str("</nav>\n")
+
+    b.push_str("<div class=\"nav-actions\">\n")
+    b.push_str("<div class=\"theme-toggle\" role=\"group\" aria-label=\"Color theme\">\n")
+    b.push_str("<button type=\"button\" class=\"theme-btn\" data-bw-tap=\"doc-attr\" data-bw-name=\"data-theme\" data-bw-value=\"dark\" data-bw-remember=\"1\">Dark</button>\n")
+    b.push_str("<button type=\"button\" class=\"theme-btn\" data-bw-tap=\"doc-attr\" data-bw-name=\"data-theme\" data-bw-value=\"light\" data-bw-remember=\"1\">Light</button>\n")
+    b.push_str("</div>\n")
+    b.push_str("<a class=\"btn btn-secondary btn-sm\" href=\"")
+    b.push_str(MONOREPO_URL)
+    b.push_str("\" target=\"_blank\" rel=\"noopener noreferrer\" data-track-event=\"github_star_click\" data-track-target=\"header-monorepo\">\n")
+    push_github_icon(mut b)
+    b.push_str("<span>GitHub</span></a>\n")
+    b.push_str("<a class=\"btn btn-primary btn-sm\" href=\"")
+    push_html_escaped(mut b, ctx.download_url)
+    b.push_str("\" data-track-event=\"download_click\" data-track-target=\"header-primary\">\n")
+    push_download_icon(mut b)
+    b.push_str("<span>Download</span></a>\n")
+    b.push_str("</div>\n</div>\n")
+
+    b.push_str("<nav class=\"mobile-nav\" aria-label=\"Section shortcuts\">\n")
+    b.push_str("<a href=\"#teammates\">Teammates</a>\n")
+    b.push_str("<a href=\"#machine\">Machine</a>\n")
+    b.push_str("<a href=\"#compare\">Compare</a>\n")
+    b.push_str("<a href=\"#verify\">Verify</a>\n")
+    b.push_str("<a href=\"/docs\">Docs</a>\n")
+    b.push_str("</nav>\n</header>\n")
+
+    b.push_str("<main id=\"main\">\n")
+
+    // 1. Monumental Centered Hero + Live Blood WASM Desktop Workspace
+    b.push_str("<section id=\"top\" class=\"hero\">\n<div class=\"wrap\">\n")
+    b.push_str("<div class=\"hero-head\">\n")
+    b.push_str("<span class=\"hero-eyebrow\"><span class=\"eyebrow-dot\"></span>Apple Silicon · Build ")
+    b.push_str("${BUILD_NUMBER}")
+    b.push_str(" (")
+    b.push_str(APP_VERSION)
+    b.push_str(") · Live blood-web WASM</span>\n")
+    b.push_str("<h1>Your local agent fleet, written in Blood.</h1>\n")
+    b.push_str("<p class=\"hero-sub\">Run Codex and Claude teammates in isolated Business Spaces on macOS Metal. Zero Electron, read-only migration from Orca.dev and OpenBot, and ")
+    b.push_str(tests_txt)
+    b.push_str(" native Blood tests.</p>\n")
+    b.push_str("<div class=\"hero-actions\">\n")
+    b.push_str("<a class=\"btn btn-primary\" href=\"")
+    push_html_escaped(mut b, ctx.download_url)
+    b.push_str("\" data-track-event=\"download_click\" data-track-target=\"hero-primary\">\n")
+    push_download_icon(mut b)
+    b.push_str("<span>Download for macOS</span><span class=\"btn-meta\">")
+    b.push_str(ARCHIVE_SIZE_LABEL)
+    b.push_str("</span></a>\n")
+    b.push_str("<a class=\"btn btn-secondary\" href=\"/docs\">AI-first docs</a>\n")
+    b.push_str("<a class=\"btn btn-secondary\" href=\"")
+    b.push_str(MONOREPO_URL)
+    b.push_str("\" target=\"_blank\" rel=\"noopener noreferrer\" data-track-event=\"github_star_click\" data-track-target=\"hero-github\">\n")
+    push_github_icon(mut b)
+    b.push_str("<span>View on GitHub</span></a>\n")
+    b.push_str("</div>\n")
+    b.push_str("<div class=\"hero-proof\">macOS 14+ Apple Silicon · Developer ID notarized · Try the live Blood 0.0.26 WASM workspace below</div>\n")
+    b.push_str("</div>\n")
+
+    b.push_str("<div class=\"hero-island-wrap\">\n")
+    b.push_str(hero_island_html)
+    b.push_str("\n</div>\n</div>\n</section>\n")
+
+    // 2. Needle-Felted Teammates Showcase (Rivaling Orca Bots)
+    b.push_str("<section id=\"teammates\" class=\"section\">\n<div class=\"wrap\">\n")
+    b.push_str("<div class=\"mascot-peeks\" aria-hidden=\"true\">\n")
+    b.push_str("<img src=\"/brand/canon-128.png\" alt=\"\" width=\"68\" height=\"68\" />\n")
+    b.push_str("<img src=\"/brand/flick-128.png\" alt=\"\" width=\"68\" height=\"68\" />\n")
+    b.push_str("<img src=\"/brand/nib-128.png\" alt=\"\" width=\"68\" height=\"68\" />\n")
+    b.push_str("<img src=\"/brand/loupe-128.png\" alt=\"\" width=\"68\" height=\"68\" />\n")
+    b.push_str("</div>\n")
+    b.push_str("<div class=\"teammates-shell\">\n")
+    b.push_str("<div class=\"teammates-copy\">\n")
+    b.push_str("<h2>Your local AI teammates, never trapped in one tab.</h2>\n")
+    b.push_str("<p>Every teammate carries its own <code class=\"inline-code\">SOUL.md</code> role, searchable Direct and Bundled <code class=\"inline-code\">SKILL.md</code> packs, Keychain-isolated read-only connectors, and explicit approval guardrails.</p>\n")
+    b.push_str("<p>Consult up to six teammates in parallel waves of three, or switch Spaces (<code class=\"inline-code\">[HD] Half Dozen ▾</code>) with lossless per-Space state checkpointing.</p>\n")
+    b.push_str("<div class=\"teammates-links\">\n")
+    b.push_str("<a href=\"/docs/spaces\">Explore Business Spaces ↗</a>\n")
+    b.push_str("<a href=\"/docs/migration\">Migrate from Orca or OpenBot ↗</a>\n")
+    b.push_str("</div>\n</div>\n")
+    b.push_str("<div class=\"teammate-cards\">\n")
+    b.push_str("<article class=\"teammate-card\"><div class=\"teammate-top\"><img src=\"/brand/canon-128.png\" alt=\"Canon\" width=\"34\" height=\"34\" /><div><strong>Canon</strong><span>Architecture · Blood core</span></div></div><p>Leads implementation, runs Blood checks, and coordinates parallel teammate waves across repositories.</p></article>\n")
+    b.push_str("<article class=\"teammate-card\"><div class=\"teammate-top\"><img src=\"/brand/flick-128.png\" alt=\"Flick\" width=\"34\" height=\"34\" /><div><strong>Flick</strong><span>Motion · Metal polish</span></div></div><p>Audits compact 550x460 and wide 1440x900 captures, typography rhythm, and 900ms anti-flash shell behavior.</p></article>\n")
+    b.push_str("<article class=\"teammate-card\"><div class=\"teammate-top\"><img src=\"/brand/nib-128.png\" alt=\"Nib\" width=\"34\" height=\"34\" /><div><strong>Nib</strong><span>Editorial · Docs &amp; llms.txt</span></div></div><p>Maintains operator migration guides, clean Markdown docs, and AI-native MCP endpoints with zero slop.</p></article>\n")
+    b.push_str("<article class=\"teammate-card\"><div class=\"teammate-top\"><img src=\"/brand/loupe-128.png\" alt=\"Loupe\" width=\"34\" height=\"34\" /><div><strong>Loupe</strong><span>Critique · Release gate</span></div></div><p>Runs independent zero-context visual and security checks before Developer ID signing and notarization.</p></article>\n")
+    b.push_str("</div>\n</div>\n</div>\n</section>\n")
+
+    // 3. Island 2: Meet the Blood Agent Machine (Rivaling OpenBot's machine + Orca's bento)
+    b.push_str("<section id=\"machine\" class=\"section\">\n<div class=\"wrap\">\n")
+    b.push_str("<div class=\"section-head\">\n")
+    b.push_str("<h2>Meet the Blood agent machine.</h2>\n")
+    b.push_str("<p>Click any control below. Every state change runs inside a zero-import Blood 0.0.26 WebAssembly module hydrated in place by <code class=\"inline-code\">anomalyco/blood-web</code>.</p>\n")
+    b.push_str("</div>\n")
+    b.push_str(machine_island_html)
+    b.push_str("\n</div>\n</section>\n")
+
+    // 4. Authentic Metal Captures Gallery (Zero-WASM blood-tap Tier 1 tabs!)
+    b.push_str("<section id=\"screens\" class=\"section\">\n<div class=\"wrap\">\n")
+    b.push_str("<div class=\"section-head\">\n")
+    b.push_str("<h2>Inspect the real Build ")
+    b.push_str("${BUILD_NUMBER}")
+    b.push_str(" Metal captures.</h2>\n")
+    b.push_str("<p>Unretouched screenshots rendered directly by the Apple-notarized macOS Metal app. Switch instantly with zero-WASM declarative <code class=\"inline-code\">blood-tap</code> tabs.</p>\n")
+    b.push_str("</div>\n")
+
+    b.push_str("<div class=\"tabs-row\" role=\"tablist\" aria-label=\"Real Metal captures\">\n")
+    for i in 0u64..screens.len() {
+        let sc = screens[i]
+        let is_first = i == 0u64
+        b.push_str("<button type=\"button\" class=\"tab-btn\" role=\"tab\" data-bw-tap=\"tab\" data-bw-group=\"metal-screens\" data-bw-panel=\"")
+        b.push_str(sc.id)
+        b.push_str("\" aria-selected=\"")
+        b.push_str(if is_first { "true" } else { "false" })
+        b.push_str("\" data-track-event=\"screen_select\" data-track-target=\"")
+        b.push_str(sc.id)
+        b.push_str("\">")
+        b.push_str(sc.label)
+        b.push_str("</button>\n")
+    }
+    b.push_str("</div>\n")
+
+    for i in 0u64..screens.len() {
+        let sc = screens[i]
+        let is_first = i == 0u64
+        b.push_str("<div class=\"capture-panel\" role=\"tabpanel\" data-bw-panel-group=\"metal-screens\" data-bw-panel-id=\"")
+        b.push_str(sc.id)
+        b.push_str("\"")
+        if !is_first { b.push_str(" hidden") }
+        b.push_str(">\n<div class=\"capture-grid\">\n")
+        b.push_str("<div class=\"capture-frame\"><img src=\"")
+        b.push_str(sc.src)
+        b.push_str("\" alt=\"")
+        push_html_escaped(mut b, sc.alt)
+        b.push_str("\" width=\"1120\" height=\"740\" loading=\"eager\" decoding=\"async\" /></div>\n")
+        b.push_str("<aside class=\"capture-aside\">\n<div>\n<h3>")
+        push_html_escaped(mut b, sc.title)
+        b.push_str("</h3>\n<p style=\"margin-top:8px\">")
+        push_html_escaped(mut b, sc.caption)
+        b.push_str("</p>\n</div>\n")
+        b.push_str("<dl class=\"spec-list\">\n")
+        b.push_str("<div class=\"spec-row\"><dt>Surface</dt><dd>")
+        push_html_escaped(mut b, sc.spec_surface)
+        b.push_str("</dd></div>\n<div class=\"spec-row\"><dt>Behavior</dt><dd>")
+        push_html_escaped(mut b, sc.spec_behavior)
+        b.push_str("</dd></div>\n<div class=\"spec-row\"><dt>Rendering</dt><dd>")
+        push_html_escaped(mut b, sc.spec_render)
+        b.push_str("</dd></div>\n</dl>\n")
+        b.push_str("<ul class=\"capture-points\"><li>")
+        push_html_escaped(mut b, sc.point_one)
+        b.push_str("</li><li>")
+        push_html_escaped(mut b, sc.point_two)
+        b.push_str("</li></ul>\n</aside>\n</div>\n</div>\n")
+    }
+    b.push_str("</div>\n</section>\n")
+
+    // 5. Honest Comparison: Substrate Blood vs Orca.dev vs OpenBot
+    b.push_str("<section id=\"compare\" class=\"section\">\n<div class=\"wrap\">\n")
+    b.push_str("<div class=\"section-head\">\n")
+    b.push_str("<h2>Built in Blood from Metal to the edge.</h2>\n")
+    b.push_str("<p>How Substrate Blood 138 compares alongside Orca.dev and CopilotKit OpenBot, and why switching takes one read-only command.</p>\n")
+    b.push_str("</div>\n")
+    b.push_str("<div class=\"compare-wrap\">\n<table class=\"compare-table\">\n<thead><tr><th>Capability</th><th class=\"col-sub\">Substrate Blood 138</th><th>Orca.dev</th><th>OpenBot</th></tr></thead>\n<tbody>\n")
+    b.push_str("<tr><td>Desktop engine</td><td class=\"col-sub\"><strong>Native Blood + macOS Metal</strong> (0 MB Electron, 0 Chromium)</td><td>Electron + WebGL terminals</td><td>Electron / local Docker backend</td></tr>\n")
+    b.push_str("<tr><td>Workspace isolation</td><td class=\"col-sub\"><strong>Business Spaces + Clean Switch Boundary</strong> (isolated per-Space state/, zero leak guard)</td><td>Git worktrees &amp; pods</td><td>Sandboxed workspaces &amp; skins</td></tr>\n")
+    b.push_str("<tr><td>Migration</td><td class=\"col-sub\"><strong>Built-in read-only Migration Studio + CLI</strong> for both Orca.dev &amp; OpenBot with SHA-256 rollback</td><td>Native workspace format</td><td>OpenBot DB / JSON export</td></tr>\n")
+    b.push_str("<tr><td>Credentials &amp; safety</td><td class=\"col-sub\"><strong>macOS Keychain</strong>, 0 copied migration secrets, Immutable safety floor, 15 read-only connectors</td><td>BYOS accounts + MCP</td><td>BYOM + CEL policy engine + AG-UI</td></tr>\n")
+    b.push_str("<tr><td>Terminal &amp; ergonomics</td><td class=\"col-sub\"><strong>900ms anti-flash drawer</strong>, 24-bit Metal PTY, @ mentions, / skills, mid-turn queue (8)</td><td>Split terminals, diff review, mobile app</td><td>Container shell, routines, team channels</td></tr>\n")
+    b.push_str("<tr><td>AI-first web &amp; docs</td><td class=\"col-sub\"><strong>Pure Blood 0.0.26 Wasm</strong> (<code class=\"inline-code\">blood-web</code>), <code class=\"inline-code\">/llms.txt</code>, <code class=\"inline-code\">Accept: text/markdown</code>, live <code class=\"inline-code\">POST /mcp</code></td><td>Web docs &amp; CLI</td><td>Web docs &amp; guides</td></tr>\n")
+    b.push_str("</tbody>\n</table>\n</div>\n</div>\n</section>\n")
+
+    // 6. Verify Download + GitHub Stack (monorepo + blood + blood-web) + Tracking + FAQ
+    b.push_str("<section id=\"verify\" class=\"section\">\n<div class=\"wrap\">\n")
+    b.push_str("<div class=\"section-head\">\n")
+    b.push_str("<h2>Verify Build ")
+    b.push_str("${BUILD_NUMBER}")
+    b.push_str(" and inspect the Blood stack.</h2>\n")
+    b.push_str("<p>Every release carries an Apple notarization receipt, a SHA-256 digest, and open-source links so you can inspect, star, or fork the entire stack.</p>\n")
+    b.push_str("</div>\n")
+
+    b.push_str("<div class=\"arch-grid\">\n")
+
+    // Left: Verification card with blood-tap Copy buttons (0 user JS!)
+    b.push_str("<div class=\"verify-card\">\n<div class=\"verify-head\">\n<div>\n")
+    b.push_str("<h3>Build ")
+    b.push_str("${BUILD_NUMBER}")
+    b.push_str(" verification receipt</h3>\n")
+    b.push_str("<p>Confirm the archive digest and Gatekeeper staple before moving Substrate Blood.app into Applications.</p>\n")
+    b.push_str("</div>\n")
+    b.push_str("<button type=\"button\" class=\"copy-btn\" data-bw-tap=\"copy\" data-bw-copy=\"")
+    push_html_escaped(mut b, verify_cmd)
+    b.push_str("\" data-bw-done=\"Copied\" data-track-event=\"checksum_copy\" data-track-target=\"verify-cmds\">Copy commands</button>\n")
+    b.push_str("</div>\n")
+
+    b.push_str("<pre class=\"code-block\" aria-label=\"Terminal verification commands\"><code>")
+    b.push_str("<span class=\"tok-dim\">$</span> shasum -a 256 ")
+    b.push_str(ARCHIVE_NAME)
+    b.push_str("\n<span class=\"tok-green\">abab0c1bdb16c537...de406e40</span>  ")
+    b.push_str(ARCHIVE_NAME)
+    b.push_str("\n\n<span class=\"tok-dim\">$</span> spctl --assess --type execute --verbose \"Substrate Blood.app\"")
+    b.push_str("\n<span class=\"tok-green\">accepted · source=Notarized Developer ID</span></code></pre>\n")
+
+    b.push_str("<div class=\"checksum-row\">\n")
+    b.push_str("<code id=\"sha-value\">")
+    b.push_str(ARCHIVE_SHA256)
+    b.push_str("</code>\n")
+    b.push_str("<button type=\"button\" class=\"copy-btn\" data-bw-tap=\"copy\" data-bw-copy=\"")
+    b.push_str(ARCHIVE_SHA256)
+    b.push_str("\" data-bw-done=\"Copied\" data-track-event=\"checksum_copy\" data-track-target=\"build-138-sha\">Copy SHA-256</button>\n")
+    b.push_str("</div>\n")
+
+    b.push_str("<dl class=\"receipt-list\">\n")
+    b.push_str("<div><dt>Version</dt><dd>")
+    b.push_str(APP_VERSION)
+    b.push_str(" (Build ")
+    b.push_str("${BUILD_NUMBER}")
+    b.push_str(")</dd></div>\n")
+    b.push_str("<div><dt>Signing team</dt><dd>")
+    b.push_str(SIGNING_TEAM_ID)
+    b.push_str("</dd></div>\n")
+    b.push_str("<div><dt>Apple notarization ID</dt><dd>")
+    b.push_str(NOTARIZATION_ID)
+    b.push_str("</dd></div>\n")
+    b.push_str("<div><dt>Release manifest</dt><dd><a href=\"/api/release\">/api/release ↗</a></dd></div>\n")
+    b.push_str("</dl>\n</div>\n")
+
+    // Right: 3 Open Source GitHub Repo Cards (monorepo + blood + blood-web)
+    b.push_str("<div class=\"repo-stack\">\n")
+
+    b.push_str("<article class=\"repo-card\">\n<div class=\"repo-title-row\">\n")
+    push_github_icon(mut b)
+    b.push_str("<a class=\"repo-name\" href=\"")
+    b.push_str(MONOREPO_URL)
+    b.push_str("\" target=\"_blank\" rel=\"noopener noreferrer\" data-track-event=\"github_star_click\" data-track-target=\"card-monorepo\">")
+    b.push_str(MONOREPO_SLUG)
+    b.push_str("</a></div>\n")
+    b.push_str("<p class=\"repo-desc\">Open-source Substrate desktop app (native macOS Metal in Blood v0.0.26) and this blood-web WASM landing &amp; AI-first docs site. Star, fork, or open a PR.</p>\n")
+    b.push_str("<div class=\"repo-actions\">\n")
+    b.push_str("<a class=\"gh-pill\" href=\"")
+    b.push_str(MONOREPO_URL)
+    b.push_str("\" target=\"_blank\" rel=\"noopener noreferrer\" data-track-event=\"github_star_click\" data-track-target=\"card-monorepo\">")
+    push_star_icon(mut b)
+    b.push_str("<span>Star repository</span>")
+    if show_mono_counts {
+        b.push_str("<span class=\"pill-count\">")
+        b.push_str(mono_stars_txt)
+        b.push_str("</span>")
+    }
+    b.push_str("</a>\n<a class=\"gh-pill\" href=\"")
+    b.push_str(MONOREPO_FORK_URL)
+    b.push_str("\" target=\"_blank\" rel=\"noopener noreferrer\" data-track-event=\"github_fork_click\" data-track-target=\"card-monorepo\">")
+    push_fork_icon(mut b)
+    b.push_str("<span>Fork repository</span>")
+    if show_mono_counts {
+        b.push_str("<span class=\"pill-count\">")
+        b.push_str(mono_forks_txt)
+        b.push_str("</span>")
+    }
+    b.push_str("</a>\n</div>\n</article>\n")
+
+    b.push_str("<article class=\"repo-card\">\n<div class=\"repo-title-row\">\n")
+    push_github_icon(mut b)
+    b.push_str("<a class=\"repo-name\" href=\"")
+    b.push_str(BLOOD_REPO_URL)
+    b.push_str("\" target=\"_blank\" rel=\"noopener noreferrer\" data-track-event=\"github_star_click\" data-track-target=\"card-blood\">")
+    b.push_str(BLOOD_REPO_SLUG)
+    b.push_str("</a></div>\n")
+    b.push_str("<p class=\"repo-desc\">The Blood programming language. Explicit capability sets, native macOS Metal compilation, and zero-import WebAssembly.</p>\n")
+    b.push_str("<div class=\"repo-actions\">\n")
+    b.push_str("<a class=\"gh-pill\" href=\"")
+    b.push_str(BLOOD_REPO_URL)
+    b.push_str("\" target=\"_blank\" rel=\"noopener noreferrer\" data-track-event=\"github_star_click\" data-track-target=\"card-blood\">")
+    push_star_icon(mut b)
+    b.push_str("<span>Star Blood</span><span class=\"pill-count\">")
+    b.push_str(blood_stars_txt)
+    b.push_str("</span></a>\n<a class=\"gh-pill\" href=\"")
+    b.push_str(BLOOD_REPO_FORK_URL)
+    b.push_str("\" target=\"_blank\" rel=\"noopener noreferrer\" data-track-event=\"github_fork_click\" data-track-target=\"card-blood\">")
+    push_fork_icon(mut b)
+    b.push_str("<span>Fork Blood</span><span class=\"pill-count\">")
+    b.push_str(blood_forks_txt)
+    b.push_str("</span></a>\n</div>\n</article>\n")
+
+    b.push_str("<article class=\"repo-card\">\n<div class=\"repo-title-row\">\n")
+    push_github_icon(mut b)
+    b.push_str("<a class=\"repo-name\" href=\"")
+    b.push_str(BLOOD_WEB_REPO_URL)
+    b.push_str("\" target=\"_blank\" rel=\"noopener noreferrer\" data-track-event=\"github_star_click\" data-track-target=\"card-blood-web\">")
+    b.push_str(BLOOD_WEB_REPO_SLUG)
+    b.push_str("</a></div>\n")
+    b.push_str("<p class=\"repo-desc\">Unified Blood web framework powering the live zero-import wasm32 islands and declarative blood-tap controls on this page.</p>\n")
+    b.push_str("<div class=\"repo-actions\">\n")
+    b.push_str("<a class=\"gh-pill\" href=\"")
+    b.push_str(BLOOD_WEB_REPO_URL)
+    b.push_str("\" target=\"_blank\" rel=\"noopener noreferrer\" data-track-event=\"github_star_click\" data-track-target=\"card-blood-web\">")
+    push_star_icon(mut b)
+    b.push_str("<span>Star blood-web</span></a>\n<a class=\"gh-pill\" href=\"")
+    b.push_str(BLOOD_WEB_FORK_URL)
+    b.push_str("\" target=\"_blank\" rel=\"noopener noreferrer\" data-track-event=\"github_fork_click\" data-track-target=\"card-blood-web\">")
+    push_fork_icon(mut b)
+    b.push_str("<span>Fork blood-web</span></a>\n</div>\n</article>\n")
+
+    b.push_str("</div>\n</div>\n")
+
+    // First-party tracking bar
+    b.push_str("<div class=\"telemetry-bar\" aria-label=\"First-party download tracking\">\n<div>\n")
+    b.push_str("<h3>First-party edge tracking, validated in Blood</h3>\n")
+    b.push_str("<p>Page views, downloads, checksum copies, and GitHub clicks post aggregate events to <code class=\"inline-code\">/api/track</code>.</p>\n")
+    b.push_str("</div>\n<div class=\"telemetry-right\">\n")
+    b.push_str("<span class=\"telemetry-facts\">0 cookies · 0 third-party scripts</span>\n")
+    b.push_str("<a class=\"btn btn-secondary btn-sm\" href=\"/api/stats\">Inspect JSON ↗</a>\n")
+    b.push_str("</div>\n</div>\n")
+
+    // Build 138 release notes
+    b.push_str("<details id=\"release-notes-details\" class=\"release-details\">\n<summary>Build ")
+    b.push_str("${BUILD_NUMBER}")
+    b.push_str(" release notes (")
+    b.push_str(RELEASE_DATE)
+    b.push_str(")</summary>\n<ul class=\"release-notes-list\">\n")
+    b.push_str("<li>Full Blood v0.0.26 native toolchain upgrade: 1,572/1,572 native Blood tests passing, smaller 9.4 MB native Metal binary, and sharper glyph/hairline rendering.</li>\n")
+    b.push_str("<li>In-app Automation authoring (+ New automation, Edit, Delete, visual schedule presets) and direct Workspace Memory authoring with N/512 byte counter and All / Direct / Via bot filters.</li>\n")
+    b.push_str("<li>Inline composer model &amp; effort picker (model ▾), live @ bot mention autocomplete with shared ↑/↓/Tab/Enter cursor alongside / skills, and contextual skill-derived starter cards.</li>\n")
+    b.push_str("<li>Unified Settings &amp; Keyboard Shortcuts sheet (⌘, / ⌘/), Activity Inbox keyboard triage (⌘1-4, ↑/↓/↵), live Space switching ([HD] Half Dozen ▾), and read-only Orca/OpenBot Migration Studio.</li>\n")
+    b.push_str("</ul>\n</details>\n")
+
+    // Concise FAQ (native <details name="faq">, 0 JS)
+    b.push_str("<div class=\"faq-list\" style=\"margin-top:24px\">\n")
+    b.push_str("<details class=\"faq-item\" name=\"faq\"><summary>Can I migrate from Orca.dev or OpenBot without touching my existing setup?</summary><p>Yes. Migration Studio and the native CLI open source folders and SQLite databases strictly read-only (<code class=\"inline-code\">mode=ro&amp;immutable=1</code>), strip all credentials, pause imported automations, and write a SHA-256 receipt so <code class=\"inline-code\">--migrate-rollback</code> can undo every imported item cleanly.</p></details>\n")
+    b.push_str("<details class=\"faq-item\" name=\"faq\"><summary>How much of this website actually runs in Blood?</summary><p>Every page, documentation guide, search endpoint, MCP server, and both interactive browser widgets (the Hero Workspace and Agent Machine) are written in Blood 0.0.26 (<code class=\"inline-code\">caps: []</code>) compiled to zero-import <code class=\"inline-code\">wasm32-unknown-unknown</code> using <code class=\"inline-code\">anomalyco/blood-web</code>.</p></details>\n")
+    b.push_str("<details class=\"faq-item\" name=\"faq\"><summary>How can my coding agent read the docs?</summary><p>Fetch <code class=\"inline-code\">/llms.txt</code>, <code class=\"inline-code\">/llms-full.txt</code>, any <code class=\"inline-code\">/docs/&lt;slug&gt;.md</code> URL, send <code class=\"inline-code\">Accept: text/markdown</code>, or point any MCP client at <code class=\"inline-code\">POST https://substrate.createsomething.agency/mcp</code>.</p></details>\n")
+    b.push_str("</div>\n</div>\n</section>\n")
+
+    // Closing CTA Band
+    b.push_str("<section class=\"closing-band\">\n<div class=\"wrap closing-row\">\n<div class=\"closing-copy\">\n")
+    b.push_str("<h2>Ready for a native Blood workspace?</h2>\n")
+    b.push_str("<p>Download Apple-notarized Build ")
+    b.push_str("${BUILD_NUMBER}")
+    b.push_str(" for Apple Silicon or inspect the source on GitHub.</p>\n")
+    b.push_str("</div>\n<div class=\"closing-actions\">\n")
+    b.push_str("<a class=\"btn btn-primary\" href=\"")
+    push_html_escaped(mut b, ctx.download_url)
+    b.push_str("\" data-track-event=\"download_click\" data-track-target=\"closing-cta\">")
+    push_download_icon(mut b)
+    b.push_str("<span>Download Build ")
+    b.push_str("${BUILD_NUMBER}")
+    b.push_str("</span></a>\n<a class=\"btn btn-secondary\" href=\"/docs\">Read AI-first docs</a>\n")
+    b.push_str("</div>\n</div>\n</section>\n</main>\n")
+
+    // Footer
+    b.push_str("<footer class=\"site-footer\">\n<div class=\"wrap footer-row\">\n")
+    b.push_str("<span>Substrate by <a href=\"https://createsomething.agency\">CREATE SOMETHING</a> · Rendered by Blood ")
+    b.push_str(BLOOD_TOOLCHAIN)
+    b.push_str(" + blood-web Wasm on Webflow Cloud</span>\n")
+    b.push_str("<div class=\"footer-links\">\n")
+    b.push_str("<a href=\"")
+    push_html_escaped(mut b, ctx.download_url)
+    b.push_str("\" data-track-event=\"download_click\" data-track-target=\"footer\">Download</a>\n")
+    b.push_str("<a href=\"")
+    b.push_str(MONOREPO_URL)
+    b.push_str("\" target=\"_blank\" rel=\"noopener noreferrer\">GitHub</a>\n")
+    b.push_str("<a href=\"")
+    b.push_str(BLOOD_REPO_URL)
+    b.push_str("\" target=\"_blank\" rel=\"noopener noreferrer\">Blood</a>\n")
+    b.push_str("<a href=\"")
+    b.push_str(BLOOD_WEB_REPO_URL)
+    b.push_str("\" target=\"_blank\" rel=\"noopener noreferrer\">blood-web</a>\n")
+    b.push_str("<a href=\"/docs\">Docs</a>\n")
+    b.push_str("<a href=\"/llms.txt\">llms.txt</a>\n")
+    b.push_str("<a href=\"/mcp\">MCP</a>\n")
+    b.push_str("<a href=\"/api/release\">Manifest</a>\n")
+    b.push_str("<a href=\"/api/stats\">Stats</a>\n")
+    b.push_str("</div>\n</div>\n</footer>\n")
+
+    push_telemetry_beacon(mut b)
+    b.push_str("\n</body>\n</html>\n")
+    bytes_to_str(move b)
+}

@@ -1,0 +1,126 @@
+namespace substrate
+
+enum PickOp {Open,Cancel,Dismiss,Query(str),Search,Choose(bool,u64),Toggle(u64),All,Latest,Back,Attach}
+struct ChatPicker {
+    open:bool=false
+    saved:PickerSaved=PickerSaved {}
+    live:Vec<PickerSource>=[]
+    source:Option<PickerSource>=.None
+    chosen:Vec<bool>=[]
+    note:str=""
+}
+struct ContextReceipt {line:u64,request:u64,title:str,accepted:bool=false}
+
+fn record_context(mut b:BotChat,id:u64) {
+    if !b.attachment.data.is_empty() {b.receipts.push(ContextReceipt {line:id,request:b.requests+1,title:b.attachment.title.clone()})}
+}
+fn confirm_context(mut b:BotChat) {
+    let n=b.receipts.len()
+    if n>0 && b.requests>0 && b.receipts[n-1].request==b.requests {b.receipts[n-1].accepted=true}
+}
+fn picker_eligible(s:State) -> bool {
+    let b=s.bot
+    s.fleet_session && b.opened && !b.leaving && !s.aside.shown && !s.compact.open &&
+        fleet_route(b) && !quick_chat(b) && !b.uncertain && !b.verification_done &&
+        (b.stage==.Ready || b.stage==.Completed) && b.requests<turn_limit(b) && b.lines.len()<FLEET_ARCHIVE_LINES &&
+        !(b.requests==0 && b.fleet_context is .Some(c) && !c.history.is_empty())
+}
+fn picker_close(mut b:BotChat) {
+    b.picker=ChatPicker {}
+    b.inspecting=false
+    b.picker_epoch+=1
+    b.revision+=1
+}
+fn picker_select(mut b:BotChat,source:PickerSource) {
+    b.picker.saved.busy=false
+    b.picker.saved.run=false
+    b.picker.source=.Some(source.clone())
+    b.picker.chosen.clear()
+    for i in 0..source.lines.len()/2 {b.picker.chosen.push(true)}
+    b.picker.note=""
+    b.picker_epoch+=1
+}
+fn picker_review(mut b:BotChat) {
+    let lines=try {std.json.decode<Vec<FleetResumeLine>>(b.attachment.data)?} catch {_ => return}
+    if !fleet_resume_lines_valid(lines) {return}
+    b.picker=ChatPicker {open:true}
+    picker_select(mut b,PickerSource {session:0,name:if b.attachment.origin.is_empty() {lines[1].author.clone()} else {b.attachment.origin.clone()},title:b.attachment.title.clone(),lines})
+}
+fn picker_field() -> ui.Id {bot_page().child("split").child("inspect").child("picker").child("find").child("query")}
+fn picker_action(mut s:State,op:PickOp,mut cmds:ui.Cmds<Msg>) {
+    if op is .Cancel && s.bot.picker.open {
+        picker_close(mut s.bot)
+        cmds.focus(bot_field())
+        return
+    }
+    if op is .Dismiss && s.bot.missing_thread && !s.bot.picker.open {
+        s.bot.missing_thread=false
+        s.bot.revision+=1
+        cmds.focus(bot_field())
+        return
+    }
+    if !picker_eligible(s) {return}
+    if op is .Open {
+        if s.bot.picker.open || !s.bot.attachment.data.is_empty() {return}
+        let list=picker_sources(s,"")
+        s.bot.picker=ChatPicker {open:true,live:move list}
+        s.bot.picker_epoch+=1
+        s.bot.clip_note=""
+        s.bot.revision+=1
+        cmds.focus(picker_field())
+        return
+    }
+    if !s.bot.picker.open {return}
+    if s.bot.picker.source.is_none() {
+        if op is .Query(q) {
+            let term=shorten(q,120)
+            let list=picker_sources(s,term)
+            s.bot.picker.live=move list
+            s.bot.picker.saved=PickerSaved {query:term}
+            s.bot.picker_epoch+=1
+        } else if op is .Search {s.bot.picker.saved.run=true}
+        else if op is .Choose(saved,i) {
+            let list=if saved {s.bot.picker.saved.results.clone()} else {s.bot.picker.live.clone()}
+            if i>=list.len() {return}
+            picker_select(mut s.bot,list[i])
+            cmds.focus(bot_page().child("split").child("inspect").child("picker").child("scope").child("latest"))
+        }
+        return
+    }
+    if op is .Back && !s.bot.inspecting {
+        s.bot.picker.source=.None
+        s.bot.picker_epoch+=1
+        cmds.focus(picker_field())
+        return
+    }
+    let n=s.bot.picker.chosen.len()
+    s.bot.picker.note=""
+    if op is .Toggle(i) && i<n {s.bot.picker.chosen[i]=!s.bot.picker.chosen[i]}
+    if op is .All || op is .Latest {
+        for i in 0..n {s.bot.picker.chosen[i]=op is .All || i+1==n}
+    }
+    if !(op is .Attach) {return}
+    let .Some(src)=s.bot.picker.source else {return}
+    if src.session!=0 && !picker_current(s,src) {
+        s.bot.picker.note="Chat changed. Close and choose it again."
+        return
+    }
+    let selected:Vec<FleetResumeLine>=[]
+    for i in 0..n {
+        if s.bot.picker.chosen[i] {
+            selected.push(src.lines[2*i].clone())
+            selected.push(src.lines[2*i+1].clone())
+        }
+    }
+    if selected.is_empty() {s.bot.picker.note="Choose at least one exchange.";return}
+    let data=std.json.encode(selected)
+    if !fleet_resume_valid(data) || !fleet_resume_fits(data) {
+        s.bot.picker.note="Too much context. Select fewer exchanges."
+        return
+    }
+    let title="${src.name} · ${selected.len()} messages"
+    s.bot.attachment=ThreadClip {data,title,origin:src.name.clone()}
+    s.bot.missing_thread=false
+    picker_close(mut s.bot)
+    cmds.focus(bot_field())
+}

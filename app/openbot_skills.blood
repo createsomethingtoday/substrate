@@ -1,0 +1,224 @@
+namespace substrate
+
+// Slash skill picker ("/") inside the live chat composer
+// (inspired by CopilotKit/OpenBot docs/how-openbot-works.md &
+// app/src/components/channels/composer/triggers.tsx).
+// Selecting a skill inserts an explicit skill directive into the draft only;
+// it never auto-sends or changes bot permissions.
+
+const OB_SLASH_MAX_VISIBLE: u64 = 4
+
+enum SlashSkillOp { Apply(u64), Dismiss, Step(i64) }
+
+struct SlashTrigger {
+    start: u64 = 0
+    end: u64 = 0
+    query: str = ""
+}
+
+// Detect a trailing "/" token starting either at index 0 or after whitespace.
+// Ignores URLs ("https://...") and mid-token paths ("packages/foo").
+fn ob_slash_trigger(draft: str) -> Option<SlashTrigger> {
+    if draft.is_empty() || draft.len() > MAX_INPUT { return .None }
+    let bytes = std.bytes.of_str(draft)
+    let end = bytes.len()
+    let i = end
+    while i > 0 {
+        let b = bytes[i - 1]
+        if b == 32u8 || b == 10u8 || b == 13u8 || b == 9u8 { break }
+        i -= 1
+    }
+    if i >= end || bytes[i] != 47u8 { return .None }
+    // Require only simple query chars after "/" (no extra slashes like "/a/b").
+    for k in (i + 1)..end {
+        let b = bytes[k]
+        if b == 47u8 { return .None }
+    }
+    let query = draft[(i + 1)..end].clone()
+    .Some(SlashTrigger { start: i, end, query: move query })
+}
+
+fn ob_skill_display_name(skill: FleetSkill) -> str {
+    let raw = skill.path.trim()
+    if raw.ends_with("/SKILL.md") && raw.len() > 9 {
+        raw = raw[0..(raw.len() - 9)].clone()
+    } else if raw.ends_with(".md") && raw.len() > 3 {
+        raw = raw[0..(raw.len() - 3)].clone()
+    }
+    let parts = raw.split("/")
+    let leaf = if parts.is_empty() { raw.clone() } else { parts[parts.len() - 1].clone() }
+    if leaf.is_empty() { return skill.path.clone() }
+    leaf.replace("_", " ")
+}
+
+fn ob_trim_words(text: str, max_len: u64) -> str {
+    let t = text.trim()
+    if t.len() <= max_len { return t.clone() }
+    let cut = t.floor_char_boundary(max_len)
+    let i = cut
+    let bytes = std.bytes.of_str(t)
+    while i > 0 && bytes[i - 1] != 32u8 { i -= 1 }
+    if i > max_len / 2 {
+        let head = t[0..i].trim()
+        return "${head}…"
+    }
+    shorten(t.clone(), max_len)
+}
+
+fn ob_skill_summary(skill: FleetSkill) -> str {
+    let in_frontmatter = false
+    let lines = skill.body.split("\n")
+    for idx in 0..lines.len() {
+        let line = lines[idx].trim()
+        if idx == 0 && line == "---" { in_frontmatter = true; continue }
+        if in_frontmatter {
+            if line == "---" { in_frontmatter = false }
+            else if line.starts_with("description:") {
+                let d = line[12..line.len()].trim().replace("\"", "")
+                if !d.is_empty() { return ob_trim_words(d, 76) }
+            }
+            continue
+        }
+        if line.is_empty() || line.starts_with("#") || line.starts_with("```") { continue }
+        return ob_trim_words(line.clone(), 76)
+    }
+    skill.path.clone()
+}
+
+fn ob_matching_skills(bot: FleetBot, query: str) -> Vec<u64> {
+    let q = std.text.ascii_lower_str(query.trim())
+    let out: Vec<u64> = []
+    for i in 0..bot.skills.len() {
+        let sk = bot.skills[i]
+        let name = std.text.ascii_lower_str(ob_skill_display_name(sk))
+        let path = std.text.ascii_lower_str(sk.path)
+        let summary = std.text.ascii_lower_str(ob_skill_summary(sk))
+        if q.is_empty() || name.contains(q) || path.contains(q) || summary.contains(q) {
+            out.push(i)
+            if out.len() >= OB_SLASH_MAX_VISIBLE { break }
+        }
+    }
+    move out
+}
+
+fn ob_slash_active_bot(s: State) -> Option<FleetBot> {
+    if !s.fleet_session || quick_chat(s.bot) { return .None }
+    let .Some(at) = s.bot.at else { return .None }
+    if at.space >= s.fleet.len() { return .None }
+    let bot = s.fleet[at.space]
+    if bot.skills.is_empty() { return .None }
+    .Some(bot.clone())
+}
+
+fn ob_slash_matches_for_state(s: State) -> Vec<u64> {
+    if s.bot.slash_dismissed_rev == s.bot.revision && s.bot.revision > 0 { return [] }
+    if s.bot.picker.open || s.bot.team_open || s.branch.mode != .Closed || (bot_busy(s.bot) && !ob_queue_eligible(s.bot)) || s.bot.leaving { return [] }
+    let .Some(bot) = ob_slash_active_bot(s) else { return [] }
+    let .Some(trig) = ob_slash_trigger(s.bot.draft) else { return [] }
+    ob_matching_skills(bot, trig.query)
+}
+
+fn ob_slash_apply(mut s: State, skill_index: u64, mut cmds: ui.Cmds<Msg>) {
+    let .Some(bot) = ob_slash_active_bot(s) else { return }
+    if skill_index >= bot.skills.len() { return }
+    let .Some(trig) = ob_slash_trigger(s.bot.draft) else { return }
+    let name = ob_skill_display_name(bot.skills[skill_index])
+    let prefix = s.bot.draft[0..trig.start].clone()
+    let insertion = if prefix.trim().is_empty() { "Use skill ${name}: " } else { "skill ${name} " }
+    let next = "${prefix}${insertion}"
+    if next.len() > MAX_INPUT {
+        s.bot.oversized = true
+        s.refresh = true
+        return
+    }
+    s.bot.oversized = false
+    s.bot.draft = next.clone()
+    s.bot.revision += 1
+    s.bot.slash_dismissed_rev = 0
+    let f = ui.TextField {}
+    f.set(next)
+    s.composer = ComposerInput { field: move f, session: s.bot.session, revision: s.bot.revision, stamp: s.service_token }
+    s.refresh = true
+    cmds.focus(bot_field())
+}
+
+fn ob_slash_action(mut s: State, op: SlashSkillOp, mut cmds: ui.Cmds<Msg>) {
+    match op {
+        .Dismiss => {
+            s.bot.slash_dismissed_rev = s.bot.revision
+            if s.bot.slash_dismissed_rev == 0 { s.bot.revision += 1; s.bot.slash_dismissed_rev = s.bot.revision }
+            s.bot.trigger_cursor = 0
+            s.refresh = true
+            cmds.focus(bot_field())
+        }
+        .Step(delta) => {
+            let matches = ob_slash_matches_for_state(s)
+            if matches.is_empty() { return }
+            let n = matches.len()
+            let cur = s.bot.trigger_cursor % n
+            s.bot.trigger_cursor = if delta > 0 { (cur + 1) % n } else if cur == 0 { n - 1 } else { cur - 1 }
+            s.refresh = true
+        }
+        .Apply(idx) => {
+            s.bot.trigger_cursor = 0
+            ob_slash_apply(mut s, idx, mut cmds)
+        }
+    }
+}
+
+fn ob_slash_skill_strip(s: State, mut v: ui.View<Msg>, at: Visit, stamp: u64, width: f32) {
+    let matches = ob_slash_matches_for_state(s)
+    if matches.is_empty() { return }
+    let .Some(bot) = ob_slash_active_bot(s) else { return }
+    let .Some(trig) = ob_slash_trigger(s.bot.draft) else { return }
+    let card = ob_card_style(mut v, OB_CARD_SURFACE, 10.0)
+    let heading = medium_style(mut v, 11.5, MUTED)
+    let row_hit = v.style(ui.Style {
+        bg: .Some(rgb(PAPER)), hover_bg: .Some(rgb(WASH)), pressed_bg: .Some(rgb(ACTIVE)),
+        border_w: 1.0, border: .Some(rgb(OB_CARD_BORDER_LIT)),
+        color: .Some(ui.Color.clear()), font: font(1.0, false), radius: 7.0, pad: ui.Insets.zero()
+    })
+    let top_row_hit = v.style(ui.Style {
+        bg: .Some(rgb(WASH)), hover_bg: .Some(rgb(ACTIVE)), pressed_bg: .Some(rgb(LINE)),
+        border_w: 1.0, border: .Some(rgb(OB_NEUTRAL_BORDER)),
+        color: .Some(ui.Color.clear()), font: font(1.0, false), radius: 7.0, pad: ui.Insets.zero()
+    })
+    let keycap_box = v.style(ui.Style {
+        bg: .Some(rgb(PAPER)), border_w: 1.0, border: .Some(rgb(0xd0d7e2)), radius: 5.0
+    })
+    let keycap_ink = v.style(ui.Style {
+        color: .Some(rgb(OB_PROGRESS_FG)), font: md_font(.Code, 10.5, true)
+    })
+    v.col("slash-skills", ui.Box { w: .Fill, style: card, pad: ui.Insets.xy(10.0, 8.0), gap: 5.0 }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+            v.text("label", if trig.query.is_empty() { "Skills · Type to filter" } else { "Skills matching /${trig.query}" }, heading)
+            v.space()
+            v.button_styled("dismiss", "Esc", composer_ghost_style(mut v), .Bot(at, stamp, .SlashSkill(.Dismiss)))
+            v.describe(0u8, "Dismiss skill picker (Escape)")
+        }
+        let cur = s.bot.trigger_cursor % matches.len()
+        for k in 0..matches.len() {
+            let idx = matches[k]
+            let sk = bot.skills[idx]
+            let name = ob_skill_display_name(sk)
+            let summary = ob_skill_summary(sk)
+            let is_top = k == cur
+            let room = std.num.max(80.0, width - (if is_top { 150.0 } else { 96.0 }))
+            v.stack("skill-${idx}", ui.Box { w: .Fill, h: .Fixed(38.0) }) { mut v =>
+                v.button_box("pick", "Use skill ${name}", .Fill, .Fill, if is_top { top_row_hit } else { row_hit }, .Bot(at, stamp, .SlashSkill(.Apply(idx))))
+                v.describe(0u8, "Insert skill ${name}: ${summary}")
+                v.row("content", ui.Box { h: .Fill, align: .Center, gap: 8.0, pad: ui.Insets.xy(9.0, 0.0) }) { mut v =>
+                    v.decorative()
+                    v.text("slash", "/${name}", v.style(ui.Style { color: .Some(rgb(OB_PROGRESS_FG)), font: md_font(.Code, 12.0, true) }))
+                    v.text("summary", fit(mut v, summary, std.num.max(40.0, room - 110.0), 12.0, false), label_style(mut v, 12.0, if is_top { BODY } else { MUTED }, false))
+                    if is_top {
+                        v.space()
+                        v.row("tab-cap", ui.Box { w: .Hug, align: .Center, pad: ui.Insets.xy(6.0, 2.0), style: keycap_box }) { mut v =>
+                            v.text("tab-hint", "Tab ⇥", keycap_ink)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

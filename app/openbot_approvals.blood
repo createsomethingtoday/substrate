@@ -1,0 +1,207 @@
+namespace substrate
+
+// Scoped approval clarity, session-only conversation allowances, and inline
+// conversation receipts (inspired by CopilotKit/OpenBot
+// shared/approval-choices.ts, docs/approvals.md, and inline-approval.tsx).
+
+const OB_APPROVAL_RECEIPTS_MAX: u64 = 32
+const OB_ALLOWANCES_MAX: u64 = 12
+
+@derive(Eq)
+struct ApprovalReceipt {
+    line_count: u64 = 0
+    action: str = ""
+    verdict: str = ""
+    allowed: bool = false
+}
+
+fn ob_approval_action_label(host: bool, host_kind: str, output: bool, image_ready: bool, scope: str) -> str {
+    if !host { return "Read ${scope}" }
+    if host_kind == "mac_screen" && image_ready { return "Share screen image" }
+    if host_kind == "save_memory" { return "Save workspace rule" }
+    if host_kind == "mac_pointer" && image_ready { return "Run pointer action" }
+    if host_kind == "mac_screen" { return "Capture main display" }
+    if host_kind == "mac_pointer" { return "Preview pointer target" }
+    if output { return "Share tool result" }
+    if host_kind == "mac_command" { return "Run Mac command" }
+    if host_kind == "turbopuffer_search" { return "Search Turbopuffer index" }
+    if host_kind == "ctx_search" { return "Search local CTX" }
+    "Local Mac action"
+}
+
+fn ob_approval_verdict_label(host: bool, host_kind: str, output: bool, allow: bool, for_conversation: bool = false) -> str {
+    if !allow {
+        if host && output { return "Withheld result" }
+        return "Denied"
+    }
+    if for_conversation { return "Allowed for this chat" }
+    if host && host_kind == "save_memory" { return "Saved locally" }
+    if host && output { return "Shared once" }
+    "Allowed once"
+}
+
+// Strict safety floor: only read-only search and reviewed read-only connector
+// snapshots may be allowed for the current conversation. Shell commands,
+// pointer/screen actions, memory writes, and raw output sharing always ask.
+fn ob_can_allow_conversation(host: bool, host_kind: str, output: bool, provider: str) -> bool {
+    if host {
+        return !output && (host_kind == "ctx_search" || host_kind == "turbopuffer_search")
+    }
+    !provider.is_empty() && provider != "host"
+}
+
+fn ob_allowance_key(host: bool, host_kind: str, provider: str) -> str {
+    if host { return host_kind.clone() }
+    "snapshot:${provider}"
+}
+
+fn ob_allowance_label(key: str) -> str {
+    if key == "ctx_search" { return "Search local CTX" }
+    if key == "turbopuffer_search" { return "Search Turbopuffer index" }
+    if key.starts_with("snapshot:") && key.len() > 9 {
+        return "Read ${grant_name(key[9..key.len()].clone())} snapshot"
+    }
+    key.clone()
+}
+
+fn ob_has_conversation_allowance(b: BotChat, host: bool, host_kind: str, output: bool, provider: str) -> bool {
+    if !ob_can_allow_conversation(host, host_kind, output, provider) { return false }
+    let key = ob_allowance_key(host, host_kind, provider)
+    b.conversation_allowances.contains(key)
+}
+
+fn ob_grant_conversation_allowance(mut b: BotChat, key: str) {
+    if key.is_empty() || b.conversation_allowances.contains(key) || b.conversation_allowances.len() >= OB_ALLOWANCES_MAX { return }
+    b.conversation_allowances.push(key.clone())
+}
+
+fn ob_revoke_conversation_allowance(mut b: BotChat, key: str) {
+    let kept: Vec<str> = []
+    for k in b.conversation_allowances {
+        if k != key { kept.push(k.clone()) }
+    }
+    b.conversation_allowances = move kept
+}
+
+// Plain-language reach description shown on the approval card before deciding.
+fn ob_approval_reach_note(host: bool, host_kind: str, output: bool, provider: str = "") -> str {
+    if host && host_kind == "save_memory" {
+        return "Save rule applies locally on this Mac. Decline keeps workspace memory unchanged."
+    }
+    if host && output {
+        return "Share once sends this result for this turn only. Withhold keeps it on this Mac."
+    }
+    let verb = if !host { "Allow once" }
+        else if host_kind == "ctx_search" { "Search CTX" }
+        else if host_kind == "turbopuffer_search" { "Search Turbopuffer" }
+        else if host_kind == "mac_command" { "Run command" }
+        else if host_kind == "mac_screen" { "Capture" }
+        else if host_kind == "mac_pointer" { "Preview target" }
+        else { "Allow once" }
+    if ob_can_allow_conversation(host, host_kind, output, provider) {
+        return "${verb} covers only this action. Allow for this chat skips asking for this read-only action until this chat closes."
+    }
+    "${verb} covers only this action — you’ll be asked again next time. Decline tells the bot you said no."
+}
+
+fn ob_record_approval_receipt(mut b: BotChat, host: bool, host_kind: str, output: bool, image_ready: bool, scope: str, allow: bool, for_conversation: bool = false) {
+    let action = ob_approval_action_label(host, host_kind, output, image_ready, scope)
+    let verdict = ob_approval_verdict_label(host, host_kind, output, allow, for_conversation)
+    while b.approval_receipts.len() >= OB_APPROVAL_RECEIPTS_MAX {
+        let _ = try b.approval_receipts.remove(0)
+    }
+    b.approval_receipts.push(ApprovalReceipt {
+        line_count: b.lines.len(),
+        action: action.clone(),
+        verdict: verdict.clone(),
+        allowed: allow
+    })
+    ob_record_work_step(mut b, action, verdict, allow)
+}
+
+fn ob_approval_receipts_view(s: State, b: BotChat, mut v: ui.View<Msg>, width: f32) {
+    if b.approval_receipts.is_empty() && b.conversation_allowances.is_empty() { return }
+    let at = current(s.desk)
+    let stamp = s.service_token
+    let card = ob_card_style(mut v, OB_CARD_SURFACE, 9.0)
+    let revoke_btn = v.style(ui.Style {
+        bg: .Some(rgb(PAPER)), hover_bg: .Some(rgb(WASH)), pressed_bg: .Some(rgb(ACTIVE)),
+        border_w: 1.0, border: .Some(rgb(OB_PROGRESS_BORDER)), color: .Some(rgb(INK)),
+        font: ui.Font.sized(11.5, CHROME_SEMIBOLD), radius: 6.0, pad: ui.Insets.xy(9.0, 3.5)
+    })
+    let allow_card = v.style(ui.Style {
+        bg: .Some(rgb(OB_PROGRESS_BG)), border_w: 1.0, border: .Some(rgb(OB_PROGRESS_BORDER)), radius: 9.0
+    })
+    v.col("approval-receipts", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+        for i in 0..b.approval_receipts.len() {
+            let r = b.approval_receipts[i]
+            // Avoid duplicating a "Allowed for this chat" row when the live Revoke
+            // allowance strip for the same action is already shown directly beneath.
+            let covered_by_allowance = false
+            if r.verdict == "Allowed for this chat" {
+                for key in b.conversation_allowances {
+                    if ob_allowance_label(key) == r.action { covered_by_allowance = true; break }
+                }
+            }
+            if covered_by_allowance { continue }
+            let fg = if r.allowed { OB_SUCCESS_FG } else { OB_DESTRUCTIVE_FG }
+            let bg = if r.allowed { OB_SUCCESS_BG } else { OB_DESTRUCTIVE_BG }
+            let summary = "${r.verdict} · ${r.action}"
+            let shown = fit(mut v, r.action, std.num.max(80.0, width - 190.0), 12.0, false)
+            v.row("receipt-${i}", ui.Box { w: .Fill, align: .Center, gap: 8.0, style: card, pad: ui.Insets.xy(10.0, 6.0) }) { mut v =>
+                ob_status_pill(mut v, "verdict", r.verdict, fg, bg)
+                v.text("action", shown, label_style(mut v, 12.0, BODY, false))
+                v.describe(0u8, summary)
+            }
+        }
+        for i in 0..b.conversation_allowances.len() {
+            let key = b.conversation_allowances[i]
+            let label = ob_allowance_label(key)
+            v.row("allowance-${i}", ui.Box { w: .Fill, align: .Center, gap: 8.0, style: allow_card, pad: ui.Insets.xy(11.0, 6.0) }) { mut v =>
+                ob_status_dot(mut v, "dot", OB_PROGRESS_FG)
+                v.text("grant", fit(mut v, "Allowed for this chat · ${label}", std.num.max(80.0, width - 120.0), 12.0, true), label_style(mut v, 12.0, OB_PROGRESS_FG, true))
+                v.space()
+                v.button_styled("revoke", "Revoke", revoke_btn, .Bot(at, stamp, .RevokeAllowance(key.clone())))
+                v.describe(0u8, "Ask again before ${label} in this chat")
+            }
+        }
+    }
+}
+
+// OpenBot-inspired approval policy summary shown beneath the approval actions
+// (inspired by CopilotKit/OpenBot approvals/rules.tsx & ask-before-row.tsx).
+// Makes the hard safety floor ("Always asks") and session allowances visible
+// without cluttering compact viewports or image/output reviews.
+fn ob_approval_policy_card(b: BotChat, mut v: ui.View<Msg>, outer_pad: f32) {
+    let card = ob_card_style(mut v, OB_CARD_SURFACE, 9.0)
+    let key_style = medium_style(mut v, 12.0, INK)
+    let desc_style = label_style(mut v, 12.0, MUTED, false)
+    let active_grants = ""
+    for i in 0..b.conversation_allowances.len() {
+        if i > 0 { active_grants.push(" · ") }
+        active_grants.push(ob_allowance_label(b.conversation_allowances[i]))
+    }
+    let grant_copy = if active_grants.is_empty() {
+        "None yet — read-only searches can be allowed until this chat closes"
+    } else { move active_grants }
+    v.row("policy-summary-wrap", ui.Box { w: .Fill, pad: ui.Insets { left: outer_pad, right: outer_pad, top: 6.0 } }) { mut v =>
+        v.col("policy-summary", ui.Box { w: .Fill, style: card, pad: ui.Insets.xy(13.0, 10.0), gap: 7.0 }) { mut v =>
+            v.row("always-asks", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+                v.row("label-col", ui.Box { w: .Fixed(122.0), align: .Center, gap: 7.0 }) { mut v =>
+                    ob_status_dot(mut v, "dot", OB_WARNING_FG)
+                    v.text("label", "Always asks", key_style)
+                }
+                v.text_box("detail", "Shell commands · Screen & pointer · Workspace memory writes", .Fill, .Hug, desc_style)
+            }
+            v.rect("sep", ui.Box { h: .Fixed(1.0), style: surface(mut v, OB_CARD_BORDER_LIT, 0.0) })
+            v.decorative()
+            v.row("chat-grants", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+                v.row("label-col", ui.Box { w: .Fixed(122.0), align: .Center, gap: 7.0 }) { mut v =>
+                    ob_status_dot(mut v, "dot", if b.conversation_allowances.is_empty() { MUTED } else { OB_PROGRESS_FG })
+                    v.text("label", "Allowed this chat", key_style)
+                }
+                v.text_box("detail", grant_copy, .Fill, .Hug, desc_style)
+            }
+        }
+    }
+}

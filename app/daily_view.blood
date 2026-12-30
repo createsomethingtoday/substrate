@@ -1,0 +1,76 @@
+namespace substrate
+
+fn daily_selection(config: DailyConfig) -> str {
+    if config.model.is_empty() { return "Codex default" }
+    if config.effort.is_empty() { return config.model.clone() }
+    "${config.model} · ${config.effort}"
+}
+
+fn daily_percent(used: Option<f64>) -> str {
+    if used is .Some(value) { return "${value.to_u64()}%" }
+    "unknown"
+}
+
+fn daily_models_view(s: State, mut v: ui.View<Msg>, small: bool) {
+    let at = current(s.desk)
+    let stamp = s.service_token
+    let c = s.bot.catalog
+    let title = label_style(mut v,if small { 16.0 } else { 19.0 },INK,true)
+    let quiet = label_style(mut v,12.5,MUTED,false)
+    let active = action_style(mut v,0xe7effa,LINK,if small {13.0} else {15.0},true)
+    let row = action_style(mut v,PAPER,BODY,if small {13.0} else {15.0},false)
+    let primary = bot_primary(mut v)
+    let pad: f32 = if small { 8.0 } else { 14.0 }
+    let card = surface(mut v,CHROME,13.0)
+    v.col("summary",ui.Box {w:.Fill,gap:5.0,pad:ui.Insets.xy(pad,pad),style:card}) { mut v =>
+        v.text("account","Local Mac · System default · ChatGPT",quiet)
+        v.text_box("choice",shorten(daily_selection(s.daily),52),.Fill,.Hug,title)
+        let usage = if !c.ready { "Loading models and usage…" }
+            else if c.unavailable { "Some account details are unavailable." }
+            else { "Used in 5 hours ${daily_percent(c.session_used)}   ·   Weekly ${daily_percent(c.week_used)}" }
+        v.text_box("usage",usage,.Fill,.Hug,quiet)
+    }
+    if c.ready {
+        let list_height = (c.models.len()+1).to_f32() * (if small {32.0} else {36.0})
+        let fit_list = list_height <= v.height() - (if small {360.0} else {430.0})
+        v.scroll("models",ui.Box {h:if fit_list {.Fixed(list_height)} else {.Fill},gap:5.0}) { mut v =>
+            let automatic = s.daily.model.is_empty()
+            v.button_styled("default",if automatic {"✓  Codex default"} else {"Codex default"},if automatic { active } else { row },.Daily(at,stamp,.Default))
+            v.describe(if automatic { ui.SELECTED } else { 0u8 },"Use Codex’s default model and effort")
+            for i in 0..c.models.len() {
+                let m = c.models[i]
+                if !daily_config_valid(DailyConfig {model:m.id.clone()}) { continue }
+                let chosen = m.id == s.daily.model
+                let display = fit(mut v,m.id,if small {226.0} else {370.0},if small {13.0} else {15.0},chosen)
+                let option = if chosen {"✓  ${display}"} else {display.clone()}
+                v.button_styled("choice-${i}",option,if chosen { active } else { row },.Daily(at,stamp,.Model(i)))
+                v.describe(if chosen { ui.SELECTED } else { 0u8 },m.id)
+            }
+        }
+        if !s.preference_note.is_empty() {
+            let error_style = label_style(mut v,12.5,ALERT,true)
+            v.text_box("save-error",s.preference_note,.Fill,.Hug,error_style)
+        } else if !daily_matches(c,s.daily) {
+            v.text_box("changed","Saved choice unavailable. Choose another model.",.Fill,.Hug,quiet)
+        } else if !s.daily.model.is_empty() {
+            let effort = if s.daily.effort.is_empty() { "Default" } else { s.daily.effort.clone() }
+            v.button_styled("effort","Reasoning · ${effort}  ↻",action_style(mut v,WASH,INK,13.0,false),.Daily(at,stamp,.Effort))
+            v.describe(0u8,"Cycle through supported reasoning levels")
+        }
+        if fit_list {v.space()}
+    } else { v.space() }
+    v.col("bot-input",ui.Box {w:.Fill}) { mut v =>
+        v.row("buttons",ui.Box {align:.Center,gap:6.0}) { mut v =>
+            if c.ready {
+                v.button_styled("back","Back",row,.Daily(at,stamp,.Back))
+                v.space()
+                if daily_matches(c,s.daily) {
+                    v.button_styled("apply","Save locally",primary,.Daily(at,stamp,.Apply))
+                    v.describe(0u8,"Save this bot’s model and reasoning on this Mac. No chat opens.")
+                }
+            } else {
+                v.button_styled("back","Cancel connection",row,.Bot(at,stamp,.Leave))
+            }
+        }
+    }
+}

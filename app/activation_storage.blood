@@ -1,0 +1,61 @@
+namespace substrate
+
+// Database-only consent record. Nothing here installs tools or starts a provider.
+@derive(Eq, std.Json)
+struct ActivatedBot { hash:str, key:str, name:str, role:str }
+
+fn activation_flatten(text:str) -> str {
+    let words:Vec<str> = []
+    for word in text.replace("\r"," ").replace("\n"," ").replace("\t"," ").split(" ") {
+        if !word.is_empty() { words.push(word.clone()) }
+    }
+    std.text.join(words," ")
+}
+
+fn activation_candidate(hash:str,root:str = IMPORT_HOME) -> Option<ActivatedBot> needs {std.sys.Fs} {
+    if !sub_digest(hash) { return .None }
+    try {
+        if !(std.sys.Fs.lstat(root)?.kind is .Dir) { return .None }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow("${root}/${hash}.package",IMPORT_ARCHIVE_MAX)?
+        let .Some(info) = import_preview(bytes.view_of()) else { return .None }
+        if info.sha256 != hash || info.bot.agent != "codex" { return .None }
+        let name = info.bot.name
+        if name.is_empty() || name.len() > 64 || !daily_role_valid(name) || activation_flatten(name) != name { return .None }
+        let .Some(files) = import_archive(bytes.view_of()) else { return .None }
+        let role = ""
+        for f in files {
+            if f.path == IMPORT_BOT {
+                let raw = std.json.decode<std.json.Value>(f.text)?
+                if rpc_text(raw,"name") != name { return .None }
+            }
+            if f.path == "SOUL.md" { role = activation_flatten(f.text) }
+        }
+        // Validate the complete role. An oversized or hidden suffix is refused,
+        // never silently replaced with the native role or a shortened excerpt.
+        if role.is_empty() || !daily_role_valid(role) { return .None }
+        .Some(ActivatedBot {hash:hash.clone(),key:"imported/${hash}",name:name.clone(),role:move role})
+    } catch { _ => .None }
+}
+
+fn activation_save(bot:ActivatedBot,root:str = IMPORT_HOME) -> bool needs {std.sys.Fs} {
+    let .Some(current) = activation_candidate(bot.hash,root) else { return false }
+    if current != bot { return false }
+    try {
+        let fd = std.sys.Fs.open("${root}/${bot.hash}.activation.json",.CreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd,std.bytes.of_str("${std.json.encode(bot)}\n"))?
+        std.sys.Fs.sync(fd,.Stable)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root))?
+        activation_load(bot.hash,root) == .Some(bot.clone())
+    } catch { _ => false }
+}
+
+fn activation_load(hash:str,root:str = IMPORT_HOME) -> Option<ActivatedBot> needs {std.sys.Fs} {
+    let .Some(current) = activation_candidate(hash,root) else { return .None }
+    try {
+        let raw = sub_artifact("${root}/${hash}.activation.json",8192)?
+        let saved = std.json.decode<ActivatedBot>(raw)?
+        if saved != current || raw != "${std.json.encode(saved)}\n" { return .None }
+        .Some(move current)
+    } catch { _ => .None }
+}

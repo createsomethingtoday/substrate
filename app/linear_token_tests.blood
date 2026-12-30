@@ -1,0 +1,104 @@
+namespace substrate
+
+fn linear_token_fixture() -> str {
+    r#"{"access_token":"synthetic_linear_access_1234567890","refresh_token":"synthetic_linear_refresh_1234567890","expires_in":86399,"token_type":"Bearer","scope":"read"}"#
+}
+
+fn linear_client_fixture() -> GoogleClient {GoogleClient {id:"synthetic-linear-client",secret:""}}
+
+fn linear_code_fixture() -> GoogleCode {
+    GoogleCode {code:"synthetic/code+fixture=",redirect:"http://127.0.0.1:45873/oauth2callback",
+        verifier:"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}
+}
+
+test "linear desktop PKCE forms restrict callback and isolate credentials offline" {
+    let client = linear_client_fixture()
+    let code = linear_code_fixture()
+    assert linear_client_valid(client)
+    assert !linear_client_valid(GoogleClient {id:client.id.clone(),secret:"synthetic_secret"})
+    for bad in ["","client\nurl=evil","client&scope=write","client\"","client\\","clienté",std.text.repeat("a",257)] {
+        assert !linear_client_valid(GoogleClient {id:bad.clone(),secret:""})
+    }
+    for bad in ["secret\nurl=evil","secret\"","secret\\","secret&scope=write",std.text.repeat("a",513)] {
+        assert !linear_client_valid(GoogleClient {id:client.id.clone(),secret:bad.clone()})
+    }
+    let input = linear_exchange_input(client,code)
+    assert input.starts_with("data = \"grant_type=authorization_code&client_id=synthetic-linear-client&code=")
+    assert input.contains("&code=synthetic%2Fcode%2Bfixture%3D&redirect_uri=http%3A%2F%2F127.0.0.1%3A45873%2Foauth2callback&code_verifier=")
+    assert input.ends_with("\"\n") && !input.contains("scope=")
+    for bad in ["http://127.0.0.1:45874/oauth2callback","http://localhost:45873/oauth2callback","https://evil.invalid/oauth2callback","http://127.0.0.1:45873/oauth2callback?extra=true"] {
+        code.redirect = bad.clone()
+        assert linear_exchange_input(client,code).is_empty()
+    }
+    code = linear_code_fixture()
+    code.verifier = std.text.repeat("g",64)
+    assert linear_exchange_input(client,code).is_empty()
+    code.verifier = "short"
+    assert linear_exchange_input(client,code).is_empty()
+    code = linear_code_fixture()
+    code.code = "bad\nurl=evil"
+    assert linear_exchange_input(client,code).is_empty()
+    assert linear_renew_input(client,"synthetic/refresh+fixture=123456").contains("&refresh_token=synthetic%2Frefresh%2Bfixture%3D123456")
+    for bad in ["","short","synthetic\nrefresh_123456","synthetic&scope=write_123456",std.text.repeat("a",2049)] {
+        assert !linear_refresh_valid(bad) && linear_renew_input(client,bad).is_empty()
+        assert !linear_access_valid(bad)
+    }
+    for bad in ["lin_api_synthetic_personal_1234567890","ya29.synthetic_google_1234567890","xoxb-synthetic_slack_1234567890","ntn_synthetic_notion_1234567890","secret_synthetic_notion_1234567890"] {
+        assert !linear_access_valid(bad)
+    }
+    assert !linear_refresh_valid("lin_api_synthetic_personal_1234567890")
+    assert linear_access_valid("synthetic_linear_access_1234567890")
+    let cmd = linear_token_command()
+    assert cmd.program == "/usr/bin/curl" && cmd.cwd == "/" && cmd.timeout_ns == FLEET_SLACK_LIMIT
+    assert cmd.env == .Some(["HOME=/var/empty","PATH=/usr/bin:/bin","LC_ALL=C"])
+    assert cmd.args[0] == "-q" && cmd.args[1] == "--config" && cmd.args[2] == "-"
+    assert cmd.args[cmd.args.len()-1] == "https://api.linear.app/oauth/token"
+    assert cmd.args.contains("POST") && cmd.args.contains("=https") && cmd.args.contains("16384")
+    assert cmd.args.contains("--max-redirs") && !cmd.args.contains("--location") && !cmd.args.contains("--retry")
+    for arg in cmd.args {assert !arg.contains(client.id) && !arg.contains("synthetic/refresh")}
+}
+
+test "linear desktop exact read scope and rotated refresh grants offline" {
+    let body = linear_token_fixture()
+    let .Some(grant) = linear_token_response("${body}\n200","",1000000000) else {assert false; return}
+    assert grant.access == "synthetic_linear_access_1234567890"
+    assert grant.refresh == "synthetic_linear_refresh_1234567890" && grant.expires == 86400000000000
+    let .Some(rotated) = linear_token_response("${body}\n200","synthetic_prior_refresh_1234567890",1000000000) else {assert false; return}
+    assert rotated.refresh == grant.refresh
+    assert linear_token_response("${body}\n200",grant.refresh,1000000000).is_none()
+    let missing = body.replace(r#""refresh_token":"synthetic_linear_refresh_1234567890","# ,"")
+    assert linear_token_response("${missing}\n200","",1000000000).is_none()
+    assert linear_token_response("${missing}\n200",grant.refresh,1000000000).is_none()
+    for bad in [body.replace(r#""scope":"read""#,r#""scope":"read write""#),
+        body.replace(r#""scope":"read""#,r#""scope":"read,write""#),
+        body.replace(r#""scope":"read""#,r#""scope":["read"]"#),
+        body.replace(r#","scope":"read""#,""),body.replace("Bearer","bearer"),
+        body.replace("86399","0"),body.replace("86399","-1"),body.replace("86399","86401"),
+        body.replace("86399","1.5"),body.replace("86399",r#""86399""#),
+        body.replace("{",r#"{"scope":"read","#),body.replace("{",r#"{"error":"invalid_grant","#),
+        body.replace("{",r#"{"errors":[],"#),body.replace("synthetic_linear_access_1234567890","short"),
+        body.replace("synthetic_linear_access_1234567890","lin_api_synthetic_personal_1234567890"),
+        body.replace("synthetic_linear_refresh_1234567890","short")] {
+        assert linear_token_response("${bad}\n200","",1000000000).is_none()
+        assert linear_token_response("${bad}\n200","synthetic_prior_refresh_1234567890",1000000000).is_none()
+    }
+    for raw in [body.clone(),"${body}\n201","${body}\n302","${body}\n400","[]\n200","{}\n200","not-json\n200",std.text.repeat("x",16385)] {
+        assert linear_token_response(raw,"",1000000000).is_none()
+    }
+    assert linear_token_response("${body}\n200","",0).is_none()
+    assert linear_token_response("${body}\n200","",9223372036854775807).is_none()
+    assert linear_token_response("${body}\n200","bad\nrefresh",1000000000).is_none()
+}
+
+test "linear OAuth identity keeps only verified viewer ID offline" {
+    let access = "synthetic_linear_access_1234567890"
+    assert profile_header("linear",access) == "header = \"Authorization: Bearer ${access}\"\n"
+    let id = "12345678-1234-1234-1234-123456789abc"
+    let raw = r#"{"data":{"viewer":{"id":"12345678-1234-1234-1234-123456789abc","name":"ignored"}}}"#
+    assert profile_response("linear","${raw}\n200") == .Some(id.clone())
+    for bad in [raw.replace("{",r#"{"errors":[],"#),raw.replace(id,"bad"),
+        r#"{"data":{"viewer":null}}"#,r#"{"data":{"viewer":{"id":"12345678-1234-1234-1234-123456789abc","id":"12345678-1234-1234-1234-123456789abc"}}}"#] {
+        assert profile_response("linear","${bad}\n200").is_none()
+    }
+    assert profile_response("linear","${raw}\n401").is_none()
+}

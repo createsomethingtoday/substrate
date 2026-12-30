@@ -1,0 +1,163 @@
+namespace substrate
+
+@derive(Copy,Eq)
+enum InboxFilter {All,Attention,Unread,Working}
+enum InboxAction {Show,ShowAll,Back,Filter(InboxFilter),Query(str),MarkAllRead,MarkReadSession(u64),Step(i64),OpenSelected,Open(u64)}
+struct ActivityInbox {
+    open:bool = false
+    origin:Option<u64> = .None
+    filter:InboxFilter = .All
+    query:str = ""
+    cursor:u64 = 0
+}
+
+fn inbox_ordered_sessions(s:State) -> Vec<u64> {
+    let out:Vec<u64> = []
+    let q = std.text.ascii_lower_str(s.inbox.query.trim())
+    for rank in 0..5u64 {
+        for t in s.parked {
+            if inbox_rank(t) == rank && inbox_row_visible_sticky(t,s.inbox.filter,s.orca_sidebar.inbox_sticky_session) {
+                if !q.is_empty() {
+                    let label = std.text.ascii_lower_str("${session_label(s,t.bot)} ${tab_activity(t)}")
+                    if !label.contains(q) { continue }
+                }
+                out.push(t.bot.session)
+            }
+        }
+    }
+    move out
+}
+
+// Activity is a live projection of the open sessions. Never duplicate chat
+// content, persist an event log or treat a worker's vector position as its ID.
+fn inbox_group(t:ParkedChat) -> InboxFilter {
+    if !t.bot.auto_working && !t.bot.read_request.is_empty() || t.memory.failed || t.bot.stage == .Failed || t.bot.stage == .Cancelled {return .Attention}
+    if t.bot.stage == .Sending {return .Working}
+    if t.unread {return .Unread}
+    .All
+}
+
+fn inbox_matches(t:ParkedChat,f:InboxFilter) -> bool {f == .All || inbox_group(t) == f}
+
+fn inbox_count(s:State,f:InboxFilter) -> u64 {
+    let count = 0u64
+    for t in s.parked {if inbox_matches(t,f) {count += 1}}
+    count
+}
+
+fn inbox_rank(t:ParkedChat) -> u64 {
+    if !t.bot.auto_working && !t.bot.read_request.is_empty() {return 0}
+    match inbox_group(t) {.Attention => 1, .Unread => 2, .Working => 3, .All => 4}
+}
+
+fn inbox_visible_count(s:State,f:InboxFilter) -> u64 {
+    let count = 0u64
+    for t in s.parked {if inbox_row_visible_sticky(t,f,s.orca_sidebar.inbox_sticky_session) {count += 1}}
+    count
+}
+
+fn inbox_action(mut s:State,stamp:u64,op:InboxAction,mut cmds:ui.Cmds<Msg>) {
+    if stamp != s.service_token || !s.fleet_chat_enabled || s.fleet.is_empty() || s.local ||
+        s.saved.open || s.compact.open || s.aside.shown {return}
+    s.recovery.confirm = .None
+    if op is .Show || op is .ShowAll {
+        if s.inbox.open || s.automations.open || s.memory.load || s.memory.erase || s.memory.confirm || s.memory.slack ||
+            s.memory.access.pending.is_some() || s.pins.pending.is_some() {return}
+        let origin:Option<u64> = .None
+        if s.fleet_session {
+            origin = .Some(s.bot.session)
+            tab_action(mut s,stamp,.Home,mut cmds)
+            if s.fleet_session {return}
+        } else {s.service_token += 1}
+        let sticky_valid = false
+        if s.orca_sidebar.inbox_sticky_session is .Some(sid) {
+            for t in s.parked {if t.bot.session == sid {sticky_valid = true}}
+        }
+        let unread_for_open = inbox_display_count(s,.Unread) + (if sticky_valid {1u64} else {0u64})
+        let initial_filter = if op is .ShowAll {InboxFilter.All} else if s.orca_sidebar.loaded {inbox_initial_filter(s.orca_sidebar.prefs,unread_for_open,inbox_display_count(s,.Attention))} else {InboxFilter.All}
+        let keep_sticky:Option<u64> = if initial_filter == .Unread && sticky_valid {s.orca_sidebar.inbox_sticky_session} else {.None}
+        s.inbox = ActivityInbox {open:true,origin,filter:initial_filter}
+        s.orca_sidebar.inbox_sticky_session = keep_sticky
+        s.wf_inbox.dirty = true
+        cmds.focus(ui.key("inbox").child("heading").child("done"))
+        return
+    }
+    if !s.inbox.open {return}
+    if op is .Filter(f) {
+        s.inbox.filter = f
+        s.inbox.cursor = 0
+        if f != .Unread {s.orca_sidebar.inbox_sticky_session = .None}
+        sidebar_apply_pref(mut s.orca_sidebar,.RememberInboxFilter(f))
+        if f == .All {cmds.focus(ui.key("inbox").child("filters").child("All"))}
+        return
+    }
+    if op is .Query(q) {
+        s.inbox.query = q.clone()
+        s.inbox.cursor = 0
+        return
+    }
+    if op is .Step(delta) {
+        let rows = inbox_ordered_sessions(s)
+        if rows.is_empty() { return }
+        let n = rows.len()
+        let cur = s.inbox.cursor % n
+        s.inbox.cursor = if delta > 0 { (cur + 1) % n } else if cur == 0 { n - 1 } else { cur - 1 }
+        s.refresh = true
+        return
+    }
+    if op is .OpenSelected {
+        let rows = inbox_ordered_sessions(s)
+        if rows.is_empty() { return }
+        let sid = rows[s.inbox.cursor % rows.len()]
+        inbox_action(mut s, stamp, .Open(sid), mut cmds)
+        return
+    }
+    if op is .MarkReadSession(sid) {
+        for i in 0..s.parked.len() {
+            if s.parked[i].bot.session == sid && s.parked[i].unread {
+                s.parked[i].unread = false
+                s.refresh = true
+                break
+            }
+        }
+        return
+    }
+    if op is .MarkAllRead {
+        for i in 0..s.parked.len() {
+            if s.parked[i].unread { s.parked[i].unread = false }
+        }
+        let had_auto_unread = false
+        for i in 0..s.automations.runs.runs.len() {
+            let r = s.automations.runs.runs[i]
+            if r.unread && r.status != "failed" && r.status != "timeout" && r.status != "uncertain" {
+                s.automations.runs.runs[i].unread = false
+                had_auto_unread = true
+            }
+        }
+        if had_auto_unread { s.automations.pending_mark_read = "__ALL__" }
+        s.orca_sidebar.inbox_sticky_session = .None
+        s.refresh = true
+        return
+    }
+    let target = s.inbox.origin
+    let from_unread = s.inbox.filter == .Unread
+    if op is .Open(session) {
+        let visible = false
+        for t in s.parked {
+            if t.bot.session == session && inbox_row_visible_sticky(t,s.inbox.filter,s.orca_sidebar.inbox_sticky_session) {visible = true}
+        }
+        if !visible {return}
+        target = .Some(session)
+    }
+    if target is .Some(id) {
+        tab_action(mut s,stamp,.Switch(id),mut cmds)
+        if !s.fleet_session && !(op is .Back) {return}
+    }
+    if op is .Open(session) && from_unread {s.orca_sidebar.inbox_sticky_session = .Some(session)}
+    else {s.orca_sidebar.inbox_sticky_session = .None}
+    s.inbox = ActivityInbox {}
+    if !s.fleet_session {
+        s.service_token += 1
+        cmds.focus(profile_control(s,"inbox"))
+    }
+}

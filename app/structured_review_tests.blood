@@ -1,0 +1,83 @@
+namespace substrate
+
+// Exercise the same native draw path without any visible window. The
+// conversation and upgraded desk come from our compiled read-only peer.
+test "native frames for structured history messages results and older desks" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let pool = Vec.new<Worker>()
+        defer shutdown(move pool)
+        let s = State { desk:new_desk() }
+        toggle_group(mut s.desk,"local/client")
+        toggle_group(mut s.desk,"local/ops")
+        open_space(mut s.desk,"local/bobbin")
+        assert open_history_sample(mut s.desk)
+        let at = current(s.desk)
+        let old = old_archive_snapshot(s.desk,true)
+        assert read_history(mut pool,mut s,exe)
+        let token = s.history.token
+        for size in [(550u64,460u64),(880u64,540u64),(1120u64,740u64)] {
+            let (w,h) = size
+            let step = if h < 640 { 2u64 } else { 3u64 }
+            for index in [1u64,4u64,6u64] {
+                for _ in 0..4u64 {
+                    if history_start(s.history.offset,step) >= history_start(index,step) { break }
+                    history_action(mut s,at,token,.Later(step))
+                }
+                if index == 4 { assert capture(s,"structured-overview",w,h) }
+                history_action(mut s,at,token,.Inspect(index,step))
+                assert s.history.detail == .Some(index)
+                let name = if index == 1 { "roster" } else if index == 4 { "proof" } else { "access" }
+                assert capture(s,"structured-${name}",w,h)
+                if index != 1 && h < 540 {
+                    history_action(mut s,at,token,.DetailPage(index,3))
+                    assert capture(s,"structured-${name}-end",w,h)
+                }
+                history_action(mut s,at,token,.Back)
+                assert s.history.detail.is_none()
+            }
+            for _ in 0..4u64 { history_action(mut s,at,token,.Earlier(step)) }
+        }
+        history_action(mut s,at,token,.Restore)
+        pump_once(mut pool,mut s,exe)
+        assert s.history.stage == .Restored
+        close_history(mut s)
+        let lines = conversation_lines(s.desk.spaces[at.space].chats[at.chat])
+        for size in [(550u64,460u64,326.0f32),(880u64,540u64,493.0f32),(1120u64,740u64,733.0f32)] {
+            let (w,h,room) = size
+            let found = false
+            for n in 0..9u64 {
+                let slice = history_slice(lines,n,room,h.to_f32(),if w == 550 { 14.0 } else { 21.0 })
+                if slice.start <= 12 && slice.end > 12 {
+                    s.page = n
+                    assert capture(s,"structured-transcript",w,h)
+                    if h < 640 { assert capture(s,"structured-transcript-end",w,h,true) }
+                    found = true
+                    break
+                }
+            }
+            assert found
+        }
+        let (pid,seed) = std.sys.Fs.temp_seed("earlier")
+        let root = ".blood/older-${pid}-${seed}"
+        std.sys.Fs.create_dir_mode(root,448u32)?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        std.sys.write_text("${root}/desk.json",old)?
+        let .Some(back) = load_desk(root) else { assert false; return }
+        s = State { desk:move back,local:true }
+        assert read_history(mut pool,mut s,exe) && s.history.upgrading
+        assert capture(s,"structured-update",550,460)
+        assert capture(s,"structured-update",1120,740)
+        let confirm = s.history.token
+        for _ in 0..2u64 { history_action(mut s,at,confirm,.Later(2)) }
+        assert capture(s,"structured-additions",550,460)
+        history_action(mut s,at,confirm,.Restore)
+        pump_once(mut pool,mut s,exe,root)
+        assert s.history.stage == .Restored && capture(s,"structured-updated",550,460)
+        let .Some(after) = load_desk(root) else { assert false; return }
+        s = State { desk:move after,local:true }
+        assert read_history(mut pool,mut s,exe) && s.history.missing == 0
+        assert capture(s,"structured-repeat",550,460)
+        assert capture(s,"structured-repeat",1120,740)
+    }
+}

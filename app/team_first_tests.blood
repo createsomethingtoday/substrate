@@ -1,0 +1,119 @@
+namespace substrate
+
+test "team first holds explicit assignment before provider can answer solo" {
+    provide {std.sys.Host,ui.WindowHost} {
+        if std.sys.Env.var("SUBSTRATE_PARALLEL_PEER")!=.Some("1") {return}
+        let exe=std.sys.Fs.resolve(".blood/worker-candidate")?
+        let parents=Vec.new<BotWorker>()
+        defer bot_shutdown(move parents)
+        let s=fleet_picker_fixture()
+        s.autonomous=true
+        s.ctx_default=true
+        let cmds=ui.Cmds.new<Msg>()
+        fleet_action(mut s,.Pick(3),mut cmds)
+        fleet_action(mut s,.Tab(4),mut cmds)
+        let root=sub_scratch()?
+        defer {let _=try std.sys.Fs.remove_tree(root)}
+        memory_action(mut s,"fleet/canon",.Save)
+        memory_disk(mut s,root)
+        fleet_action(mut s,.OpenChat(s.service_token,s.desk.active),mut cmds)
+        assert bot_child(mut parents,s.bot,bot_fixture_command(exe,"team-owner"),"")
+        assert daily_wait(mut parents[0],mut s,.Ready)
+        bot_test_send(mut s,"Ask Bobbin, Loupe and Scout to review the source brief for Friday.")
+        assert s.bot.stage==.Queued
+        for i in 0..4 {bot_pump(mut parents[0],mut s,BotAccess {desktop:true})}
+        assert s.bot.requests==0 && s.bot.stage==.Queued && !parents[0].turn_written
+        let kids=Vec.new<BotWorker>()
+        defer bot_shutdown(move kids)
+        let batch=TeamBatch {}
+        team_step(mut batch,mut kids,mut parents,mut s,"",false)
+        assert batch.local && batch.jobs.len()==3 && s.bot.consultation.started
+        assert !aside_available(s) && !tab_switchable(s)
+        for i in 0..3 {
+            let fresh=Vec.new<BotWorker>()
+            assert bot_child(mut fresh,batch.jobs[i].child,bot_fixture_command(exe,"team-peer"),"")
+            for child in move fresh {kids.push(move child)}
+            batch.jobs[i].slot=.Some(i)
+        }
+        let overlap=false
+        let deadline=std.sys.Clock.now()+8_000_000_000
+        while std.sys.Clock.now()<deadline && s.bot.stage!=.Completed && s.bot.stage!=.Failed {
+            bot_pump(mut parents[0],mut s,BotAccess {desktop:true})
+            team_step(mut batch,mut kids,mut parents,mut s,"",false)
+            if batch.jobs.len()==3 && batch.jobs[0].child.stage==.Sending && batch.jobs[1].child.stage==.Sending && batch.jobs[2].child.stage==.Sending {
+                if !overlap {
+                    std.sys.Fs.make_dir_all(".blood/plan")?
+                    assert s.bot.consultation.progress.len()==3
+                    assert capture(s,"plan/dispatch-compact",550,460)
+                    assert capture(s,"plan/dispatch-wide",1120,740)
+                }
+                overlap=true
+            }
+            std.sys.Clock.sleep(std.time.millis(6))
+        }
+        assert overlap && kids.is_empty()
+        assert s.bot.stage==.Completed && s.bot.requests==1 && s.bot.completions==1
+        assert !parents[0].wire.tool.called && s.bot.lines.len()==2
+        assert s.bot.consultation.notes.len()==3 && !s.bot.consultation.expanded
+        for note in s.bot.consultation.notes {assert !note.body.is_empty() && !note.body.starts_with("Advice from ")}
+        bot_test_event(mut s,.ToggleTeam)
+        assert s.bot.consultation.expanded && s.bot.requests==1
+        assert s.bot.lines[0].body=="Ask Bobbin, Loupe and Scout to review the source brief for Friday."
+        assert s.bot.lines[1].body.contains("Advice from Scout")
+        memory_commit(mut s,root)
+        let .Some(saved)=archive_load(root,"fleet/canon") else {assert false;return}
+        assert saved.chats.len()==1 && saved.chats[0].lines[1].body==s.bot.lines[1].body
+        bot_test_send(mut s,"Ask Bobbin and Loupe to review the next draft.")
+        team_step(mut batch,mut kids,mut parents,mut s,"",false)
+        assert batch.local && batch.jobs.len()==2
+        assert !s.bot.consultation.expanded && s.bot.consultation.notes.is_empty()
+        bot_test_event(mut s,.Stop)
+        team_step(mut batch,mut kids,mut parents,mut s,"",false)
+        assert batch.jobs.is_empty() && !s.bot.consultation.waiting && s.bot.requests==1
+        assert s.bot.draft.starts_with("Ask Bobbin")
+        bot_test_send(mut s,"Please summarize the review")
+        assert !s.bot.consultation.started && !s.bot.consultation.waiting
+    }
+}
+
+test "team first routes the Canon social brief without sharing history and rejects ambiguous requests" {
+    let s=fleet_picker_fixture()
+    s.fleet.push(teammate_fixture("flick","Flick","Motion specialist"))
+    s.autonomous=true
+    s.ctx_default=true
+    let cmds=ui.Cmds.new<Msg>()
+    fleet_action(mut s,.Pick(3),mut cmds)
+    fleet_action(mut s,.Tab(4),mut cmds)
+    fleet_action(mut s,.OpenChat(s.service_token,s.desk.active),mut cmds)
+    let .Some(context)=s.bot.fleet_context else {assert false;return}
+    let raw="Let's work with the team to create socials around Blood language rewrite of Orca: we can call it Bloody Orca or Killer Whale"
+    s.bot.draft=raw.clone()
+    s.bot.submitted_task=.Some(thread_brief(s.bot,task_pin(context)))
+    let .Some(batch)=consultation_plan(s) else {assert false;return}
+    assert batch.name=="Flick, Nib, Loupe" && batch.jobs.len()==3
+    assert batch.jobs[0].brief.contains("visual") && batch.jobs[1].brief.contains("copy") && batch.jobs[2].brief.contains("claims")
+    for job in batch.jobs {
+        assert job.brief.contains("Bloody Orca or Killer Whale")
+        let .Some(c)=job.child.fleet_context else {assert false;return}
+        assert c.worker && !c.team && c.history.is_empty() && c.channels==CTX_MARK
+    }
+    // 4-name Ask plans cleanly across 2 waves; >6 or invalid names fail closed.
+    s.bot.draft="Ask Nib, Scout, Loupe and Flick to review"
+    s.bot.submitted_task=.Some(thread_brief(s.bot,task_pin(context)))
+    let .Some(four)=consultation_plan(s) else {assert false;return}
+    assert four.jobs.len()==4
+    for draft in ["Ask Flick to review","Ask Flick and Flick to review","Ask Flick and Folio to review","Ask Canon and Nib to review","Ask Flick and Nib to review, no tools","Ask Flick and Nib to review api_key=example","Ask Nib and an unknown specialist to review","Ask Nib, Scout, Loupe, Flick, Bobbin, Pennant and Kata to review","Would you ask Flick and Nib to help?"] {
+        s.bot.draft=draft.clone()
+        assert consultation_plan(s).is_none()
+    }
+    s.bot.draft=raw
+    s.space_index=1
+    assert consultation_plan(s).is_none()
+}
+
+test "team first provider loss clears pending state and retains the unsent draft" {
+    let b=BotChat {stage:.Queued,draft:"Ask Nib and Loupe to review",consultation:Consultation {waiting:true,started:true,key:"pending"}}
+    bot_failed(mut b,.Transport)
+    assert b.stage==.Failed && !b.consultation.waiting && b.consultation.key.is_empty()
+    assert b.draft=="Ask Nib and Loupe to review" && b.requests==0
+}

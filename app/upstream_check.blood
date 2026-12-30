@@ -1,0 +1,181 @@
+namespace substrate
+
+const UP_BASE: str = "03d73f1932d9edb85841a0f37ae602948c528900"
+const UP_MAIN: str = "027be67458b9e3b4f76789a26beb581929a20f1c"
+const UP_FORK: str = "d28bb9efc3c24c4b408f9bb03383da36b8723403"
+const UP_NEW: str = "c1a350d99a4b432f682ab13b661423512e06d585"
+
+fn up_command(repo: str, args: [str]) -> std.sys.Command {
+    let cmd = std.sys.command("/usr/bin/git")
+    cmd.args = ["--no-optional-locks", "--no-replace-objects", "-C", repo.clone()]
+    for arg in args { cmd.args.push(arg.clone()) }
+    // Explicit environment replaces inheritance, including every caller GIT_*.
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=C", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_NO_LAZY_FETCH=1", "GIT_NO_REPLACE_OBJECTS=1", "GIT_TERMINAL_PROMPT=0", "GIT_ALLOW_PROTOCOL=", "GIT_OPTIONAL_LOCKS=0", "HOME=${repo}"])
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    cmd.timeout_ns = 30000000000
+    move cmd
+}
+
+fn up_git(repo: str, args: [str]) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, std.Malformed } {
+    let output = std.sys.Process.run(up_command(repo,args))?
+    if output.timed_out { fail std.Malformed { at: 0 } }
+    std.text.trim(output.stdout)
+}
+fn up_oid(s: str) -> bool {
+    if s.len() != 40 { return false }
+    let bytes = std.bytes.of_str(s)
+    for b in bytes { if !(b >= 48 && b <= 57) && !(b >= 97 && b <= 102) { return false } }
+    true
+}
+fn up_version(s: str) -> Option<Vec<u64>> {
+    if !s.starts_with("v") { return .None }
+    let digits = s[1..].clone()
+    let pieces = std.text.split(digits,".")
+    if pieces.len() != 3 { return .None }
+    let result: Vec<u64> = []
+    for piece in pieces {
+        if piece.is_empty() { return .None }
+        let bytes = std.bytes.of_str(piece)
+        for b in bytes { if b < 48 || b > 57 { return .None } }
+        try { result.push(std.num.parse_u64(piece)?) } catch { _ => return .None }
+    }
+    .Some(move result)
+}
+fn up_newer(left: str, right: str) -> bool {
+    let .Some(a) = up_version(left) else { return false }
+    let .Some(b) = up_version(right) else { return true }
+    for i in 0..3 { if a[i] != b[i] { return a[i] > b[i] } }
+    false
+}
+fn up_field(v: std.json.Value, name: str) -> std.json.Value fails { std.Malformed } {
+    let .Object { keys, values } = v else { fail std.Malformed { at: 0 } }
+    for i in 0..keys.len() { if keys[i] == name { return values[i].clone() } }
+    fail std.Malformed { at: 0 }
+}
+fn up_commit(repo: str, name: str) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, std.Malformed } {
+    let value = up_git(repo,["rev-parse","--verify","${name}^{commit}"])?
+    if !up_oid(value) { fail std.Malformed { at: 0 } }
+    move value
+}
+fn up_print(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(std.bytes.of_str("${s}\n"))?
+}
+fn up_diff(repo: str, left: str, right: str, paths: [str]) -> Vec<str> needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, std.Malformed } {
+    let args: Vec<str> = ["diff","--no-ext-diff","--no-textconv","--no-renames","--name-only",left.clone(),right.clone(),"--"]
+    for path in paths { args.push(path.clone()) }
+    let raw = up_git(repo,args)?
+    if raw.is_empty() { return [] }
+    std.text.split(raw,"\n")
+}
+
+// Paths are explicit parameters for synthetic local-repository integration tests.
+fn upstream_check_at(repo: str, contract_path: str, requested: str, full: bool) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    upstream_check_pins(repo,contract_path,requested,full,UP_BASE,UP_MAIN,UP_FORK,UP_NEW,true)
+}
+fn upstream_check_pins(repo: str, contract_path: str, requested: str, full: bool, base: str, main: str, fork: str, newer: str, connections: bool = false) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    try {
+        let watch = std.json.decode<std.json.Value>(std.sys.Fs.read_text(contract_path)?)?
+        let .Object { keys: revisions, .. } = watch else { return 2 }
+        if revisions.len() != 4 || !unique_object_tree(watch) { return 2 }
+        for rev in std.buf.view_of(revisions) { if rev != base && rev != main && rev != fork && rev != newer { return 2 } }
+        let extra: std.json.Value = if connections {
+            std.json.decode<std.json.Value>(handoff_read(".","fixtures/orca-connection.json",16384)?.to_str()?)?
+        } else { .Null }
+        if connections && !connection_roots_ok(extra) { return 2 }
+        let live: std.json.Value = if connections {
+            std.json.decode<std.json.Value>(handoff_read(".","fixtures/orca-live.json",16384)?.to_str()?)?
+        } else { .Null }
+        if connections && !live_roots_ok(live) { return 2 }
+        let .Object { keys: pins, .. } = live_up_contract(watch,base,extra,live)? else { return 2 }
+        let paths = std.buf.view_of(pins)
+        if paths.len() == 0 { return 2 }
+        for path in paths {
+            for part in path.split("/") { if !inv_leaf(part) { return 2 } }
+        }
+        for pair in [("origin","stablyai/orca"),("substrate","createsomethingtoday/substrate")] {
+            let (remote,owner) = pair
+            let url = up_git(repo,["remote","get-url",remote.clone()])?
+            if url != "https://github.com/${owner}.git" && url != "git@github.com:${owner}.git" { return 2 }
+        }
+        if up_commit(repo,"refs/tags/v1.4.305")? != base { return 2 }
+        if up_git(repo,["merge-base",base.clone(),main.clone()])? != base || up_git(repo,["merge-base",main.clone(),fork.clone()])? != main { return 2 }
+        let tag = requested.clone()
+        if tag.is_empty() {
+            for local in std.text.split(up_git(repo,["tag","--list","v*"])?,"\n") {
+                if up_newer(local,tag) { tag = local.clone() }
+            }
+        }
+        if up_version(tag).is_none() { return 2 }
+        let candidate = up_commit(repo,"refs/tags/${tag}")?
+        if tag == "v1.4.321" && candidate != newer { return 2 }
+        for rev in [base.clone(),main.clone(),fork.clone(),newer.clone()] {
+            let .Object { keys, values } = live_up_contract(watch,rev,extra,live)? else { return 2 }
+            if keys.len() != paths.len() { return 2 }
+            for path in paths {
+                let exists = false
+                for key in std.buf.view_of(keys) { if key == path { exists = true; break } }
+                if !exists { return 2 }
+            }
+            if rev == newer && tag != "v1.4.321" { continue }
+            // One checked process inventories blobs and nested directories together.
+            let query: Vec<str> = ["ls-tree","-r","-t","--full-tree",rev.clone(),"--"]
+            for path in paths { query.push(path.clone()) }
+            let inventory = up_git(repo,query)?
+            let seen = Vec.filled<str>(keys.len(),"")
+            for line in inventory.split("\n") {
+                if line.is_empty() { continue }
+                let fields = line.split("\t")
+                if fields.len() != 2 { return 2 }
+                for i in 0..keys.len() {
+                    if fields[1] != keys[i] { continue }
+                    let metadata = fields[0].split(" ")
+                    if metadata.len() != 3 || !up_oid(metadata[2]) || !seen[i].is_empty() { return 2 }
+                    seen[i] = metadata[2].clone()
+                }
+            }
+            for i in 0..keys.len() {
+                let found = seen[i]
+                if values[i] is .Null {
+                    if !found.is_empty() { return 2 }
+                } else {
+                    let .Some(expected) = values[i].as_str() else { return 2 }
+                    if !up_oid(expected) || found != expected { return 2 }
+                }
+            }
+        }
+        up_print("PIN upstream v1.4.305 ${base}")?
+        if connections { up_print("Watching ${paths.len()} entries including Codex catalog, usage, account, app-server and home paths.")? }
+        let drift = false
+        for row in [(tag.clone(),base.clone(),candidate),("private main",main.clone(),up_commit(repo,"refs/remotes/substrate/main")?),("private checkout",fork.clone(),up_commit(repo,"HEAD")?)] {
+            let (label,pinned,current) = row
+            let changed = current != pinned || (label == tag && tag != "v1.4.305")
+            drift = drift || changed
+            let verdict = if changed { "REVIEW" } else { "MATCH" }
+            up_print("${verdict} ${label} ${current}")?
+            if changed {
+                let files = up_diff(repo,pinned,current,paths)?
+                if files.is_empty() { up_print("No watched path changed. Review the remaining diff before repinning.")? }
+                else {
+                    up_print("${files.len()} watched paths changed")?
+                    for i in 0..files.len() { if full || i < 8 { up_print("  ${files[i]}")? } }
+                    if !full && files.len() > 8 { up_print("  Use --full to see all changed paths.")? }
+                }
+            }
+        }
+        for row in [("upstream to private main",base.clone(),main.clone()),("private main to private checkout",main.clone(),fork.clone()),("upstream to private checkout",base.clone(),fork.clone())] {
+            let (label,left,right) = row
+            let files = up_diff(repo,left,right,paths)?
+            up_print("HISTORY ${label} ${files.len()} changed paths")?
+            if full { for file in files { up_print("  ${file}")? } }
+        }
+        if drift { 1 } else { 0 }
+    } catch { _ => {
+        std.sys.Stdio.eprintln("Invalid local upstream compatibility inputs")
+        2u8
+    } }
+}
+fn upstream_check(tag: str, full: bool) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let .Some(home) = std.sys.Env.var("HOME") else { return 2 }
+    upstream_check_at("${home}/Code/orca-suggested-prompts","contracts.json",tag,full)
+}

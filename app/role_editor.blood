@@ -1,0 +1,96 @@
+namespace substrate
+
+enum RoleEdit { Open, Text(str), Reset, Save, Back }
+
+fn role_allowed(s: State, at: Visit) -> bool {
+    s.daily_enabled && s.bot.enabled && !s.local && !s.form.visible && s.bot.at.is_none() &&
+        !s.bot.review_records && s.service == .Some(.Codex) && current(s.desk) == at &&
+        bot_eligible(s.desk.spaces[at.space].entry)
+}
+
+fn role_action(mut s: State, at: Visit, stamp: u64, edit: RoleEdit, mut cmds: ui.Cmds<Msg>) {
+    if stamp != s.service_token || !role_allowed(s,at) || s.pending_role { return }
+    if edit is .Open {
+        if s.editing_role { return }
+        s.role_text = s.daily.role.clone()
+        s.editing_role = true
+        s.role_too_long = false
+        cmds.focus(bot_page().child("roles").child("text"))
+    } else if !s.editing_role { return }
+    else if edit is .Text(value) {
+        s.role_too_long = value.len() > 960
+        if !s.role_too_long { s.role_text = value.clone() }
+        s.preference_note = ""
+        s.refresh = true
+        return
+    } else if edit is .Reset {
+        s.role_text = ""
+        s.role_too_long = false
+    } else {
+        if edit is .Save {
+            if s.role_too_long || !daily_role_valid(s.role_text) { return }
+            s.pending_role = true
+        } else {
+            s.editing_role = false
+            s.role_text = ""
+        }
+        cmds.focus(bot_page().child("providers").child("options").child("role"))
+    }
+    s.preference_note = ""
+    s.service_token += 1
+    s.refresh = true
+}
+
+fn role_commit(mut s: State, root: str) needs { std.sys.Fs } {
+    s.pending_role = false
+    let at = current(s.desk)
+    if !s.editing_role || !role_allowed(s,at) || s.role_too_long || !daily_role_valid(s.role_text) { return }
+    let key = s.desk.spaces[at.space].entry.key.clone()
+    let next = s.daily.clone()
+    next.role = s.role_text.clone()
+    s.refresh = true
+    if !daily_save(root,key,next) { s.preference_note = "Couldn’t save. Your changes are still here."; return }
+    for i in 0..s.preferences.len() {
+        if s.preferences[i].key == key { s.preferences[i].config = next.clone() }
+    }
+    s.daily = move next
+    s.role_text = ""
+    s.editing_role = false
+    s.service_token += 1
+}
+
+fn role_editor(s: State, mut v: ui.View<Msg>) {
+    let at = current(s.desk)
+    let stamp = s.service_token
+    let entry = s.desk.spaces[at.space].entry
+    let title = label_style(mut v,17.0,INK,true)
+    let body = label_style(mut v,13.0,BODY,false)
+    let quiet = label_style(mut v,12.5,MUTED,false)
+    let alert = label_style(mut v,12.5,ALERT,true)
+    let field = field_style(mut v,WASH,14.0)
+    let primary = bot_primary(mut v)
+    let plain = action_style(mut v,CHROME,INK,13.0,true)
+    let valid = !s.role_too_long && daily_role_valid(s.role_text)
+    v.col("roles",ui.Box {h:.Fill,gap:10.0}) { mut v =>
+        v.text("heading","${entry.name} · Bot settings",title)
+        v.text_box("privacy","Saved as plain text on this Mac. Start chat shares this role with OpenAI. Leave out secrets.",.Fill,.Hug,body)
+        v.field("text","Use built-in role",s.role_text,ui.FieldSpec {style:field,h:.Fixed(36.0)},
+            {move value => Msg.Role(at,stamp,.Text(move value))})
+        v.describe(0u8,"Role on one line, up to 240 characters. Leave empty for the built-in role.")
+        v.scroll("preview",ui.Box {h:.Fill,gap:6.0}) { mut v =>
+            if !valid { v.text_box("error","Use one line up to 240 characters. Remove extra spaces or hidden characters.",.Fill,.Hug,alert) }
+            else {
+                let preview = if s.role_text.is_empty() { bot_role(entry.key) } else { s.role_text.clone() }
+                v.text("label",if s.role_text.is_empty() { "Built-in role" } else { "Custom role" },quiet)
+                v.text_box("role",preview,.Fill,.Hug,body)
+            }
+            if !s.preference_note.is_empty() { v.text_box("notice",s.preference_note,.Fill,.Hug,alert) }
+        }
+        v.row("controls",ui.Box {gap:5.0,align:.Center}) { mut v =>
+            v.button_styled("reset","Use built-in",plain,.Role(at,stamp,.Reset))
+            v.space()
+            v.button_styled("back","Cancel",plain,.Role(at,stamp,.Back))
+            if valid { v.button_styled("save","Save",primary,.Role(at,stamp,.Save)) }
+        }
+    }
+}

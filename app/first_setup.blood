@@ -1,0 +1,55 @@
+namespace substrate
+
+struct FirstSetup {
+    enabled:bool=false
+    bundled:bool=false
+    ready:bool=false
+    detected:bool=false
+    waiting:bool=false
+    note:str=""
+}
+
+// Local presence is a hint only. The normal account check still gates chat.
+fn setup_probe(home:str,p:CodexProfiles) -> FirstSetup needs {std.sys.Fs,std.sys.Process} {
+    let cli=sub_cli_path(home)
+    let bundled=if cli is .Some(path) {path.ends_with(".app/Contents/MacOS/codex")} else {false}
+    FirstSetup {enabled:true,bundled,ready:cli.is_some(),detected:sub_regular_signin(home) || !p.aliases.is_empty()}
+}
+
+fn setup_action(mut s:State,op:GuideAction) {
+    if !s.onboarding.open || !s.onboarding.setup.enabled || s.onboarding.step!=0 || s.local || s.fleet_session {return}
+    if op==.CancelLogin && s.onboarding.setup.waiting {
+        s.onboarding.setup.waiting=false
+        s.onboarding.setup.note="Sign-in canceled. Your account choices are unchanged."
+        s.service_token+=1
+    } else if op==.SignIn && s.onboarding.setup.ready && !s.onboarding.setup.waiting && !s.profiles.adding {
+        s.service_token+=1
+        s.onboarding.setup.note=""
+        s.onboarding.setup.waiting=true
+    }
+}
+
+// Bind only unconfigured starter profiles. An explicit Default is a saved choice too.
+fn setup_finish(mut s:State,slot:str) {
+    if !s.onboarding.setup.waiting {return}
+    s.onboarding.setup.waiting=false
+    s.refresh=true
+    if !profile_alias_ok(slot) || !s.profiles.aliases.contains(slot) {
+        s.onboarding.setup.note="Sign-in didn’t finish. Try again or continue offline."
+        return
+    }
+    s.onboarding.setup.detected=true
+    let count=0u64
+    for b in s.fleet {
+        if !b.id.starts_with("starter-") {continue}
+        let key="fleet/${b.id}"
+        let saved=false
+        for old in s.profiles.choices {if old.key==key {saved=true}}
+        if !saved {
+            s.profiles.choices.push(ProfileChoice {key,alias:slot.clone()})
+            s.profiles.dirty=true
+            count+=1
+        }
+    }
+    s.onboarding.setup.note=if count==0 {"Added ${slot}. Choose it in Chat to switch accounts."} else {"Signed in as ${slot}. Choose Check sign-in in Chat to verify access."}
+}

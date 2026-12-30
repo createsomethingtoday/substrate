@@ -1,0 +1,34 @@
+namespace substrate
+
+test "workspace attachment recovery keeps a missing context marker without transcript" {
+    let b=BotChat {key:"fleet/canon",draft:"Review this"}
+    b.attachment=ThreadClip {data:"private snapshot",reftext:"private handle",title:"Source"}
+    let saved=restore_item(b,FleetMemory {})
+    assert saved.missing_thread && saved.draft=="Review this"
+    let encoded=std.json.encode(saved)
+    assert !encoded.contains("private snapshot") && !encoded.contains("private handle")
+    let restored=std.json.decode<WorkspaceItem>(encoded)?
+    assert restored.missing_thread && restored.draft=="Review this"
+    b.attachment=ThreadClip {}
+    b.missing_thread=true
+    assert restore_item(b,FleetMemory {}).missing_thread
+    b.missing_thread=false
+    assert !restore_item(b,FleetMemory {}).missing_thread
+}
+
+test "workspace pre attachment draft decodes with no missing context marker" {
+    let old=std.json.decode<WorkspaceItem>("{\"key\":\"fleet/canon\",\"id\":\"\",\"draft\":\"Keep this\",\"interrupted\":false}")?
+    assert !old.missing_thread && old.draft=="Keep this"
+}
+
+test "workspace attachment migration accepts canonical previous files on disk" {
+    provide {std.sys.Host} {
+        let root=sub_scratch()?
+        defer {let _=try std.sys.Fs.remove_tree(root)}
+        let file=WorkspaceFile {items:[WorkspaceItem {key:"fleet/canon",draft:"Keep me"}]}
+        assert workspace_save(root,mut file)
+        let old=std.json.encode(file).replace(",\"missing_thread\":false","")
+        std.sys.Fs.write_atomic("${root}/${WORKSPACE_LEAF}",std.bytes.of_str("${old}\n"))?
+        assert workspace_load(root)==.Some(file)
+    }
+}

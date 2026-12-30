@@ -1,0 +1,50 @@
+namespace substrate
+
+test "b92 offline default and exact live opt in" {
+    let .Some(base)=trial_options(["--test-ui"]) else {assert false;return}
+    assert !base.live && !base.help && base.out.is_empty()
+    let .Some(live)=trial_options(["--test-ui","--live-codex","--out","my run"]) else {assert false;return}
+    assert live.live && live.out=="my run"
+    assert trial_options(["--test-ui","--help","--live-codex"]).is_none()
+    assert trial_options(["--test-ui","--out","--live-codex"]).is_none()
+    assert trial_options(["--test-ui","--live-codex","--live-codex"]).is_none()
+    assert trial_options(["--test-ui","--out","a","--out","b"]).is_none()
+    assert trial_options(["--test-ui","--out"]).is_none()
+    assert trial_options(["--test-ui","--live"]).is_none()
+    assert trial_options(["--test-ui","--live-codex","arbitrary prompt"]).is_none()
+}
+
+test "b92 refuses output reuse before any provider action" {
+    provide {std.sys.Host} {
+        let root=sub_scratch()?
+        defer {let _=try std.sys.Fs.remove_tree(root)}
+        let dir="${root}/first run"
+        assert trial_directory(root).is_none()
+        assert trial_directory(dir)==.Some(dir.clone())
+        assert sub_write_once(dir,"report.json","old")
+        assert trial_directory(dir).is_none()
+        assert sub_artifact("${dir}/report.json")?=="old"
+    }
+}
+
+test "b92 real offscreen trial emits six images and a matching private receipt" {
+    provide {ui.WindowHost,std.sys.Host} {
+        let root=sub_scratch()?
+        defer {let _=try std.sys.Fs.remove_tree(root)}
+        let path="${root}/offline"
+        // Use a sibling file as the asset anchor, just as the unbundled executable does.
+        let anchor=std.sys.Fs.resolve("package.lock")?
+        assert trial_cli(["--test-ui","--out",path.clone()],anchor)==0
+        let raw=sub_artifact("${path}/report.json")?
+        let report=std.json.decode<TrialReport>(raw)?
+        assert report.exit_code==0 && report.headless && report.directory==path && report.codex=="disabled"
+        assert report.portraits_compact && report.portraits_wide && report.composer_compact && report.composer_wide && report.return_compact && report.return_wide
+        assert !std.sys.Fs.exists("${path}/before-codex.json")?
+        for screen in ["composer","return","portraits"] {
+            for size in ["550x460","1120x740"] {
+                let image_data=std.sys.Fs.read_regular_bounded_nofollow("${path}/${screen}-${size}.png",5000000)?
+                assert image_data.len()>1000 && image_data.view_of()[0]==137 && image_data.view_of()[1]==80
+            }
+        }
+    }
+}

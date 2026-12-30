@@ -1,0 +1,70 @@
+namespace substrate
+
+// Synthetic desk-local handles. No lookup leaves the experiment.
+fn chat_id(space: u64, chat: u64) -> str { "blood_${space}_${chat}" }
+
+fn copied_field(block: str, label: str) -> str {
+    for raw in block.split("\n") {
+        let line = raw.trim()
+        if std.text.ascii_lower_str(line).starts_with(label) {
+            return line[label.len()..line.len()].trim().clone()
+        }
+    }
+    ""
+}
+
+fn session_reference(block: str) -> str {
+    let reference = copied_field(block, "orcasessionid:")
+    if reference.is_empty() {
+        reference = copied_field(block, "orcatabid:")
+        if reference.is_empty() { reference = block.trim().clone() }
+        for prefix in ["structured-agent-session-", "agent-session:"] {
+            if reference.starts_with(prefix) {
+                let inner = reference[prefix.len()..reference.len()].clone()
+                reference = move inner
+                break
+            }
+        }
+    }
+    let address = "orca_session_id:"
+    if reference.starts_with(address) {
+        let inner = reference[address.len()..reference.len()].clone()
+        reference = move inner
+    }
+    if reference.len() < 8 || reference.len() > 128 || reference.starts_with("term_") || reference.starts_with("structworker_") { return "" }
+    for ch in reference.chars() {
+        let valid = (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) || ch == 45 || ch == 95
+        if !valid { return "" }
+    }
+    move reference
+}
+
+fn resolve_local_chat(d: Desk, reference: str) -> Option<Visit> {
+    let id = session_reference(reference)
+    if !id.starts_with("blood_") { return .None }
+    for i in 0..d.spaces.len() {
+        for n in 0..d.spaces[i].chats.len() {
+            if chat_id(i, n) == id { return .Some(Visit { space: i, chat: n }) }
+        }
+    }
+    .None
+}
+
+// The default target is the submitting chat. Explicit addresses must resolve
+// independently of current selection, even if the target has been closed.
+fn rename_chat(mut d: Desk, i: u64, n: u64, input: str) -> str {
+    let target = Visit { space: i, chat: n }
+    let text = input.trim()
+    let name = text.clone()
+    if text.starts_with("@") {
+        let parts = text.split(" ")
+        let token = parts[0]
+        let .Some(found) = resolve_local_chat(d, token[1..token.len()]) else { return "Unknown local chat. Use /id to find its address." }
+        target = found
+        name = text[token.len()..text.len()].trim().clone()
+    }
+    if target.chat == 0 { return "Home stays pinned. Open another chat to rename it." }
+    if !valid_name(name) || name.len() > 128 { return "Enter a short chat title on one line." }
+    d.spaces[target.space].chats[target.chat].title = move name
+    ""
+}

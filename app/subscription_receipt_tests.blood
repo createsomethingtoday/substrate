@@ -1,0 +1,55 @@
+namespace substrate
+
+test "subscription receipts require the sealed prior attempt and one completion with usage" {
+    let source = output_digest("synthetic source")
+    let stamp = std.time.format_rfc3339(std.time.parse_rfc3339("2026-12-24T00:03:00Z")?)
+    let guard = sub_guard(source,output_digest("synthetic binary"),stamp)
+    let stream = SubStream {requests:1,clean:true}
+    let bytes = "${CLI_SAMPLE}\n${CLI_BEGIN}\n${CLI_MESSAGE}\n${CLI_DONE}\n"
+    assert sub_chunk(mut stream,std.bytes.of_str(bytes)).is_none()
+    let result = sub_make_receipt(stream,sub_finish(stream),guard,stamp,stamp)
+    let raw = "${std.json.encode(result)}\n"
+    assert sub_decode(guard,raw,source) == .Some(.Confirmed)
+    assert sub_decode(guard,raw,output_digest("another source")).is_none()
+    for bad in [raw.replace("\"version\":","\"version\":2,\"version\":"),
+        raw.replace("\"version\":","\"account\":\"private\",\"version\":"),
+        raw.replace("\"turn_requests\":1","\"turn_requests\":2"),
+        raw.replace("\"turn_requests\":1","\"turn_requests\":true"),
+        raw.replace("\"tool_replies\":0","\"tool_replies\":1"),
+        raw.replace("\"thread_observed\":true","\"thread_observed\":false"),
+        raw.replace("\"turn_observed\":true","\"turn_observed\":false"),
+        raw.replace("\"clean_exit\":true","\"clean_exit\":false"),
+        raw.replace("\"matched\":true","\"matched\":false"),
+        raw.replace("\"completed\":true","\"completed\":false"),
+        raw.replace("\"read_only\":true","\"read_only\":false"),
+        raw.replace("chatgpt","apiKey"),raw.replace("openai","other"),
+        raw.replace(output_digest(PLAN_MATCH),output_digest("mistake"))] {
+        assert bad != raw && sub_decode(guard,bad,source).is_none()
+    }
+    for bad in [guard.replace(FIRST_GUARD,source),guard.replace(FIRST_RECEIPT,source),
+        guard.replace(FIXED_DIGEST,source),guard.replace("\"max_turns\":1","\"max_turns\":2"),
+        guard.replace("\"retry\":false","\"retry\":true")] {
+        // Re-bind the result to the altered guard. A digest by itself cannot authorize it.
+        let resealed = raw.replace(output_digest(guard),output_digest(bad))
+        assert bad != guard && sub_decode(bad,resealed,source).is_none()
+    }
+    for newer in [SubOutcome.StreamError,.TurnFailed,.Cancelled] {
+        result.outcome = newer
+        assert sub_decode(guard,"${std.json.encode(result)}\n",source).is_none()
+    }
+    result.outcome = .Nonzero
+    result.clean_exit = false
+    assert sub_decode(guard,"${std.json.encode(result)}\n",source) == .Some(.Unconfirmed)
+    result.ended = std.time.format_rfc3339(std.time.parse_rfc3339("2026-12-24T00:00:00Z")?)
+    assert sub_decode(guard,"${std.json.encode(result)}\n",source).is_none()
+}
+
+test "first subscription submission is immutable and independently remains unconfirmed" {
+    provide { std.sys.Host } {
+        assert sub_prior() && sub_saved(true) == .Some(.ThreadOnly)
+        let first = sub_artifact("evidence/prior/account-test.json")?
+        assert output_digest(first) == FIRST_RECEIPT
+        assert plan_receipt(first) == .Some(.Unconfirmed)
+        assert !sub_digest("sha256") && !sub_digest(std.text.repeat("G",64))
+    }
+}

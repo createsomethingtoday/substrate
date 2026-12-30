@@ -1,0 +1,104 @@
+namespace substrate
+
+test "team review expands private notes via button click only on the latest page without changing the conversation" {
+    provide {ui.WindowHost,std.sys.Host} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let s=markdown_fixture("**Bloody Orca** ties the name to Blood. Keep the story grounded in the local Mac prototype.")
+        s.bot.lines[0].body="Work with the team on a social draft."
+        let original=s.bot.lines.clone()
+        let requests=s.bot.requests
+        s.bot.consultation=Consultation {started:true,notes:[
+            TeamNote {name:"Flick",body:"An orca dives below a thin **red waterline** and resurfaces as code."},
+            TeamNote {name:"Nib",body:"What happens when you rewrite Orca in a language called Blood?"},
+            TeamNote {name:"Loupe"}]}
+        let scene=ui.Scene.open<Msg>(2048,910.0,600.0)
+        let card=bot_page().child("bot-lines-${s.bot.session}-2").child("team-review")
+        let button=card.child("header").child("contributions")
+        frame(mut scene,s)
+        assert scene.rect_of(button).is_some()
+        assert native_label(scene,card.child("header").child("meta").child("summary"))=="Flick, Nib · 1 unavailable"
+        assert scene.rect_of(card.child("note-0")).is_none()
+        assert capture(s,"plan/team-folded",910,600)
+        assert capture(s,"plan/team-folded",550,460)
+        // Ignored on older history pages, while leaving, and while context picker is open.
+        s.page=1
+        bot_test_event(mut s,.ToggleTeam)
+        assert !s.bot.consultation.expanded
+        s.page=0
+        s.bot.leaving=true
+        bot_test_event(mut s,.ToggleTeam)
+        assert !s.bot.consultation.expanded
+        s.bot.leaving=false
+        s.bot.picker.open=true
+        bot_test_event(mut s,.ToggleTeam)
+        assert !s.bot.consultation.expanded
+        s.bot.picker.open=false
+        // Real button click expands without mutating requests or transcript.
+        assert click(mut scene,mut s,button)
+        assert s.bot.consultation.expanded && s.bot.requests==requests
+        assert native_label(scene,card.child("note-0").child("head").child("name"))=="Flick"
+        assert native_label(scene,card.child("note-0").child("head").child("status"))=="Verified"
+        assert native_label(scene,card.child("note-1").child("head").child("name"))=="Nib"
+        assert native_label(scene,card.child("note-2").child("head").child("name"))=="Loupe"
+        assert native_label(scene,card.child("note-2").child("head").child("status"))=="Unavailable"
+        assert native_label(scene,card.child("note-2").child("unavailable"))=="No verified reply."
+        assert capture(s,"plan/team-open",1120,800)
+        assert capture(s,"plan/team-open",550,460,true)
+        // Real button click collapses cleanly without changing conversation lines.
+        assert click(mut scene,mut s,button)
+        assert !s.bot.consultation.expanded && s.bot.requests==requests
+        assert scene.rect_of(card.child("note-0")).is_none()
+        assert s.bot.lines.len()==2 && s.bot.lines[0].body==original[0].body && s.bot.lines[1].body==original[1].body
+    }
+}
+
+test "team review shows live parallel specialist statuses and synthesizing handoff" {
+    provide {ui.WindowHost,std.sys.Host} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let s=markdown_fixture("")
+        s.bot.lines=[]
+        s.bot.stage=.Queued
+        s.bot.consultation=Consultation {
+            waiting:true,
+            started:true,
+            names:"Flick, Nib, Loupe",
+            progress:["Flick · Replied","Nib · Searching CTX","Loupe · Working"]
+        }
+        let scene=ui.Scene.open<Msg>(2048,1120.0,740.0)
+        let card=bot_page().child("bot-lines-${s.bot.session}-0").child("team-review")
+        frame(mut scene,s)
+        assert native_label(scene,card.child("waiting-head").child("heading"))=="Team · Gathering perspectives"
+        assert native_label(scene,card.child("waiting-head").child("count"))=="1/3 ready"
+        assert native_label(scene,card.child("progress-0").child("name"))=="Flick"
+        assert native_label(scene,card.child("progress-0").child("status"))=="Replied"
+        assert native_label(scene,card.child("progress-1").child("status"))=="Searching CTX"
+        assert native_label(scene,card.child("progress-2").child("status"))=="Working"
+        assert capture(s,"plan/team-waiting",1120,740)
+        assert capture(s,"plan/team-waiting",550,460)
+        // Compact waiting view still shows the ready count when horizontal room allows.
+        let compact_scene=ui.Scene.open<Msg>(2048,550.0,460.0)
+        frame(mut compact_scene,s)
+        assert native_label(compact_scene,card.child("waiting-head").child("count"))=="1/3 ready"
+        // Intermediate Turn-1 queued handoff suppresses empty greeting and already shows synthesizing header.
+        s.bot.consultation.waiting=false
+        s.bot.consultation.progress=[]
+        s.bot.consultation.notes=[
+            TeamNote {name:"Flick",body:"Visual beat ready."},
+            TeamNote {name:"Nib",body:"Hook draft ready."},
+            TeamNote {name:"Loupe",body:"Claims checked."}]
+        scene.invalidate()
+        frame(mut scene,s)
+        let queued_list=bot_page().child("bot-lines-${s.bot.session}-0")
+        assert scene.rect_of(queued_list.child("greeting")).is_none()
+        assert native_label(scene,queued_list.child("team-review").child("header").child("meta").child("heading"))=="Team contributions · Canon is synthesizing…"
+        // Transition to synthesizing while Canon writes the combined answer.
+        s.bot.stage=.Sending
+        s.bot.lines=[Line {id:1,body:"Work with the team on a social draft."}]
+        scene.invalidate()
+        frame(mut scene,s)
+        let synth=bot_page().child("bot-lines-${s.bot.session}-1").child("team-review")
+        assert native_label(scene,synth.child("header").child("meta").child("heading"))=="Team contributions · Canon is synthesizing…"
+        assert native_label(scene,synth.child("header").child("meta").child("summary"))=="Flick, Nib, Loupe · 3 verified"
+        assert capture(s,"plan/team-synthesizing",910,600)
+    }
+}

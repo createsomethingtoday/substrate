@@ -1,0 +1,16 @@
+namespace substrate
+
+test "Webflow grant checks bind the exact reader to a single eligible assignment" {
+    let m=SpaceProfile {id:"d61f78c3-bf78-47c4-84fe-77bb7d87a0ca",name:"Fixture",model:"claude-opus-5-5",
+        folder:"marketplace-engineer",skills:[],connectors:["MCP · cloudflare","MCP · composio","MCP · stripe"]}
+    assert wf_grant_assigned(m,"cloudflare")
+    assert !wf_grant_assigned(m,"stripe") && !wf_grant_assigned(m,"composio")
+    m.folder="relay-marketplace-coordinator"
+    assert wf_grant_assigned(m,"composio") && !wf_grant_assigned(m,"cloudflare")
+    m.model="claude-opus-5-5 · Paused"
+    assert !wf_grant_assigned(m,"composio")
+    m.model="claude-opus-5-5"
+    m.connectors=[]
+    assert !wf_grant_assigned(m,"composio")
+    provide {std.sys.Host} {assert wf_grant_bot("",m,"composio").is_none()}
+}

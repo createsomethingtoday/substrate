@@ -1,0 +1,88 @@
+namespace substrate
+
+// The only persistent object is the exact reviewed archive. Never extract,
+// resolve a tool endpoint, register a schedule or consult a bot profile.
+fn import_read(source:str) -> Option<ImportPreview> needs {std.sys.Fs} {
+    if source == "@example" { return import_preview(import_example()) }
+    try {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(source,IMPORT_ARCHIVE_MAX)?
+        import_preview(bytes.view_of())
+    } catch { _ => .None }
+}
+
+fn import_saved(hash:str,root:str = IMPORT_HOME) -> Option<ImportPreview> needs {std.sys.Fs} {
+    if !sub_digest(hash) { return .None }
+    try {
+        if !(std.sys.Fs.lstat(root)?.kind is .Dir) { return .None }
+        let .Some(info) = import_read("${root}/${hash}.package") else { return .None }
+        if info.sha256 != hash { return .None }
+        .Some(move info)
+    } catch { _ => .None }
+}
+
+fn import_store(bytes:[u8],hash:str,root:str) -> bool needs {std.sys.Fs} {
+    let .Some(info) = import_preview(bytes) else { return false }
+    if hash != info.sha256 { return false }
+    try {
+        if !std.sys.Fs.exists(root)? { std.sys.Fs.create_dir_mode(root,448u32)? }
+        if !(std.sys.Fs.lstat(root)?.kind is .Dir) { return false }
+        let fd = std.sys.Fs.open("${root}/${hash}.package",.CreateNew)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd,bytes)?
+        std.sys.Fs.sync(fd,.Stable)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root))?
+        import_saved(hash,root).is_some()
+    } catch { _ => false }
+}
+
+fn import_stage(source:str,hash:str,root:str = IMPORT_HOME) -> bool needs {std.sys.Fs} {
+    if source == "@example" { return import_store(import_example(),hash,root) }
+    try {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(source,IMPORT_ARCHIVE_MAX)?
+        import_store(bytes.view_of(),hash,root)
+    } catch { _ => false }
+}
+
+fn import_cli(mode:str,source:str,hash:str = "") -> u8 needs {DeviceNative,ConnectorPrompt,FleetKeychain,std.os.Libc,std.Unsafe,std.sys.Stdio,std.sys.Fs,ui.WindowHost,std.sys.Env,std.sys.Clock,std.sys.Process} {
+    let result = if mode == "--review-bot" || mode == "--inspect-bot" { import_saved(source) } else { import_read(source) }
+    try {
+        let .Some(info) = result else { up_print("Unsupported, incomplete or changed bot package.")?; return 2u8 }
+        if mode == "--review-bot" || mode == "--inspect-bot" { info.activated = activation_load(info.sha256).is_some() }
+        if mode == "--import-bot" || mode == "--inspect-bot" {
+            let saved = mode == "--inspect-bot"
+            let path = if saved { "${IMPORT_HOME}/${source}.package" } else { source.clone() }
+            let role = import_excerpt(path,info.sha256)
+            return import_window(path,move info,move role,saved)
+        }
+        if mode == "--stage-bot" && (info.sha256 != hash || !import_stage(source,hash)) {
+            up_print("Staging refused. Check the preview digest and local copy.")?
+            return 3u8
+        }
+        up_print(std.json.encode(info))?
+        0u8
+    } catch { _ => 4u8 }
+}
+
+// Only the local interactive view requests an excerpt. Rebind the bytes
+// before displaying any untrusted content. Never include it in CLI output.
+fn import_role(data:[u8],hash:str) -> str {
+    if std.enc.hex_str_in(std.crypto.sha256(data),.Lower) != hash { return "Package changed. Reopen to review." }
+    let .Some(files) = import_archive(data) else { return "Role unavailable" }
+    for f in files {
+        if f.path == "SOUL.md" {
+            let snippet = shorten(f.text,320).replace("\n"," ").replace("\r"," ").replace("\t"," ").trim()
+            if snippet.is_empty() { return "No role text supplied" }
+            if !import_transport_landing(snippet,324) { return "Hidden because the text contains invisible controls." }
+            return snippet.clone()
+        }
+    }
+    "Role unavailable"
+}
+
+fn import_excerpt(source:str,hash:str) -> str needs {std.sys.Fs} {
+    if source == "@example" { return import_role(import_example(),hash) }
+    try {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(source,IMPORT_ARCHIVE_MAX)?
+        import_role(bytes.view_of(),hash)
+    } catch { _ => "Role unavailable" }
+}

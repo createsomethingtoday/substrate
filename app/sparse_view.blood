@@ -1,0 +1,191 @@
+namespace substrate
+
+// Only the three validated Launch notes calls have an inspector. A label is
+// never computed from a command or a URL in a tool's input.
+fn result_name(row: ComparedResult) -> str {
+    if row.exchange == 2 { return "Roster" }
+    if row.pair.saved.id == "i_${row.turn}_2" { "Scan 1" } else { "Scan 2" }
+}
+
+fn outcome_name(kind: HistoryKind) -> str {
+    if kind == .Failed { "Failed" } else { "Completed" }
+}
+
+fn comparison_title(pair: ResultPair) -> str {
+    if pair.differences.len() > 1 { return "Several fields differ" }
+    if !pair.differences.is_empty() {
+        return match pair.differences[0] {
+            .Tool => "Tool differs"
+            .Input => "Input differs"
+            .Status => "Outcome differs"
+            .Output => "Output differs"
+            .Duration => "Duration differs"
+        }
+    }
+    if pair.observed.text.is_empty() { "Saved output retained" } else { "Outputs match" }
+}
+
+fn comparison_note(pair: ResultPair) -> str {
+    if pair.resolved.is_none() { return "The saved result is unchanged." }
+    if pair.observed.text.is_empty() { return "The output comes from the saved chat." }
+    if pair.observed.status.is_none() { return "The outcome comes from the saved chat." }
+    "The records agree. Nothing was saved."
+}
+
+fn source_tool(call: SparseCall) -> str {
+    let tool = if call.tool is .Some(name) { name.clone() } else { "Not supplied" }
+    if call.scope is .Some(scope) {
+        if !scope.is_empty() { return "${scope}/${tool}" }
+        return "${tool} (unqualified)"
+    }
+    move tool
+}
+
+fn source_body(mut v: ui.View<Msg>, key: str, row: ComparedResult, saved: bool, fields: bool, small: bool) {
+    let p = row.pair
+    let b = p.observed
+    let who = if saved { "Saved in chat" } else { "New record" }
+    let kind: Option<HistoryKind> = if saved { .Some(p.saved.kind) } else { b.status }
+    let timing = if saved { p.saved.duration_ms } else { b.duration_ms }
+    let label = who.clone()
+    if fields {
+        if saved { label.push(" · Exchange ${row.exchange}") }
+        else { label.push(" · Sample entry ${row.source}") }
+    } else {
+        if kind is .Some(k) { label.push(" · ${outcome_name(k)}") }
+        if timing is .Some(ms) { label.push(" · ${ms} ms") }
+    }
+    let pad = if small { 8.0 } else { 14.0 }
+    let panel = surface(mut v,CHROME,8.0)
+    let body = label_style(mut v,if small { 13.5 } else { 15.0 },BODY,false)
+    let quiet = label_style(mut v,if small { 12.5 } else { 13.5 },MUTED,false)
+    v.col(key,ui.Box { w:.Fill, gap:if small { 5.0 } else { 8.0 }, pad:ui.Insets.xy(pad,pad), style:panel }) { mut v =>
+        v.text_box("label",label,.Fill,.Hug,label_style(mut v,if small { 13.0 } else { 14.0 },INK,true))
+        if fields {
+            let tool = if !saved { source_tool(b) } else if p.saved.scope.is_empty() { p.saved.tool.clone() } else { history_tool_name(p.saved) }
+            let state = if kind is .Some(k) { outcome_name(k) } else { "Not supplied" }
+            let duration = if timing is .Some(ms) { "${ms} ms" } else { "Not supplied" }
+            let input = if saved { p.saved.input_json.clone() } else if b.input_json is .Some(x) { x.clone() } else { "Not supplied" }
+            v.text_box("tool","Tool · ${tool}",.Fill,.Hug,quiet)
+            v.text_box("status","Outcome · ${state}",.Fill,.Hug,quiet)
+            v.text_box("duration","Duration · ${duration}",.Fill,.Hug,quiet)
+            v.text_box("input","Input · ${input}",.Fill,.Hug,body)
+            separator(mut v,"output-rule",false)
+            v.text("output","Output",quiet)
+        }
+        if saved {
+            for k in 0..p.saved.text.len() {
+                v.text_box("output-${k}",p.saved.text[k],.Fill,.Hug,body)
+            }
+        } else if b.text.is_empty() {
+            v.text_box("empty","No output supplied.",.Fill,.Hug,quiet)
+        } else {
+            for k in 0..b.text.len() { v.text_box("output-${k}",b.text[k],.Fill,.Hug,body) }
+        }
+    }
+}
+
+fn comparison_sources(mut v: ui.View<Msg>, row: ComparedResult, fields: bool, small: bool) {
+    if !small && v.width() >= 1000.0 {
+        v.row("pair",ui.Box {gap:12.0}) { mut v =>
+            source_body(mut v,"saved",row,true,fields,false)
+            source_body(mut v,"observed",row,false,fields,false)
+        }
+    } else {
+        source_body(mut v,"saved",row,true,fields,small)
+        source_body(mut v,"observed",row,false,fields,small)
+    }
+}
+
+fn comparison_view(h: HistoryPanel, review: ResultComparison, mut v: ui.View<Msg>, compact: bool, searching: bool) {
+    let row = review.rows[review.index]
+    if review.media is .Some(media) {
+        media_view(h,row,review.index,media,mut v,compact,searching)
+        return
+    }
+    if review.output is .Some(output) {
+        output_view(h,row,review.index,output,mut v,compact,searching)
+        return
+    }
+    if review.timeline is .Some(log) {
+        timeline_view(h,row,review.index,log,mut v,compact,searching)
+        return
+    }
+    let small = compact || v.height() < 540.0
+    let gap: f32 = if small { 7.0 } else { 13.0 }
+    let link = action_style(mut v,WASH,INK,12.5,true)
+    let quiet = label_style(mut v,if small { 12.5 } else { 13.0 },MUTED,false)
+    let heading = if review.fields { "Result sources" } else { "Compare results" }
+    let back = if review.fields { "Back to results" } else { "Back to history" }
+    v.row("heading",ui.Box { align:.Center, gap:4.0 }) { mut v =>
+        v.text("title",heading,label_style(mut v,if small { 16.5 } else { 19.0 },INK,true))
+        v.space()
+        v.button_styled("return",back,link,.History(h.at,h.token,.Back))
+        v.describe(0u8,"${back} (Escape)")
+    }
+    if review.fields {
+        let split = small || v.width() < 1000.0 || v.height() < 620.0
+        let second = split && review.new_record
+        if split && !searching {
+            v.key(.PageDown,ui.Mods {},.History(h.at,h.token,.SourcePage(review.index,true)))
+            v.key(.PageUp,ui.Mods {},.History(h.at,h.token,.SourcePage(review.index,false)))
+        }
+        v.row("identity",ui.Box {align:.Center,gap:5.0}) { mut v =>
+            v.text("scope","${result_name(row)} · Read only",quiet)
+            v.space()
+            if split {
+                let next = if second { "View saved" } else { "View new record" }
+                v.button_styled("switch",next,link,.History(h.at,h.token,.SourcePage(review.index,!second)))
+                v.describe(0u8,if second { "Show the saved chat fields (Page Up)" } else { "Show the new record fields (Page Down)" })
+            } else { v.text("sample","Offline sample",quiet) }
+        }
+        separator(mut v,"rule",false)
+        let key = if second { "record-${review.index}" } else { "fields-${review.index}" }
+        v.scroll(key,ui.Box { h:.Fill,gap:if split { 4.0 } else { gap } }) { mut v =>
+            v.text_box("thread","Thread · ${review.thread}",.Fill,.Hug,quiet)
+            v.text_box("turn","Turn · ${row.turn}",.Fill,.Hug,quiet)
+            v.text_box("call","Call · ${row.pair.saved.id}",.Fill,.Hug,quiet)
+            if !split { comparison_sources(mut v,row,true,small) }
+            else if second { source_body(mut v,"observed",row,false,true,true) }
+            else { source_body(mut v,"saved",row,true,true,true) }
+        }
+        return
+    }
+    v.row("scope",ui.Box { align:.Center,gap:5.0 }) { mut v =>
+        if !compact { v.text("sample",if v.width() < 900.0 { "Read only" } else { "Offline sample · Read only" },quiet) }
+        v.space()
+        v.button_styled("sources",if compact { "Sources" } else { "View sources" },link,.History(h.at,h.token,.Fields(review.index,true)))
+        v.describe(0u8,"Compare the original fields and identifiers for ${result_name(row)}")
+        v.button_styled("timeline","Timeline",link,.History(h.at,h.token,.Timeline(review.index)))
+        v.describe(0u8,"Review the recorded updates to ${result_name(row)}. Read only.")
+        v.button_styled("long","Long output",link,.History(h.at,h.token,.LongOutput(review.index)))
+        v.describe(0u8,"Inspect an extended sample for ${result_name(row)}. No changes to this chat.")
+        v.button_styled("media","Media",link,.History(h.at,h.token,.Media(review.index)))
+        v.describe(0u8,"Read the ordered text, image and audio items for ${result_name(row)}. No media loads.")
+    }
+    v.row("results",ui.Box {align:.Center,gap:6.0}) { mut v =>
+        for i in 0..review.rows.len() {
+            let other = review.rows[i]
+            let picked = i == review.index
+            let differs = !other.pair.differences.is_empty()
+            let name = result_name(other)
+            let title = if differs { "${name} · Differs" } else { name.clone() }
+            let fill = if picked { ACTIVE } else { CHROME }
+            let color = if differs { ALERT } else if picked { INK } else { LINK }
+            v.button_styled("pick-${i}",title,action_style(mut v,fill,color,if small { 12.5 } else { 13.5 },true),
+                .History(h.at,h.token,.PickResult(review.index,i)))
+            v.describe(if picked { ui.SELECTED } else { 0u8 },"Exchange ${other.exchange}. ${comparison_title(other.pair)}")
+        }
+    }
+    separator(mut v,"rule",false)
+    v.scroll("summary-${review.index}",ui.Box { h:.Fill,gap }) { mut v =>
+        v.row("result",ui.Box {align:.Center, gap:6.0}) { mut v =>
+            let color = if row.pair.differences.is_empty() { INK } else { ALERT }
+            v.text("title",comparison_title(row.pair),label_style(mut v,if small { 14.0 } else { 16.0 },color,true))
+            v.space()
+            v.text("turn","Exchange ${row.exchange}",quiet)
+        }
+        comparison_sources(mut v,row,false,small)
+        v.text_box("explain",comparison_note(row.pair),.Fill,.Hug,quiet)
+    }
+}

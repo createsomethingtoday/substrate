@@ -1,0 +1,20 @@
+namespace substrate
+
+test "webflow published session exact scope preserves ordinary readonly catalog" {
+    let prefixes=wf_hub_session_prefixes(true)
+    assert prefixes.len()==2
+    assert prefixes[0]=="webflow-template-review-mcp__template_review_run_published_site_validation"
+    assert prefixes[1]=="webflow-template-review-mcp__template_review_run_published_site_sandbox"
+    assert wf_hub_session_prefixes(false)==wf_hub_readonly_prefixes()
+    assert wf_hub_published_tool("template_review_run_published_site_validation")
+    assert wf_hub_published_tool("template_review_run_published_site_sandbox")
+    let scoped=WfHubSession {published_scope:true}
+    assert wf_hub_session_tool_allowed(scoped,"template_review_run_published_site_validation")
+    assert wf_hub_session_tool_allowed(scoped,"template_review_run_published_site_sandbox")
+    assert !wf_hub_session_tool_allowed(scoped,"template_review_health")
+    assert wf_hub_session_tool_allowed(WfHubSession {},"template_review_health")
+    assert !wf_hub_session_tool_allowed(WfHubSession {},"template_review_update_asset")
+    for name in ["template_review_health","template_review_prepare_published_site_sandbox","template_review_run_published_site_validation_extra","template_review_update_asset"] {
+        assert !wf_hub_published_tool(name)
+    }
+}

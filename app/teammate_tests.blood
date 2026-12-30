@@ -1,0 +1,178 @@
+namespace substrate
+
+test "teammate exchange runs three isolated specialists and returns their results to the original turn" {
+    provide {std.sys.Host,ui.WindowHost} {
+        if std.sys.Env.var("SUBSTRATE_PARALLEL_PEER")!=.Some("1") {return}
+        for cancel in [false,true] {
+        let exe=std.sys.Fs.resolve(".blood/worker-candidate")?
+        let parents=Vec.new<BotWorker>()
+        let kids=Vec.new<BotWorker>()
+        defer bot_shutdown(move parents)
+        defer bot_shutdown(move kids)
+        let j=TeamBatch {}
+        let s=fleet_picker_fixture()
+        s.autonomous=true
+        s.ctx_default=true
+        let cmds=ui.Cmds.new<Msg>()
+        fleet_action(mut s,.Pick(3),mut cmds)
+        fleet_action(mut s,.Tab(4),mut cmds)
+        let root=sub_scratch()?
+        defer {let _=try std.sys.Fs.remove_tree(root)}
+        memory_action(mut s,"fleet/canon",.Save)
+        memory_disk(mut s,root)
+        assert s.memory.saving && !s.memory.failed
+        if cancel {
+            fleet_action(mut s,.Continue,mut cmds)
+            bot_test_event(mut s,.Connect)
+        } else {
+            fleet_action(mut s,.OpenChat(s.service_token,s.desk.active),mut cmds)
+            assert s.bot.direct_open && s.bot.discover && s.bot.stage==.Connecting
+        }
+        let parent=bot_fixture_command(exe,"team-owner")
+        assert parent.program==SUB_SANDBOX && parent.args[1].contains("(deny network*)")
+        assert bot_child(mut parents,s.bot,parent,"")
+        if cancel {
+            assert daily_wait(mut parents[0],mut s,.Checked)
+            bot_test_event(mut s,.StartChat)
+        }
+        assert daily_wait(mut parents[0],mut s,.Ready)
+        assert s.bot.requests==0 && parents[0].wire.requests==0 && s.bot.focus_draft
+        bot_test_send(mut s,"Parent only. Get a teammate to review the source brief for Friday.")
+        let deadline=std.sys.Clock.now()+8_000_000_000
+        let started=false
+        let overlap=false
+        let lookups=0u64
+        while std.sys.Clock.now()<deadline && s.bot.stage!=.Completed && s.bot.stage!=.Failed {
+            bot_pump(mut parents[0],mut s,BotAccess {desktop:true})
+            team_step(mut j,mut kids,mut parents,mut s,"",false)
+            if j.jobs.len()==3 && j.jobs[0].child.stage==.Sending && j.jobs[1].child.stage==.Sending && j.jobs[2].child.stage==.Sending {overlap=true}
+            for i in 0..j.jobs.len() {
+                let child=j.jobs[i].child
+                if child.read_request.is_empty() || !child.host_output.is_empty() {continue}
+                let day=if i==0 {"Friday"} else if i==1 {"Monday"} else {"Tuesday"}
+                assert child.host_kind=="ctx_search" && child.host_input==day
+                assert bot_account_allowed(BotAccess {desktop:true},child) && harness_permits(child,false)
+                assert host_decision_matches(kids[i],child) && kids[i].jobs.is_empty()
+                assert !kids[i].wire.tool.team && kids[i].wire.tool.channels==CTX_MARK
+                if lookups==0 && !cancel {
+                    assert capture(s,"plan/guide-canon-team-ctx",550,460)
+                    assert capture(s,"plan/guide-canon-team-ctx",1120,740)
+                }
+                let output="Synthetic context for ${day}"
+                j.jobs[i].child.host_output=output.clone()
+                kids[i].wire.tool.output=output.clone()
+                j.jobs[i].child.read_request=fleet_read_key(kids[i])
+                j.jobs[i].child.host_phase=.Some(bot_begin())
+                lookups+=1
+            }
+            if cancel && overlap && lookups>0 {
+                bot_test_event(mut s,.Stop)
+                assert s.bot.stage==.Stopping
+                team_step(mut j,mut kids,mut parents,mut s,"",false)
+                assert kids.is_empty() && j.request.is_empty() && !s.bot.beat.shared
+                break
+            }
+            if !j.request.is_empty() && kids.is_empty() {
+                assert !started && j.jobs[0].child.name=="Bobbin" && j.jobs[0].skill==.Some(0) && j.jobs[0].child.key=="fleet/bobbin"
+                assert s.bot.name=="Canon" && s.bot.requests==1 && !j.jobs[0].child.draft.contains("Parent only")
+                let worker=bot_fixture_command(exe,"team-peer")
+                assert worker.program==SUB_SANDBOX && worker.args[1].contains("(deny network*)")
+                assert j.jobs.len()==3 && j.jobs[1].child.name=="Loupe" && j.jobs[2].child.name=="Scout"
+                for i in 0..3u64 {
+                    let fresh=Vec.new<BotWorker>()
+                    assert bot_child(mut fresh,j.jobs[i].child,bot_fixture_command(exe,"team-peer"),"")
+                    for w in move fresh {kids.push(move w)}
+                    j.jobs[i].slot=.Some(i)
+                }
+                assert kids.len()==3 && kids[0].child.pid()!=kids[1].child.pid() && kids[1].child.pid()!=kids[2].child.pid()
+                started=true
+                std.sys.Fs.make_dir_all(".blood/plan")?
+                assert capture(s,"plan/guide-canon-team",550,460)
+                assert capture(s,"plan/guide-canon-team",1120,740)
+            }
+            std.sys.Clock.sleep(std.time.millis(6))
+        }
+        assert started
+        assert overlap
+        assert kids.is_empty() && j.request.is_empty()
+        memory_commit(mut s,root)
+        let .Some(saved)=archive_load(root,"fleet/canon") else {assert false;return}
+        if cancel {assert lookups>0 && saved.chats.is_empty();continue}
+        assert saved.chats.len()==1 && saved.chats[0].lines.len()==2
+        assert saved.chats[0].lines[1].body==s.bot.lines[1].body && saved.chats[0].lines[1].author=="Canon"
+        assert lookups==3
+        assert s.bot.beat.shared && s.bot.beat.name=="Bobbin, Loupe, Scout"
+        assert s.bot.stage==.Completed && s.bot.requests==1 && s.bot.completions==1
+        assert s.bot.lines.len()==2 && s.bot.lines[1].author=="Canon"
+        }
+    }
+}
+
+test "teammate plans reject duplicate unavailable recursive and excessive briefs" {
+    let s=fleet_picker_fixture()
+    s.bot.key="fleet/canon"
+    s.bot.read_request="one"
+    for input in ["Ask Bobbin\n---\nAsk Bobbin","Ask Canon","Ask Folio to review weekly field notes","Ask Scout\n---\nAsk Loupe\n---\nAsk Nib\n---\nAsk Bobbin","Ask Scout for api_key=fixture"] {
+        s.bot.host_input=input.clone()
+        assert team_plan(s).is_none()
+    }
+    assert !host_spec().contains("ask_teammate") && !host_spec(true,true).contains("ask_teammate")
+    assert host_spec(false,true).contains("ask_teammate")
+}
+
+test "teammate results preserve verified work when another specialist fails and reject stale or secret replies" {
+    let s=fleet_picker_fixture()
+    s.bot.key="fleet/canon"
+    s.bot.read_request="bound"
+    s.bot.host_input="Ask Scout\n---\nAsk Loupe"
+    let .Some(batch)=team_plan(s) else {assert false;return}
+    let b=batch.jobs[0].child.clone()
+    b.stage=.Completed
+    b.requests=1
+    b.completions=1
+    b.lines=[Line {id:1,body:"Ask Scout"},Line {id:2,author:"Scout",body:"Ready for review"}]
+    batch.jobs[0].child=b.clone()
+    batch.jobs[1].child.stage=.Failed
+    let result=team_report(batch,s)
+    assert result.contains("Ready for review") && result.contains("Loupe: no verified answer")
+    s.bot.read_request="stale"
+    assert team_report(batch,s).is_empty()
+    s.bot.read_request="bound"
+    batch.jobs[0].child.lines[1].body="password=fixture"
+    assert team_report(batch,s).is_empty()
+    batch.jobs[0].child=b.clone()
+    s.fleet[batch.jobs[0].index].paused=true
+    assert team_report(batch,s).is_empty()
+}
+
+test "teammate context searches require a bounded phrase from the assigned brief" {
+    let brief="Bobbin review Webflow Preflight for Friday."
+    assert team_query_ok(brief,"webflow preflight") && team_query_ok(brief,"Friday")
+    for q in ["Monday","flow","Webflow Friday","--help","","a","...","Friday\n","api_key=fixture"] {
+        assert !team_query_ok(brief,q)
+    }
+    assert !team_query_ok("Review password=fixture","password=fixture")
+}
+
+test "teammate result trims valid oversized replies and rejects excessive or secret replies" {
+    let s=fleet_picker_fixture()
+    s.bot.key="fleet/canon"
+    s.bot.read_request="bound"
+    s.bot.host_input="Ask Scout"
+    let .Some(batch)=team_plan(s) else {assert false;return}
+    let long_body=std.text.repeat("a",10500)
+    let b=batch.jobs[0].child.clone()
+    b.stage=.Completed
+    b.requests=1
+    b.completions=1
+    b.lines=[Line {id:1,body:"Ask Scout"},Line {id:2,author:"Scout",body:long_body}]
+    batch.jobs[0].child=b.clone()
+    let trimmed=team_result(batch.jobs[0])
+    assert !trimmed.is_empty() && trimmed.contains("[Trimmed to fit team summary.]") && trimmed.len()<=8192+128
+    // Reject replies > 24576 bytes.
+    batch.jobs[0].child.lines[1].body=std.text.repeat("b",25000)
+    assert team_result(batch.jobs[0]).is_empty()
+    // Reject replies containing secret markers even when trimmed.
+    batch.jobs[0].child.lines[1].body="${std.text.repeat("c",9000)} password=fixture"
+    assert team_result(batch.jobs[0]).is_empty()
+}

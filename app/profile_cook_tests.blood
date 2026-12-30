@@ -1,0 +1,84 @@
+namespace substrate
+
+// Isolated desktop review. Use only the public synthetic names and artwork
+// already bound by cook_workspace_faces. No user library or chat is opened.
+fn profile_cook_fixture() -> State {
+    let bots:Vec<FleetBot> = []
+    let notes = std.text.repeat("Compare the latest revision with the approved reference. Leave one concrete next step for the owner. Keep context together.\n\n",72)
+    for pair in [("Kata",17u64),("Bobbin",6u64),("Canon",10u64),("Folio",6u64),
+                 ("Nib",7u64),("Scout",6u64),("Pennant",7u64),("Loupe",9u64)] {
+        let (name,count) = pair
+        let id = std.text.ascii_lower_str(name)
+        let skills:Vec<FleetSkill> = []
+        for key in ["art-direction","design-review","campaign-brief","brand-guidelines","motion-study",
+                    "visual-research","storyboard","typography","handoff","accessibility","layout","color",
+                    "sound-design","camera","animation","production","delivery"] {
+            if skills.len() >= count {break}
+            skills.push(FleetSkill {path:"skills/${key}/SKILL.md",body:"Review the **brief** and note open questions.\n\n## Deliverables\n\n- A storyboard\n- One motion study",nested:false})
+        }
+        bots.push(FleetBot {
+            id:id.clone(),folder:id.clone(),name:name.clone(),agent:"codex",avatar:"",paused:false,
+            soul:"# ${name}\n\nYou are ${name}, CREATE SOMETHING’s on-demand orchestrator in Orca.\n\n## Description\n\nSpecialists own their direct assignments. Coordinate them when a project spans roles or the team asks you to lead. Start with the **creative brief** and agree on the audience, the deadline, and the decision the team needs to make.\n\nCollect the references, name the owner of each deliverable, and flag any gaps before work begins. Keep the review focused on the changes that matter to the audience.\n\n## Motion and rendering\n\nUse the approved storyboard as a reference for camera position, framing, and timing. Review the motion at its intended size before handing it off.\n\n- Check the first frame and the final hold.\n- Compare paragraph spacing and contrast.\n- Keep the original project files.\n\n### Review notes\n\nCheck the type at the smallest supported window size. Let the team know which details were verified and where the originals are stored.\n\n### Handoff\n\n${notes}",
+            skills:move skills,connectors:["Slack","Notion","Linear","Google Drive"]
+        })
+    }
+    let s = fleet_state(bots)
+    s.fleet_chat_enabled = true
+    s.recovery.enabled = true
+    s.desk.active = 2
+    move s
+}
+
+test "profile cook native library screens" {
+    provide {ui.WindowHost,std.sys.Host} {
+        let base = "cook/profile/stills/current"
+        std.sys.Fs.make_dir_all(base)?
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let s = profile_cook_fixture()
+        assert s.sidebar && s.fleet[2].soul.len() > 8192 && !s.fleet_session
+        for tab in [(0u64,"soul"),(1u64,"skills"),(2u64,"connectors")] {
+            let (index,label) = tab
+            s.fleet_tab = index
+            let key = "plan/cook-workspace-profile-${label}"
+            for size in [(910u64,600u64),(550u64,460u64),(1120u64,740u64)] {
+                let (w,h) = size
+                assert capture(s,key,w,h)
+                let png = std.sys.Fs.read(".blood/${key}-${w}x${h}.png")?
+                std.sys.Fs.write_atomic("${base}/${label}-${w}x${h}.png",png.view_of())?
+            }
+        }
+        assert !s.dirty && s.bot.requests == 0 && s.parked.is_empty()
+    }
+}
+
+test "profile compact roster clears window controls and reveals last bot above utilities" {
+    let s = profile_cook_fixture()
+    s.onboarding.enabled = true
+    s.custom.ready = true
+    let scene = ui.Scene.open<Msg>(4096,550.0,460.0)
+    scene.prefer(.Instant)
+    frame(mut scene,s)
+    let nav = ui.key("fleet").child("roster")
+    let list = nav.child("list")
+    let .Some(title) = scene.rect_of(nav.child("heading").child("title")) else {assert false;return}
+    assert title.x>=68.0 && title.x+title.w<160.0
+    let .Some(bounds) = scene.rect_of(list) else {assert false;return}
+    let .Some(next) = scene.rect_of(list.child("bot-5").child("open")) else {assert false;return}
+    assert next.y>=bounds.y+bounds.h-1.0
+    let last = list.child("bot-7").child("open")
+    event(mut scene,mut s,.Wheel {x:80.0,y:180.0,dy:600.0})
+    assert inside_output(scene,list,last)
+    assert click(mut scene,mut s,last) && s.desk.active==7
+    event(mut scene,mut s,.Key {key:.Char(102u32),mods:ui.Mods {cmd:true}})
+    assert scene.focused()==profile_control(s,"search")
+    event(mut scene,mut s,.Key {key:.Tab})
+    assert scene.focused()==nav.child("group").child("guide")
+    event(mut scene,mut s,.Key {key:.Tab})
+    assert scene.focused()==nav.child("group").child("new-bot")
+    event(mut scene,mut s,.Key {key:.Tab})
+    for label in ["All","Local","Paused"] {
+        assert scene.focused()==nav.child("filters").child(label)
+        event(mut scene,mut s,.Key {key:.Tab})
+    }
+    assert inside_output(scene,list,scene.focused())
+}

@@ -1,0 +1,70 @@
+namespace substrate
+
+test "Canon starters preview then hand off only the selected draft without sending" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for (w,h) in [(550u64,460u64),(1120u64,740u64)] {
+            let s=fleet_picker_fixture()
+            s.autonomous=true
+            s.ctx_default=true
+            s.custom.ready=true
+            s.onboarding=Onboarding {enabled:true,open:true,step:2}
+            s.fleet[3].avatar="5c472db2023283b2"
+            let scene=ui.Scene.open<Msg>(4096,w.to_f32(),h.to_f32())
+            scene.prefer(.Instant)
+            frame(mut scene,s)
+            let picks=ui.key("guide").child("lesson-2").child("starters")
+            let actions=ui.key("guide").child("actions")
+            for n in [0u64,2u64,1u64] {
+                assert click(mut scene,mut s,picks.child("picks").child("pick-${n}"))
+                assert s.onboarding.starter==n && s.memory.draft.is_empty()
+                assert native_label(scene,picks.child("preview").child("prompt"))==starter_text(n)
+            }
+            assert capture(s,"plan/guide-canon-choice",w,h)
+            assert click(mut scene,mut s,actions.child("use"))
+            assert s.desk.active==3 && s.fleet_tab==4 && !s.onboarding.open
+            assert s.memory.guide_draft && s.memory.draft==starter_text(1)
+            assert s.service.is_none() && !s.fleet_session && s.bot.requests==0
+            let reader=ui.key("fleet").child("reader")
+            let go=reader.child("chat-actions").child("continue")
+            assert scene.focused()==go
+            assert capture(s,"plan/guide-canon-draft",w,h)
+            assert click(mut scene,mut s,go)
+            assert s.memory.draft==starter_text(1) && s.memory.host && !s.memory.quick && s.bot.requests==0
+            bot_test_event(mut s,.Connect)
+            assert bot_target(s)
+            s.bot.stage=.Ready
+            s.bot.draft="Existing"
+            fleet_transfer_draft(mut s)
+            assert s.bot.draft=="Existing" && s.memory.guide_draft
+            s.bot.draft=""
+            fleet_transfer_draft(mut s)
+            assert s.bot.draft==starter_text(1) && s.memory.draft.is_empty() && !s.memory.guide_draft
+            bot_test_event(mut s,.Draft("My own words"))
+            fleet_transfer_draft(mut s)
+            assert s.bot.draft=="My own words" && s.bot.requests==0
+        }
+    }
+}
+
+test "Canon starters reject stale choices and existing work and allow removal" {
+    let s=fleet_picker_fixture()
+    s.autonomous=true
+    s.ctx_default=true
+    s.onboarding=Onboarding {enabled:true,open:true,step:2}
+    s.fleet[3].avatar="5c472db2023283b2"
+    let cmds=ui.Cmds.new<Msg>()
+    onboarding_action(mut s,.Starter(2),mut cmds)
+    onboarding_action(mut s,.Starter(3),mut cmds)
+    onboarding_action(mut s,.UseStarter(0),mut cmds)
+    assert s.onboarding.open && s.onboarding.starter==2 && s.memory.draft.is_empty()
+    s.memory.draft="Still working"
+    onboarding_action(mut s,.UseStarter(2),mut cmds)
+    assert s.onboarding.open && s.memory.draft=="Still working"
+    s.memory.draft=""
+    onboarding_action(mut s,.UseStarter(2),mut cmds)
+    assert s.memory.guide_draft && s.memory.draft==starter_text(2)
+    let key=s.desk.spaces[3].entry.key.clone()
+    memory_action(mut s,key,.DropDraft)
+    assert !s.memory.guide_draft && s.memory.draft.is_empty() && s.service.is_none()
+}

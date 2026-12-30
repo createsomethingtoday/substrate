@@ -1,0 +1,36 @@
+namespace substrate
+
+// Manual verification, separate from desktop and automatic tests. Only the
+// identifier from the authenticated list may be released to this one turn.
+const CANON_PROMPT:str = "Call fleet_reviewed_linear_issue_titles once with empty arguments. This read contains one issue identifier only. Return exactly that identifier with no other text. Use no other tools."
+
+fn canon_probe_state(bot:FleetBot,read:CanonRead) -> Option<State> {
+    if bot.name != "Canon" || bot.agent != "codex" || !profile_eligible(bot,"linear") ||
+        !canon_key_valid(read.key) || !profile_uuid(read.viewer) || !sub_digest(read.binding) {return .None}
+    let instructions = fleet_instructions(bot,.None,true,"linear",false)
+    if instructions.is_empty() || instructions.contains(read.key) || CANON_PROMPT.contains(read.key) ||
+        instructions.contains(read.viewer) || instructions.contains(read.binding) {return .None}
+    let s = fleet_state([bot.clone()])
+    s.fleet_chat_enabled = true
+    s.daily_enabled = true
+    s.fleet_tab = 2
+    s.memory.snapshot_provider = "linear"
+    s.memory.access.owner = bot.id.clone()
+    s.memory.access.provider = "linear"
+    let _ = grant_finish(mut s,.Check,read.viewer,false,read.binding)
+    let _ = grant_finish(mut s,.List,read.key,false,"")
+    memory_action(mut s,"fleet/${bot.id}",.Share)
+    if !s.memory.share || s.fleet_tab != 4 || s.memory.detail {return .None}
+    .Some(move s)
+}
+
+fn verify_canon_codex() -> u8 needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock,std.sys.Stdio} {
+    let .Some(source) = fleet_open(FLEET_ROOT) else {return 2}
+    let .Some(index) = linear_check_canon(source.fleet) else {return 2}
+    let bot = source.fleet[index]
+    if fleet_instructions(bot,.None,true,"linear",false).is_empty() {return 2}
+    let .Some(read) = canon_issue_key(bot) else {return 3}
+    let .Some(s) = canon_probe_state(bot,read) else {return 4}
+    std.sys.Stdio.eprintln("Canon · verified roster and SOUL · one assigned issue identifier staged · no skills or history.")
+    run_probe(mut s,read.key)
+}

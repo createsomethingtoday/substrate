@@ -1,0 +1,127 @@
+namespace substrate_landing_wasm
+
+fn write_out(text: str, mut out: [u8]) -> i32 {
+    let n = text.len()
+    if n > out.len() {
+        return -(n.to_i32())
+    }
+    for i in 0u64..n {
+        out[i] = text.byte(i)
+    }
+    n.to_i32()
+}
+
+fn decode_utf8(input: [u8]) -> str fails { substrate_landing_core.LandingError } {
+    try { std.text.from_utf8_slice(input)? } catch {
+        std.Malformed { .. } => fail substrate_landing_core.make_err("INVALID_UTF8", "$", "Input is not valid UTF-8."),
+    }
+}
+
+fn err_envelope(err: substrate_landing_core.LandingError) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"ok\":false,\"code\":")
+    substrate_landing_core.push_json_str(mut b, err.code)
+    b.push_str(",\"field\":")
+    substrate_landing_core.push_json_str(mut b, err.field)
+    b.push_str(",\"error\":")
+    substrate_landing_core.push_json_str(mut b, err.message)
+    b.push_byte(125u8)
+    substrate_landing_core.bytes_to_str(move b)
+}
+
+fn ok_envelope(raw_json: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"ok\":true,\"result\":")
+    b.push_str(raw_json)
+    b.push_byte(125u8)
+    substrate_landing_core.bytes_to_str(move b)
+}
+
+@export("substrate_render_page")
+pub fn substrate_render_page(input: [u8], mut out: [u8]) -> i32 {
+    let text = try { decode_utf8(input)? } catch { substrate_landing_core.LandingError { .. } => "{}" }
+    let html = substrate_landing_core.render_landing_page(text)
+    write_out(html, mut out)
+}
+
+@export("substrate_validate_event")
+pub fn substrate_validate_event(input: [u8], mut out: [u8]) -> i32 {
+    let payload = try {
+        let text = decode_utf8(input)?
+        let ev = substrate_landing_core.validate_track_event(text)?
+        ok_envelope(substrate_landing_core.track_event_json(ev))
+    } catch {
+        err => err_envelope(err)
+    }
+    write_out(payload, mut out)
+}
+
+@export("substrate_release_json")
+pub fn substrate_release_json(_input: [u8], mut out: [u8]) -> i32 {
+    let payload = ok_envelope(substrate_landing_core.release_manifest_json())
+    write_out(payload, mut out)
+}
+
+@export("substrate_build_stats")
+pub fn substrate_build_stats(input: [u8], mut out: [u8]) -> i32 {
+    let payload = try {
+        let text = decode_utf8(input)?
+        ok_envelope(substrate_landing_core.build_stats_json(text)?)
+    } catch {
+        err => err_envelope(err)
+    }
+    write_out(payload, mut out)
+}
+
+@export("substrate_render_docs_page")
+pub fn substrate_render_docs_page(input: [u8], mut out: [u8]) -> i32 {
+    let text = try { decode_utf8(input)? } catch { substrate_landing_core.LandingError { .. } => "{}" }
+    let html = substrate_landing_core.render_docs_page(text)
+    write_out(html, mut out)
+}
+
+@export("substrate_render_doc_md")
+pub fn substrate_render_doc_md(input: [u8], mut out: [u8]) -> i32 {
+    let payload = try {
+        let slug = decode_utf8(input)?
+        let md = substrate_landing_core.render_doc_markdown(slug)?
+        let b = std.bytes.Bytes.new()
+        b.push_str("{\"ok\":true,\"markdown\":")
+        substrate_landing_core.push_json_str(mut b, md)
+        b.push_byte(125u8)
+        substrate_landing_core.bytes_to_str(move b)
+    } catch {
+        err => err_envelope(err)
+    }
+    write_out(payload, mut out)
+}
+
+@export("substrate_render_llms_txt")
+pub fn substrate_render_llms_txt(input: [u8], mut out: [u8]) -> i32 {
+    let base = try { decode_utf8(input)? } catch { substrate_landing_core.LandingError { .. } => substrate_landing_core.CANONICAL_URL }
+    write_out(substrate_landing_core.render_llms_txt(base), mut out)
+}
+
+@export("substrate_render_llms_full_txt")
+pub fn substrate_render_llms_full_txt(input: [u8], mut out: [u8]) -> i32 {
+    let base = try { decode_utf8(input)? } catch { substrate_landing_core.LandingError { .. } => substrate_landing_core.CANONICAL_URL }
+    write_out(substrate_landing_core.render_llms_full_txt(base), mut out)
+}
+
+@export("substrate_docs_index_json")
+pub fn substrate_docs_index_json(input: [u8], mut out: [u8]) -> i32 {
+    let base = try { decode_utf8(input)? } catch { substrate_landing_core.LandingError { .. } => substrate_landing_core.CANONICAL_URL }
+    write_out(substrate_landing_core.docs_index_json(base), mut out)
+}
+
+@export("substrate_search_docs")
+pub fn substrate_search_docs(input: [u8], mut out: [u8]) -> i32 {
+    let text = try { decode_utf8(input)? } catch { substrate_landing_core.LandingError { .. } => "{}" }
+    write_out(substrate_landing_core.search_docs_json(text), mut out)
+}
+
+@export("substrate_mcp_rpc")
+pub fn substrate_mcp_rpc(input: [u8], mut out: [u8]) -> i32 {
+    let text = try { decode_utf8(input)? } catch { substrate_landing_core.LandingError { .. } => "{}" }
+    write_out(substrate_landing_core.handle_mcp_jsonrpc(text), mut out)
+}

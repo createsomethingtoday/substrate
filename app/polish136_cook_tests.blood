@@ -1,0 +1,233 @@
+namespace substrate
+
+fn polish136_base_state() -> State {
+    let s = starter_fleet()
+    s.fleet_chat_enabled = true
+    s.daily_enabled = true
+    s.sidebar = true
+    s.instant_ink = true
+    s.observed_at = 1767060000
+    s.fleet[0].skills = [
+        FleetSkill { path: "skills/canon-work/SKILL.md", body: "---\ndescription: Carry scoped repository implementation and review through independent verification.\n---\n# Canon Work\nVerify symbols and run quality gates.", nested: false },
+        FleetSkill { path: "skills/atlas-substrate/SKILL.md", body: "---\ndescription: Orient in Atlas/Substrate context modules and verify canonical sources.\n---\n# Atlas Substrate\nStart with local bounded search.", nested: false },
+        FleetSkill { path: "skills/bundled/cs-release/SKILL.md", body: "---\ndescription: Complete notarized delivery with exact-artifact verification and rollback.\n---\n# Release Gate\nVerify Gatekeeper and staple.", nested: true }
+    ]
+    s.fleet[0].connectors = ["Linear", "Notion"]
+    s.workspace_memory = WorkspaceMemory {
+        schema: 1,
+        revision: 3,
+        notes: [
+            WorkspaceMemoryNote { text: "Keep Substrate desktop implementation 100% native Blood with zero webviews.", saved_by: "Canon" },
+            WorkspaceMemoryNote { text: "Use Geist Variable for chrome, System for reading, and OpenMono for code and metadata.", saved_by: "Operator" },
+            WorkspaceMemoryNote { text: "Verify full native Blood test suite before signing any release.", saved_by: "Canon" }
+        ]
+    }
+    s.automations.registry = AutomationRegistry {
+        schema: 1,
+        revision: 2,
+        jobs: [
+            AutomationJob {
+                id: "morning-brief", name: "Morning release readiness brief",
+                bot_id: s.fleet[0].id.clone(), bot_name: s.fleet[0].name.clone(),
+                enabled: true, schedule: "0 8 * * 1-5", timezone: "America/Chicago",
+                execution_mode: "codex", results_to: "chat",
+                prompt: "Check open Linear blockers, test shard status, and summarize what needs operator review before 9 AM.",
+                precheck_cmd: "git status --short",
+                last_status: "completed", total_runs: 14,
+                last_run_s: 1767016800, next_run_s: 1767070800,
+                last_summary: "All 8 native Blood shards green. 1 UI polish PR awaiting review."
+            },
+            AutomationJob {
+                id: "nightly-sweep", name: "Nightly Blood test sweep",
+                bot_id: s.fleet[1].id.clone(), bot_name: s.fleet[1].name.clone(),
+                enabled: false, schedule: "0 2 * * *", timezone: "America/Chicago",
+                execution_mode: "codex", results_to: "inbox",
+                prompt: "Run the native Blood test shards and report any visual or layout regressions.",
+                last_status: "never", total_runs: 0,
+                next_run_s: 1767081600
+            }
+        ]
+    }
+    s.automations.runs = AutomationRuns {
+        schema: 1,
+        revision: 1,
+        runs: [
+            AutomationRun {
+                run_id: "run-14", job_id: "morning-brief", job_name: "Morning release readiness brief",
+                bot_name: s.fleet[0].name.clone(), started_s: 1767016800, finished_s: 1767016842,
+                status: "completed", precheck_exit: 0,
+                summary: "All 8 native Blood shards green. 1 UI polish PR awaiting review.",
+                unread: true
+            }
+        ]
+    }
+    s.automations.selected = "morning-brief"
+    s.parked = [
+        openbot_parked(BotChat {
+            enabled: true, at: .Some(Visit { space: 0, chat: 0 }), session: 301, route: .Codex,
+            key: s.desk.spaces[0].entry.key.clone(), name: s.fleet[0].name.clone(),
+            stage: .Completed, opened: true, requests: 2, completions: 2,
+            lines: [
+                Line { id: 1, author: "", body: "Verify the native Blood search highlights and release checklist." },
+                Line { id: 2, author: s.fleet[0].name.clone(), body: "Verified all 1,559 native Blood tests and confirmed multi-word highlights pass." }
+            ]
+        }),
+        openbot_parked(BotChat {
+            enabled: true, at: .Some(Visit { space: 1, chat: 0 }), session: 302, route: .Codex,
+            key: s.desk.spaces[1].entry.key.clone(), name: s.fleet[1].name.clone(),
+            stage: .Completed, opened: true, requests: 1, completions: 1,
+            lines: [
+                Line { id: 1, author: "", body: "Review needle-felted bot portrait contrast on compact screens." },
+                Line { id: 2, author: s.fleet[1].name.clone(), body: "Warm contrast holds cleanly across both 550x460 and 1120x740 viewports." }
+            ]
+        })
+    ]
+    s.parked[0].unread = true
+    move s
+}
+
+test "polish 136 cook harness renders all ten flagship shots" {
+    provide { std.sys.Host, ui.WindowHost } {
+        std.sys.Fs.make_dir_all(".blood/plan/polish136")?
+
+        // R01 (1120x740): Automations with visual inline Schedule Editor open.
+        let s1 = polish136_base_state()
+        s1.automations.open = true
+        let c1 = ui.Cmds.new<Msg>()
+        on(mut s1, .Automations(s1.service_token, .Edit("morning-brief")), mut c1)
+        assert capture(s1, "plan/polish136/R01", 1120, 740)
+
+        // R02 (1120x740): Workspace Memory rulebook with quick-add, scope pills, filter & Edit.
+        let s2 = polish136_base_state()
+        s2.workspace_memory_panel.open = true
+        assert capture(s2, "plan/polish136/R02", 1120, 740)
+
+        // R03 (1120x740): Active chat with interactive Model + Effort Picker tray open.
+        let s3 = polish_cook_chat_state()
+        s3.bot.catalog.models = [
+            DailyModel { id: "gpt-6.3-astra", label: "gpt-6.3-astra", default_effort: "medium", efforts: ["low", "medium", "high", "xhigh"], is_default: true },
+            DailyModel { id: "gpt-6.3-mini", label: "gpt-6.3-mini", default_effort: "medium", efforts: ["low", "medium", "high"], is_default: false },
+            DailyModel { id: "o4-deep", label: "o4-deep", default_effort: "high", efforts: ["medium", "high", "xhigh"], is_default: false }
+        ]
+        s3.bot.config.model = "gpt-6.3-astra"
+        s3.bot.config.effort = "medium"
+        s3.bot.model_picker_open = true
+        assert capture(s3, "plan/polish136/R03", 1120, 740)
+
+        // R04 (1120x740): Active chat with "@" Bot Mention autocomplete popover open.
+        let s4 = polish_cook_chat_state()
+        s4.bot.draft = "Ask @"
+        assert capture(s4, "plan/polish136/R04", 1120, 740)
+
+        // R05 (1120x740): Fresh empty bot chat with contextual skill-derived starter cards.
+        let s5 = polish_cook_chat_state()
+        s5.fleet[0].skills = [
+            FleetSkill { path: "skills/canon-work/SKILL.md", body: "---\ndescription: Carry scoped repository implementation and review through independent verification.\n---\n# Canon Work", nested: false },
+            FleetSkill { path: "skills/atlas-substrate/SKILL.md", body: "---\ndescription: Orient in Atlas/Substrate context modules and verify canonical sources.\n---\n# Atlas Substrate", nested: false }
+        ]
+        s5.bot.lines = []
+        s5.bot.requests = 0
+        s5.bot.completions = 0
+        s5.bot.draft = ""
+        assert capture(s5, "plan/polish136/R05", 1120, 740)
+
+        // R06 (1120x740): Settings & Shortcuts Modal — Shortcuts Tab (Cmd+/).
+        let s6 = polish136_base_state()
+        s6.settings = SettingsPanel { open: true, tab: .Shortcuts }
+        assert capture(s6, "plan/polish136/R06", 1120, 740)
+
+        // R07 (1120x740): Settings & Guardrails Modal — Preferences Tab (Cmd+,).
+        let s7 = polish136_base_state()
+        s7.settings = SettingsPanel { open: true, tab: .Preferences }
+        assert capture(s7, "plan/polish136/R07", 1120, 740)
+
+        // R08 (1120x740): Activity Inbox with active cursor, reply previews, per-row Mark read, Cmd+1-4.
+        let s8 = polish136_base_state()
+        s8.inbox.open = true
+        assert capture(s8, "plan/polish136/R08", 1120, 740)
+
+        // R09 (1120x740): Bot Profile — Searchable Skills Browser with summaries & Use action.
+        let s9 = polish136_base_state()
+        s9.fleet_tab = 1
+        assert capture(s9, "plan/polish136/R09", 1120, 740)
+
+        // R10 (550x460): Compact Stress — Connectors Tab with health status pills & framed assignments.
+        let s10 = polish136_base_state()
+        s10.fleet_tab = 2
+        s10.memory.snapshot_provider = "linear"
+        s10.memory.access.snapshot_slot = 1
+        s10.memory.verified = "Micah"
+        assert capture(s10, "plan/polish136/R10", 550, 460)
+    }
+}
+
+test "polish 136 orca openbot invariants automations memory model picker mentions settings inbox skills" {
+    // 1. Automations in-app create + edit + delete + next-run countdown.
+    let s = polish136_base_state()
+    s.automations.open = true
+    let cmds = ui.Cmds.new<Msg>()
+    assert auto_next_run_label(s.automations.registry.jobs[0], s.observed_at) == "Next run in 3h"
+    on(mut s, .Automations(s.service_token, .New), mut cmds)
+    assert s.automations.draft.editing && s.automations.draft.is_new
+    on(mut s, .Automations(s.service_token, .DraftName("Weekly digest")), mut cmds)
+    on(mut s, .Automations(s.service_token, .DraftSchedule("0 9 * * 1")), mut cmds)
+    on(mut s, .Automations(s.service_token, .DraftPrompt("Summarize merged PRs for the week.")), mut cmds)
+    on(mut s, .Automations(s.service_token, .SaveDraft), mut cmds)
+    assert !s.automations.draft.editing && s.automations.registry.jobs.len() == 3
+    assert s.automations.selected == "weekly-digest"
+    assert !s.automations.registry.jobs[2].enabled
+    on(mut s, .Automations(s.service_token, .ConfirmDelete("weekly-digest")), mut cmds)
+    assert s.automations.registry.jobs.len() == 2
+
+    // 2. Direct Workspace Memory Add + Inline Edit + Scope filter.
+    let sw = polish136_base_state()
+    sw.workspace_memory_panel.open = true
+    on(mut sw, .WorkspaceMemory(sw.service_token, .Draft("Prefer concise diffs with tests.")), mut cmds)
+    on(mut sw, .WorkspaceMemory(sw.service_token, .Add), mut cmds)
+    assert sw.workspace_memory.notes.len() == 4
+    on(mut sw, .WorkspaceMemory(sw.service_token, .StartEdit(3)), mut cmds)
+    on(mut sw, .WorkspaceMemory(sw.service_token, .EditDraft("Prefer concise diffs with full native tests.")), mut cmds)
+    on(mut sw, .WorkspaceMemory(sw.service_token, .SaveEdit(3)), mut cmds)
+    assert sw.workspace_memory.notes[3].text == "Prefer concise diffs with full native tests."
+
+    // 3. Model + Effort Picker Tray state transitions.
+    let sc = polish_cook_chat_state()
+    sc.bot.catalog.models = [
+        DailyModel { id: "gpt-6.3-astra", label: "gpt-6.3-astra", default_effort: "medium", efforts: ["low", "medium", "high"], is_default: true },
+        DailyModel { id: "o4-deep", label: "o4-deep", default_effort: "high", efforts: ["medium", "high", "xhigh"], is_default: false }
+    ]
+    let at = current(sc.desk)
+    on(mut sc, .Bot(at, sc.service_token, .ModelPicker(.Toggle)), mut cmds)
+    assert sc.bot.model_picker_open
+    on(mut sc, .Bot(at, sc.service_token, .ModelPicker(.PickModel("o4-deep"))), mut cmds)
+    assert !sc.bot.model_picker_open && sc.bot.config.model == "o4-deep" && sc.bot.config.effort == "high"
+
+    // 4. Interactive "@" Mention trigger, cursor stepping & apply.
+    sc.bot.draft = "Check with @"
+    let mhits = ob_mention_matches_for_state(sc)
+    assert !mhits.is_empty()
+    on(mut sc, .Bot(at, sc.service_token, .Mention(.Step(1))), mut cmds)
+    assert sc.bot.trigger_cursor == (if mhits.len() > 1 { 1u64 } else { 0u64 })
+    on(mut sc, .Bot(at, sc.service_token, .Mention(.Apply(mhits[0]))), mut cmds)
+    assert sc.bot.draft.starts_with("Check with @") && sc.bot.draft.ends_with(" ")
+
+    // 5. Settings & Shortcuts sheet toggle + tab switch.
+    let ss = polish136_base_state()
+    on(mut ss, .Settings(ss.service_token, .Toggle(.Shortcuts)), mut cmds)
+    assert ss.settings.open && ss.settings.tab == .Shortcuts
+    on(mut ss, .Settings(ss.service_token, .Tab(.Preferences)), mut cmds)
+    assert ss.settings.tab == .Preferences
+    on(mut ss, .Settings(ss.service_token, .Close), mut cmds)
+    assert !ss.settings.open
+
+    // 6. Activity Inbox cursor stepping + single-row MarkRead + persistent MarkAllRead.
+    let si = polish136_base_state()
+    si.inbox.open = true
+    assert si.parked[0].unread
+    on(mut si, .Inbox(si.service_token, .Step(1)), mut cmds)
+    assert si.inbox.cursor == 1
+    on(mut si, .Inbox(si.service_token, .MarkReadSession(301)), mut cmds)
+    assert !si.parked[0].unread
+    on(mut si, .Inbox(si.service_token, .MarkAllRead), mut cmds)
+    assert si.automations.pending_mark_read == "__ALL__"
+}

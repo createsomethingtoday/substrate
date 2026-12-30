@@ -1,0 +1,70 @@
+namespace substrate
+
+fn startup_check(exe: str, root: str, option: str = "--check-local") -> u8 needs { std.sys.Process } {
+    let cmd = std.sys.command(exe)
+    cmd.args = [option.clone()]
+    cmd.env = .Some([])
+    cmd.cwd = root.clone()
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    cmd.timeout_ns = 5_000_000_000
+    let out = try { std.sys.Process.run_status(cmd)? } catch { _ => return 99u8 }
+    let .Code { code } = out.status else { return 99u8 }
+    if out.timed_out || (code != 0 && out.stderr.is_empty()) { return 99u8 }
+    code
+}
+
+test "native launcher startup refuses lock contention damaged and oversize saved desks before UI" {
+    provide { std.sys.Host } {
+        let root = sub_scratch()?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let exe = std.sys.Fs.resolve("substrate")?
+        let dir = "${root}/${STORE_DIR}"
+        let file = "${root}/${STORE_FILE}"
+        let lock = "${root}/${STORE_LOCK}"
+        assert startup_check(exe,root,"--unavailable") == 2u8 && !std.sys.Fs.exists(dir)?
+        assert startup_check(exe,root) == 0u8 && !std.sys.Fs.exists(file)?
+        assert std.sys.Fs.lstat(dir)?.kind is .Dir
+        std.sys.write_text(file,"{broken")?
+        assert startup_check(exe,root) == 3u8 && std.sys.Fs.read_text(file)? == "{broken"
+        let exit = std.sys.Fs.with_lock(lock,.ExclusiveNonBlocking) {
+            startup_check(exe,root)
+        }?
+        assert exit == 4u8 && std.sys.Fs.read_text(file)? == "{broken"
+        std.sys.Fs.write(file,Vec.filled<u8>(MAX_FILE+1,97u8))?
+        assert startup_check(exe,root) == 2u8 && std.sys.Fs.stat(file)?.len == MAX_FILE+1
+    }
+}
+
+test "saved desk and lock cannot follow file or directory links" {
+    provide { std.sys.Host } {
+        let root = sub_scratch()?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let exe = std.sys.Fs.resolve("substrate")?
+        let outside = "${root}/unrelated"
+        let dir = "${root}/${STORE_DIR}"
+        let lock = "${root}/${STORE_LOCK}"
+        let file = "${root}/${STORE_FILE}"
+        std.sys.Fs.create_dir_mode(outside,448u32)?
+        std.sys.Fs.symlink(outside,dir)?
+        assert startup_check(exe,root) == 2u8 && std.sys.Fs.list(outside)?.is_empty()
+        std.sys.Fs.remove(dir)?
+        std.sys.Fs.create_dir_mode(dir,448u32)?
+        std.sys.Fs.symlink("${outside}/dangling",lock)?
+        assert startup_check(exe,root) == 2u8 && std.sys.Fs.list(outside)?.is_empty()
+        std.sys.Fs.remove(lock)?
+        let target = "${outside}/desk"
+        std.sys.write_text(target,"preserve")?
+        std.sys.Fs.symlink(target,file)?
+        assert startup_check(exe,root) == 2u8 && std.sys.Fs.read_text(target)? == "preserve"
+    }
+}
+
+test "native runtime excludes linked script hosts and the prior desktop runtime" {
+    let base = "substrate:\n/usr/lib/libSystem.B.dylib"
+    assert acceptable_libraries(base)
+    assert !acceptable_libraries("")
+    for bad in ["Orca","Electron","libnode.dylib","Python","JavaScriptCore","WebKit.framework"] {
+        assert !acceptable_libraries("${base}\n${bad}")
+    }
+}

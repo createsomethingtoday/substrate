@@ -1,0 +1,264 @@
+namespace substrate
+
+fn ergonomics_bot() -> BotChat {
+    BotChat {
+        catalog: DailyCatalog {
+            ready: true,
+            models: [
+                DailyModel {id:"fixture-default",label:"Default",default_effort:"medium",efforts:["high","low","medium"],is_default:true},
+                DailyModel {id:"fixture-narrow",label:"Narrow",default_effort:"low",efforts:["xhigh","low"],is_default:false},
+                DailyModel {id:"fixture-new",label:"New",default_effort:"high",efforts:["future","high","none"],is_default:false}
+            ]
+        }
+    }
+}
+
+fn ergonomics_fleet(id: str, paused: bool) -> FleetBot {
+    FleetBot {id:id.clone(),folder:"fixture",name:"Fixture",agent:"codex",avatar:"fixture",soul:"Fixture",skills:[],connectors:[],paused:paused}
+}
+
+test "effort list follows rank order and keeps unknown values last" {
+    let b = ergonomics_bot()
+    assert effort_supported_for_bot(b) == ["low","medium","high"]
+    b.config.model = "fixture-new"
+    assert effort_supported_for_bot(b) == ["none","high","future"]
+}
+
+test "effort list is empty without a usable catalog model" {
+    let b = ergonomics_bot()
+    b.config.model = "fixture-missing"
+    assert effort_supported_for_bot(b).is_empty()
+    b.config.model = ""
+    b.catalog.ready = false
+    assert effort_supported_for_bot(b).is_empty()
+    b.catalog.ready = true
+    b.catalog.failed = true
+    assert effort_supported_for_bot(b).is_empty()
+}
+
+test "effort steps up and down from the model default and keeps the role" {
+    let b = ergonomics_bot()
+    b.config.role = "Review the brief."
+    let .Some(up) = effort_step(b,1) else {assert false;return}
+    assert up.agent == .Codex && up.model == "fixture-default" && up.effort == "high"
+    assert up.role == "Review the brief."
+    let .Some(down) = effort_step(b,-1) else {assert false;return}
+    assert down.effort == "low" && down.model == "fixture-default"
+    assert effort_step(b,0).is_none()
+}
+
+test "effort stops at both ends" {
+    let b = ergonomics_bot()
+    b.config.effort = "high"
+    assert effort_step(b,1).is_none()
+    b.config.effort = "low"
+    assert effort_step(b,-1).is_none()
+}
+
+test "effort uses only the chosen model subset" {
+    let b = ergonomics_bot()
+    b.config.model = "fixture-narrow"
+    let .Some(up) = effort_step(b,1) else {assert false;return}
+    assert up.effort == "xhigh" && up.model == "fixture-narrow"
+    b.config.effort = "xhigh"
+    let .Some(down) = effort_step(b,-1) else {assert false;return}
+    assert down.effort == "low"
+    // An effort this model does not advertise gives no step.
+    b.config.effort = "medium"
+    assert effort_step(b,1).is_none() && effort_step(b,-1).is_none()
+}
+
+test "effort never selects a value the config rejects" {
+    let b = ergonomics_bot()
+    b.config.model = "fixture-new"
+    assert effort_step(b,1).is_none()
+}
+
+test "effort step refuses busy, other agent, unready and unknown model" {
+    let b = ergonomics_bot()
+    for stage in [BotStage.Queued,.Sending,.Stopping] {
+        b.stage = stage
+        assert effort_step(b,1).is_none()
+    }
+    b.stage = .Ready
+    assert effort_step(b,1).is_some()
+    b.config.model = "fixture-missing"
+    assert effort_step(b,1).is_none()
+    b.config.model = ""
+    b.catalog.ready = false
+    assert effort_step(b,1).is_none()
+    b.catalog.ready = true
+    b.config.agent = .Claude
+    assert effort_step(b,1).is_none()
+}
+
+test "effort labels are readable" {
+    assert effort_step_label("high") == "Reasoning: High"
+    assert effort_step_label("medium") == "Reasoning: Medium"
+    assert effort_step_label("xhigh") == "Reasoning: Extra high"
+    assert effort_step_label("") == "Reasoning: Default"
+    assert effort_step_label("future") == "Reasoning: future"
+}
+
+test "closed chats reopen last in first out" {
+    let stack = ClosedChatStack {}
+    assert closed_chat_pop(mut stack).is_none()
+    closed_chat_record(mut stack,"bot-a","Kata",0,"first","chat-1",10)
+    closed_chat_record(mut stack,"bot-b","Bobbin",1,"second","chat-2",20)
+    let .Some(top) = closed_chat_pop(mut stack) else {assert false;return}
+    assert top.bot_id == "bot-b" && top.bot_name == "Bobbin" && top.space == 1
+    assert top.draft == "second" && top.saved_chat_id == "chat-2" && top.closed_at_ns == 20
+    let .Some(next) = closed_chat_pop(mut stack) else {assert false;return}
+    assert next.bot_id == "bot-a" && next.draft == "first"
+    assert closed_chat_pop(mut stack).is_none()
+}
+
+test "closed chats keep the newest twelve" {
+    let stack = ClosedChatStack {}
+    for i in 0u64..14u64 {
+        closed_chat_record(mut stack,"bot-a","Kata",0,"draft ${i}","",i)
+    }
+    assert stack.entries.len() == CLOSED_CHAT_MAX
+    assert stack.entries[0].draft == "draft 2"
+    let .Some(top) = closed_chat_pop(mut stack) else {assert false;return}
+    assert top.draft == "draft 13"
+}
+
+test "closed chats merge only consecutive identical entries" {
+    let stack = ClosedChatStack {}
+    closed_chat_record(mut stack,"bot-a","Kata",0,"same","chat-1",1)
+    closed_chat_record(mut stack,"bot-a","Kata",3,"same","chat-1",2)
+    assert stack.entries.len() == 1
+    assert stack.entries[0].space == 3 && stack.entries[0].closed_at_ns == 2
+    closed_chat_record(mut stack,"bot-a","Kata",3,"changed","chat-1",3)
+    closed_chat_record(mut stack,"bot-a","Kata",3,"changed","chat-2",4)
+    closed_chat_record(mut stack,"bot-a","Kata",0,"same","chat-1",5)
+    assert stack.entries.len() == 4
+}
+
+test "closed chats drop credential drafts and reject bad input" {
+    let stack = ClosedChatStack {}
+    closed_chat_record(mut stack,"bot-a","Kata",0,"PASSWORD=synthetic-fixture","chat-1",1)
+    assert stack.entries.len() == 1
+    assert stack.entries[0].draft == "" && stack.entries[0].saved_chat_id == "chat-1"
+    closed_chat_record(mut stack,"../escape","Kata",0,"note","",2)
+    closed_chat_record(mut stack,"","Kata",0,"note","",3)
+    let long = ""
+    for _ in 0u64..(MAX_INPUT + 1) { long.push("x") }
+    closed_chat_record(mut stack,"bot-b","Bobbin",0,long,"",4)
+    assert stack.entries.len() == 1
+}
+
+test "closed chats resolve by bot id after the roster moves" {
+    let stack = ClosedChatStack {}
+    closed_chat_record(mut stack,"bot-b","Bobbin",1,"keep","",1)
+    let fleet: Vec<FleetBot> = [ergonomics_fleet("bot-new",false),ergonomics_fleet("bot-a",false),ergonomics_fleet("bot-b",false)]
+    assert closed_chat_can_reopen(stack,fleet)
+    let .Some(found) = closed_chat_find_bot(stack.entries[0],fleet) else {assert false;return}
+    assert found == 2
+}
+
+test "closed chats reject paused and deleted bots" {
+    let stack = ClosedChatStack {}
+    let empty: Vec<FleetBot> = []
+    assert !closed_chat_can_reopen(stack,empty)
+    closed_chat_record(mut stack,"bot-a","Kata",0,"keep","",1)
+    let paused: Vec<FleetBot> = [ergonomics_fleet("bot-a",true)]
+    let other: Vec<FleetBot> = [ergonomics_fleet("bot-z",false)]
+    assert !closed_chat_can_reopen(stack,paused)
+    assert !closed_chat_can_reopen(stack,other)
+    assert !closed_chat_can_reopen(stack,empty)
+    assert closed_chat_find_bot(stack.entries[0],paused).is_none()
+}
+
+test "needs you pill never shows on the latest page" {
+    let b = BotChat {stage:.Failed,uncertain:true,read_request:"pending"}
+    assert !offscreen_needs_you(b,0,false).visible
+}
+
+test "needs you pill reports a pending approval on an older page" {
+    let b = BotChat {stage:.Sending,read_request:"pending"}
+    let pill = offscreen_needs_you(b,1,false)
+    assert pill.visible && pill.urgent
+    assert pill.label == "Needs you" && pill.detail == "Pending approval waiting below"
+    b.read_choice = .Some(true)
+    assert !offscreen_needs_you(b,1,false).visible
+}
+
+test "autonomous work only asks for workspace memory" {
+    let b = BotChat {stage:.Sending,read_request:"pending",host_kind:"mac_command"}
+    let working = offscreen_needs_you(b,2,true)
+    assert !working.visible && !working.urgent
+    b.host_kind = "save_memory"
+    let pill = offscreen_needs_you(b,2,true)
+    assert pill.visible && pill.urgent && pill.detail == "Pending approval waiting below"
+}
+
+test "needs you pill separates unconfirmed and failed turns" {
+    let b = BotChat {stage:.Failed,uncertain:true}
+    let unconfirmed = offscreen_needs_you(b,1,true)
+    assert unconfirmed.visible && unconfirmed.urgent && unconfirmed.detail == "Unconfirmed turn below"
+    b.uncertain = false
+    let failed = offscreen_needs_you(b,1,false)
+    assert failed.visible && failed.detail == "Failed turn below"
+}
+
+test "needs you pill stays hidden for an idle chat" {
+    for stage in [BotStage.Closed,.Ready,.Completed,.Sending] {
+        let b = BotChat {stage:stage}
+        assert offscreen_needs_you(b,3,false) == OffscreenNeedsYou {}
+    }
+}
+
+fn ergonomics_bar_view(s: State, mut v: ui.View<Msg>) {
+    jump_latest_bar(mut v,offscreen_needs_you(s.bot,s.page,false),.Latest,.Context)
+}
+
+fn ergonomics_bar_frame(mut scene: ui.Scene<Msg>, s: State) {
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s,mut shell,ui.OutlineText {},ergonomics_bar_view)
+}
+
+fn ergonomics_bar_click(mut scene: ui.Scene<Msg>, mut s: State, id: ui.Id) -> bool {
+    let .Some(r) = scene.rect_of(id) else { return false }
+    if r.w <= 0.0 || r.h <= 0.0 { return false }
+    let x = r.x + r.w / 2.0
+    let y = r.y + r.h / 2.0
+    scene.input_with(mut s,.Down {x,y},ergonomics_bar_view,dispatch)
+    ergonomics_bar_frame(mut scene,s)
+    scene.input_with(mut s,.Up {x,y},ergonomics_bar_view,dispatch)
+    ergonomics_bar_frame(mut scene,s)
+    true
+}
+
+test "jump bar draws the pill beside jump to latest and both act" {
+    let s = State {desk:new_desk()}
+    s.page = 2
+    s.bot.stage = .Failed
+    let scene = ui.Scene.open<Msg>(512,420.0,120.0)
+    scene.prefer(.Instant)
+    ergonomics_bar_frame(mut scene,s)
+    let bar = ui.key("jump-latest")
+    let latest = bar.child("latest")
+    let pill = bar.child("needs-you")
+    let .Some(a) = scene.rect_of(latest) else {assert false;return}
+    let .Some(b) = scene.rect_of(pill) else {assert false;return}
+    assert b.x >= a.x + a.w && b.y < a.y + a.h && a.y < b.y + b.h
+    assert native_label(scene,latest) == "Jump to latest"
+    assert native_label(scene,pill) == "Needs you"
+    let before = s.context_shown
+    assert ergonomics_bar_click(mut scene,mut s,pill)
+    assert s.context_shown != before
+    assert ergonomics_bar_click(mut scene,mut s,latest)
+    assert s.page == 0
+}
+
+test "jump bar omits the pill when nothing waits" {
+    let s = State {desk:new_desk()}
+    s.page = 1
+    let scene = ui.Scene.open<Msg>(512,420.0,120.0)
+    ergonomics_bar_frame(mut scene,s)
+    let bar = ui.key("jump-latest")
+    assert scene.rect_of(bar.child("latest")).is_some()
+    assert scene.rect_of(bar.child("needs-you")).is_none()
+}

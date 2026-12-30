@@ -1,0 +1,61 @@
+namespace substrate
+
+test "profile Chat returns directly to the same bot draft from all profile panels" {
+    provide {ui.WindowHost,std.sys.Host} {
+        for panel in [0u64,1,2,3] {
+            let s = extension_fixture()
+            let original = s.bot.session
+            bot_test_event(mut s,.Draft("Keep this draft"))
+            let cmds = ui.Cmds.new<Msg>()
+            studio_open(mut s,if panel==3 {1u64} else {panel},mut cmds)
+            if panel==3 {fleet_action(mut s,.Skill(0),mut cmds)}
+            assert s.fleet_tab==panel
+            let scene = ui.Scene.open<Msg>(4096,550.0,460.0)
+            scene.prefer(.Instant)
+            frame(mut scene,s)
+            assert click(mut scene,mut s,ui.key("fleet").child("reader").child("tabs").child("tab-4"))
+            assert s.fleet_session && s.bot.session==original && s.bot.draft=="Keep this draft"
+            assert scene.focused()==bot_field()
+            assert s.parked.is_empty() && s.bot.requests==0
+        }
+    }
+}
+
+test "profile return distinguishes new chat and selects most recently parked same bot" {
+    provide {ui.WindowHost,std.sys.Host} {
+        let s = extension_fixture()
+        let cmds = ui.Cmds.new<Msg>()
+        bot_test_event(mut s,.Draft("One"))
+        studio_open(mut s,1,mut cmds)
+        let scene = ui.Scene.open<Msg>(4096,550.0,460.0)
+        scene.prefer(.Instant)
+        frame(mut scene,s)
+        let reader = ui.key("fleet").child("reader")
+        let row = reader.child("tabs-live")
+        let first = s.parked[0].bot.session
+        assert click(mut scene,mut s,row.child("new-chat"))
+        assert !s.fleet_session && s.fleet_tab==4 && s.parked[0].bot.draft=="One"
+        assert click(mut scene,mut s,row.child("tab-${first}"))
+        assert s.bot.session==first && s.bot.draft=="One" && scene.focused()==bot_field()
+        studio_open(mut s,1,mut cmds)
+        let other = s.parked[0].clone()
+        other.bot.session += 1
+        other.bot.draft = "Two"
+        s.parked.push(move other)
+        assert profile_session(s)==.Some(first+1)
+        s.observed_at+=500000000
+        assert capture(s,"plan/return-multi",550,460)
+        scene.invalidate()
+        frame(mut scene,s)
+        assert native_label(scene,reader.child("identity").child("return"))=="← Kata 2"
+        assert click(mut scene,mut s,reader.child("identity").child("return"))
+        assert s.fleet_session && s.bot.draft=="Two" && s.parked[0].bot.draft=="One"
+        studio_open(mut s,1,mut cmds)
+        fleet_action(mut s,.Pick(1),mut cmds)
+        assert profile_session(s).is_none()
+        scene.invalidate()
+        frame(mut scene,s)
+        assert click(mut scene,mut s,reader.child("tabs").child("tab-4"))
+        assert !s.fleet_session && s.fleet_tab==4 && s.parked.len()==2
+    }
+}

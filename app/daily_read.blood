@@ -1,0 +1,139 @@
+namespace substrate
+
+// One-use readback of the real controls. No bot preferences, conversation
+// files, raw account records, model IDs or provider messages enter the receipt.
+@derive(std.Json)
+struct DailyRead {
+    live: bool
+    began: str
+    ended: str = ""
+    executable: str
+    account_reads: u64 = 0
+    signed_in: bool = false
+    pressed: bool = false
+    pages: u64 = 0
+    models: u64 = 0
+    usage_read: bool = false
+    five_hour: bool = false
+    weekly: bool = false
+    visible: bool = false
+    role_written: bool = false
+    turns: u64 = 0
+    clean_exit: bool = false
+    removed: bool = false
+    issue: BotIssue = .None
+    verified: bool = false
+}
+
+fn daily_read_only(b: BotChat) -> bool {
+    (b.stage == .Connecting || b.stage == .Checked) && !b.open_requested &&
+        !b.opened && b.requests == 0 && b.draft.is_empty() && b.lines.is_empty() &&
+        b.key == "local/kata" && b.config == DailyConfig {} && b.route == .Codex && !b.leaving
+}
+
+fn daily_rendered(mut runner: ui.app.Runner<ui.app.Main,Msg>, s: State) -> bool {
+    let lease = runner.take_slot(0)
+    if move lease is .Some(slot) {
+        defer runner.restore_slot(0,move slot)
+        let page = bot_page()
+        let used = native_label(slot.session.scene,page.child("summary").child("usage"))
+        let expected = "Used in 5 hours ${daily_percent(s.bot.catalog.session_used)}   ·   Weekly ${daily_percent(s.bot.catalog.week_used)}"
+        return used == expected && slot.session.scene.rect_of(page.child("models").child("choice-0")).is_some() &&
+            slot.session.scene.rect_of(page.child("bot-input").child("buttons").child("start")).is_none() &&
+            slot.session.scene.rect_of(bot_field()).is_none()
+    }
+    false
+}
+
+fn daily_drain(mut worker: BotWorker, mut bot: BotChat) -> bool needs { std.sys.Process, std.sys.Clock } {
+    worker.child.close_stdin()
+    let start = bot_begin()
+    let data = std.bytes.Bytes.new()
+    try {
+        loop {
+            let remaining = account_remaining(start,8_000_000_000)
+            if remaining == 0 { return false }
+            data.clear()
+            if worker.child.read_stdout_within(mut data,remaining)? == 0 { break }
+            bot_consume(mut worker,mut bot,data.view_of())
+            if !daily_read_only(bot) { return false }
+        }
+        let time = account_remaining(start,8_000_000_000)
+        time > 0 && worker.pending.is_empty() && worker.child.wait_within(time)? == .Some(.Code(0u8))
+    } catch { _ => false }
+}
+
+fn daily_read_controls(mut runner: ui.app.Runner<ui.app.Main,Msg>, mut s: State,
+    mut w: BotWorker, mut result: DailyRead) needs { ui.WindowHost, std.sys.Process, std.sys.Clock } {
+    let start = bot_begin()
+    while account_remaining(start,ACCOUNT_LIMIT_NS) > 0 {
+        if !daily_read_only(s.bot) || w.role_written || w.turn_written || w.account_reads > 1 { return }
+        bot_pump(mut w,mut s,BotAccess {desktop:true})
+        if !daily_read_only(s.bot) { return }
+        if s.bot.stage == .Checked && !result.pressed {
+            runner.invalidate(ui.app.MAIN)
+            let button = bot_page().child("bot-input").child("buttons").child("models")
+            if !runner.next(mut s,shell,draw,on) || !host_press(mut runner,button) ||
+                !runner.next(mut s,shell,draw,on) || !s.bot.discover || !s.bot.choosing { return }
+            result.pressed = true
+        }
+        if s.bot.catalog.ready {
+            runner.invalidate(ui.app.MAIN)
+            if runner.next(mut s,shell,draw,on) { result.visible = daily_rendered(mut runner,s) }
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+fn daily_read_ok(t: DailyRead) -> bool {
+    t.account_reads == 1 && t.signed_in && t.pressed && t.pages > 0 && t.models > 0 && t.usage_read &&
+        t.visible && !t.role_written && t.turns == 0 && t.clean_exit && t.removed && t.issue == .None
+}
+
+fn daily_observe(live: bool, digest: str) -> u8
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, ui.WindowHost } {
+    let runner = ui.app.Runner.open_headless<ui.app.Main,Msg>(.Scale1x)
+    defer runner.close()
+    runner.set_idle_wait_ms(0)
+    let s = account_desk()
+    s.daily_enabled = true
+    if !account_press(mut runner,mut s) { return 2u8 }
+    let pool = Vec.new<BotWorker>()
+    defer bot_shutdown(move pool)
+    try {
+        let exe = if live { std.sys.Fs.resolve(std.sys.Process.self_path()?)? } else { std.sys.Fs.resolve("substrate")? }
+        let record = DailyRead {live,began:bot_stamp(),executable:account_native_digest()?}
+        if live {
+            let home = sub_user_home() ?? ""
+            if home.is_empty() || std.sys.Fs.resolve(".")? != "${home}/Code/create-something-monorepo/experiments/substrate-blood-daily" ||
+                !account_roots() || exe != std.sys.Fs.resolve("substrate")? || record.executable != digest ||
+                !sub_digest(digest) || inventory("verify") != 0 ||
+                !sub_write_once(EVIDENCE_ROOT,"daily-read-reservation.json","${std.json.encode(record)}\n") { return 2u8 }
+            record.issue = bot_launch(mut pool,s.bot,exe,BotAccess {desktop:true})
+        } else if !bot_child(mut pool,s.bot,bot_fixture_command(exe,"daily-read"),"") { return 2u8 }
+        if !pool.is_empty() {
+            pool[0].observe_only = true
+            let pid = pool[0].child.pid()
+            daily_read_controls(mut runner,mut s,mut pool[0],mut record)
+            record.clean_exit = daily_drain(mut pool[0],mut s.bot)
+            record.account_reads = pool[0].account_reads
+            record.signed_in = s.bot.account_checked && pool[0].wire.catalog == .ChatGPT
+            record.role_written = pool[0].role_written || s.bot.open_requested
+            record.turns = s.bot.requests
+            record.issue = s.bot.issue
+            record.pages = s.bot.catalog.pages
+            record.models = s.bot.catalog.models.len()
+            record.usage_read = s.bot.catalog.ready && !s.bot.catalog.unavailable && !s.bot.catalog.failed
+            record.five_hour = s.bot.catalog.session_used.is_some()
+            record.weekly = s.bot.catalog.week_used.is_some()
+            record.removed = bot_reap(mut pool) && reaped(pid)
+        }
+        record.ended = bot_stamp()
+        record.verified = daily_read_ok(record)
+        let line = std.json.encode(record)
+        if live && !sub_write_once(EVIDENCE_ROOT,"daily-read-result.json","${line}\n") { return 2u8 }
+        up_print(line)?
+        if record.verified { 0u8 } else { 1u8 }
+    } catch { _ => 2u8 }
+}

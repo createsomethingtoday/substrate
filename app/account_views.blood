@@ -1,0 +1,81 @@
+namespace substrate
+
+// Keep the new simulated cards outside the prior 111-file archive. Neither
+// the app nor the clean reproduction may treat a sample as a live result.
+fn account_archive(verify: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let dest = "${EVIDENCE_ROOT}/account-samples"
+    let target = "${EVIDENCE_ROOT}/account-samples.sha256"
+    try {
+        if !account_roots() { return 2u8 }
+        if !verify {
+            for root in [".blood",".blood/plan"] { if !(std.sys.Fs.lstat(root)?.kind is .Dir) { return 2u8 } }
+            if !std.sys.Fs.exists(dest)? { std.sys.Fs.create_dir_mode(dest,448u32)? }
+        }
+        if !(std.sys.Fs.lstat(dest)?.kind is .Dir) { return 2u8 }
+        let files: Vec<str> = []
+        for size in ["550x460","880x540","1120x740"] {
+            for kind in ["ok","workspace","interrupted","sample-decision"] {
+                let name = "check-${kind}-${size}.png"
+                let copy = "${dest}/${name}"
+                if !verify {
+                    let data = std.sys.Fs.read_regular_bounded_nofollow(".blood/plan/${name}",16777216)?
+                    if std.sys.Fs.exists(copy)? && !(std.sys.Fs.lstat(copy)?.kind is .File) { return 2u8 }
+                    std.sys.Fs.write_atomic(copy,data.view_of())?
+                }
+                files.push(copy)
+            }
+        }
+        files.sort()
+        if std.sys.Fs.list(dest)?.len() != files.len() { return 1u8 }
+        let manifest = inv_manifest(files)?
+        if verify {
+            if sub_artifact(target)? != manifest { return 1u8 }
+        } else {
+            if std.sys.Fs.exists(target)? && !(std.sys.Fs.lstat(target)?.kind is .File) { return 2u8 }
+            std.sys.Fs.write_atomic(target,std.bytes.of_str(manifest))?
+        }
+        up_print("${files.len()} offscreen account samples. Manifest SHA256 ${output_digest(manifest)}")?
+        0u8
+    } catch { _ => 2u8 }
+}
+
+@derive(Copy, Eq)
+enum AccountImage { SampleDecision, Decision, Record }
+
+// The decision is rendered from the decoded state before Close. An archived
+// card is rendered later from disk and always has a different file name.
+// The synthetic host cannot write either set of actual observation images.
+fn account_pictures(s: State, kind: AccountImage) -> bool needs { std.sys.Fs, ui.WindowHost } {
+    let tag = match kind {
+        .SampleDecision => "sample-decision"
+        .Decision => "decision"
+        .Record => "record"
+    }
+    if kind == .Record {
+        if s.account_record.kind != .Saved || !s.bot.review_records || s.bot.at.is_some() { return false }
+    } else if !bot_before_chat(s.bot) || s.bot.open_requested || !s.bot.lines.is_empty() ||
+        (s.bot.stage != .Checked && s.bot.stage != .Failed) || !bot_visible(s) { return false }
+    try {
+        if !account_roots() || !(std.sys.Fs.lstat(".blood")?.kind is .Dir) ||
+            !(std.sys.Fs.lstat(".blood/plan")?.kind is .Dir) { return false }
+        let paths: Vec<str> = []
+        for size in [(550u64,460u64),(880u64,540u64),(1120u64,740u64)] {
+            let (w,h) = size
+            if !capture(s,"plan/check-${tag}",w,h) { return false }
+            if kind == .SampleDecision { continue }
+            let name = "check-${tag}-${w}x${h}.png"
+            let src = ".blood/plan/${name}"
+            let dest = "${EVIDENCE_ROOT}/${name}"
+            if !std.sys.Fs.exists(dest)? { let _ = std.sys.Fs.copy_file(src,dest)? }
+            if !inv_identical(src,dest) { return false }
+            paths.push(dest)
+        }
+        if kind == .SampleDecision { return true }
+        paths.sort()
+        let manifest = inv_manifest(paths)?
+        let filename = "check-${tag}.sha256"
+        let saved = "${EVIDENCE_ROOT}/${filename}"
+        if std.sys.Fs.exists(saved)? { return sub_artifact(saved)? == manifest }
+        sub_write_once(EVIDENCE_ROOT,filename,manifest)
+    } catch { _ => false }
+}

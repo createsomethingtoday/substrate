@@ -1,0 +1,55 @@
+namespace substrate
+
+// Validate the original, then partition it without normalizing or eliding text.
+// An empty result is a refusal, never a partial disclosure.
+fn graph_excerpts(body:str) -> Vec<str> {
+    let chunks:Vec<str>=[]
+    if body.is_empty() || body.len()>65536 || !harness_shareable(body) {return chunks}
+    for c in body.chars() {
+        if (c<32 && c!=9 && c!=10 && c!=13) || (c>=127 && c<=159) ||
+            c==1564 || c==8206 || c==8207 || (c>=8234 && c<=8238) ||
+            (c>=8294 && c<=8297) {return chunks}
+    }
+    let start=0u64
+    while start<body.len() {
+        if body.len()-start<=480 {chunks.push(body[start..].clone());break}
+        let at=start
+        let paragraph=start
+        let line=start
+        let word=start
+        let sentence=start
+        let terminal=false
+        let previous=false
+        let stop=body.floor_char_boundary(start+480)
+        for c in body[start..stop].chars() {
+            let width=if c<128 {1u64} else if c<2048 {2u64} else if c<65536 {3u64} else {4u64}
+            if at+width-start>480 {break}
+            at+=width
+            if c==10 {
+                line=at
+                if previous {paragraph=at}
+            }
+            let whitespace=c==32 || c==9 || c==10 || c==13
+            if whitespace {
+                word=at
+                if terminal {sentence=at}
+            } else if c==46 || c==33 || c==63 {
+                terminal=true
+            } else if c==12290 || c==65281 || c==65311 {
+                // CJK sentence punctuation does not require a following space.
+                terminal=true
+                sentence=at
+            } else if !(terminal && (c==34 || c==39 || c==41 || c==93 || c==8217 || c==8221 || c==12301 || c==12303)) {
+                terminal=false
+            }
+            // CR in a CRLF blank line does not hide the preceding newline.
+            if c!=13 {previous=c==10}
+        }
+        // A sentence can end exactly at the byte budget, before its space.
+        if terminal && (body[at..].starts_with(" ") || body[at..].starts_with("\t") || body[at..].starts_with("\n") || body[at..].starts_with("\r")) {sentence=at}
+        let end=if paragraph>start {paragraph} else if sentence>start {sentence} else if line>start {line} else if word>start {word} else {at}
+        chunks.push(body[start..end].clone())
+        start=end
+    }
+    move chunks
+}

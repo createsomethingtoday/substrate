@@ -1,0 +1,293 @@
+namespace substrate
+
+// Unified Settings, Preferences & Keyboard Shortcuts Sheet (Cmd+, and Cmd+/)
+// (inspired by stablyai/orca SettingsSidebar + shortcuts and
+// CopilotKit/OpenBot Settings -> Approvals & Keyboard shortcuts overlay).
+
+@derive(Copy, Eq)
+enum SettingsTab { Preferences, Shortcuts }
+
+enum SettingsOp {
+    Open(SettingsTab),
+    Toggle(SettingsTab),
+    Tab(SettingsTab),
+    ToggleInstantInk,
+    OpenMemory,
+    OpenAutomations,
+    Close
+}
+
+struct SettingsPanel {
+    open: bool = false
+    tab: SettingsTab = .Shortcuts
+}
+
+fn settings_action(mut s: State, stamp: u64, op: SettingsOp, mut cmds: ui.Cmds<Msg>) {
+    if stamp != s.service_token || !s.fleet_chat_enabled || s.local { return }
+    match op {
+        .Open(tab) => {
+            s.settings = SettingsPanel { open: true, tab }
+            s.refresh = true
+            cmds.focus(ui.key("settings-panel").child("heading").child("done"))
+        }
+        .Toggle(tab) => {
+            if s.settings.open && s.settings.tab == tab {
+                s.settings.open = false
+                s.service_token += 1
+            } else {
+                s.settings = SettingsPanel { open: true, tab }
+                cmds.focus(ui.key("settings-panel").child("heading").child("done"))
+            }
+            s.refresh = true
+        }
+        .Tab(tab) => {
+            if !s.settings.open { return }
+            s.settings.tab = tab
+            s.refresh = true
+        }
+        .ToggleInstantInk => {
+            if !s.settings.open { return }
+            s.instant_ink = !s.instant_ink
+            s.refresh = true
+        }
+        .OpenMemory => {
+            s.settings.open = false
+            workspace_memory_action(mut s, stamp, .Open, mut cmds)
+        }
+        .OpenAutomations => {
+            s.settings.open = false
+            automations_action(mut s, stamp, .Show, mut cmds)
+        }
+        .Close => {
+            if !s.settings.open { return }
+            s.settings.open = false
+            s.service_token += 1
+            s.refresh = true
+            if s.fleet_session { cmds.focus(bot_field()) }
+        }
+    }
+}
+
+fn settings_keycap(mut v: ui.View<Msg>, key: str, text: str) {
+    let cap_box = v.style(ui.Style { bg: .Some(rgb(PAPER)), border_w: 1.0, border: .Some(rgb(LINE)), radius: 5.5 })
+    let cap_txt = v.style(ui.Style { color: .Some(rgb(INK)), font: md_font(.Code, 11.0, true) })
+    let is_sym = text == "@" || text == "/"
+    let sym_txt = v.style(ui.Style { color: .Some(rgb(INK)), font: ui.Font.sized(11.5, CHROME_SEMIBOLD) })
+    v.row(key, ui.Box { w: .Hug, pad: ui.Insets.xy(if is_sym { 7.5 } else { 6.5 }, 2.0), style: cap_box }) { mut v =>
+        v.text("k", text, if is_sym { sym_txt } else { cap_txt })
+    }
+}
+
+fn settings_shortcut_row(mut v: ui.View<Msg>, key: str, label: str, k1: str, sep: str = "", k2: str = "") {
+    let sep_st = label_style(mut v, 11.0, MUTED, false)
+    v.row(key, ui.Box { w: .Fill, align: .Center, gap: 6.0, pad: ui.Insets.xy(2.0, 2.5) }) { mut v =>
+        v.text("lbl", label, label_style(mut v, 12.5, BODY, false))
+        v.space()
+        settings_keycap(mut v, "c1", k1)
+        if !sep.is_empty() { v.text("sep", sep, sep_st) }
+        if !k2.is_empty() { settings_keycap(mut v, "c2", k2) }
+    }
+}
+
+// Native macOS pill toggle switch (36x20pt rounded track + crisp 16x16pt white thumb).
+fn settings_switch(mut v: ui.View<Msg>, key: str, label: str, on: bool, move msg: Msg) {
+    let track = v.style(ui.Style {
+        bg: .Some(rgb(if on { OB_PROGRESS_FG } else { 0xd1d5db })),
+        hover_bg: .Some(rgb(if on { 0x1d4ed8 } else { 0x9ca3af })),
+        pressed_bg: .Some(rgb(if on { 0x1e40af } else { 0x6b7280 })),
+        radius: 10.0, pad: ui.Insets.zero(), color: .Some(ui.Color.clear()), font: font(1.0, false)
+    })
+    let knob = v.style(ui.Style {
+        bg: .Some(rgb(PAPER)), radius: 8.0, shadow_dy: 1.0, shadow_blur: 2.0, shadow_alpha: 0.18
+    })
+    v.stack(key, ui.Box { w: .Fixed(36.0), h: .Fixed(20.0) }) { mut v =>
+        v.button_box("toggle", "${label}: ${if on { "On" } else { "Off" }}", .Fill, .Fill, track, move msg)
+        v.describe(if on { ui.SELECTED } else { ui.SELECTABLE }, "${label}: ${if on { "On" } else { "Off" }}")
+        v.row("thumb-row", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets.xy(2.0, 0.0) }) { mut v =>
+            v.decorative()
+            if on { v.space() }
+            v.rect("knob", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0), style: knob })
+        }
+    }
+}
+
+fn settings_toggle_row(mut v: ui.View<Msg>, key: str, title: str, detail: str, on: bool, move msg: Msg) {
+    v.row(key, ui.Box { w: .Fill, align: .Center, gap: 12.0, pad: ui.Insets.xy(2.0, 6.0) }) { mut v =>
+        v.col("copy", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+            v.text("t", title, label_style(mut v, 13.0, INK, true))
+            v.text_box("d", detail, .Fill, .Hug, label_style(mut v, 11.5, MUTED, false))
+        }
+        settings_switch(mut v, "sw", title, on, move msg)
+    }
+}
+
+fn settings_view(s: State, mut v: ui.View<Msg>) {
+    let stamp = s.service_token
+    let close = Msg.Settings(stamp, .Close)
+    let compact = v.width() < 700.0 || v.height() < 560.0
+    let pad = if compact { 12.0f32 } else { std.num.max(20.0, (v.width() - 800.0) * 0.5) }
+    let card = v.style(ui.Style { bg: .Some(rgb(PAPER)), border_w: 1.0, border: .Some(rgb(LINE)), radius: 13.0, shadow_dy: 2.0, shadow_blur: 10.0, shadow_alpha: 0.05 })
+    let title = label_style(mut v, 19.0, INK, true)
+    let section = label_style(mut v, 12.5, MUTED, true)
+    let meta = label_style(mut v, 12.0, MUTED, false)
+    let done_btn = v.style(ui.Style { bg: .Some(rgb(PAPER)), hover_bg: .Some(rgb(WASH)), pressed_bg: .Some(rgb(ACTIVE)), border_w: 1.0, border: .Some(rgb(OB_NEUTRAL_BORDER)), color: .Some(rgb(INK)), font: font(12.5, true), radius: 7.0, pad: ui.Insets.xy(11.0, 5.5) })
+    let tab = s.settings.tab
+
+    v.key(.Escape, ui.Mods {}, close.clone())
+    v.key(.Char(119u32), ui.Mods { cmd: true }, close.clone())
+    v.key(.Char(44u32), ui.Mods { cmd: true }, .Settings(stamp, .Tab(.Preferences)))
+    v.key(.Char(47u32), ui.Mods { cmd: true }, .Settings(stamp, .Tab(.Shortcuts)))
+    v.key(.Char(113u32), ui.Mods { cmd: true }, .Quit)
+
+    v.col("settings-shell", ui.Box { h: .Fill, pad: ui.Insets { left: pad, right: pad, top: if compact { 10.0 } else { 42.0 }, bottom: if compact { 10.0 } else { 24.0 } }, style: surface(mut v, CHROME, 0.0) }) { mut v =>
+        v.col("settings-panel", ui.Box { h: if compact { .Fill } else if tab == .Shortcuts { .Fixed(552.0) } else { .Fixed(586.0) }, pad: ui.Insets.xy(if compact { 16.0 } else { 24.0 }, if compact { 14.0 } else { 20.0 }), gap: 11.0, style: card }) { mut v =>
+            let card_index = v.open[v.open.len() - 1].to_u64()
+            v.decl.id[card_index] = ui.key("settings-panel")
+
+            // Invariant header title ("Settings") so the segmented switcher never shifts x-position across tabs.
+            v.row("heading", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+                v.text("title", "Settings", title)
+                v.row("tab-seg", ui.Box { w: .Hug, align: .Center, gap: 3.0, pad: ui.Insets.xy(3.0, 3.0), style: surface(mut v, CHROME, 8.0) }) { mut v =>
+                    for pair in [(SettingsTab.Preferences, "Preferences"), (SettingsTab.Shortcuts, "Shortcuts")] {
+                        let (t, lbl) = pair
+                        let on = tab == t
+                        let st = if on {
+                            v.style(ui.Style { bg: .Some(rgb(PAPER)), border_w: 1.0, border: .Some(rgb(LINE)), color: .Some(rgb(INK)), font: font(12.0, true), radius: 6.0, pad: ui.Insets.xy(9.5, 3.5) })
+                        } else {
+                            v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(rgb(WASH)), color: .Some(rgb(MUTED)), font: font(12.0, false), radius: 6.0, pad: ui.Insets.xy(9.5, 3.5) })
+                        }
+                        v.button_styled("tab-${lbl}", lbl, st, .Settings(stamp, .Tab(t)))
+                        v.describe(if on { ui.SELECTED } else { ui.SELECTABLE }, lbl)
+                    }
+                }
+                v.space()
+                v.button_styled("done", "Done", done_btn, move close)
+            }
+
+            separator(mut v, "top-rule", false)
+
+            v.scroll("body", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+                if tab == .Preferences {
+                    v.text("sec-ws", "Workspace defaults", section)
+                    v.col("ws-group", ui.Box { w: .Fill, gap: 4.0, pad: ui.Insets.xy(13.0, 8.0), style: ob_card_style(mut v, OB_CARD_SURFACE, 10.0) }) { mut v =>
+                        settings_toggle_row(
+                            mut v, "pref-workers",
+                            "Worker agents for all bots",
+                            "Allow bots to consult teammates in parallel waves during complex tasks.",
+                            s.bot_controls.file.defaults.use_worker_agents,
+                            .BotControls(stamp, .ToggleGlobalWorkers)
+                        )
+                        separator(mut v, "sep-1", false)
+                        settings_toggle_row(
+                            mut v, "pref-tasks",
+                            "Track tasks & questions for all bots",
+                            "Include structured open questions and follow-up checklists in every bot's instructions.",
+                            s.bot_controls.file.defaults.track_tasks_and_questions,
+                            .BotControls(stamp, .ToggleGlobalTracking)
+                        )
+                        separator(mut v, "sep-2", false)
+                        settings_toggle_row(
+                            mut v, "pref-unified",
+                            "Unified threads & bots sidebar",
+                            "Show open conversations alongside your bot roster in the left sidebar.",
+                            s.orca_sidebar.prefs.unified_sidebar,
+                            .OrcaSidebar(stamp, .ToggleUnified)
+                        )
+                        separator(mut v, "sep-3", false)
+                        settings_toggle_row(
+                            mut v, "pref-motion",
+                            "Reduce streaming motion (instant ink)",
+                            "Render incoming reply tokens immediately without wave-in glyph animations.",
+                            s.instant_ink,
+                            .Settings(stamp, .ToggleInstantInk)
+                        )
+                    }
+
+                    v.text("sec-guard", "Approvals & guardrails", section)
+                    v.col("guard-card", ui.Box { w: .Fill, gap: 9.0, pad: ui.Insets.xy(14.0, 12.0), style: ob_card_style(mut v, OB_CARD_SURFACE, 10.0) }) { mut v =>
+                        v.row("g-head", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                            v.text("g-title", "Immutable safety floor", label_style(mut v, 13.5, INK, true))
+                            ob_status_pill(mut v, "floor-pill", "Always asks", OB_SUCCESS_FG, OB_SUCCESS_BG)
+                        }
+                        v.text_box("g-body", "Workspace memory writes, connector token changes, and external actions always require your explicit confirmation. Local search and read-only previews never send data to OpenAI.", .Fill, .Hug, meta)
+                        separator(mut v, "g-rule", false)
+                        v.row("g-links", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                            let mem_n = s.workspace_memory.notes.len()
+                            let auto_on = auto_filter_count(s.automations, .Active)
+                            v.button_styled("open-mem", "Workspace memory · ${mem_n} ${if mem_n == 1 { "rule" } else { "rules" }}", done_btn, .Settings(stamp, .OpenMemory))
+                            v.button_styled("open-auto", "Automations · ${auto_on} active", done_btn, .Settings(stamp, .OpenAutomations))
+                        }
+                    }
+                } else {
+                    let group_card = ob_card_style(mut v, OB_CARD_SURFACE, 10.0)
+                    let group_head = label_style(mut v, 12.5, INK, true)
+                    if compact {
+                        v.col("g-nav", ui.Box { w: .Fill, gap: 4.0, pad: ui.Insets.xy(12.0, 10.0), style: group_card }) { mut v =>
+                            v.text("h", "Navigation", group_head)
+                            settings_shortcut_row(mut v, "s-pal", "Command palette", "⇧⌘P")
+                            settings_shortcut_row(mut v, "s-ws", "Search workspace", "⇧⌘F")
+                            settings_shortcut_row(mut v, "s-in", "Activity inbox", "⇧⌘I")
+                            settings_shortcut_row(mut v, "s-au", "Automations", "⇧⌘A")
+                            settings_shortcut_row(mut v, "s-sb", "Toggle sidebar", "⌘B")
+                            settings_shortcut_row(mut v, "s-re", "Reopen closed chat", "⇧⌘T")
+                        }
+                        v.col("g-chat", ui.Box { w: .Fill, gap: 4.0, pad: ui.Insets.xy(12.0, 10.0), style: group_card }) { mut v =>
+                            v.text("h", "Chat & Composer", group_head)
+                            settings_shortcut_row(mut v, "s-send", "Send or queue message", "⌘↵")
+                            settings_shortcut_row(mut v, "s-ctx", "Attach chat context", "⌘K")
+                            settings_shortcut_row(mut v, "s-find", "Find in active chat", "⌥⌘F")
+                            settings_shortcut_row(mut v, "s-aside", "Open side chat", "⌘J")
+                            settings_shortcut_row(mut v, "s-eff", "Step reasoning effort", "⇧↑/↓")
+                            settings_shortcut_row(mut v, "s-trig", "Insert skill / mention", "/", "or", "@")
+                        }
+                    } else {
+                        v.row("row-1", ui.Box { w: .Fill, gap: 12.0 }) { mut v =>
+                            v.col("g-nav", ui.Box { w: .Fill, gap: 4.0, pad: ui.Insets.xy(13.0, 11.0), style: group_card }) { mut v =>
+                                v.text("h", "Navigation", group_head)
+                                separator(mut v, "r", false)
+                                settings_shortcut_row(mut v, "s-pal", "Command palette", "⇧⌘P")
+                                settings_shortcut_row(mut v, "s-in", "Activity inbox", "⇧⌘I")
+                                settings_shortcut_row(mut v, "s-au", "Automations", "⇧⌘A")
+                                settings_shortcut_row(mut v, "s-sb", "Toggle sidebar", "⌘B")
+                                settings_shortcut_row(mut v, "s-re", "Reopen closed chat", "⇧⌘T")
+                                settings_shortcut_row(mut v, "s-close", "Close active sheet", "Esc")
+                            }
+                            v.col("g-chat", ui.Box { w: .Fill, gap: 4.0, pad: ui.Insets.xy(13.0, 11.0), style: group_card }) { mut v =>
+                                v.text("h", "Chat & Composer", group_head)
+                                separator(mut v, "r", false)
+                                settings_shortcut_row(mut v, "s-send", "Send or queue message", "⌘↵")
+                                settings_shortcut_row(mut v, "s-ctx", "Attach chat context", "⌘K")
+                                settings_shortcut_row(mut v, "s-aside", "Side chat (quick ask)", "⌘J")
+                                settings_shortcut_row(mut v, "s-eff", "Step reasoning effort", "⇧↑/↓")
+                                settings_shortcut_row(mut v, "s-sk", "Slash skill autocomplete", "/", "+", "Tab")
+                                settings_shortcut_row(mut v, "s-at", "Mention teammate", "@", "+", "Tab")
+                            }
+                        }
+                        v.row("row-2", ui.Box { w: .Fill, gap: 12.0 }) { mut v =>
+                            v.col("g-find", ui.Box { w: .Fill, gap: 4.0, pad: ui.Insets.xy(13.0, 11.0), style: group_card }) { mut v =>
+                                v.text("h", "Search & Find", group_head)
+                                separator(mut v, "r", false)
+                                settings_shortcut_row(mut v, "s-all", "Search workspace", "⇧⌘F")
+                                settings_shortcut_row(mut v, "s-botf", "Filter sidebar bots", "⌘F")
+                                settings_shortcut_row(mut v, "s-chatf", "Find in active chat", "⌥⌘F")
+                                settings_shortcut_row(mut v, "s-fnext", "Next / previous match", "↵", "/", "⇧↵")
+                            }
+                            v.col("g-work", ui.Box { w: .Fill, gap: 4.0, pad: ui.Insets.xy(13.0, 11.0), style: group_card }) { mut v =>
+                                v.text("h", "Inbox, Status & Settings", group_head)
+                                separator(mut v, "r", false)
+                                settings_shortcut_row(mut v, "s-itabs", "Switch Inbox tabs", "⌘1–4")
+                                settings_shortcut_row(mut v, "s-inav", "Navigate & open row", "↑↓", "+", "↵")
+                                settings_shortcut_row(mut v, "s-stat", "Local Codex status", "⌘I")
+                                settings_shortcut_row(mut v, "s-pref", "Preferences / Shortcuts", "⌘,", "/", "⌘/")
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !compact {
+                saved_footer(mut v, false, "Close", "", "⌘, Preferences · ⌘/ Shortcuts · Local to this Mac", false)
+            }
+        }
+    }
+}

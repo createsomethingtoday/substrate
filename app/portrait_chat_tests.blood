@@ -1,0 +1,68 @@
+namespace substrate
+
+test "portrait chat binds the editable OpenAI request and accepts only its own verified result" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let tmp=sub_scratch()?
+        defer {let _=try std.sys.Fs.remove_tree(tmp)}
+        let root=std.sys.Fs.resolve(tmp)?
+        let s=fleet_picker_fixture()
+        let i=s.fleet.len()
+        let original=CustomBot {id:PROFILE_ART_TEST_ID,name:"Finch",role:"Review weekly notes.",paused:false}
+        assert custom_save(root,CustomFile {},CustomFile {revision:1,bots:[original.clone()]})
+        fleet_enable(mut s,root)
+        s.autonomous=true
+        s.ctx_default=true
+        s.fleet_tab=4
+        assert !art_offer(s)
+        s.desk.active=i
+        s.memory.draft="Keep me"
+        assert !art_offer(s)
+        s.memory.draft=""
+        assert art_offer(s)
+        let scene=ui.Scene.open<Msg>(4096,550.0,460.0)
+        scene.prefer(.Instant)
+        frame(mut scene,s)
+        let page=ui.key("fleet").child("reader").child("page-${i}-4-0")
+        assert capture(s,"plan/portrait-offer",550,460)
+        assert click(mut scene,mut s,page.child("portrait").child("make"))
+        assert s.fleet_session && !s.memory.host && s.memory.draft.contains("Finch") && s.bot.requests==0
+        assert capture(s,"plan/portrait-setup",550,460)
+        bot_test_event(mut s,.Connect)
+        assert bot_target(s) && creative_chat(s.bot)
+        s.bot.stage=.Starting
+        s.bot.account_checked=true
+        s.bot.catalog.ready=true
+        let wire=ChatWire {phase:.Checked}
+        let .Some(open)=fleet_launch_open(mut wire,s.bot) else {assert false;return}
+        assert wire.creative && open.contains("image_generation") && !open.contains("mac_command")
+        let .Some(art)=look_read(".",47) else {assert false;return}
+        let png=image.png_encode(art)?
+        let .Some(path)=creative_store(root,std.enc.base64_str(png.view_of(),.Standard)) else {assert false;return}
+        let win=ui.Window.open(550.0,460.0,"Profile",.Light,.Headless {scale:.Scale1x})
+        defer win.close()
+        s.bot.stage=.Completed
+        s.bot.opened=true
+        s.bot.image_path=path.clone()
+        s.bot.image_line=2
+        s.bot.lines=[Line {id:1,body:"Make a portrait"},Line {id:2,parent:1,body:"PNG saved on this Mac.",author:"Finch"}]
+        s.artwork=creative_upload(mut win,path)
+        assert can_set_portrait(s)
+        s.memory.host=true
+        assert !can_set_portrait(s)
+        s.memory.host=false
+        assert capture(s,"plan/portrait-result",550,460,true)
+        assert capture(s,"plan/portrait-result",1120,740,true)
+        scene.invalidate();frame(mut scene,s)
+        let apply=bot_page().child("bot-lines-${s.bot.session}-2").child("reply-2").child("use-portrait")
+        assert scene.rect_of(apply).is_some()
+        bot_test_event(mut s,.UsePortrait(s.bot.session,4,path.clone()))
+        assert s.bot.art_pending.is_empty()
+        event(mut scene,mut s,.Wheel {x:395.0,y:180.0,dy:900.0})
+        assert click(mut scene,mut s,apply)
+        assert !s.bot.art_pending.is_empty()
+        art_apply(mut s,root)
+        assert s.art_refresh==original.id && profile_art_load(root,original.id).is_some()
+        assert s.bot.art_pending.is_empty() && s.bot.requests==0
+    }
+}

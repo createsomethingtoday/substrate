@@ -1,0 +1,26 @@
+namespace substrate
+
+test "workspace icon distinguishes delivered and declined without moving the label" {
+    provide {ui.WindowHost,std.sys.Host} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let s = parallel_fixture()
+        s.autonomous = true
+        s.bot.beat = ToolBeat {name:"CTX",turn:s.bot.requests,at:1500,shared:true}
+        tool_motion_step(mut s,1700)
+        let scene = ui.Scene.open<Msg>(4096,550.0,460.0)
+        scene.prefer(.Instant)
+        let row = bot_page().child("tool-activity")
+        let label = row.child("tool-working")
+        frame(mut scene,s)
+        assert scene.rect_of(row.child("wave").child("icon")).is_some()
+        let .Some(a) = scene.rect_of(label) else {assert false;return}
+        assert capture(s,"plan/cook-delivered",550,460)
+        s.bot.beat.shared = false
+        scene.invalidate()
+        frame(mut scene,s)
+        let .Some(b) = scene.rect_of(label) else {assert false;return}
+        assert a.x==b.x && a.y==b.y
+        assert native_label(scene,label)=="CTX · Declined"
+        assert capture(s,"plan/cook-declined",550,460)
+    }
+}

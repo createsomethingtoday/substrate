@@ -1,0 +1,88 @@
+namespace substrate
+
+test "Canon editor rejects stale edits and blank or oversized transfers without substitution" {
+    let s=fleet_picker_fixture()
+    s.autonomous=true
+    s.ctx_default=true
+    s.onboarding=Onboarding {enabled:true,open:true,step:2}
+    s.fleet[3].avatar="5c472db2023283b2"
+    let cmds=ui.Cmds.new<Msg>()
+    on(mut s,.Guide(.EditStarter(0)),mut cmds)
+    on(mut s,.StarterEdit(0,"My kickoff"),mut cmds)
+    on(mut s,.Guide(.Starter(1)),mut cmds)
+    on(mut s,.StarterEdit(0,"Late edit"),mut cmds)
+    on(mut s,.Guide(.EditStarter(1)),mut cmds)
+    on(mut s,.StarterEdit(1,"  "),mut cmds)
+    on(mut s,.Guide(.UseStarter(1)),mut cmds)
+    assert s.onboarding.open && !starter_valid(s) && s.memory.draft.is_empty()
+    on(mut s,.StarterEdit(1,std.text.repeat("é",2048)),mut cmds)
+    assert starter_valid(s)
+    on(mut s,.StarterEdit(1,std.text.repeat("é",2049)),mut cmds)
+    on(mut s,.Guide(.UseStarter(1)),mut cmds)
+    assert s.onboarding.open && starter_too_long(s) && s.memory.draft.is_empty()
+    on(mut s,.Guide(.ResetStarter(0)),mut cmds)
+    assert starter_too_long(s)
+    on(mut s,.Guide(.ResetStarter(1)),mut cmds)
+    assert starter_valid(s) && starter_value(s)==starter_text(1)
+    on(mut s,.Guide(.Starter(0)),mut cmds)
+    assert starter_value(s)=="My kickoff"
+    on(mut s,.Guide(.Back),mut cmds)
+    on(mut s,.StarterEdit(0,"Hidden edit"),mut cmds)
+    on(mut s,.Guide(.Next),mut cmds)
+    assert starter_value(s)=="My kickoff"
+    on(mut s,.Guide(.Skip),mut cmds)
+    on(mut s,.StarterEdit(0,"Closed edit"),mut cmds)
+    assert !s.onboarding.open && s.memory.draft.is_empty()
+    on(mut s,.Guide(.Show),mut cmds)
+    on(mut s,.Guide(.Next),mut cmds)
+    on(mut s,.Guide(.Next),mut cmds)
+    assert starter_value(s)=="My kickoff"
+    on(mut s,.Guide(.Canon),mut cmds)
+    assert s.memory.draft.is_empty() && s.service.is_none() && s.bot.requests==0
+}
+
+test "Canon editor native typing switching reset and handoff preserve the exact text" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for (w,h) in [(550u64,460u64),(1120u64,740u64)] {
+            let s=fleet_picker_fixture()
+            s.autonomous=true
+            s.ctx_default=true
+            s.custom.ready=true
+            s.onboarding=Onboarding {enabled:true,open:true,step:2}
+            s.fleet[3].avatar="5c472db2023283b2"
+            let scene=ui.Scene.open<Msg>(4096,w.to_f32(),h.to_f32())
+            scene.prefer(.Instant)
+            frame(mut scene,s)
+            let starters=ui.key("guide").child("lesson-2").child("starters")
+            let field=starters.child("edit").child("prompt-0")
+            let reset=starters.child("edit").child("reset")
+            let picks=starters.child("picks")
+            let toggle=starters.child("edit").child("toggle")
+            assert click(mut scene,mut s,toggle)
+            assert scene.focused()==field
+            assert click(mut scene,mut s,field)
+            event(mut scene,mut s,.Commit {text:"Test"})
+            assert starter_value(s).contains("Test")
+            assert click(mut scene,mut s,reset)
+            assert scene.focused()==toggle
+            assert starter_value(s)==starter_text(0)
+            assert click(mut scene,mut s,toggle)
+            let cmds=ui.Cmds.new<Msg>()
+            on(mut s,.StarterEdit(0,""),mut cmds)
+            scene.invalidate();frame(mut scene,s)
+            assert click(mut scene,mut s,field)
+            let text="Plan a 15-minute kickoff for the next Substrate release. What should we decide first?"
+            event(mut scene,mut s,.Commit {text:text.clone()})
+            assert starter_value(s)==text
+            assert capture(s,"plan/guide-canon-editing",w,h)
+            assert click(mut scene,mut s,picks.child("pick-1"))
+            assert starter_value(s)==starter_text(1)
+            assert click(mut scene,mut s,picks.child("pick-0"))
+            assert native_label(scene,starters.child("preview").child("prompt"))==text
+            assert capture(s,"plan/guide-canon-edited",w,h)
+            assert click(mut scene,mut s,ui.key("guide").child("actions").child("use"))
+            assert s.memory.guide_draft && s.memory.draft==text && s.bot.requests==0 && s.service.is_none()
+        }
+    }
+}

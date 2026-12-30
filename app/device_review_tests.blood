@@ -1,0 +1,100 @@
+namespace substrate
+
+fn device_sample() -> DeviceFrame {
+    let pixels = Vec.filled<u8>(640*360*4,255u8)
+    for y in 0..360u64 {
+        for x in 0..640u64 {
+            let at = (y*640+x)*4
+            let shade = if x<160 {238u8} else if y<52 {244u8} else {255u8}
+            for c in 0..3u64 {pixels[at+c]=shade}
+            if (x>16 && x<148 && y>66 && y<102) || (x>202 && x<460 && y>159 && y<203) {
+                pixels[at]=218;pixels[at+1]=116;pixels[at+2]=42
+            }
+        }
+    }
+    DeviceFrame {width:640,height:360,pixels:move pixels}
+}
+
+test "device requests stay separate from the command runner and reject malformed coordinates" {
+    assert device_point("click 0,0") == .Some((0u64,0u64,true))
+    assert device_point("move 4095,12") == .Some((4095u64,12u64,false))
+    for invalid in ["click 1,2\n","move -1,0","click 4096,1","move 00,7","tap 4,2","click 1,2; ls","move 4,2,1"] {
+        assert device_point(invalid).is_none()
+    }
+    assert !host_request_valid("mac_screen","main; ls")
+    assert host_reviewed_command("/Users/example","mac_screen","main").is_none()
+    assert host_reviewed_command("/Users/example","mac_pointer","click 1,2").is_none()
+}
+
+test "device target pin includes original covered pixels and position" {
+    let frame = device_sample()
+    let .Some(first) = device_crop(frame,320,180) else {assert false;return}
+    let .Some(other) = device_crop(frame,321,180) else {assert false;return}
+    assert first.target != other.target
+    frame.pixels[(180*640+330)*4]=0
+    let .Some(second) = device_crop(frame,320,180) else {assert false;return}
+    assert first.image == second.image && first.target != second.target
+    assert device_crop(frame,639,359).is_some() && device_crop(frame,640,180).is_none()
+}
+
+test "device image result preserves exact preview bytes and never returns a pointer crop" {
+    let url = device_encode(device_sample())
+    let tool = FleetTool {provider:"host",channels:HOST_MARK,kind:"mac_screen",input:"main",output:"Main display",device:DeviceReview {image:url.clone()}}
+    let result = fleet_tool_result(tool)
+    let decoded = std.json.decode<std.json.Value>(result)?
+    let .List {items} = rpc_field(decoded,"contentItems") else {assert false;return}
+    assert items.len()==2 && rpc_text(items[1],"imageUrl")==url
+    let echo = "{\"success\":true,\"status\":\"completed\",\"contentItems\":${rpc_field(decoded,"contentItems").encode()}}"
+    let item = std.json.decode<std.json.Value>(echo)?
+    assert fleet_tool_finished(tool,item)
+    tool.device.image = "different"
+    assert !fleet_tool_finished(tool,item)
+    tool.kind = "mac_pointer"
+    assert !fleet_tool_result(tool).contains("inputImage")
+}
+
+test "device approval shows the reviewed image and blocks acceptance without a texture" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for screen in [true,false] {
+            let s = fleet_picker_fixture()
+            let cmds = ui.Cmds.new<Msg>()
+            on(mut s,.Fleet(.Tab(4)),mut cmds)
+            on(mut s,.Fleet(.Host),mut cmds)
+            on(mut s,.Fleet(.Continue),mut cmds)
+            bot_test_event(mut s,.Connect)
+            s.bot.opened = true
+            s.bot.account_checked = true
+            s.bot.stage = .Sending
+            s.bot.host_kind = if screen {"mac_screen"} else {"mac_pointer"}
+            s.bot.host_input = if screen {"main"} else {"click 320,180"}
+            s.bot.read_request = "preview"
+            let frame = device_sample()
+            if screen {
+                s.bot.device.image = device_encode(frame)
+                s.bot.host_output = "Main display · 640 × 360 logical points · origin top left. Scaled JPEG."
+            } else {
+                let .Some(crop) = device_crop(frame,320,180) else {assert false;return}
+                s.bot.device = crop.clone()
+            }
+            bot_test_event(mut s,.ReadDecision("preview",true))
+            assert s.bot.read_choice.is_none()
+            let label = if screen {"screen"} else {"click"}
+            assert capture(s,"plan/device-${label}",550,460)
+            assert capture(s,"plan/device-${label}",1120,740)
+            let runner = ui.app.Runner.open_headless<ui.app.Main,Msg>(.Scale1x)
+            defer runner.close()
+            runner.set_idle_wait_ms(0)
+            assert runner.next(mut s,shell,draw,on)
+            device_texture_sync(mut runner,mut s)
+            assert device_ready(s,s.bot)
+            bot_test_event(mut s,.ReadDecision("preview",true))
+            assert s.bot.read_choice == .Some(true)
+            s.bot.read_request = "changed"
+            assert !device_ready(s,s.bot)
+            s.bot.device = DeviceReview {}
+            device_texture_sync(mut runner,mut s)
+            assert s.preview_device.handle.is_none()
+        }
+    }
+}

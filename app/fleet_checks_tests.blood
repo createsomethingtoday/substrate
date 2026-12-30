@@ -1,0 +1,76 @@
+namespace substrate
+
+test "fleet real local snapshot verifies every inert document and original portrait" {
+    provide {std.sys.Host,ui.WindowHost} {
+        if std.sys.Env.var("SUBSTRATE_VERIFY_LOCAL_FLEET") != .Some("1") {return}
+        let .Some(s) = fleet_open(FLEET_ROOT) else {assert false;return}
+        let .Some(home) = sub_user_home() else {assert false;return}
+        let .Some(source) = fleet_collect("${home}/Library/Application Support/orca-dev-business-suggestions") else {assert false;return}
+        assert std.json.encode(source) == std.json.encode(s.fleet)
+        let runner = ui.app.Runner.open_headless<ui.app.Main,Msg>(.Scale1x)
+        defer runner.close()
+        runner.set_idle_wait_ms(0)
+        assert runner.next(mut s,shell,draw,on)
+        assert attach_portraits(mut runner,mut s,".")
+        assert runner.next(mut s,shell,draw,on)
+        assert s.portraits.len() == s.fleet.len()
+        let docs = 0u64
+        let labels = 0u64
+        let reader = ui.key("fleet").child("reader")
+        let scene = ui.Scene.open<Msg>(4096,1120.0,740.0)
+        let cmds = ui.Cmds.new<Msg>()
+        for i in 0..s.fleet.len() {
+            on(mut s,.Fleet(.Pick(i)),mut cmds)
+            scene.invalidate()
+            frame(mut scene,s)
+            let bot = s.fleet[i].clone()
+            let soul = reader.child("page-${i}-0-0").child("body").child("source")
+            assert native_label(scene,soul) == bot.soul
+            on(mut s,.Fleet(.Tab(2)),mut cmds)
+            scene.invalidate()
+            frame(mut scene,s)
+            for j in 0..bot.connectors.len() {
+                assert native_label(scene,reader.child("page-${i}-2-0").child("assignment-${j}").child("connector-${j}")) == bot.connectors[j]
+                labels += 1
+            }
+            for j in 0..bot.skills.len() {
+                on(mut s,.Fleet(.Skill(j)),mut cmds)
+                scene.invalidate()
+                frame(mut scene,s)
+                let id = reader.child("page-${i}-3-${j}").child("body")
+                let .Some(node) = scene.a11y.node(id) else {assert false;return}
+                assert node.role == .Label && native_label(scene,id) == bot.skills[j].body
+                docs += 1
+            }
+        }
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for i in 0..s.fleet.len() {
+            if s.fleet[i].name == "Canon" {
+                on(mut s,.Fleet(.Pick(i)),mut cmds)
+                on(mut s,.Fleet(.Tab(2)),mut cmds)
+                assert capture(s,"plan/cook-real-roster",1120,740)
+                assert capture(s,"plan/cook-real-roster",550,460)
+            }
+        }
+        on(mut s,.Send,mut cmds)
+        on(mut s,.Service(current(s.desk),s.service_token,.Open),mut cmds)
+        assert s.service.is_none() && s.bot.requests == 0 && !s.dirty && !s.bot.enabled && !s.local
+        up_print("Verified ${s.fleet.len()} SOULs, ${s.portraits.len()} textures, ${docs} skill bodies and ${labels} labels with zero provider requests.")?
+    }
+}
+
+test "fleet connector projection drops command config and authentication" {
+    provide {std.sys.Host} {
+        let root = sub_scratch()?
+        defer {let _ = try std.sys.Fs.remove_tree(root)}
+        let b = FleetRecord {name:"Example",id:"demo",folder:"example",agent:"codex",avatar:"",paused:false,slack:2,linear:1,google:0,github:0}
+        std.sys.Fs.create_dir_mode("${root}/.orca",448u32)?
+        let path = "${root}/.orca/bot-tools.json"
+        std.sys.write_text(path,r#"{"servers":[{"name":"sample","env":{"FAKE":"fixture-private"},"command":"never-run","headers":{"Example":"not-exported"}}]}"#)?
+        let .Some(labels) = fleet_connectors(root,b) else {assert false;return}
+        assert labels.len() == 3 && labels[0] == "Slack (2)" && labels[1] == "Linear" && labels[2] == "MCP · sample"
+        assert !std.json.encode(labels).contains("fixture-private")
+        std.sys.write_text(path,r#"{"servers":[{"name":"https://example.invalid/private"}]}"#)?
+        assert fleet_connectors(root,b).is_none()
+    }
+}

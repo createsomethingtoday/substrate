@@ -1,0 +1,84 @@
+namespace substrate
+
+// Only disposable local files. The previous native package retains the
+// original signed-in test. Authorization and dispatch are absent here.
+fn sub_guard(source: str, binary: str, now: str) -> str {
+    let guard = SubReservation {prompt_sha256:FIXED_DIGEST,prior_guard_sha256:FIRST_GUARD,
+        prior_receipt_sha256:FIRST_RECEIPT,native_test_sha256:binary.clone(),sources_sha256:source.clone(),reserved_at:now.clone()}
+    "${std.json.encode(guard)}\n"
+}
+
+// Native test runners can be relinked on every 'blood test'. Preserve one
+// exact runner privately. Never replace an existing file with different bytes.
+fn sub_pin(name: str, data: [u8]) -> bool needs { std.sys.Fs } {
+    try {
+        if !std.sys.Fs.exists(name)? {
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(name),.CreateNew,320u32)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd,data)?
+            std.sys.Fs.sync(fd,.Stable)?
+        }
+        let copy = std.sys.Fs.read_regular_bounded_nofollow(name,268435456)?
+        std.crypto.sha256(copy.view_of()) == std.crypto.sha256(data)
+    } catch { _ => false }
+}
+
+test "original subscription record is checked without an account process" {
+    provide { std.sys.Host } {
+        assert sub_prior() && sub_saved(true) == .Some(.ThreadOnly)
+    }
+}
+
+test "reservation stays closed after a partial write or duplicate start" {
+    provide { std.sys.Host } {
+        let root = sub_scratch()?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let path = "${root}/once"
+        assert sub_reserve(path,"original\n")
+        assert !sub_reserve(path,"replacement\n")
+        assert !sub_write_once(path,"send-guard.json","replace")
+        assert sub_artifact("${path}/send-guard.json")? == "original\n"
+        assert sub_write_once(path,"account-test.json","unconfirmed")
+        assert !sub_write_once(path,"account-test.json","confirmed")
+        let empty = "${root}/interrupted"
+        std.sys.Fs.create_dir_mode(empty,448u32)?
+        assert !sub_reserve(empty,"new")
+        assert !sub_write_once(path,"../outside","data")
+    }
+}
+
+test "subscription rejects redirected credential paths using disposable metadata only" {
+    provide { std.sys.Host } {
+        let root = sub_scratch()?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let dir = "${root}/.codex"
+        let path = "${dir}/auth.json"
+        assert !sub_regular_signin(root)
+        std.sys.Fs.create_dir_mode(dir,448u32)?
+        std.sys.Fs.write_atomic(path,b"synthetic")?
+        assert sub_regular_signin(root)
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.symlink("${root}/example",path)?
+        assert !sub_regular_signin(root)
+        let alias = "${root}/simulated"
+        std.sys.Fs.create_dir_mode(alias,448u32)?
+        std.sys.Fs.symlink(dir,"${alias}/.codex")?
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.write_atomic(path,b"synthetic")?
+        assert !sub_regular_signin(alias)
+    }
+}
+
+test "native test pin retains exact bytes without replacing a different or redirected file" {
+    provide { std.sys.Host } {
+        let root = sub_scratch()?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let path = "${root}/pinned"
+        assert sub_pin(path,b"sample")
+        assert sub_pin(path,b"sample")
+        assert !sub_pin(path,b"changed") && sub_artifact(path)? == "sample"
+        let link = "${root}/linked"
+        std.sys.Fs.symlink(path,link)?
+        assert !sub_pin(link,b"sample")
+    }
+}

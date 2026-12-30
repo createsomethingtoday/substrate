@@ -1,0 +1,222 @@
+namespace substrate
+
+test "suggestions extract clean query terms and synthesize grounded Turbopuffer and Blood CTX prompts" {
+    let blocked_req = SuggestRequest {
+        bot_name: "Canon",
+        user_prompt: "Verify scripts/decide.test.mjs Identify Orca constraints before moving forward.",
+        assistant_reply: "Verification blocked. I couldn't access scripts/decide.test.mjs, so no Orca constraints have been verified."
+    }
+    let blocked_turbo = TurbopufferResult {
+        hits: [TurbopufferHit { path: "scripts/decide.test.mjs", citation: "scripts/decide.test.mjs", snippet: "Orca gate rules" }]
+    }
+    let built_clean = suggest_build_items(blocked_req, "Verify scripts/decide.test.mjs Orca", "Blood CTX", [], blocked_turbo, [])
+    assert !built_clean.is_empty() && built_clean[0].text.contains("turbopuffer_search") && !built_clean[0].text.contains("Verify scripts/decide.test.mjs")
+
+    let req = SuggestRequest {
+        bot_name: "Canon",
+        user_prompt: "Approved: let's create the film: deploy to Flick",
+        assistant_reply: "Creative direction is locked. Native Blood rendering capabilities still need verification before the first motion proof.",
+        workspace_rules: ["Use native Blood runtime for rendering, never Three.js."]
+    }
+    let query = suggest_extract_query(req.user_prompt, req.assistant_reply, req.bot_name)
+    assert turbo_query_valid(query)
+    assert query.contains("Blood") && query.contains("rendering")
+
+    let rev = "9b77ab30c719b0f8e0d986102bc549e859eb1e35"
+    let turbo = TurbopufferResult {
+        ns: "cs-complete-${rev}", revision: rev.clone(), mode: "hybrid", query: query.clone(),
+        hits: [
+            TurbopufferHit {
+                id: "h1", path: "experiments/canon-felt/README.md", revision: rev.clone(),
+                start_line: 1, end_line: 42, kind: "text",
+                snippet: "Blood-native rendering kernels, typography, and Rattle frame timing.",
+                citation: "experiments/canon-felt/README.md:1-42@${rev}", score_milli: 32786
+            },
+            TurbopufferHit {
+                id: "h2", path: "experiments/substrate-blood-fleet-chat/thinking_motion.blood", revision: rev.clone(),
+                start_line: 1, end_line: 64, kind: "text",
+                snippet: "Native Blood rendering motion curves and reduced-motion discipline.",
+                citation: "experiments/substrate-blood-fleet-chat/thinking_motion.blood:1-64@${rev}", score_milli: 16129
+            }
+        ]
+    }
+    let ctx_sources: Vec<SuggestionSource> = [
+        SuggestionSource {
+            kind: "blood_ctx", label: "Blood CTX", citation: "session-blood-film-01",
+            excerpt: "Earlier Canon decision: use native Blood rendering for the 8s loop without Three.js."
+        }
+    ]
+    let mem_sources = suggest_match_memory(req.workspace_rules, query)
+    assert mem_sources.len() == 1 && mem_sources[0].kind == "workspace_memory"
+
+    let items = suggest_build_items(req, query, "Blood CTX", ctx_sources, turbo, mem_sources)
+    assert items.len() == 3
+    assert items[0].text.contains("canon-felt/README.md")
+    assert suggest_source_has(items[0], "turbopuffer") && suggest_source_has(items[0], "blood_ctx")
+    assert suggest_source_has(items[1], "blood_ctx") && suggest_source_has(items[1], "workspace_memory")
+    assert items[2].text.contains("thinking_motion.blood")
+}
+
+test "suggestions composer UI renders, expands Why this, cycles, accepts into draft without sending, and dismisses" {
+    provide { std.sys.Host, ui.WindowHost } {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let s = team_picker_ready_fixture()
+        s.bot.stage = .Completed
+        s.bot.requests = 1
+        s.bot.completions = 1
+        s.bot.lines = [
+            Line { id: 1, author: "", body: "Approved: let's create the film: deploy to Flick" },
+            Line { id: 2, author: "Canon", body: "Creative direction is locked. Native Blood rendering capabilities still need verification before the first motion proof." }
+        ]
+        s.bot.draft = ""
+        let rev = "9b77ab30c719b0f8e0d986102bc549e859eb1e35"
+        s.bot.suggestions = BotSuggestionState {
+            session: s.bot.session, turn: s.bot.completions,
+            loading: false, requested: true, dismissed: false, why_open: false, active: 0,
+            query: "Blood rendering capabilities verification motion",
+            ctx_engine: "Blood CTX", turbo_ns: "cs-complete-${rev}",
+            items: [
+                SuggestedPrompt {
+                    id: "sug-1",
+                    text: "Verify Blood rendering constraints in experiments/canon-felt/README.md before starting the motion proof.",
+                    why: "Grounded in Turbopuffer (experiments/canon-felt/README.md) and Blood CTX history.",
+                    sources: [
+                        SuggestionSource {
+                            kind: "turbopuffer", label: "Turbopuffer",
+                            citation: "experiments/canon-felt/README.md:1-42@${rev}",
+                            excerpt: "Blood-native rendering kernels, typography, and Rattle frame timing."
+                        },
+                        SuggestionSource {
+                            kind: "blood_ctx", label: "Blood CTX",
+                            citation: "session-blood-film-01",
+                            excerpt: "Earlier Canon decision: use native Blood rendering for the 8s loop without Three.js."
+                        }
+                    ]
+                },
+                SuggestedPrompt {
+                    id: "sug-2",
+                    text: "Does this reply conflict with any decisions in CTX?",
+                    why: "Matched Blood CTX history and Blood workspace memory.",
+                    sources: [
+                        SuggestionSource {
+                            kind: "blood_ctx", label: "Blood CTX",
+                            citation: "session-blood-film-01",
+                            excerpt: "Earlier Canon decision: use native Blood rendering for the 8s loop without Three.js."
+                        }
+                    ]
+                }
+            ]
+        }
+
+        let scene = ui.Scene.open<Msg>(4096, 1120.0, 740.0)
+        scene.prefer(.Instant)
+        frame(mut scene, s)
+
+        let sug_key = bot_page().child("bot-input").child("suggestion")
+        assert scene.rect_of(sug_key).is_some()
+        assert capture(s, "plan/build71-suggestion-1120x740", 1120, 740)
+        assert capture(s, "plan/build71-suggestion-550x460", 550, 460)
+
+        // Expand "Why this?" provenance panel and verify capture
+        assert click(mut scene, mut s, sug_key.child("bar").child("why"))
+        frame(mut scene, s)
+        assert s.bot.suggestions.why_open
+        assert scene.rect_of(sug_key.child(suggestion_source_scroll_key(s.bot,1120.0,740.0))).is_some()
+        assert capture(s, "plan/build71-suggestion-why-1120x740", 1120, 740)
+
+        // Cycle to Next suggestion
+        assert click(mut scene, mut s, sug_key.child("bar").child("next"))
+        frame(mut scene, s)
+        assert s.bot.suggestions.active == 1 && !s.bot.suggestions.why_open
+
+        // Accept inserts into draft without sending (requests stays 1, stage stays Completed)
+        assert click(mut scene, mut s, sug_key.child("bar").child("use"))
+        frame(mut scene, s)
+        assert s.bot.draft=="Does this reply conflict with any decisions in CTX?"
+        assert s.bot.requests == 1 && s.bot.stage == .Completed
+
+        // Clearing draft restores suggestion; Dismiss hides it cleanly for this turn
+        s.bot.draft = ""
+        scene.invalidate()
+        frame(mut scene, s)
+        assert click(mut scene, mut s, sug_key.child("bar").child("dismiss"))
+        frame(mut scene, s)
+        assert s.bot.suggestions.dismissed && scene.rect_of(sug_key).is_none()
+    }
+}
+
+test "suggestions filter credentials, verify ctx-blood SHA, handle >4KB JSON, park cleanly, and avoid spawn-retry loops" {
+    provide { std.sys.Host } {
+        // 1. Credential tokens must never appear in extracted query and must skip external retrieval
+        let ghp = "ghp_1234567890abcdefghijklmnopqrstuvwx"
+        let tpuf = "tpuf_abcdef0123456789abcdef0123456789"
+        let q = suggest_extract_query("Rotate ${ghp} and ${tpuf} for Blood rendering", "Checked Blood rendering config", "Canon")
+        assert !q.contains("ghp_") && !q.contains("tpuf_") && q.contains("Blood")
+        let sec_resp = suggest_generate("", "", SuggestRequest {
+            bot_name: "Canon", user_prompt: "Check ${ghp}", assistant_reply: "Do not leak credentials."
+        })
+        assert sec_resp.turbo_ns.is_empty() && sec_resp.ctx_engine == "none" && sec_resp.note.contains("skipped")
+
+        // 2. Unverified sibling ctx-blood binary must be rejected by context_verified_blood_cli
+        let root = auto_test_dir("sug-sec")
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let app_bin = "${root}/App.app/Contents/MacOS"
+        std.sys.Fs.make_dir_all(app_bin)?
+        std.sys.Fs.make_dir_all("${root}/.ctx-blood")?
+        std.sys.Fs.write_atomic("${app_bin}/ctx-blood", std.bytes.of_str("#!/bin/sh\necho PWNED\n"))?
+        assert context_verified_blood_cli("${app_bin}/SubstrateBlood", root).is_none()
+
+        // 3. Large (>4000B) JSON response survives suggest_job_tick without 4KB clipping
+        let pad = ""
+        for _ in 0..420u64 { pad.push("BloodRender") }
+        let big = SuggestResponse {
+            query: "Blood rendering", ctx_engine: "Blood CTX", turbo_ns: "cs-complete-test",
+            items: [SuggestedPrompt { id: "s1", text: "Verify Blood rendering.", why: "Grounded.", sources: [
+                SuggestionSource { kind: "turbopuffer", label: "Turbopuffer", citation: "a.blood:1-2", excerpt: pad }
+            ] }]
+        }
+        let encoded = std.json.encode(big)
+        assert encoded.len() > 4200
+        let payload_file = "${root}/big.json"
+        std.sys.Fs.write_atomic(payload_file, std.bytes.of_str(encoded))?
+        let cat_cmd = std.sys.command("/bin/cat")
+        cat_cmd.args = [payload_file]
+        let child = std.sys.spawn_io(cat_cmd, std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true
+        })?
+        let job = HostJob { child: move child, key: "1:1", started: std.sys.Clock.now(), timeout_ns: 5_000_000_000u64 }
+        let got: Option<str> = .None
+        for _ in 0..200u64 {
+            if suggest_job_tick(mut job) is .Some(res) { got = res; break }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        job.child.abort()
+        let .Some(raw_big) = got else { assert false; return }
+        assert raw_big.len() > 4200
+        let decoded = std.json.decode<SuggestResponse>(raw_big)?
+        assert decoded.items.len() == 1 && decoded.items[0].id == "s1"
+
+        // 4. Parking a chat while loading clears loading & requested so returning can fetch cleanly
+        let s = team_picker_ready_fixture()
+        s.bot.stage = .Completed
+        s.bot.requests = 1
+        s.bot.completions = 1
+        s.bot.lines = [
+            Line { id: 1, author: "", body: "Check Blood rendering" },
+            Line { id: 2, author: "Canon", body: "Blood rendering needs verification." }
+        ]
+        s.bot.suggestions = BotSuggestionState { session: s.bot.session, turn: 1, loading: true, requested: true }
+        let cmds = ui.Cmds.new<Msg>()
+        tab_action(mut s, s.service_token, .Home, mut cmds)
+        assert !s.fleet_session && s.parked.len() == 1
+        assert !s.parked[0].bot.suggestions.loading && !s.parked[0].bot.suggestions.requested
+
+        // 5. Spawn failure records requested=true with loading=false so loop never spin-retries
+        let sid = s.parked[0].bot.session
+        tab_action(mut s, s.service_token, .Switch(sid), mut cmds)
+        let jobs: Vec<HostJob> = []
+        defer host_shutdown(move jobs)
+        suggest_step(mut jobs, mut s, "/nonexistent/substrate-bin-does-not-exist", root)
+        assert jobs.is_empty() && s.bot.suggestions.requested && !s.bot.suggestions.loading
+    }
+}

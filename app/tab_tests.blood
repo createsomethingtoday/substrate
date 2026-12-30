@@ -1,0 +1,174 @@
+namespace substrate
+
+test "conversation tabs home and resume preserve local draft and bot context" {
+    provide {ui.WindowHost,std.sys.Host} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let s = compact_fixture()
+        let original = s.bot.session
+        let scene = ui.Scene.open<Msg>(4096,550.0,460.0)
+        scene.prefer(.Instant)
+        frame(mut scene,s)
+        assert click(mut scene,mut s,ui.key("root").child("tabs").child("home"))
+        assert !s.fleet_session && s.bot.draft.is_empty()
+        assert capture(s,"plan/cook-tabs-home",550,460)
+        assert click(mut scene,mut s,ui.key("fleet").child("reader").child("tabs-live").child("tab-${original}"))
+        assert s.fleet_session && s.bot.session == original && s.bot.draft == "Show me the next step."
+        assert s.bot.lines.len() == 6 && bot_target(s) && scene.focused() == bot_field()
+    }
+}
+
+test "conversation tabs saved pin reopens after restart and safely handles deletion" {
+    provide {ui.WindowHost,std.sys.Host} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let root = sub_scratch()?
+        defer {let _ = try std.sys.Fs.remove_tree(root)}
+        let a = archive_example()
+        let key = "fleet/bobbin"
+        assert archive_save(root,key,mut a)
+        let s = fleet_picker_fixture()
+        s.desk.active = 1
+        s.fleet_tab = 6
+        s.memory = FleetMemory {archive:a.clone(),owner:key.clone(),selected:a.chats[0].id.clone(),draft:"DRAFT_ONLY"}
+        let scene = ui.Scene.open<Msg>(4096,550.0,460.0)
+        scene.prefer(.Instant)
+        frame(mut scene,s)
+        let page = ui.key("fleet").child("reader")
+        assert click(mut scene,mut s,page.child("page-1-6-0").child("nav").child("more"))
+        assert click(mut scene,mut s,page.child("page-1-6-0").child("pin"))
+        tab_disk(mut s,root)
+        let raw = std.sys.Fs.read_text("${root}/${TAB_SHELF_LEAF}")?
+        assert !raw.contains("DRAFT_ONLY") && !raw.contains("Answer") && !raw.contains("Question")
+        let next = fleet_picker_fixture()
+        fleet_enable(mut next,root)
+        assert next.pins.shelf.refs.len() == 1 && next.memory.archive.chats.is_empty()
+        scene.invalidate()
+        frame(mut scene,next)
+        let pins = page.child("pins")
+        assert click(mut scene,mut next,pins.child("pin-0"))
+        tab_disk(mut next,root)
+        assert next.desk.active == 1 && next.fleet_tab == 6 && next.memory.selected == a.chats[0].id
+        assert next.memory.owner == key && next.bot.requests == 0 && !next.fleet_session
+        assert capture(next,"plan/cook-tabs-pinned",550,460)
+        scene.invalidate();frame(mut scene,next)
+        let reader=page.child("page-1-6-0")
+        assert click(mut scene,mut next,reader.child("nav").child("unpin"))
+        tab_disk(mut next,root)
+        assert next.pins.shelf.refs.is_empty() && next.memory.selected==a.chats[0].id
+        assert !next.fleet_session && next.bot.requests==0 && next.memory.resume.is_empty()
+        let .Some(intact)=archive_load(root,key) else {assert false;return}
+        assert std.json.encode(intact)==std.json.encode(a)
+        scene.invalidate();frame(mut scene,next)
+        assert click(mut scene,mut next,reader.child("nav").child("more"))
+        assert click(mut scene,mut next,reader.child("pin"))
+        tab_disk(mut next,root)
+        assert next.pins.shelf.refs.len()==1
+        a.chats.clear()
+        assert archive_save(root,key,mut a)
+        let latest = fleet_picker_fixture()
+        fleet_enable(mut latest,root)
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut latest,.Tabs(latest.service_token,.Open(0)),mut cmds)
+        tab_disk(mut latest,root)
+        assert latest.pins.missing == .Some(0) && latest.memory.selected.is_empty() && latest.desk.active == 0
+        on(mut latest,.Tabs(latest.service_token,.Unpin(0)),mut cmds)
+        tab_disk(mut latest,root)
+        let .Some(empty) = tab_shelf_load(root) else {assert false;return}
+        assert empty.refs.is_empty()
+    }
+}
+
+test "conversation tabs block busy approvals and stale actions and limit open chats" {
+    provide {ui.WindowHost,std.sys.Host} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let s = compact_fixture()
+        let original = s.bot.session
+        let stale = s.service_token
+        let cmds = ui.Cmds.new<Msg>()
+        s.bot.stage = .Sending
+        on(mut s,.Tabs(stale,.Home),mut cmds)
+        assert s.fleet_session && s.parked.is_empty()
+        s.bot.stage = .Completed
+        s.bot.read_request = "awaiting approval"
+        on(mut s,.Tabs(stale,.Home),mut cmds)
+        assert s.fleet_session && s.parked.is_empty()
+        s.bot.read_request = ""
+        for i in 1..4u64 {
+            on(mut s,.Tabs(s.service_token,.Home),mut cmds)
+            assert s.parked.len() == i
+            on(mut s,.Fleet(.Pick(i+2)),mut cmds)
+            s.fleet_tab = 4
+            history_meter_session(mut s)
+            history_meter_turn(mut s,0)
+            s.bot.lines[1].author = s.bot.name.clone()
+            s.bot.draft = "Draft ${i}"
+        }
+        assert capture(s,"plan/cook-tabs-four",550,460)
+        assert capture(s,"plan/cook-tabs-four",1120,740)
+        let scene = ui.Scene.open<Msg>(4096,550.0,460.0)
+        scene.prefer(.Instant)
+        frame(mut scene,s)
+        assert click(mut scene,mut s,ui.key("root").child("tabs").child("tab-${original}"))
+        assert s.bot.session == original && s.bot.draft == "Show me the next step." && bot_target(s)
+        on(mut s,.Bot(current(s.desk),stale,.Draft("Stale")),mut cmds)
+        assert s.bot.draft == "Show me the next step."
+        event(mut scene,mut s,.Commit {text:"!"})
+        assert s.bot.draft.contains("!") && !s.bot.draft.contains("Draft 3")
+        event(mut scene,mut s,.Key {key:.Char(52u32),mods:ui.Mods {cmd:true}})
+        assert s.bot.draft == "Draft 3"
+        s.bot.stage = .Sending
+        assert capture(s,"plan/cook-tabs-busy",550,460)
+        s.bot.stage = .Completed
+        event(mut scene,mut s,.Key {key:.Char(48u32),mods:ui.Mods {cmd:true}})
+        assert s.parked.len() == 4 && !s.fleet_session
+        on(mut s,.Fleet(.Continue),mut cmds)
+        assert !s.fleet_session
+        assert capture(s,"plan/cook-tabs-limit",550,460)
+        scene.invalidate();frame(mut scene,s)
+        let page=ui.key("fleet").child("reader").child("page-${s.desk.active}-4-0")
+        assert scene.rect_of(page.child("next")).is_none()
+        assert click(mut scene,mut s,page.child("manage"))
+        assert s.inbox.open && s.parked.len()==4 && !s.fleet_session
+        assert scene.focused()==ui.key("inbox").child("heading").child("done")
+        assert click(mut scene,mut s,ui.key("inbox").child("heading").child("done"))
+        assert !s.inbox.open && s.parked.len()==4 && s.parked[3].bot.draft=="Draft 3"
+    }
+}
+
+test "conversation tabs preserve saved writer and isolate a second temporary chat with the same bot" {
+    provide {std.sys.Host} {
+        let s = compact_fixture()
+        let root = sub_scratch()?
+        defer {let _ = try std.sys.Fs.remove_tree(root)}
+        let key = "fleet/kata"
+        s.memory.owner = key.clone()
+        s.memory.saving = true
+        memory_commit(mut s,root)
+        assert !s.memory.failed && s.memory.committed == 3
+        let original = s.bot.session
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s,.Tabs(s.service_token,.Home),mut cmds)
+        assert tab_saved_busy(s,key)
+        memory_action(mut s,key,.Browse)
+        memory_disk(mut s,root)
+        memory_action(mut s,key,.Read(s.memory.archive.chats[0].id.clone()))
+        memory_action(mut s,key,.Delete)
+        assert !s.memory.confirm
+        memory_action(mut s,key,.Resume)
+        fleet_begin(mut s,mut cmds)
+        assert !s.fleet_session
+        memory_action(mut s,key,.Clear)
+        history_meter_session(mut s)
+        history_meter_turn(mut s,0)
+        assert !s.memory.saving && s.bot.lines.len() == 2
+        let other = s.bot.session
+        on(mut s,.Tabs(s.service_token,.Switch(original)),mut cmds)
+        assert s.memory.saving && s.bot.lines.len() == 6 && s.bot.session == original
+        history_meter_turn(mut s,0)
+        memory_commit(mut s,root)
+        assert !s.memory.failed && s.memory.committed == 4
+        let .Some(a) = archive_load(root,key) else {assert false;return}
+        assert a.chats.len() == 1 && a.chats[0].lines.len() == 8
+        on(mut s,.Tabs(s.service_token,.Switch(other)),mut cmds)
+        assert s.bot.session == other && !s.memory.saving && s.bot.lines.len() == 2
+    }
+}

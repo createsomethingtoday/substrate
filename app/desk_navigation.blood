@@ -1,0 +1,51 @@
+namespace substrate
+
+// The two most recent open chats remain directly reachable under a solo bot.
+// This is a preview of existing slots, never a second copy of a conversation.
+fn chat_links(s:State,mut v:ui.View<Msg>,row:Row,width:f32) {
+    let space = s.desk.spaces[row.index]
+    let preview = threads_visible(s,space.entry.key,row.parent)
+    if space.entry.kind != .Bot || (!preview && (!row.parent.is_empty() || space.chats.len() < 2)) {return}
+    let last = space.chats.len()
+    while last > 1 && !space.chats[last-1].open {last -= 1}
+    if last < 2 && !preview {return}
+    let choices:Vec<u64> = [0u64]
+    if last > 1 {choices.push(last-1)}
+    for n in choices {
+        let title = if n == 0 {"Home Chat"} else {space.chats[n].title.clone()}
+        let selected = s.desk.active == row.index && space.current == n
+        let ink = label_style(mut v,16.0,INK,selected)
+        let shown = fit(mut v,title,width - 99.0,16.0,selected)
+        let style = v.style(ui.Style {bg:.Some(rgb(if selected {WASH} else {CHROME})),hover_bg:.Some(rgb(WASH)),
+            pressed_bg:.Some(rgb(LINE)),radius:9.0,font:font(1.0,false),color:.Some(ui.Color.clear()),pad:ui.Insets.zero()})
+        v.stack("thread-${row.parent}-${row.index}-${n}",ui.Box {h:.Fixed(35.0)}) { mut v =>
+            v.button_box("open",title,.Fill,.Fill,style,.Pick(Row {index:row.index,parent:row.parent.clone(),chat:.Some(n)}))
+            v.describe(if selected {ui.SELECTED} else {ui.SELECTABLE},space.entry.name)
+            v.row("text",ui.Box {h:.Fill,align:.Center,gap:6.0,pad:ui.Insets {left:35.0}}) {mut v =>
+                v.decorative()
+                v.system_symbol("glyph",if n == 0 {"house"} else {"bubble.left"},20.0,14.0,1,.Color(rgb(MUTED)))
+                v.text("caption",shown,ink)
+            }
+        }
+    }
+}
+
+// Footer text is darker than MUTED so it stays legible on CHROME.
+const FOOTER_INK: u32 = 0x595959
+
+fn desktop_footer(s:State,mut v:ui.View<Msg>) {
+    let backing = surface(mut v,CHROME,0.0)
+    let caption = action_style(mut v,CHROME,FOOTER_INK,if v.width() >= 1500.0 {16.0} else {14.0},false)
+    v.row("workspaces",ui.Box {align:.Center,h:.Fixed(35.0),gap:3.0,pad:ui.Insets {left:5.0,right:4.0},style:backing}) {mut v =>
+        v.button_styled("projects","Workspaces",caption,.Show(.Projects))
+        v.system_symbol("arrow","chevron.right",15.0,11.0,1,.Color(rgb(FOOTER_INK)))
+        v.decorative()
+        v.space()
+        icon_button(mut v,"create","New workspace","plus",28.0,false,.Create(.Project))
+    }
+    v.row("footer",ui.Box {align:.Center,h:.Fixed(26.0),gap:6.0,pad:ui.Insets {left:10.0},style:backing}) {mut v =>
+        let waiting = waiting_count(s.desk)
+        let caption = if waiting > 0 {"Needs you · ${waiting}"} else {"${task_count(s.desk)} open items"}
+        v.button_styled("items",caption,action_style(mut v,CHROME,FOOTER_INK,14.0,false),.Show(.Items))
+    }
+}

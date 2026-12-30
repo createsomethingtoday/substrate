@@ -1,0 +1,166 @@
+namespace substrate
+
+test "webflow review gate validates Changes Requested and Approved transitions, hold notes, Markdown, and New Asset publishing" {
+    let base = WfReviewCase {
+        case_id: "wf-rectnrQJtujmpcyLL",
+        asset_id: "reca6CFXWfNgjudNa",
+        version_id: "rectnrQJtujmpcyLL",
+        name: "Maya Daniel",
+        reviewer: "micah@webflow.com",
+        starting_status: WF_STATUS_READY,
+        is_new_asset: true,
+        has_hold_note: false,
+        hold_note_verified: true,
+        mrp_id: "",
+        publishing_complete: false,
+        recommendation: "changes-requested",
+        evidence_version:1, preview_url:"https://maya-daniel.webflow.io/", confirmed_findings:evidence_case109().confirmed_findings.replace("minuete-128.","maya-daniel."),
+        draft_feedback:evidence_case109().draft_feedback,
+    }
+
+    // 1. Ready for Review -> Changes Requested succeeds with ordered 6-step plan
+    let cr = wf_review_evaluate_gate(base, .RequestChanges)
+    assert cr.allowed && cr.target_status == WF_STATUS_CHANGES && cr.steps.len() == 6
+    assert cr.steps[1].contains("template_review_assign_self")
+    assert cr.steps[2].contains("template_review_set_review_status")
+    assert cr.steps[3].contains("template_review_check_feedback_text")
+    assert cr.steps[4].contains("template_review_request_changes")
+
+    // 2. Ready for Review -> Approve on New Asset with missing MRP / incomplete publishing is BLOCKED
+    let app_blocked = wf_review_evaluate_gate(base, .Approve)
+    assert !app_blocked.allowed && app_blocked.reason.contains("PUBLISHING_INCOMPLETE")
+
+    // 3. Ready for Review -> Approve succeeds once New Asset publishing & MRP ID are complete
+    let ready_approve = base.clone()
+    ready_approve.mrp_id = "mrp_12345"
+    ready_approve.publishing_complete = true
+    ready_approve.draft_feedback = ""
+    ready_approve.confirmed_findings=""
+    ready_approve.recommendation="approve"
+    ready_approve.validation_complete=true
+    ready_approve.designer_status="ok"
+    ready_approve.rubric_coverage="published_site_plus_ego_designer"
+    ready_approve.evidence_summary="Validator complete."
+    let app_ok = wf_review_evaluate_gate(ready_approve, .Approve)
+    assert app_ok.allowed && app_ok.target_status == WF_STATUS_APPROVED
+    assert app_ok.steps[1].contains("template_review_assign_self")
+    assert app_ok.steps[3].contains("template_review_approve_version")
+
+    // 4. Owner hold note OR unverified hold status blocks BOTH Changes Requested and Approve
+    let held = base.clone()
+    held.has_hold_note = true
+    assert !wf_review_evaluate_gate(held, .RequestChanges).allowed
+    assert !wf_review_evaluate_gate(held, .Approve).allowed
+    let unverified = base.clone()
+    unverified.hold_note_verified = false
+    let uv_cr = wf_review_evaluate_gate(unverified, .RequestChanges)
+    assert !uv_cr.allowed && uv_cr.reason.contains("HOLD_NOTE_UNVERIFIED")
+    assert !wf_review_evaluate_gate(unverified, .Approve).allowed
+
+    // 5. Already Changes Requested is blocked from direct request_changes
+    let already_cr = base.clone()
+    already_cr.starting_status = WF_STATUS_CHANGES
+    assert !wf_review_evaluate_gate(already_cr, .RequestChanges).allowed
+
+    // 6. Markdown (# heading, bullets, **), N) markers (including 4)), greetings, multiline sign-offs, and credentials are rejected
+    let bad_md = base.clone()
+    bad_md.draft_feedback = "1. **Bold** heading issue."
+    assert !wf_review_evaluate_gate(bad_md, .RequestChanges).allowed
+    let bad_h1 = base.clone()
+    bad_h1.draft_feedback = "# Summary\n1. Fix heading."
+    assert !wf_review_evaluate_gate(bad_h1, .RequestChanges).allowed
+    let bad_h5 = base.clone()
+    bad_h5.draft_feedback = "##### Summary\n1. Fix heading."
+    assert !wf_review_evaluate_gate(bad_h5, .RequestChanges).allowed
+    let bad_h6 = base.clone()
+    bad_h6.draft_feedback = "###### Summary\n1. Fix heading."
+    assert !wf_review_evaluate_gate(bad_h6, .RequestChanges).allowed
+    let bad_h5_tab = base.clone()
+    bad_h5_tab.draft_feedback = "#####\tSummary\n1. Fix navigation."
+    assert !wf_review_evaluate_gate(bad_h5_tab, .RequestChanges).allowed
+    let bad_bul = base.clone()
+    bad_bul.draft_feedback = "- Fix nav contrast."
+    assert !wf_review_evaluate_gate(bad_bul, .RequestChanges).allowed
+    let bad_plus = base.clone()
+    bad_plus.draft_feedback = "+ Fix navigation."
+    assert !wf_review_evaluate_gate(bad_plus, .RequestChanges).allowed
+    let bad_plus_tab = base.clone()
+    bad_plus_tab.draft_feedback = "+\tFix navigation."
+    assert !wf_review_evaluate_gate(bad_plus_tab, .RequestChanges).allowed
+    let bad_paren = base.clone()
+    bad_paren.draft_feedback = "1) Fix spacing on hero."
+    assert !wf_review_evaluate_gate(bad_paren, .RequestChanges).allowed
+    let bad_paren4 = base.clone()
+    bad_paren4.draft_feedback = "1. Fix hero.\n4) Fix footer."
+    assert !wf_review_evaluate_gate(bad_paren4, .RequestChanges).allowed
+    let bad_greet = base.clone()
+    bad_greet.draft_feedback = "Hello!\n1. Fix the menu."
+    assert !wf_review_evaluate_gate(bad_greet, .RequestChanges).allowed
+    let bad_signoff = base.clone()
+    bad_signoff.draft_feedback = "1. Fix the menu.\nBest wishes,\nMicah"
+    assert !wf_review_evaluate_gate(bad_signoff, .RequestChanges).allowed
+    let bad_sec = base.clone()
+    bad_sec.draft_feedback = "1. Remove tpuf_secret123456 from site."
+    assert !wf_review_evaluate_gate(bad_sec, .RequestChanges).allowed
+}
+
+test "webflow review store persists and loads cases atomically and enforces read-only MCP tool allowlist" {
+    provide { std.sys.Host } {
+        let tools = wf_readonly_allowed_tools()
+        assert tools.len() >= 15
+        for t in tools {
+            assert !t.contains("assign_self") && !t.contains("request_changes") && !t.contains("approve_version") &&
+                !t.contains("reject_version") && !t.contains("set_review_status") && !t.contains("create_admin") &&
+                !t.contains("release_feedback") && !t.contains("send_ticket")
+        }
+
+        let root = auto_test_dir("wf-rev")
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let c = WfReviewCase {
+            case_id: "wf-rectnrQJtujmpcyLL",
+            asset_id: "reca6CFXWfNgjudNa",
+            version_id: "rectnrQJtujmpcyLL",
+            name: "Maya Daniel",
+            starting_status: WF_STATUS_READY,
+            is_new_asset: true,
+            draft_feedback: "1. Fix missing alt text on editable images.",
+            updated_s: 1798380000
+        }
+        assert wf_review_save_case(root, c)
+        let loaded = wf_review_load_cases(root)
+        assert loaded.schema == 1 && loaded.revision == 1 && loaded.cases.len() == 1
+        assert loaded.cases[0].version_id == "rectnrQJtujmpcyLL"
+
+        // Corrupt review store must fail closed and preserve original bytes
+        let path = "${root}/automations/${WF_REVIEW_CASES_FILE}"
+        let _ = try std.sys.Fs.write_atomic(path, std.bytes.of_str("{corrupt"))
+        assert !wf_review_save_case(root, c)
+        let preserved = try { std.sys.Fs.read_text(path)? } catch { _ => "" }
+        assert preserved == "{corrupt"
+
+        // MCP reply envelope accepts primary + claude-haiku-5-5 auxiliary model, rejects denials or unknown models
+        let ok_env = r#"{"type":"result","subtype":"success","is_error":false,"result":"{\"ok\":true}","modelUsage":{"claude-sonnet-5-5":{},"claude-haiku-5-5":{}},"permission_denials":[]}"#
+        assert wf_claude_mcp_reply(ok_env, "claude-sonnet-5-5") == .Some(r#"{"ok":true}"#)
+        let denied_env = r#"{"type":"result","subtype":"success","is_error":false,"result":"ok","modelUsage":{"claude-sonnet-5-5":{}},"permission_denials":[{"tool":"write"}]}"#
+        assert wf_claude_mcp_reply(denied_env, "claude-sonnet-5-5") == .None
+        let wrong_model = r#"{"type":"result","subtype":"success","is_error":false,"result":"ok","modelUsage":{"claude-sonnet-5-5":{},"other-model":{}},"permission_denials":[]}"#
+        assert wf_claude_mcp_reply(wrong_model, "claude-sonnet-5-5") == .None
+
+        // Ego Browser URL allowlists enforce strict authority parsing (reject query bypass, credentials, ports)
+        assert wf_designer_url_valid("https://preview.webflow.com/preview/maya-daniel?preview=abc123")
+        assert !wf_designer_url_valid("https://webflow.com/design/maya-daniel")
+        assert !wf_designer_url_valid("https://evil.example/preview/maya")
+        assert !wf_designer_url_valid("https://preview.webflow.com@evil.com/preview/maya")
+        assert !wf_designer_url_valid("javascript:alert(1)")
+        assert wf_preview_url_valid("https://maya-daniel.webflow.io/")
+        assert wf_preview_url_valid("https://maya-daniel.webflow.io")
+        assert !wf_preview_url_valid("https://example.invalid?redirect=.webflow.io")
+        assert !wf_preview_url_valid("https://example.invalid#.webflow.io")
+        assert !wf_preview_url_valid("https://user@maya-daniel.webflow.io/")
+        assert !wf_preview_url_valid("https://maya-daniel.webflow.io:8443/")
+        assert !wf_preview_url_valid("https://webflow.io.evil.com/")
+        assert !wf_preview_url_valid("http://maya-daniel.webflow.io/")
+        let scr = wf_ego_inspect_script("rectnrQJtujmpcyLL", "", "https://maya-daniel.webflow.io/", "/tmp/a", "sp")
+        assert scr.contains("O_EXCL") && scr.contains("O_NOFOLLOW")
+    }
+}

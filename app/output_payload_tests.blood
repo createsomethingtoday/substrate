@@ -1,0 +1,70 @@
+namespace substrate
+
+test "large output boundaries and running prefix" {
+    for n in [0u64, 16383, 16384, 16385, 65535, 65536, 65537] {
+        let text = std.text.repeat("x",n)
+        let terminal = cap_output(text, false)
+        let running = cap_output(text, true)
+        assert valid_output(terminal, false)
+        assert valid_output(running, true)
+        assert terminal.truncated == (n > 65536)
+        assert running.truncated == (n > 16384)
+        assert verified_whole(terminal, false, text)
+        assert !verified_whole(running, true, text)
+    }
+}
+
+test "large output unicode edges retain complete scalars" {
+    let text = std.text.repeat("🌿",20001)
+    let saved = cap_output(text, false)
+    assert valid_output(saved, false) && verified_whole(saved, false, text)
+    assert saved.head.starts_with("🌿") && saved.head.ends_with("🌿")
+    let running = cap_output(std.text.repeat("a🌿",5000), true)
+    assert valid_output(running, true) && running.head.len() <= 16384
+}
+
+test "large output matching edges with different middle cannot verify" {
+    let edge = std.text.repeat("x",40000)
+    let original = "${edge}original${edge}"
+    let changed = "${edge}mutation${edge}"
+    let saved = cap_output(original, false)
+    assert cap_output(changed, false).head == saved.head
+    assert !verified_whole(saved, false, changed)
+    assert !verified_whole(saved, false, saved.head)
+    let forged = OutputPayload { head: "forged", byte_length: saved.byte_length, digest: saved.digest, truncated: true }
+    assert !valid_output(forged, false) && !verified_whole(forged, false, original)
+}
+
+test "large output malformed metadata and prior whole" {
+    let text = std.text.repeat("a",70000)
+    let whole = OutputPayload { head: text.clone(), byte_length: text.len(), digest: output_digest(text), truncated: false }
+    assert valid_output(whole, false) && verified_whole(whole, false, text)
+    assert !valid_output(whole, true)
+    for digest in ["",std.text.repeat("A",64),std.text.repeat("g",64),std.text.repeat("0",63),std.text.repeat("0",65)] {
+        let bad = OutputPayload { head: "", byte_length: 0, digest:digest.clone(), truncated: false }
+        assert !valid_output(bad, false)
+    }
+    let bad = OutputPayload { head: "changed", byte_length: 7, digest: output_digest("another"), truncated: false }
+    assert !valid_output(bad, false)
+}
+
+test "large output literal markers can occur multiple times" {
+    let marker = output_marker(80000)
+    let edge = marker.clone()
+    edge.push(std.text.repeat("x",40000 - marker.len()))
+    let text = "${edge}${edge}"
+    let saved = cap_output(text, false)
+    assert std.text.count(saved.head,marker) >= 2
+    assert valid_output(saved, false) && verified_whole(saved, false, text)
+}
+
+test "large output regression Orca declines a whole whose UTF-16 length falls below the marked copy" {
+    // Right at the byte cap, replacing a dense middle with the marker can
+    // make the retained copy longer in JavaScript string units.
+    for raw in [std.text.repeat("界",21846),std.text.repeat("🌿",16385)] {
+        let kept = cap_output(raw,false)
+        assert kept.truncated && kept.byte_length > 65536 && kept.head.len() <= 65536
+        assert valid_output(kept,false)
+        assert !verified_whole(kept,false,raw)
+    }
+}

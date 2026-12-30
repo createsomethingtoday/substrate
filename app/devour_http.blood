@@ -1,0 +1,89 @@
+namespace substrate;
+
+// This transport deliberately has no URL, DNS, proxy, or redirect input.
+fn devour_http_path_ok(path: str) -> bool {
+    if path == "/loki/api/v1/push" { return true }
+    if !path.starts_with("/heartbeat/") { return false }
+    let end = if path.ends_with("/fail") { path.len() - 5 } else { path.len() }
+    if end <= 11 || end > 139 { return false }
+    let i = 11u64
+    while i < end {
+        let c = path.byte(i)
+        if !((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45) { return false }
+        i += 1
+    }
+    true
+}
+
+fn devour_http_success(line: str) -> bool {
+    line.starts_with("HTTP/1.1 200 ") || line.starts_with("HTTP/1.1 204 ") ||
+    line.starts_with("HTTP/1.0 200 ") || line.starts_with("HTTP/1.0 204 ")
+}
+
+// Finish before the first write: Darwin applies SO_NOSIGPIPE in connect_finish.
+// Readiness also ensures SO_ERROR is inspected only after the dial completes.
+fn devour_http_finish(fd: std.os.Fd, deadline: u64) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { std.sys.IoError } {
+        let poller = std.sys.Poll.open()?
+        defer { try { std.sys.Poll.close(mut poller)? } catch { std.sys.IoError { .. } => () } }
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable))?
+        let events: Vec<std.sys.PollEvent> = []
+        loop {
+            let now = std.sys.Clock.now()
+            if now >= deadline { return false }
+            if std.sys.Poll.wait(mut poller, mut events, .Some(deadline - now))? > 0 {
+                std.sys.Net.connect_finish(fd)?
+                return true
+            }
+        }
+}
+
+// One shared 500ms deadline covers connect, partial writes, and response headers.
+// Request and response bounds also cap allocation and work done between clock checks.
+fn devour_post(port: u16, path: str, body: str) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+    if port == 0 || !devour_http_path_ok(path) || body.len() > 262144 { return false }
+    let deadline = std.sys.Clock.now() + 500000000
+    try {
+        let start = std.sys.Net.connect_start(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(2130706433), port))?
+        let (fd, pending) = match move start {
+            .Connected { fd } => (move fd, false),
+            .InProgress { fd } => (move fd, true),
+        }
+        defer std.sys.Net.close_quiet(move fd)
+        if pending && !devour_http_finish(fd, deadline)? { return false }
+        let tx = std.bytes.Bytes.new()
+        tx.push_str("POST ${path} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n")
+        tx.push_str(body)
+        let sent = 0u64
+        while sent < tx.len() {
+            if std.sys.Clock.now() >= deadline { return false }
+            let n = try { std.sys.Net.send_from(fd, tx, sent)? } catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => 0u64,
+                _ => ?,
+            }
+            if n > 0 {
+                sent += n
+            } else { std.sys.Clock.sleep(std.time.millis(1)) }
+        }
+        let rx = std.bytes.Bytes.new()
+        while std.sys.Clock.now() < deadline && rx.len() < 8192 {
+            let n = try { std.sys.Net.recv_upto(fd, mut rx, 8192 - rx.len())? } catch {
+                std.sys.IoError { kind: .WouldBlock, .. } => {
+                    std.sys.Clock.sleep(std.time.millis(1))
+                    continue
+                },
+                _ => ?,
+            }
+            if n == 0 { return false }
+            let text = rx.to_str()?
+            if text.contains("\r\n\r\n") {
+                let first = text.find("\r\n")?
+                return devour_http_success(text[0..first])
+            }
+        }
+        false
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.Malformed { .. } => false,
+        std.NotFound { .. } => false,
+    }
+}

@@ -1,0 +1,126 @@
+namespace substrate
+
+fn restored_sample() -> State {
+    let s = ready_sample()
+    history_action(mut s,current(s.desk),s.history.token,.Restore)
+    provide { std.sys.MemFs } { apply_history(mut s,STORE_DIR) }
+    move s
+}
+
+test "sparse history binds three observations by owner turn and call rather than order" {
+    provide { std.sys.Host } {
+        let s = restored_sample()
+        let at = current(s.desk)
+        let .Some(a) = s.desk.spaces[at.space].chats[at.chat].archive else { assert false; return }
+        let original = std.json.encode(a)
+        let raw = std.sys.Fs.read_text("fixtures/sparse-history/observations.json")?
+        assert raw.trim() == sparse_sample(a.thread)
+        let .Some(review) = compare_archive(a,at,raw) else { assert false; return }
+        assert review.thread == a.thread && review.rows.len() == 3
+        assert review.index == 2 && !review.fields
+        let roster = review.rows[0]
+        let failed = review.rows[1]
+        let latest = review.rows[2]
+        assert roster.exchange == 2 && roster.source == 2 && roster.turn == a.entries[1].id
+        assert failed.exchange == 5 && failed.source == 3 && failed.turn == a.entries[4].id
+        assert latest.exchange == 5 && latest.source == 1 && latest.turn == failed.turn
+        assert failed.pair.saved.id != latest.pair.saved.id
+        assert roster.pair.observed.tool.is_none() && roster.pair.observed.input_json.is_none()
+        assert roster.pair.observed.text.is_empty() && !roster.pair.observed.raw.contains("contentItems")
+        let .Some(kept) = roster.pair.resolved else { assert false; return }
+        assert kept.text.len() == 2 && kept.text[0].contains("6 editors")
+        assert kept.text[1] == "All six asked to try the next session."
+        assert kept.input_json == r#"{"project":"sample"}"# && kept.tool == "studio_roster"
+        let .Some(enriched) = failed.pair.resolved else { assert false; return }
+        assert enriched.kind == .Failed && failed.pair.observed.status.is_none()
+        assert enriched.duration_ms == .Some(620u64) && failed.pair.saved.duration_ms.is_none()
+        assert enriched.input_json.contains("/task") && failed.pair.differences.is_empty()
+        assert latest.pair.differences.len() == 1 && latest.pair.differences[0] == .Output
+        assert latest.pair.saved.text[0] == "Friday is printed. The time is blank."
+        assert latest.pair.observed.text[0] == "Friday is printed. The start time is 10 AM."
+        assert latest.pair.resolved.is_none()
+        assert std.json.encode(a) == original && s.desk.items.is_empty()
+    }
+}
+
+test "sparse history rejects incomplete batches duplicate claims and mixed identities atomically" {
+    let s = restored_sample()
+    let at = current(s.desk)
+    let .Some(a) = s.desk.spaces[at.space].chats[at.chat].archive else { assert false; return }
+    let raw = sparse_sample(a.thread)
+    let original = std.json.encode(a)
+    let turn = a.entries[4].id
+    let id1 = a.entries[4].middle[1].id
+    let id2 = a.entries[4].middle[3].id
+    let long = ""
+    for _ in 0..WIRE_LIMIT { long.push(" ") }
+    for wrong in [
+        "", "null", "[]", "{}", "${long}${raw}", "${raw}{}",
+        changed_wire(raw,a.thread,"thr_archive_other"),
+        changed_wire(raw,"\"turnId\":\"${turn}\"","\"turnId\":\"wrong\""),
+        changed_wire(raw,id1,id2), changed_wire(raw,id1,"unknown"),
+        changed_wire(raw,id1,a.entries[4].middle[0].id),
+        changed_wire(raw,"\"observations\":","\"observations\":[],\"observations\":"),
+        changed_wire(raw,"\"turnId\":","\"attempt\":1,\"turnId\":"),
+        changed_wire(raw,"\"threadId\":","\"provider\":\"other\",\"threadId\":"),
+        changed_wire(raw,"\"durationMs\":620","\"execute\":true"),
+        changed_wire(raw,"\"scan\":1","\"scan\":1,\"scan\":2"),
+        changed_wire(raw,"\"inputText\"","\"inputImage\""),
+        "{\"threadId\":\"${a.thread}\",\"observations\":[]}"
+    ] {
+        assert wrong != raw
+        assert compare_archive(a,at,wrong).is_none()
+    }
+    assert compare_archive(a,Visit { space:at.space,chat:at.chat+1 },raw).is_none()
+    let changed = a.clone()
+    changed.entries[4].middle[1].text[0] = "Different saved record"
+    assert compare_archive(changed,at,raw).is_none()
+    let before = ready_sample()
+    let .Some(partial) = before.desk.spaces[at.space].chats[at.chat].archive else { assert false; return }
+    assert compare_archive(partial,at,raw).is_none()
+    assert std.json.encode(a) == original
+}
+
+test "sparse history never relaxes the complete RPC or disk record shape" {
+    let page = ordered_page()
+    for mutation in [
+        (r#""arguments":{},"#, ""),
+        (r#""tool":"studio_roster","#, ""),
+        (r#""status":"completed","success":true"#, r#""success":true"#),
+        (r#""success":true,"#, "")
+    ] {
+        let (fragment,replacement) = mutation
+        let short = changed_wire(page,fragment,replacement)
+        assert short != page
+        let r = HistoryReader {thread:"thr_example"}
+        assert history_initialized(mut r)
+        assert history_receive(mut r,page_fixture(2,[1],"")).len() == 1
+        assert history_receive(mut r,short).is_empty()
+        assert r.phase == .Failed && r.entries.is_empty()
+    }
+    let s = restored_sample()
+    let at = current(s.desk)
+    let .Some(a) = s.desk.spaces[at.space].chats[at.chat].archive.clone() else { assert false; return }
+    a.entries[1].middle[1].text.clear()
+    s.desk.spaces[at.space].chats[at.chat].archive = .Some(move a)
+    assert !valid_desk(s.desk)
+}
+
+test "sparse identity can reuse a raw call ID in another turn without exchanging results" {
+    // The fixed archive has distinct IDs. This separate journal example
+    // exercises Orca's composite identity rule with a genuinely repeated ID.
+    let saved = sparse_saved()
+    let a = r#"{"turnId":"turn_a","item":{"type":"dynamicToolCall","id":"call_1","status":"completed"}}"#
+    let b = r#"{"turnId":"turn_b","item":{"type":"dynamicToolCall","id":"call_1","status":"failed"}}"#
+    let raw = "{\"threadId\":\"thread_1\",\"observations\":[${b},${a}]}"
+    let .Some(items) = observed_rows(raw,"thread_1",2) else { assert false; return }
+    assert observed_rows(raw,"thread_2",2).is_none()
+    let .Some(first) = observation_for(items,"turn_a",1,saved) else { assert false; return }
+    let .Some(second) = observation_for(items,"turn_b",2,saved) else { assert false; return }
+    assert first.source == 2 && first.pair.resolved.is_some()
+    assert second.source == 1 && second.pair.resolved.is_none()
+    assert second.pair.differences.len() == 1 && second.pair.differences[0] == .Status
+    assert observation_for(items,"turn_c",3,saved).is_none()
+    let duplicate = "{\"threadId\":\"thread_1\",\"observations\":[${a},${a}]}"
+    assert observed_rows(duplicate,"thread_1",2).is_none()
+}

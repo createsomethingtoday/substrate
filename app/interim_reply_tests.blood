@@ -1,0 +1,41 @@
+namespace substrate
+
+test "interim reply deltas never displace image-only completion" {
+    let w = image_test_wire()
+    w.requests = 1
+    let b = BotChat {stage:.Sending,requests:1,name:"Canon",lines:[Line {id:1,body:"Draw"}]}
+    for raw in [
+        r#"{"method":"item/started","params":{"threadId":"t","turnId":"v","item":{"type":"agentMessage","id":"m","phase":"commentary","text":""}}}"#,
+        r#"{"method":"item/agentMessage/delta","params":{"threadId":"t","turnId":"v","itemId":"m","delta":"Working"}}"#,
+        r#"{"method":"item/completed","params":{"threadId":"t","turnId":"v","item":{"type":"agentMessage","id":"m","phase":"commentary","text":"Working"}}}"#,
+        IMAGE_TEST_START,IMAGE_TEST_DONE,IMAGE_TEST_END
+    ] {
+        assert chat_wire_frame(mut w,raw).is_empty()
+        bot_progress(mut b,w)
+        if w.phase==.Streaming {assert b.lines.len()==1}
+    }
+    assert w.phase==.Complete && b.stage==.Completed && b.completions==1
+    assert b.lines.len()==2 && b.lines[1].body.is_empty()
+}
+
+test "interim reply classified late removes provisional line before final" {
+    let w = ChatWire {phase:.Streaming,thread:"t",turn:"v",accepted:true,started:true,requests:1}
+    let b = BotChat {stage:.Sending,requests:1,name:"Canon",lines:[Line {id:1,body:"Explain"}]}
+    for raw in [
+        r#"{"method":"item/started","params":{"threadId":"t","turnId":"v","item":{"type":"agentMessage","id":"m","text":"Working"}}}"#,
+        r#"{"method":"item/completed","params":{"threadId":"t","turnId":"v","item":{"type":"agentMessage","id":"m","phase":"partial_answer","text":"Working"}}}"#
+    ] {
+        assert chat_wire_frame(mut w,raw).is_empty()
+        bot_progress(mut b,w)
+    }
+    assert w.interim.len()==1 && b.lines.len()==1
+    for raw in [
+        r#"{"method":"item/started","params":{"threadId":"t","turnId":"v","item":{"type":"agentMessage","id":"a","phase":"final_answer","text":"Final answer"}}}"#,
+        r#"{"method":"item/completed","params":{"threadId":"t","turnId":"v","item":{"type":"agentMessage","id":"a","phase":"final_answer","text":"Final answer"}}}"#,
+        IMAGE_TEST_END
+    ] {
+        assert chat_wire_frame(mut w,raw).is_empty()
+        bot_progress(mut b,w)
+    }
+    assert b.stage==.Completed && b.lines.len()==2 && b.lines[1].body=="Final answer"
+}

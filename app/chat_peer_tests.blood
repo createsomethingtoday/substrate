@@ -1,0 +1,14 @@
+namespace substrate
+
+test "chat fixture accepts only named synthetic scenarios" {
+    assert chat_peer_scenario("sample") && chat_peer_scenario("verify")
+    assert chat_peer_scenario("slow") && chat_peer_scenario("failure")
+    assert !chat_peer_scenario("live") && !chat_peer_scenario("")
+}
+test "chat fixture verification requires the exact authorized message" {
+    assert chat_peer_prompt("verify","Reply with exactly SUBSTRATE_BLOOD_OK")
+    assert !chat_peer_prompt("verify","Reply with exactly SUBSTRATE_BLOOD_OK.")
+    assert !chat_peer_prompt("verify","other")
+    assert chat_peer_prompt("sample","Help me outline a task")
+    assert !chat_peer_prompt("sample","   ")
+}

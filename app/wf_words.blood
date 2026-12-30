@@ -1,0 +1,25 @@
+namespace substrate
+
+// Count the complete response, including headings and the access disclosure.
+// One word per whitespace-delimited token with content. Standalone Markdown
+// separators and bullets cost nothing. Keep IDs, dates and contractions intact.
+fn wf_eval_words(reply:str) -> u64 {
+    let count=0u64
+    let counted=false
+    for c in reply.chars() {
+        // Unicode White_Space, including nonbreaking and ideographic spaces.
+        if (c>=9 && c<=13) || c==32 || c==133 || c==160 || c==5760 ||
+            (c>=8192 && c<=8202) || c==8232 || c==8233 || c==8239 || c==8287 || c==12288 {
+            counted=false
+            continue
+        }
+        if counted {continue}
+        let ascii=(c>=48 && c<=57) || (c>=65 && c<=90) || (c>=97 && c<=122)
+        let other=c>160 && c!=183 && !(c>=8203 && c<=8231) && c!=65279
+        if ascii || other {
+            count+=1
+            counted=true
+        }
+    }
+    count
+}

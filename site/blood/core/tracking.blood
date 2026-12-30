@@ -1,0 +1,158 @@
+namespace substrate_landing_core
+
+pub struct TrackEvent {
+    pub event: str,
+    pub target: str,
+    pub path: str,
+    pub referrer_host: str,
+    pub arch: str,
+    pub build: i64,
+    pub accepted: bool,
+}
+
+fn is_allowed_event(name: str) -> bool {
+    name == "page_view"
+        || name == "download_click"
+        || name == "checksum_copy"
+        || name == "github_star_click"
+        || name == "github_fork_click"
+        || name == "screen_select"
+        || name == "release_notes_toggle"
+        || name == "doc_view"
+        || name == "doc_copy_md"
+        || name == "doc_search"
+        || name == "mcp_copy"
+        || name == "mcp_call"
+}
+
+fn sanitize_token(raw: str, max_len: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    let n = raw.len()
+    let limit = if n < max_len { n } else { max_len }
+    for i in 0u64..limit {
+        let c = raw.byte(i)
+        let is_alnum = (c >= 48u8 && c <= 57u8)
+            || (c >= 65u8 && c <= 90u8)
+            || (c >= 97u8 && c <= 122u8)
+        let is_safe_punct = c == 45u8 || c == 95u8 || c == 46u8 || c == 47u8 || c == 58u8
+        if is_alnum || is_safe_punct {
+            b.push_byte(c)
+        }
+    }
+    bytes_to_str(move b)
+}
+
+fn read_opt_str(obj: std.json.Value, key: str) -> str {
+    let .Some(v) = obj.get_view(key) else { return "" }
+    match v.as_str() {
+        .Some(s) => s,
+        .None => "",
+    }
+}
+
+fn read_opt_i64(obj: std.json.Value, key: str, fallback: i64) -> i64 {
+    let .Some(v) = obj.get_view(key) else { return fallback }
+    match v.as_i64() {
+        .Some(n) => n,
+        .None => fallback,
+    }
+}
+
+pub fn validate_track_event(raw_json: str) -> TrackEvent fails { LandingError } {
+    let val = try { std.json.Value.parse(raw_json)? } catch {
+        std.json.Bad { .. } => fail make_err("INVALID_JSON", "$", "Tracking payload must be valid JSON."),
+    }
+    if !val.is_object() {
+        fail make_err("INVALID_OBJECT", "$", "Tracking payload must be a JSON object.")
+    }
+    let raw_event = sanitize_token(read_opt_str(val, "event"), 48u64)
+    if !is_allowed_event(raw_event) {
+        fail make_err("UNSUPPORTED_EVENT", "$.event", "Unsupported tracking event type.")
+    }
+    let raw_target = sanitize_token(read_opt_str(val, "target"), 96u64)
+    let raw_path = sanitize_token(read_opt_str(val, "path"), 128u64)
+    let path = if raw_path.len() == 0u64 { "/" } else { raw_path }
+    let raw_ref = sanitize_token(read_opt_str(val, "referrerHost"), 96u64)
+    let raw_arch = sanitize_token(read_opt_str(val, "arch"), 32u64)
+    let arch = if raw_arch.len() == 0u64 { "macos-arm64" } else { raw_arch }
+    let build = read_opt_i64(val, "build", BUILD_NUMBER)
+    if build < 1 || build > 99999 {
+        fail make_err("INVALID_BUILD", "$.build", "Build number out of valid bounds.")
+    }
+    TrackEvent {
+        event: raw_event,
+        target: raw_target,
+        path,
+        referrer_host: raw_ref,
+        arch,
+        build,
+        accepted: true,
+    }
+}
+
+pub fn track_event_json(ev: TrackEvent) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{")
+    b.push_str("\"accepted\":true")
+    b.push_str(",\"schema\":\"substrate.track.v1\"")
+    b.push_str(",\"validatedBy\":\"blood-wasm-")
+    b.push_str(BLOOD_TOOLCHAIN)
+    b.push_str("\",\"event\":")
+    push_json_str(mut b, ev.event)
+    b.push_str(",\"target\":")
+    push_json_str(mut b, ev.target)
+    b.push_str(",\"path\":")
+    push_json_str(mut b, ev.path)
+    b.push_str(",\"referrerHost\":")
+    push_json_str(mut b, ev.referrer_host)
+    b.push_str(",\"arch\":")
+    push_json_str(mut b, ev.arch)
+    b.push_str(",\"build\":")
+    b.push_str("${ev.build}")
+    b.push_str("}")
+    bytes_to_str(move b)
+}
+
+pub fn build_stats_json(raw_json: str) -> str fails { LandingError } {
+    let val = try { std.json.Value.parse(raw_json)? } catch {
+        std.json.Bad { .. } => fail make_err("INVALID_JSON", "$", "Stats input must be valid JSON."),
+    }
+    if !val.is_object() {
+        fail make_err("INVALID_OBJECT", "$", "Stats input must be a JSON object.")
+    }
+    let page_views = read_opt_i64(val, "pageViews", 0)
+    let downloads = read_opt_i64(val, "downloads", 0)
+    let checksum_copies = read_opt_i64(val, "checksumCopies", 0)
+    let github_stars_clicks = read_opt_i64(val, "githubStarClicks", 0)
+    let github_forks_clicks = read_opt_i64(val, "githubForkClicks", 0)
+    let screen_switches = read_opt_i64(val, "screenSwitches", 0)
+    let storage_mode = sanitize_token(read_opt_str(val, "storageMode"), 40u64)
+    let mode = if storage_mode.len() == 0u64 { "edge-ephemeral" } else { storage_mode }
+
+    let total_interactions = downloads + checksum_copies + github_stars_clicks + github_forks_clicks + screen_switches
+
+    let b = std.bytes.Bytes.new()
+    b.push_str("{")
+    b.push_str("\"schema\":\"substrate.stats.v1\"")
+    b.push_str(",\"build\":")
+    b.push_str("${BUILD_NUMBER}")
+    b.push_str(",\"storageMode\":")
+    push_json_str(mut b, mode)
+    b.push_str(",\"pageViews\":")
+    b.push_str("${page_views}")
+    b.push_str(",\"downloads\":")
+    b.push_str("${downloads}")
+    b.push_str(",\"checksumCopies\":")
+    b.push_str("${checksum_copies}")
+    b.push_str(",\"githubStarClicks\":")
+    b.push_str("${github_stars_clicks}")
+    b.push_str(",\"githubForkClicks\":")
+    b.push_str("${github_forks_clicks}")
+    b.push_str(",\"screenSwitches\":")
+    b.push_str("${screen_switches}")
+    b.push_str(",\"totalInteractions\":")
+    b.push_str("${total_interactions}")
+    b.push_str(",\"privacy\":\"first-party aggregate counters only; zero cookies; zero third-party scripts\"")
+    b.push_str("}")
+    bytes_to_str(move b)
+}

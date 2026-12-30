@@ -1,0 +1,184 @@
+namespace substrate
+
+test "a scripted turn belongs to the turn runner and never enters the local command timer" {
+    let d = new_desk()
+    draft(mut d, "/run task Review the proof")
+    assert submit(mut d) == .Started
+    assert d.spaces[0].chats[0].pending == 0
+    finish_pending(mut d)
+    assert d.items.is_empty()
+    draft(mut d, "Keep this draft")
+    assert submit(mut d) == .Busy
+    assert d.spaces[0].chats[0].draft == "Keep this draft"
+}
+
+test "a decision binds only to a real tool event" {
+    let proposal = Packet { kind: .Tool, run: "run_0_0_1", seq: 2, tool: TOOL_NAME, text: "Review" }
+    let answer = proposal.clone()
+    answer.kind = .Allow
+    assert bound_decision(proposal, answer)
+    proposal.kind = .Delta
+    assert !bound_decision(proposal, answer)
+}
+
+
+test "turn stream rejects forged, duplicate, out of order and cross-chat packets" {
+    let d = new_desk()
+    new_chat(mut d)
+    let here = current(d)
+    assert start_turn(mut d, "task Review") == .Started
+    let run = run_id(here, 1)
+    let tool = Packet { kind: .Tool, run: run.clone(), seq: 1, tool: TOOL_NAME, text: "Review" }
+    let before = std.json.encode(d)
+    let bad = tool.clone()
+    bad.text = "Different"
+    assert !apply_event(mut d, here, bad)
+    bad = tool.clone()
+    bad.tool = "shell"
+    assert !apply_event(mut d, here, bad)
+    bad = tool.clone()
+    bad.seq = 2
+    assert !apply_event(mut d, here, bad)
+    assert !apply_event(mut d, Visit { space: 0, chat: 0 }, tool)
+    assert !apply_event(mut d, here, Packet { kind: .Done, run: run.clone(), seq: 1 })
+    assert std.json.encode(d) == before
+    assert apply_event(mut d, here, tool)
+    let pending = std.json.encode(d)
+    for kind in [PacketType.Start, .Allow, .Deny, .Tool, .Delta, .Done, .Fail] {
+        let p = tool.clone()
+        p.kind = kind
+        assert !apply_event(mut d, here, p)
+    }
+    assert !apply_event(mut d, here, Packet { kind: .Delta, run: run.clone(), seq: 2, text: "Unauthorized" })
+    assert !end_run(mut d, here, run, .Complete)
+    assert std.json.encode(d) == pending
+    assert d.items.is_empty() && valid_desk(d)
+}
+
+test "turn stream heals no gaps, joins split UTF-8 and bounds untrusted lines" {
+    let d = new_desk()
+    new_chat(mut d)
+    let at = current(d)
+    assert start_turn(mut d, "Readback") == .Started
+    let run = run_id(at, 1)
+    let packet = Packet { kind: .Delta, run: run.clone(), seq: 1, text: "Café ☕" }
+    let wire = std.json.encode(packet)
+    let buf = Vec.new<u8>()
+    for b in std.bytes.of_str(wire) {
+        assert accept_bytes(mut d, at, run, mut buf, [b]) == .Idle
+    }
+    assert d.spaces[0].chats[2].turns[0].events.len() == 1
+    assert accept_bytes(mut d, at, run, mut buf, [10u8]) == .Updated
+    assert d.spaces[0].chats[2].lines[1].body == "Café ☕"
+    assert buf.is_empty()
+    assert accept_bytes(mut d, at, run, mut buf, std.bytes.of_str("${wire}\n")) == .Invalid
+    assert accept_bytes(mut d, at, run, mut buf, [255u8, 10u8]) == .Invalid
+    buf.clear()
+    for _ in 1..WIRE_LIMIT { buf.push(65u8) }
+    assert accept_bytes(mut d, at, run, mut buf, [65u8]) == .Invalid
+    assert buf.len() == WIRE_LIMIT - 1
+    let text = ""
+    for _ in 0..MAX_OUTPUT { text.push("x") }
+    assert !apply_event(mut d, at, Packet { kind: .Delta, run: run.clone(), seq: 2, text: move text })
+    assert apply_event(mut d, at, Packet { kind: .Done, run: run.clone(), seq: 2 })
+    assert !apply_event(mut d, at, Packet { kind: .Delta, run: run.clone(), seq: 3, text: "late" })
+    assert end_run(mut d, at, run, .Complete)
+    assert valid_desk(d)
+}
+
+test "turn stream limits concurrent work and leaves refused drafts editable" {
+    let d = new_desk()
+    for _ in 0..TURN_LIMIT {
+        new_chat(mut d)
+        assert start_turn(mut d, "Readback") == .Started
+    }
+    new_chat(mut d)
+    let at = current(d)
+    draft(mut d, "/run fifth")
+    assert submit(mut d) == .Limit
+    assert d.spaces[0].chats[at.chat].draft == "/run fifth"
+    assert d.spaces[0].chats[at.chat].lines.is_empty()
+    assert live_count(d) == TURN_LIMIT && valid_desk(d)
+    cancel_turn(mut d, Visit { space: 0, chat: 2 })
+    assert submit(mut d) == .Started
+    assert live_count(d) == TURN_LIMIT && valid_desk(d)
+    cancel_turn(mut d, at)
+    draft(mut d, "/run task hidden\nargument")
+    assert submit(mut d) == .BadTask
+    let text = "/run "
+    for _ in 0..1025u64 { text.push("x") }
+    draft(mut d, text)
+    assert submit(mut d) == .BadPrompt
+    assert d.spaces[0].chats[at.chat].draft == text
+}
+
+test "turn stream reload validates the receipt, transcript, decision and exact destination" {
+    provide { std.sys.MemFs } {
+        let s = State { desk: new_desk() }
+        new_chat(mut s.desk)
+        let here = current(s.desk)
+        assert start_turn(mut s.desk, "task Review") == .Started
+        let tool = Packet { kind: .Tool, run: run_id(here, 1), seq: 1, tool: TOOL_NAME, text: "Review" }
+        assert apply_event(mut s.desk, here, tool)
+        let vote = tool.clone()
+        vote.kind = .Allow
+        assert commit_vote(mut s, here, vote, STORE_DIR)
+        assert !commit_vote(mut s, here, vote, STORE_DIR)
+        assert s.desk.items.len() == 1 && valid_desk(s.desk)
+        let original = s.desk.clone()
+        std.sys.Fs.create_dir(STORE_DIR)?
+        for kind in 0..10u64 {
+            let d = original.clone()
+            match kind {
+                0 => d.items[0].origin = "",
+                1 => d.items[0].body = "Forged",
+                2 => d.items[0].owner = "local/bobbin",
+                3 => d.items[0].chat = 0,
+                4 => d.spaces[0].chats[2].turns[0].item = .None,
+                5 => d.spaces[0].chats[2].turns[0].events[2].kind = .Deny,
+                6 => d.spaces[0].chats[2].turns[0].events[1].seq = 2,
+                7 => d.spaces[0].chats[2].lines[1].body = "Not the projection",
+                8 => d.items.push(original.items[0].clone()),
+                _ => d.format = 1,
+            }
+            let raw = std.json.encode(d)
+            std.sys.write_text(STORE_FILE, raw)?
+            assert load_desk().is_none()
+            assert std.sys.Fs.read_text(STORE_FILE)? == raw
+        }
+        assert save_desk(original)
+        let .Some(restored) = load_desk() else { assert false; return }
+        assert live_count(restored) == 0 && restored.items.len() == 1
+        let t = restored.spaces[0].chats[2].turns[0]
+        let .Some(before) = replay_frame(t, 1) else { assert false; return }
+        let .Some(after) = replay_frame(t, 2) else { assert false; return }
+        assert waiting(before) && !waiting(after)
+        assert t.end == .Interrupted && valid_desk(restored)
+    }
+}
+
+test "turn stream upgrades the old desk schema in memory only" {
+    provide { std.sys.MemFs } {
+        let d = new_desk()
+        draft(mut d, "/task Keep me")
+        assert submit(mut d) == .Started
+        finish_pending(mut d)
+        draft(mut d, "Unfinished note")
+        let expected = std.json.encode(d)
+        d.format = 1
+        let raw = std.json.encode(d)
+        for marker in [",\"turns\":[]", ",\"origin\":\"\""] {
+            let cleaned = ""
+            for part in raw.split(marker) { cleaned.push(part) }
+            raw = move cleaned
+        }
+        assert !raw.contains("\"turns\"") && !raw.contains("\"origin\"")
+        std.sys.Fs.create_dir(STORE_DIR)?
+        std.sys.write_text(STORE_FILE, raw)?
+        let .Some(restored) = load_desk() else { assert false; return }
+        assert std.json.encode(restored) == expected
+        assert std.sys.Fs.read_text(STORE_FILE)? == raw
+        assert save_desk(restored)
+        assert std.sys.Fs.read_text(STORE_FILE)? == expected
+    }
+}

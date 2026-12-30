@@ -1,0 +1,187 @@
+namespace substrate
+
+// Construct the test pipe explicitly. It cannot launch Codex. The synthetic
+// process gets no inherited variables, network access or operator home.
+fn connect_fixture(mut pool: Vec<BotWorker>, b: BotChat, exe: str, scenario: str) -> bool
+    needs { std.sys.Clock, std.sys.Process } {
+    if !chat_peer_scenario(scenario) || b.route != .Codex || b.stage != .Connecting { return false }
+    let cmd = bot_fixture_command(exe,scenario)
+    if cmd.program != SUB_SANDBOX || cmd.args.len() != 5 || cmd.args[2] != exe ||
+        cmd.args[3] != "--bot-chat-fixture" || cmd.args[4] != scenario ||
+        !cmd.args[1].contains("(deny network*)") || !cmd.args[1].contains("(deny file-write*)") { return false }
+    let .Some(env) = cmd.env else { return false }
+    if !env.is_empty() { return false }
+    bot_child(mut pool,b,cmd,"")
+}
+
+// Exercise the same UI and protocol under simulated desktop gestures, on
+// the already opened synthetic pipe only. Never pass that gesture to launch.
+fn connect_pump_to(mut w: BotWorker, mut s: State, wanted: BotStage) -> bool
+    needs { std.sys.Clock, std.sys.Process } {
+    if !w.root.is_empty() || w.route != .Codex || w.session != s.bot.session ||
+        s.bot.at != .Some(w.owner) || !bot_visible(s) { return false }
+    let deadline = std.sys.Clock.now() + 4_000_000_000
+    while std.sys.Clock.now() < deadline {
+        bot_pump(mut w,mut s,BotAccess {desktop:true})
+        if s.bot.stage == wanted { return true }
+        if !bot_watching(s.bot) { return false }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    false
+}
+
+test "connect flow a valid account frame alone never generates the role" {
+    let w = ChatWire {}
+    let init = r#"{"id":1,"result":{"userAgent":"inert client"}}"#
+    let account = r#"{"id":2,"result":{"account":{"type":"chatgpt","email":"sample@example.invalid","planType":"plus"},"requiresOpenaiAuth":true}}"#
+    let before = chat_wire_frame(mut w,init)
+    assert before.len() == 2 && before[0] == CODEX_READY && before[1] == PLAN_ACCOUNT
+    assert chat_wire_open(mut w,"local/kata").is_none()
+    assert chat_wire_frame(mut w,account).is_empty()
+    assert w.phase == .Checked && w.thread.is_empty() && w.requests == 0
+    assert chat_wire_send(mut w,"never").is_none() && chat_wire_stop(mut w).is_none()
+    assert chat_wire_open(mut w,"local/other").is_none()
+    let notice = r#"{"method":"account/updated","params":{"authMode":"chatgpt","reason":"workspaceRoutingReady"}}"#
+    assert chat_wire_frame(mut w,notice).is_empty() && w.phase == .Checked
+    let .Some(open) = chat_wire_open(mut w,"local/kata") else { assert false; return }
+    assert open == bot_opening("local/kata") && !open.contains("sample@example") && !open.contains("turn/start")
+    assert w.phase == .Opening && w.requests == 0 && w.thread.is_empty()
+    assert chat_wire_open(mut w,"local/folio").is_none() && chat_wire_send(mut w,"too early").is_none()
+}
+
+test "connect flow no advisory or misplaced reply can authorize a chat" {
+    for frame in [
+        r#"{"id":3,"result":{"thread":{"id":"too-early"}}}"#,
+        r#"{"method":"thread/started","params":{"thread":{"id":"too-early"}}}"#,
+        r#"{"method":"thread/status/changed","params":{"threadId":"too-early"}}"#,
+        r#"{"method":"account/updated","params":{"authMode":"chatgpt"}}"#,
+        r#"{"method":"account/updated","params":{"authMode":"chatgpt","reason":"login"}}"#,
+        r#"{"method":"account/updated","params":{"authMode":"apikey"}}"#,
+        r#"{"id":2,"result":{"account":null,"requiresOpenaiAuth":true}}"#,
+        r#"{"id":33,"method":"item/tool/call","params":{"tool":"synthetic"}}"#
+    ] {
+        let w = ChatWire {phase:.Checked}
+        assert chat_wire_frame(mut w,frame).is_empty()
+        assert w.phase == .Failed && w.text.is_empty() && w.requests == 0
+        assert chat_wire_open(mut w,"local/kata").is_none()
+    }
+}
+
+test "connect flow a malformed account is distinct from a signed out account" {
+    let w = ChatWire {phase:.Account}
+    let bad = r#"{"id":2,"result":{"account":{"type":"chatgpt","email":"nobody@example.invalid"},"requiresOpenaiAuth":true}}"#
+    assert chat_wire_frame(mut w,bad).is_empty() && w.phase == .Failed && w.fault == .Protocol
+    assert chat_wire_open(mut w,"local/kata").is_none()
+    let b = BotChat {stage:.Connecting,route:.Codex}
+    bot_progress(mut b,w)
+    assert b.issue == .BadReply && !bot_issue(b).contains("example.invalid")
+}
+
+test "connect flow an unscoped error stops before account confirmation without a guessed cause" {
+    let w = ChatWire {phase:.Account}
+    let bad = r#"{"method":"error","params":{"threadId":null,"turnId":null,"error":{"message":"workspace routing discovery timed out"},"willRetry":false}}"#
+    assert chat_wire_frame(mut w,bad).is_empty()
+    assert w.phase == .Failed && w.fault == .Service && w.detail == .AccountCheckFailed
+    assert chat_wire_open(mut w,"local/kata").is_none()
+    let typed = ChatWire {phase:.Account}
+    let limit = r#"{"id":2,"error":{"code":-32603,"message":"private","data":{"codexErrorInfo":"usageLimitExceeded"}}}"#
+    assert chat_wire_frame(mut typed,limit).is_empty()
+    assert typed.phase == .Failed && typed.fault == .Limit && typed.detail == .None
+}
+
+test "connect flow separate startup failures are legible without leaking raw messages" {
+    provide { std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        for entry in [("workspace-timeout",StartupDetail.WorkspaceRoutingTimedOut,BotIssue.Service),
+            ("account-error",.AccountCheckFailed,.Service),("startup-busy",.StartupBusy,.Service),
+            ("account-change",.None,.AccountChanged),("chat-error",.ChatOpeningFailed,.Service),
+            ("signed-out",.None,.SignIn),("api-key",.None,.DifferentAccount)] {
+            let (name,detail,issue) = entry
+            let s = connect_regression_state()
+            let before = std.json.encode(s.desk)
+            let pool = Vec.new<BotWorker>()
+            defer bot_shutdown(move pool)
+            assert connect_fixture(mut pool,s.bot,exe,name)
+            if name == "chat-error" {
+                assert connect_pump_to(mut pool[0],mut s,.Checked)
+                assert s.bot.account_checked && !s.bot.open_requested
+                bot_test_event(mut s,.StartChat)
+                assert s.bot.stage == .Starting
+            }
+            assert connect_pump_to(mut pool[0],mut s,.Failed)
+            assert s.bot.detail == detail && s.bot.issue == issue
+            assert s.bot.open_requested == (name == "chat-error") && !s.bot.opened
+            assert s.bot.lines.is_empty() && s.bot.requests == 0 && !s.bot.uncertain
+            assert s.bot.warnings == (if name == "account-error" || name == "workspace-timeout" { 1u64 } else { 0u64 })
+            for forbidden in ["example.invalid","private","/Users/", "fixture","thr_chat","-32603"] {
+                assert !bot_issue(s.bot).contains(forbidden)
+            }
+            bot_test_event(mut s,.StartChat)
+            bot_test_send(mut s,"never send")
+            assert s.bot.stage == .Failed && s.bot.requests == 0 && s.bot.draft.is_empty()
+            bot_test_event(mut s,.Providers)
+            assert s.service == .Some(.Codex) && !bot_watching(s.bot) && s.bot.at.is_none()
+            assert std.json.encode(s.desk) == before
+        }
+    }
+}
+
+test "connect flow stale start events tab changes and expiry cannot release a bot role" {
+    provide { std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let s = connect_regression_state()
+        let at = current(s.desk)
+        let start = s.service_token
+        let pool = Vec.new<BotWorker>()
+        defer bot_shutdown(move pool)
+        assert connect_fixture(mut pool,s.bot,exe,"sample")
+        assert connect_pump_to(mut pool[0],mut s,.Checked)
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s,.Bot(at,start,.StartChat),mut cmds)
+        assert s.bot.stage == .Checked && !s.bot.open_requested
+        bot_test_send(mut s,"early")
+        assert s.bot.draft.is_empty() && !bot_can_send(s.bot)
+        bot_test_event(mut s,.StartChat)
+        let clicked = s.service_token
+        assert s.bot.stage == .Starting && s.bot.action_stamp == clicked
+        bot_test_event(mut s,.StartChat)
+        assert s.service_token == clicked
+        on(mut s,.Select(0),mut cmds)
+        assert !bot_visible(s)
+        bot_step(mut pool,mut s,"",BotAccess {})
+        assert s.bot.stage == .Checked && s.bot.action_stamp == 0 && pool[0].wire.phase == .Checked
+        bot_test_event(mut s,.Return)
+        assert bot_visible(s)
+        on(mut s,.Bot(at,clicked,.StartChat),mut cmds)
+        assert s.bot.stage == .Checked && !s.bot.open_requested
+        assert !bot_expired(s.bot,10,10,120_000_000_009,10)
+        assert bot_expired(s.bot,10,10,120_000_000_010,10) && bot_expired(s.bot,10,10,10,120_000_000_010)
+        assert bot_expired(s.bot,10,10,9,10) && bot_expired(s.bot,10,10,10,9)
+        pool[0].wall = std.sys.Clock.wall().ns - 121_000_000_000
+        bot_test_event(mut s,.StartChat)
+        assert connect_pump_to(mut pool[0],mut s,.Failed)
+        assert s.bot.issue == .Deadline && !s.bot.open_requested && s.bot.requests == 0
+        assert bot_issue(s.bot).contains("expired")
+    }
+}
+
+test "connect flow a new account event between check and start cancels the pending role" {
+    provide { std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let s = connect_regression_state()
+        let pool = Vec.new<BotWorker>()
+        defer bot_shutdown(move pool)
+        assert connect_fixture(mut pool,s.bot,exe,"sample")
+        assert connect_pump_to(mut pool[0],mut s,.Checked)
+        bot_test_event(mut s,.StartChat)
+        let first = r#"{"method":"account/updated","#
+        bot_consume(mut pool[0],mut s.bot,std.bytes.of_str(first))
+        assert !pool[0].pending.is_empty()
+        bot_pump(mut pool[0],mut s,BotAccess {})
+        assert s.bot.stage == .Starting && !s.bot.open_requested && pool[0].wire.phase == .Checked
+        let second = r#""params":{"authMode":"chatgpt","reason":"login"}}"#
+        bot_consume(mut pool[0],mut s.bot,std.bytes.of_str("${second}\n"))
+        assert s.bot.stage == .Failed && s.bot.issue == .AccountChanged
+        assert s.bot.requests == 0 && s.bot.lines.is_empty() && !s.bot.open_requested
+    }
+}

@@ -1,0 +1,154 @@
+namespace substrate
+
+// Choosing or reviewing a provider never connects. Only the separate chat
+// controls can request a Codex connection in the interactive temporary desk.
+@derive(Copy, Eq) enum ServiceChoice { Open, Pick(ChatService), Back }
+@derive(Copy, Eq) enum ProbeStatus { Idle, SignedOut, OtherAccount, Ready, Confirmed, Unconfirmed, ThreadOnly, TurnError, EvidenceMissing }
+
+fn provider_button() -> ui.Id {
+    ui.key("root").child("workspace").child("page").child("composer").child("controls").child("providers")
+}
+
+fn can_show_services(s: State, c: Chat) -> bool {
+    s.history.stage == .Closed && !s.form.visible && s.review.is_none() && s.log.is_none() && s.vote.is_none() &&
+        !active_chat(c) && c.pending == 0 && !has_thread(c) && c.turns.is_empty() && c.lines.is_empty() &&
+        !c.draft.trim().starts_with("/") && c.archive.is_none()
+}
+
+fn close_providers(mut s: State) {
+    if s.service.is_some() {
+        s.service = .None
+        s.bot.review_records = false
+        s.bot.review_earlier = false
+        s.probe = .Idle
+        s.service_token += 1
+        s.refresh = true
+    }
+}
+
+fn service_action(mut s: State, at: Visit, token: u64, choice: ServiceChoice, mut cmds: ui.Cmds<Msg>) {
+    if current(s.desk) != at || s.service_token != token { return }
+    let c = s.desk.spaces[at.space].chats[at.chat]
+    if !can_show_services(s,c) { return }
+    if choice == .Back {
+        if s.service.is_none() { return }
+        close_providers(mut s)
+        cmds.focus(provider_button())
+        return
+    }
+    let pick = ChatService.Codex
+    if s.daily_enabled && s.service.is_none() && s.bot.at.is_none() {
+        s.daily = daily_for(s.preferences,s.desk.spaces[at.space].entry.key)
+        s.preference_note = ""
+        pick = s.daily.agent
+    }
+    if choice is .Pick(wanted) {
+        if s.service.is_none() || s.service == .Some(wanted) { return }
+        pick = wanted
+        if s.daily_enabled && s.bot.at.is_none() { s.daily = daily_for(s.preferences,s.desk.spaces[at.space].entry.key) }
+    } else if s.service.is_some() { return }
+    s.bot.review_records = false
+    s.bot.review_earlier = false
+    s.service = .Some(pick)
+    s.probe = if pick == .Codex { s.saved_probe } else { .Idle }
+    s.service_token += 1
+    s.refresh = true
+    let group = ui.key("root").child("workspace").child("page").child("providers").child("choices")
+    cmds.focus(group.child(service_agent(pick)))
+}
+
+fn probe_title(state: ProbeStatus) -> str {
+    match state {
+        .Idle => "Live chat is off"
+        .SignedOut => "Sign-in required"
+        .OtherAccount => "Different sign-in method"
+        .Ready => "ChatGPT sign-in confirmed"
+        .Confirmed => "One reply confirmed"
+        .Unconfirmed => "Reply unconfirmed"
+        .ThreadOnly => "First test · Thread opened"
+        .TurnError => "No reply confirmed"
+        .EvidenceMissing => "Test records unavailable"
+    }
+}
+
+fn probe_explanation(state: ProbeStatus) -> str {
+    match state {
+        .Idle => "A separate account test uses your Codex sign-in to send one fixed prompt in a temporary chat."
+        .SignedOut => "No ChatGPT sign-in was found. No test prompt was sent."
+        .OtherAccount => "The test requires a ChatGPT subscription. It cannot switch to API billing."
+        .Ready => "Codex reported a ChatGPT account. No prompt was sent."
+        .Confirmed => "Codex replied SUBSTRATE_BLOOD_OK in a temporary chat. No draft or previous conversation was sent."
+        .ThreadOnly => "No turn or reply was confirmed. This test won’t run again automatically."
+        .TurnError => "The cause of the error wasn’t recorded. Neither test will run again automatically."
+        .EvidenceMissing => "The saved results are missing or inconsistent. Opening this panel sends nothing."
+        .Unconfirmed => "The test stopped before a reply could be verified. The prompt won’t be sent again automatically."
+    }
+}
+
+fn provider_view(s: State, selected: ChatService, mut v: ui.View<Msg>, compact: bool) {
+    if s.editing_role { role_editor(s,mut v); return }
+    let at = current(s.desk)
+    let small = compact || v.height() < 600.0
+    let gap: f32 = if small { 8.0 } else { 14.0 }
+    let quiet = label_style(mut v,if small { 12.5 } else { 13.5 },MUTED,false)
+    let normal = label_style(mut v,if small { 13.5 } else { 15.0 },BODY,false)
+    let title = label_style(mut v,if small { 16.0 } else { 19.0 },INK,true)
+    let call = action_style(mut v,WASH,INK,12.5,true)
+    let codex = selected == .Codex
+    let tested = codex && s.probe != .Idle
+    v.col("providers",ui.Box {h:.Fill,gap}) { mut v =>
+        v.row("heading",ui.Box {align:.Center,gap:5.0}) { mut v =>
+            v.text("title","Chat providers",title)
+            v.space()
+            v.button_styled("return","Back to chat",call,.Service(at,s.service_token,.Back))
+            v.describe(0u8,"Return to the draft without sending (Escape)")
+        }
+        v.row("choices",ui.Box {gap:6.0,align:.Center}) { mut v =>
+            for service in chat_services() {
+                let picked = service == selected
+                let style = action_style(mut v,if picked { ACTIVE } else { CHROME },if picked { INK } else { LINK },13.0,true)
+                v.button_styled(service_agent(service),service_title(service),style,.Service(at,s.service_token,.Pick(service)))
+                v.describe(if picked { ui.SELECTED } else { 0u8 },if service == .Codex { "OpenAI Codex with a ChatGPT subscription" } else { "Claude Code account options" })
+            }
+        }
+        separator(mut v,"rule",false)
+        if s.bot.enabled && !s.local && codex {
+            if s.bot.review_records { bot_record_card(s,mut v,small) }
+            else { bot_connect_card(s,mut v,small) }
+        } else {
+        let card = surface(mut v,CHROME,9.0)
+        let pad: f32 = if small { 11.0 } else { 17.0 }
+        v.col("detail",ui.Box {w:.Fill,pad:ui.Insets.xy(pad,pad),gap,style:card}) { mut v =>
+            v.text("company",if codex { "OpenAI · Codex" } else { "Anthropic · Claude Code" },quiet)
+            v.text("account",if codex { "ChatGPT subscription" } else { "Claude account" },title)
+            let status = if codex { probe_title(s.probe) } else { "Not connected" }
+            v.text_box("status",status,.Fill,.Hug,label_style(mut v,if small { 13.5 } else { 15.0 },INK,true))
+            if codex && s.probe == .TurnError {
+                separator(mut v,"test-line",false)
+                let label_width = if small { 78.0 } else { 100.0 }
+                v.row("first",ui.Box {w:.Fill,gap:6.0}) { mut v =>
+                    v.text_box("test","First test",.Fixed(label_width),.Hug,quiet)
+                    v.text_box("progress","Thread opened. No turn confirmed.",.Fill,.Hug,normal)
+                }
+                v.row("second",ui.Box {w:.Fill,gap:6.0}) { mut v =>
+                    v.text_box("test","Second test",.Fixed(label_width),.Hug,quiet)
+                    v.text_box("progress","Turn started. One warning, then an error.",.Fill,.Hug,normal)
+                }
+            }
+            let note = if codex { probe_explanation(s.probe) } else if s.daily_enabled {
+                "Claude Code isn’t available in this build. Switch to Codex to use the ChatGPT sign-in on this Mac."
+            } else {
+                "Claude Code needs its own connection. It cannot use your ChatGPT sign-in or continue a Codex thread."
+            }
+            v.text_box("description",note,.Fill,.Hug,normal)
+        }
+        let message = if codex && s.probe == .TurnError { "Saved tests · Live chat is off · Bots use samples" }
+            else if codex && s.probe == .EvidenceMissing { "Live chat is off" }
+            else if tested { "Saved test result · Live chat is off" }
+            else if s.daily_enabled { "Choosing a provider sends nothing." }
+            else { "Your draft stays here. The /codex examples run offline." }
+        v.text_box("explain",message,.Fill,.Hug,quiet)
+        }
+        v.space()
+    }
+}

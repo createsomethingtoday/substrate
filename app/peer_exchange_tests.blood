@@ -1,0 +1,133 @@
+namespace substrate
+
+// The peer receives only recorded client/fixture lines. Read actual server
+// replies through EOF and keep coalesced frames across request boundaries.
+struct ExchangePipe {
+    partial: Vec<u8> = []
+    ready: Vec<std.json.Value> = []
+    consumed: u64 = 0
+}
+
+fn exchange_row(mut pipe: ExchangePipe, mut child: std.sys.IoChild) -> std.json.Value
+    needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let deadline = std.sys.Clock.now() + 3_000_000_000
+    while pipe.ready.len() == pipe.consumed {
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail std.Malformed {at:pipe.consumed} }
+        let input = std.bytes.Bytes.new()
+        if child.read_stdout_within(mut input,deadline-now)? == 0 { fail std.Malformed {at:pipe.consumed} }
+        for byte in input.view_of() {
+            if byte == 10 {
+                let record = std.json.decode_bytes<std.json.Value>(pipe.partial)?
+                if !unique_object_tree(record) || pipe.ready.len() >= 256 { fail std.Malformed {at:pipe.consumed} }
+                pipe.ready.push(move record)
+                pipe.partial.clear()
+            } else {
+                if pipe.partial.len() >= WIRE_LIMIT { fail std.Malformed {at:pipe.consumed} }
+                pipe.partial.push(byte)
+            }
+        }
+    }
+    pipe.consumed += 1
+    pipe.ready[pipe.consumed-1].clone()
+}
+
+fn replay_peer(folder: str, name: str, mode: str, expected: u8) -> u64
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let trace = fixture_trace(name,folder)?
+    let child = qualification_peer(mode)?
+    defer child.abort()
+    let pipe = ExchangePipe {}
+    let frames = 0u64
+    for row in trace {
+        if row.side == "server" {
+            let actual = exchange_row(mut pipe,mut child)?
+            if !sparse_json_equal(actual,row.message) { fail std.Malformed {at:frames} }
+        } else {
+            if (row.side != "client" && row.side != "fixture") || !send_line(mut child,row.message.encode()) {
+                fail std.Malformed {at:frames}
+            }
+        }
+        if row.side != "fixture" { frames += 1 }
+    }
+    child.close_stdin()
+    let trailing = std.bytes.Bytes.new()
+    if child.wait_within(3_000_000_000)? != .Some(.Code(expected)) ||
+        pipe.ready.len() != pipe.consumed || !pipe.partial.is_empty() ||
+        child.read_stdout_some(mut trailing)? != 0 || child.read_stderr_some(mut trailing)? != 0 {
+        fail std.Malformed {at:frames}
+    }
+    frames
+}
+
+test "native peers independently reproduce every synthetic JSON RPC exchange" {
+    provide { std.sys.Host } {
+        let frames = 0u64
+        for name in ["readback","retry","allow","deny","cancel","cancel-request","limit","failure"] {
+            frames += replay_peer("codex-v2",name,"--codex-fixture",0u8)?
+        }
+        for name in ["initial","resume-wait","busy","lost","mismatch","recall-empty","identifier-text"] {
+            let code = if name == "busy" || name == "mismatch" { 2u8 } else { 0u8 }
+            frames += replay_peer("codex-sessions",name,"--codex-session",code)?
+        }
+        for name in ["normal","shrinking"] {
+            frames += replay_peer("codex-history",name,"--codex-history",0u8)?
+        }
+        assert frames == 237
+    }
+}
+
+test "scripted peer rejects incomplete or altered decisions without applying them" {
+    provide { std.sys.Host } {
+        let start = Packet {kind:.Start,run:"test_7",seq:0,text:"task Local example"}
+        for field in ["missing","text","tool","id","seq","kind"] {
+            let child = qualification_peer("--scripted-provider")?
+            defer child.abort()
+            assert send_line(mut child,std.json.encode(start))
+            let pipe = ExchangePipe {}
+            let delta = exchange_row(mut pipe,mut child)?
+            assert rpc_text(delta,"kind") == "Delta"
+            let request = exchange_row(mut pipe,mut child)?
+            let vote = std.json.decode<Packet>(request.encode())?
+            assert vote.kind == .Tool && vote.tool == TOOL_NAME && vote.seq == 2 && vote.run == start.run
+            vote.kind = .Allow
+            if field == "text" { vote.text = "different" }
+            if field == "tool" { vote.tool = "other" }
+            if field == "id" { vote.run = "someone_else" }
+            if field == "seq" { vote.seq += 1 }
+            if field == "kind" { vote.kind = .Done }
+            if field != "missing" { assert send_line(mut child,std.json.encode(vote)) }
+            child.close_stdin()
+            assert child.wait_within(2_000_000_000)? == .Some(.Code(2u8))
+            let trailing = std.bytes.Bytes.new()
+            assert child.read_stdout_some(mut trailing)? == 0 && pipe.consumed == pipe.ready.len()
+        }
+    }
+}
+
+test "native scripted pipe preserves a fragmented multibyte prompt" {
+    provide { std.sys.Host } {
+        let child = qualification_peer("--scripted-provider")?
+        defer child.abort()
+        let prompt = "Café 🗂"
+        let start = Packet {kind:.Start,run:"split",seq:0,text:prompt.clone()}
+        let bytes = std.bytes.of_str("${std.json.encode(start)}\n")
+        let split = 0u64
+        for i in 0..bytes.len() { if bytes[i] == 195u8 { split = i + 1; break } }
+        assert split > 0
+        child.write_all(bytes[0..split])?
+        let empty = std.bytes.Bytes.new()
+        let pending = try { let _ = child.read_stdout_within(mut empty,20_000_000)?; false } catch {
+            std.sys.IoError { kind:.TimedOut,.. } => true
+            _ => false
+        }
+        assert pending && empty.len() == 0
+        child.write_all(bytes[split..bytes.len()])?
+        child.close_stdin()
+        let pipe = ExchangePipe {}
+        assert rpc_text(exchange_row(mut pipe,mut child)?,"kind") == "Delta"
+        assert rpc_text(exchange_row(mut pipe,mut child)?,"text") == prompt
+        assert rpc_text(exchange_row(mut pipe,mut child)?,"kind") == "Done"
+        assert child.wait_within(2_000_000_000)? == .Some(.Code(0u8))
+    }
+}

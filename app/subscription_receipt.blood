@@ -1,0 +1,144 @@
+namespace substrate
+
+const FIRST_GUARD: str = "f61965f7cc89a7a95dc481044224a037dbec9dfa1d9125731336ba58aefe1db9"
+const FIRST_RECEIPT: str = "7edf7bc7d993929f28a0daf0cf66cdf03daea0b2882c3f8fa009f5f3b280960a"
+const FIXED_DIGEST: str = "58881ad1d9f5dca1150b9cc05e0f32f1d428a72d05ab50cda9946c32fee28156"
+const EVIDENCE_ROOT: str = "evidence/native"
+const RECEIPT_DIR: str = "evidence/native/approved-once"
+
+@derive(std.Json)
+struct SubReservation {
+    version: u64 = 2
+    max_turns: u64 = 1
+    retry: bool = false
+    prompt_sha256: str
+    prior_guard_sha256: str
+    prior_receipt_sha256: str
+    native_test_sha256: str
+    sources_sha256: str
+    reserved_at: str
+}
+
+@derive(Copy, Eq, std.Json)
+enum SubOutcome {
+    Complete, Launch, Write, Timeout, Stream, Truncated, MissingReply, Nonzero,
+    Fatal, Tool, Malformed, Mismatch, Unexpected, Overflow,
+    StreamError, TurnFailed, Cancelled
+}
+
+// Only a closed vocabulary and booleans cross the test boundary. No dynamic
+// provider text, conversation IDs, credential material or raw output is saved.
+@derive(std.Json)
+struct SubReceipt {
+    version: u64 = 2
+    transport: str = "codex-exec"
+    cli_version: str
+    authentication: str = "chatgpt"
+    model_provider: str = "openai"
+    ephemeral: bool = true
+    read_only: bool = true
+    empty_workspace: bool = true
+    tool_replies: u64 = 0
+    guard_sha256: str
+    started: str
+    ended: str
+    turn_requests: u64
+    thread_observed: bool
+    turn_observed: bool
+    matched: bool
+    completed: bool
+    clean_exit: bool
+    jsonl_warnings: u64
+    outcome: SubOutcome
+    reply_sha256: str
+}
+
+fn sub_digest(value: str) -> bool {
+    if value.len() != 64 { return false }
+    for c in std.bytes.of_str(value) {
+        if !(c >= 48 && c <= 57) && !(c >= 97 && c <= 102) { return false }
+    }
+    true
+}
+
+const SUB_MANIFEST_MAX: u64 = 1048576
+
+fn sub_artifact(path: str, max: u64 = 4096) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_regular_bounded_nofollow(path,max)?.to_str()?
+}
+
+fn sub_prior(root: str = "evidence/prior") -> bool needs { std.sys.Fs } {
+    try {
+        if !(std.sys.Fs.lstat(root)?.kind is .Dir) || output_digest(PLAN_PROMPT) != FIXED_DIGEST { return false }
+        let guard = sub_artifact("${root}/send-guard.json")?
+        let first = sub_artifact("${root}/account-test.json")?
+        output_digest(guard) == FIRST_GUARD && output_digest(first) == FIRST_RECEIPT &&
+            plan_receipt(first) == .Some(.Unconfirmed)
+    } catch { _ => false }
+}
+
+fn sub_authority(guard: SubReservation, source: str) -> bool {
+    guard.version == 2 && guard.max_turns == 1 && !guard.retry &&
+        guard.prompt_sha256 == FIXED_DIGEST && output_digest(PLAN_PROMPT) == FIXED_DIGEST &&
+        guard.prior_guard_sha256 == FIRST_GUARD && guard.prior_receipt_sha256 == FIRST_RECEIPT &&
+        sub_digest(guard.native_test_sha256) && sub_digest(source) && guard.sources_sha256 == source
+}
+
+fn sub_decode(saved: str, raw: str, source: str) -> Option<ProbeStatus> {
+    sub_decode_version(saved,raw,source,SUB_CLI)
+}
+
+fn sub_decode_version(saved:str,raw:str,source:str,expected_cli:str) -> Option<ProbeStatus> {
+    if saved.len() > 4096 || raw.len() > 4096 { return .None }
+    try {
+        let guard = std.json.decode<SubReservation>(saved)?
+        let result = std.json.decode<SubReceipt>(raw)?
+        // Canonical round trip also rejects omitted defaults, duplicate keys,
+        // extra fields, type coercions and spliced attempts.
+        if saved != "${std.json.encode(guard)}\n" || raw != "${std.json.encode(result)}\n" ||
+            !sub_authority(guard,source) || result.guard_sha256 != output_digest(saved) { return .None }
+        let start = std.time.parse_rfc3339(result.started)?
+        let reservation = std.time.parse_rfc3339(guard.reserved_at)?
+        let end = std.time.parse_rfc3339(result.ended)?
+        if start.ns > reservation.ns || reservation.ns > end.ns ||
+            std.time.format_rfc3339(start) != result.started || std.time.format_rfc3339(reservation) != guard.reserved_at ||
+            std.time.format_rfc3339(end) != result.ended { return .None }
+        if result.version != 2 || result.transport != "codex-exec" || result.cli_version != expected_cli ||
+            result.authentication != "chatgpt" || result.model_provider != "openai" || !result.ephemeral ||
+            !result.read_only || !result.empty_workspace || result.tool_replies != 0 ||
+            result.turn_requests > 1 || result.jsonl_warnings > 128 { return .None }
+        if (result.turn_observed && !result.thread_observed) || (result.thread_observed && result.turn_requests != 1) ||
+            (result.matched && !result.turn_observed) || (result.completed && !result.matched) { return .None }
+        if result.matched {
+            if result.reply_sha256 != output_digest(PLAN_MATCH) { return .None }
+        } else if !result.reply_sha256.is_empty() { return .None }
+        // These outcomes were introduced after the sealed v2 schema.
+        if result.outcome == .StreamError || result.outcome == .TurnFailed || result.outcome == .Cancelled { return .None }
+        if result.outcome != .Complete { return .Some(.Unconfirmed) }
+        if !result.completed || !result.clean_exit || result.turn_requests != 1 { return .None }
+        .Some(.Confirmed)
+    } catch { _ => .None }
+}
+
+fn sub_saved(prior: bool = false) -> Option<ProbeStatus> needs { std.sys.Fs } {
+    if prior {
+        if first_diagnostic("evidence").is_some() { return .Some(.ThreadOnly) }
+    } else if saved_diagnostics().is_some() { return .Some(.TurnError) }
+    .None
+}
+
+// Receipt readback requires no Process, Env, or network capability.
+fn display_receipt(prior: bool) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio } {
+    let .Some(probe) = sub_saved(prior) else {
+        std.sys.Stdio.eprintln("No consistent saved result. Do not repeat a reserved request.")
+        return 2u8
+    }
+    let label = if prior { "first-unconfirmed" } else { "account-test" }
+    if render_status(probe,label) != 0 { return 3u8 }
+    if prior {
+        std.sys.Stdio.eprintln("UNCONFIRMED. A thread opened. No turn was verified. No new request.")
+    } else {
+        std.sys.Stdio.eprintln("UNCONFIRMED. A turn started. One advisory and an unclassified error were observed. No new request.")
+    }
+    1u8
+}

@@ -1,0 +1,23 @@
+namespace substrate
+
+// Pure offline validation. These tests never provide the native Keychain service.
+test "fleet vault namespace partitions bots and providers without accepting arbitrary services" {
+    assert vault_service() == "com.createsomething.substrate.fleet.credentials.v1"
+    assert vault_account("bot_123-A","slack") == .Some("bot_123-A:slack")
+    assert vault_account("bot_123-A","linear") == .Some("bot_123-A:linear")
+    assert vault_account("bot_123-A","notion") == .Some("bot_123-A:notion")
+    assert vault_account("bot_123-A","google") == .Some("bot_123-A:google")
+    for id in ["","../bot","bot:slack","bot/one","bot one","bot\n"] { assert vault_account(id,"slack").is_none() }
+    for provider in ["","Slack","github","slack:linear"] { assert vault_account("bot",provider).is_none() }
+    let oversized = ""
+    for i in 0..129 { oversized.push("a") }
+    assert vault_account(oversized,"slack").is_none()
+}
+
+test "fleet vault rejects blank control and oversized secrets without native operations" {
+    assert vault_token_valid("synthetic-token-not-a-credential")
+    for token in [""," "," token","token ","token\n","a\tb","a\u{7f}b"] { assert !vault_token_valid(token) }
+    let oversized = ""
+    for i in 0..16385 { oversized.push("a") }
+    assert !vault_token_valid(oversized)
+}

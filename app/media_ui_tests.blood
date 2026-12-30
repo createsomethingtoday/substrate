@@ -1,0 +1,92 @@
+namespace substrate
+
+fn media_shown(s: State) -> Option<MediaTab> {
+    let .Some(review) = s.history.comparison else { return .None }
+    selected_media(review)
+}
+
+test "mixed history keyboard paging and search keep the typed labels inert and restore focus" {
+    let s = restored_sample()
+    let original = std.json.encode(s.desk)
+    let scene = ui.Scene.open<Msg>(1024,550.0,460.0)
+    scene.prefer(.Instant)
+    let panel = comparison_panel()
+    let back = panel.child("heading").child("return")
+    let media = panel.child("scope").child("media")
+    let sides = panel.child("sides")
+    frame(mut scene,s)
+    assert click(mut scene,mut s,panel.child("actions").child("compare"))
+    for _ in 0..4u64 { event(mut scene,mut s,.Key {key:.Tab}) }
+    assert scene.focused() == media
+    event(mut scene,mut s,.Key {key:.Enter})
+    assert media_shown(s) == .Some(.Saved) && scene.focused() == back
+    let row = panel.child("list-2-saved").child("item-1")
+    let marker = row.child("value")
+    let .Some(node) = scene.a11y.node(marker) else { assert false; return }
+    assert node.role == .Label && native_label(scene,marker) == "Placeholder only"
+    assert native_label(scene,row.child("kind")) == "Image"
+    event(mut scene,mut s,.Activate {id:marker})
+    assert media_shown(s) == .Some(.Saved) && scene.focused() != marker
+    event(mut scene,mut s,.Key {key:.PageDown})
+    assert media_shown(s) == .Some(.Later) && scene.focused() == sides.child("later")
+    let literal = panel.child("list-2-later").child("item-1")
+    assert native_label(scene,literal.child("kind")) == "Text" && native_label(scene,literal.child("value")) == "[image]"
+    assert scene.a11y.speak(sides.child("later")).contains("selected")
+    event(mut scene,mut s,.Key {key:.Char(102u32),mods:ui.Mods {cmd:true}})
+    event(mut scene,mut s,.Commit {text:"Bobbin"})
+    event(mut scene,mut s,.Key {key:.PageDown})
+    assert s.query == "Bobbin" && media_shown(s) == .Some(.Later)
+    event(mut scene,mut s,.Key {key:.Escape})
+    assert s.query.is_empty() && media_shown(s) == .Some(.Later)
+    assert click(mut scene,mut s,sides.child("plain"))
+    assert native_label(scene,panel.child("list-2-plain").child("both").child("text")) == "Friday proof\n[image]\n[audio]\n[audio]"
+    assert native_label(scene,panel.child("verdict")) == "Item types differ"
+    event(mut scene,mut s,.Key {key:.PageUp})
+    assert media_shown(s) == .Some(.Later) && scene.focused() == sides.child("later")
+    event(mut scene,mut s,.Key {key:.Escape})
+    assert scene.focused() == media && media_shown(s).is_none()
+    event(mut scene,mut s,.Key {key:.Escape})
+    assert scene.focused() == panel.child("actions").child("compare")
+    assert std.json.encode(s.desk) == original && s.vote.is_none() && !s.dirty
+}
+
+test "mixed history six layout widths keep navigation verdict and the last row in view" {
+    let s = restored_sample()
+    history_input(mut s,.Compare)
+    let scene = ui.Scene.open<Msg>(1024,550.0,460.0)
+    scene.prefer(.Instant)
+    let panel = comparison_panel()
+    let open = panel.child("scope").child("media")
+    let back = panel.child("heading").child("return")
+    let sides = panel.child("sides")
+    let widths: [f32;6] = [550.0,680.0,790.0,880.0,1000.0,1120.0]
+    let status = ["Same item types and text","Later output omitted","Item types differ"]
+    frame(mut scene,s)
+    for i in 0..3u64 {
+        assert click(mut scene,mut s,panel.child("results").child("pick-${i}"))
+        for w in widths {
+            event(mut scene,mut s,.Resize {width:w,height:460.0})
+            assert inside_output(scene,panel,open)
+            assert inside_output(scene,panel,panel.child("scope").child("sources"))
+        }
+        assert click(mut scene,mut s,open)
+        for tab in [MediaTab.Saved,.Later,.Text] {
+            let key = media_key(tab)
+            assert click(mut scene,mut s,sides.child(key))
+            assert media_shown(s) == .Some(tab)
+            let list = panel.child("list-${i}-${key}")
+            let last = if tab == .Text { list.child("hint") } else if i != 1 {
+                list.child("item-3").child("value")
+            } else if tab == .Later { list.child("empty") } else { list.child("item-2").child("value") }
+            for w in widths {
+                event(mut scene,mut s,.Resize {width:w,height:460.0})
+                assert native_label(scene,panel.child("verdict")) == status[i]
+                for id in [back,panel.child("verdict"),panel.child("note"),sides.child("plain"),last] {
+                    assert inside_output(scene,panel,id)
+                }
+                assert inside_output(scene,list,last)
+            }
+        }
+        assert click(mut scene,mut s,back) && scene.focused() == open
+    }
+}

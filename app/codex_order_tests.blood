@@ -1,0 +1,53 @@
+namespace substrate
+
+test "Codex early telemetry cannot bind a turn or kill a valid reply" {
+    for method in ["thread/tokenUsage/updated","turn/moderationMetadata","model/safetyBuffering/updated"] {
+        let w=ChatWire {phase:.Ready,thread:"t"}
+        assert chat_wire_send(mut w,"Ask the team for a review").is_some()
+        let frame=r#"{"method":"METHOD","params":{"threadId":"t","turnId":"v","tokenUsage":{"last":{"totalTokens":999}}}}"#.replace("METHOD",method)
+        assert chat_wire_frame(mut w,frame).is_empty()
+        assert w.phase==.Sending && w.turn.is_empty() && w.usage.used==0 && chat_wire_stop(mut w).is_none()
+        for line in [
+            r#"{"id":4,"result":{"turn":{"id":"v","status":"inProgress"}}}"#,
+            r#"{"method":"turn/started","params":{"threadId":"t","turn":{"id":"v","status":"inProgress"}}}"#,
+            r#"{"method":"item/started","params":{"threadId":"t","turnId":"v","item":{"type":"agentMessage","id":"a","text":""}}}"#,
+            r#"{"method":"item/completed","params":{"threadId":"t","turnId":"v","item":{"type":"agentMessage","id":"a","text":"Done"}}}"#,
+            r#"{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"v","status":"completed"}}}"#
+        ] {assert chat_wire_frame(mut w,line).is_empty()}
+        assert w.phase==.Complete && w.text=="Done" && w.requests==1
+    }
+}
+
+test "Codex early telemetry exception never permits foreign output, mismatched usage or binding" {
+    let w=ChatWire {phase:.Ready,thread:"t"}
+    assert chat_wire_send(mut w,"One question").is_some()
+    for frame in [
+        r#"{"method":"thread/tokenUsage/updated","params":{"threadId":"foreign","turnId":"v"}}"#,
+        r#"{"method":"item/agentMessage/delta","params":{"threadId":"t","turnId":"v","itemId":"a","delta":"private"}}"#,
+        r#"{"method":"turn/moderationMetadata","params":{"threadId":"t","turnId":""}}"#,
+        r#"{"method":"item/started","params":{"threadId":"t","turnId":"v","item":{"type":"agentMessage","text":"private","id":"a"}}}"#
+    ] {
+        let bad=w.clone()
+        assert chat_wire_frame(mut bad,frame).is_empty()
+        assert bad.phase==.Failed && bad.fault==.Mismatch && bad.text.is_empty() && bad.turn.is_empty()
+    }
+    chat_wire_frame(mut w,r#"{"id":4,"result":{"turn":{"id":"v","status":"inProgress"}}}"#)
+    chat_wire_frame(mut w,r#"{"method":"thread/tokenUsage/updated","params":{"threadId":"t","turnId":"private"}}"#)
+    assert w.fault==.Mismatch && w.mismatch==.Usage && w.usage.used==0
+}
+
+test "Codex mismatched message recovery explains the failure without leaking rejected data" {
+    provide {std.sys.Host,ui.WindowHost} {
+        let w=ChatWire {phase:.Streaming,thread:"t",turn:"v",message:"a"}
+        chat_wire_frame(mut w,r#"{"method":"item/agentMessage/delta","params":{"threadId":"t","turnId":"v","itemId":"other","delta":"private"}}"#)
+        let s=failed_question()
+        s.bot.stage=.Sending
+        s.bot.uncertain=true
+        bot_progress(mut s.bot,w)
+        assert s.bot.issue==.WrongThread && s.bot.mismatch==.Message
+        assert !bot_issue(s.bot).contains("private") && !recovery_text(s).is_empty()
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        assert capture(s,"plan/guide-canon-unmatched",550,460)
+        assert capture(s,"plan/guide-canon-unmatched",1120,740)
+    }
+}

@@ -1,0 +1,7 @@
+namespace substrate
+
+test "wf120 capped page is incomplete despite ok render" {
+    let raw=r#"{"source_url":"https://example.webflow.io/","status":"ok","ok":true,"cleanup":{"killed":true},"controls":{"max_network_requests":250,"viewports":[{"name":"mobile"}]},"evidence":{"static_pages":[{"url":"https://example.webflow.io/","status":200}],"rendered":{"status":"ok","pages":[{"url":"https://example.webflow.io/","viewports":[{"name":"mobile","status":"ok","console_error_count":40}]}]},"network_summary":{"request_count":250}}}"#
+    let data=std.json.decode<std.json.Value>(raw)?
+    assert !wf_page_complete(data,"https://example.webflow.io/")
+}

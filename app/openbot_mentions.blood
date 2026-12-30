@@ -1,0 +1,173 @@
+namespace substrate
+
+// Interactive "@" bot mention autocomplete popover in the live chat composer
+// (inspired by CopilotKit/OpenBot docs/using-openbot.md &
+// app/src/components/channels/composer/triggers.tsx).
+// Selecting a teammate inserts "@Name " into the draft only; it never auto-sends.
+
+const OB_MENTION_MAX_VISIBLE: u64 = 5
+
+enum MentionOp { Apply(u64), Dismiss, Step(i64) }
+
+struct MentionTrigger {
+    start: u64 = 0
+    end: u64 = 0
+    query: str = ""
+}
+
+fn ob_mention_trigger(draft: str) -> Option<MentionTrigger> {
+    if draft.is_empty() || draft.len() > MAX_INPUT { return .None }
+    let bytes = std.bytes.of_str(draft)
+    let end = bytes.len()
+    let i = end
+    while i > 0 {
+        let b = bytes[i - 1]
+        if b == 32u8 || b == 10u8 || b == 13u8 || b == 9u8 { break }
+        i -= 1
+    }
+    if i >= end || bytes[i] != 64u8 { return .None }
+    // Require simple handle query characters (no extra "@" or "/" like emails).
+    for k in (i + 1)..end {
+        let b = bytes[k]
+        if b == 64u8 || b == 47u8 { return .None }
+    }
+    let query = draft[(i + 1)..end].clone()
+    if query.len() > 40 { return .None }
+    .Some(MentionTrigger { start: i, end, query: move query })
+}
+
+fn ob_mention_matches_for_state(s: State) -> Vec<u64> {
+    if !s.fleet_session || s.fleet.is_empty() { return [] }
+    if s.bot.mention_dismissed_rev == s.bot.revision && s.bot.revision > 0 { return [] }
+    let .Some(trig) = ob_mention_trigger(s.bot.draft) else { return [] }
+    let q = std.text.ascii_lower_str(trig.query.trim())
+    let out: Vec<u64> = []
+    let active_space = if s.bot.at is .Some(at) { at.space } else { 999999u64 }
+    // Teammates first, then active bot if explicitly queried.
+    for pass in 0..2u64 {
+        for i in 0..s.fleet.len() {
+            if out.len() >= OB_MENTION_MAX_VISIBLE { break }
+            let is_self = i == active_space
+            if (pass == 0 && is_self) || (pass == 1 && !is_self) { continue }
+            if pass == 1 && q.is_empty() && s.fleet.len() > 1 { continue }
+            let bot = s.fleet[i]
+            if bot.paused { continue }
+            if q.is_empty() {
+                out.push(i)
+            } else {
+                let hay = std.text.ascii_lower_str("${bot.name} ${bot.id} ${bot.folder}")
+                if hay.contains(q) { out.push(i) }
+            }
+        }
+    }
+    move out
+}
+
+fn ob_mention_apply(mut s: State, bot_idx: u64, mut cmds: ui.Cmds<Msg>) {
+    if bot_idx >= s.fleet.len() { return }
+    let .Some(trig) = ob_mention_trigger(s.bot.draft) else { return }
+    let name = s.fleet[bot_idx].name
+    let before = s.bot.draft[0..trig.start].clone()
+    let next = "${before}@${name} "
+    if next.len() > MAX_INPUT {
+        s.bot.oversized = true
+        return
+    }
+    s.bot.draft = next.clone()
+    s.bot.oversized = false
+    s.bot.revision += 1
+    s.bot.trigger_cursor = 0
+    let f = ui.TextField {}
+    f.set(next)
+    s.composer = ComposerInput { field: move f, session: s.bot.session, revision: s.bot.revision, stamp: s.service_token }
+    s.refresh = true
+    cmds.focus(bot_field())
+}
+
+fn ob_mention_action(mut s: State, op: MentionOp, mut cmds: ui.Cmds<Msg>) {
+    match op {
+        .Dismiss => {
+            s.bot.mention_dismissed_rev = s.bot.revision
+            if s.bot.mention_dismissed_rev == 0 { s.bot.revision += 1; s.bot.mention_dismissed_rev = s.bot.revision }
+            s.bot.trigger_cursor = 0
+            s.refresh = true
+            cmds.focus(bot_field())
+        }
+        .Step(delta) => {
+            let matches = ob_mention_matches_for_state(s)
+            if matches.is_empty() { return }
+            let n = matches.len()
+            let cur = s.bot.trigger_cursor % n
+            s.bot.trigger_cursor = if delta > 0 { (cur + 1) % n } else if cur == 0 { n - 1 } else { cur - 1 }
+            s.refresh = true
+        }
+        .Apply(idx) => {
+            ob_mention_apply(mut s, idx, mut cmds)
+        }
+    }
+}
+
+fn ob_mention_popover(s: State, mut v: ui.View<Msg>, at: Visit, stamp: u64, width: f32) {
+    let matches = ob_mention_matches_for_state(s)
+    if matches.is_empty() { return }
+    let .Some(trig) = ob_mention_trigger(s.bot.draft) else { return }
+    let cur = s.bot.trigger_cursor % matches.len()
+    let card = ob_card_style(mut v, OB_CARD_SURFACE, 10.0)
+    let heading = medium_style(mut v, 11.5, MUTED)
+    let row_hit = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()), hover_bg: .Some(rgb(WASH)), pressed_bg: .Some(rgb(ACTIVE)),
+        color: .Some(ui.Color.clear()), font: font(1.0, false), radius: 7.0, pad: ui.Insets.zero()
+    })
+    let top_row_hit = v.style(ui.Style {
+        bg: .Some(rgb(OB_PROGRESS_BG)), hover_bg: .Some(rgb(0xdce8ff)), pressed_bg: .Some(rgb(OB_PROGRESS_BORDER)),
+        border_w: 1.0, border: .Some(rgb(OB_PROGRESS_BORDER)),
+        color: .Some(ui.Color.clear()), font: font(1.0, false), radius: 7.0, pad: ui.Insets.zero()
+    })
+    let esc_cap = v.style(ui.Style {
+        bg: .Some(rgb(PAPER)), hover_bg: .Some(rgb(WASH)), pressed_bg: .Some(rgb(ACTIVE)),
+        border_w: 1.0, border: .Some(rgb(LINE)), color: .Some(rgb(MUTED)),
+        font: md_font(.Code, 10.5, true), radius: 5.5, pad: ui.Insets.xy(6.5, 2.5)
+    })
+    let keycap_box = v.style(ui.Style {
+        bg: .Some(rgb(PAPER)), border_w: 1.0, border: .Some(rgb(0xd0d7e2)), radius: 5.0
+    })
+    let keycap_ink = v.style(ui.Style {
+        color: .Some(rgb(OB_PROGRESS_FG)), font: md_font(.Code, 10.5, true)
+    })
+    v.col("mention-picker", ui.Box { w: .Fill, style: card, pad: ui.Insets.xy(10.0, 8.0), gap: 4.0 }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+            v.text("label", if trig.query.is_empty() { "Mention a teammate · ↑↓ to select" } else { "Teammates matching @${trig.query}" }, heading)
+            v.space()
+            v.button_styled("dismiss", "Esc", esc_cap, .Bot(at, stamp, .Mention(.Dismiss)))
+            v.describe(0u8, "Dismiss teammate mention picker (Escape)")
+        }
+        for k in 0..matches.len() {
+            let bi = matches[k]
+            let bot = s.fleet[bi]
+            let selected = k == cur
+            let role_txt = if !bot.skills.is_empty() {
+                "${ob_skill_display_name(bot.skills[0])} · ${bot.skills.len()} ${if bot.skills.len() == 1 { "skill" } else { "skills" }}"
+            } else if !bot.soul.trim().is_empty() {
+                ob_trim_words(bot.soul.replace("\n", " "), 72)
+            } else { "Teammate · Ready to consult" }
+            let room = std.num.max(80.0, width - (if selected { 180.0 } else { 116.0 }))
+            v.stack("mention-${bi}", ui.Box { w: .Fill, h: .Fixed(40.0) }) { mut v =>
+                v.button_box("pick", "Mention ${bot.name}", .Fill, .Fill, if selected { top_row_hit } else { row_hit }, .Bot(at, stamp, .Mention(.Apply(bi))))
+                v.describe(if selected { ui.SELECTED } else { ui.SELECTABLE }, "Insert @${bot.name}: ${role_txt}")
+                v.row("content", ui.Box { h: .Fill, align: .Center, gap: 9.0, pad: ui.Insets.xy(9.0, 0.0) }) { mut v =>
+                    v.decorative()
+                    fleet_face(s, mut v, bi, 24.0)
+                    let handle_col = mention_ink(s, "@${bot.name}") ?? OB_PROGRESS_FG
+                    v.text("handle", "@${bot.name}", label_style(mut v, 12.5, handle_col, true))
+                    v.text("role", fit(mut v, role_txt, std.num.max(40.0, room - 100.0), 12.0, false), label_style(mut v, 12.0, if selected { BODY } else { MUTED }, false))
+                    if selected {
+                        v.space()
+                        v.row("tab-cap", ui.Box { w: .Hug, align: .Center, pad: ui.Insets.xy(6.0, 2.0), style: keycap_box }) { mut v =>
+                            v.text("tab-hint", "Tab ⇥", keycap_ink)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

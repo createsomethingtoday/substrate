@@ -1,0 +1,62 @@
+namespace substrate
+
+test "device status picker displays independent Mac permissions without opening a chat" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for size in [(550u64,460u64),(1120u64,740u64)] {
+            let (w,h) = size
+            let s = fleet_picker_fixture()
+            let cmds = ui.Cmds.new<Msg>()
+            s.ctx_default = true
+            on(mut s,.Fleet(.Tab(4)),mut cmds)
+            let reader = ui.key("fleet").child("reader")
+            let page = reader.child("page-0-4-0")
+            let panel = page.child("device-status")
+            let refresh = panel.child("header").child("refresh")
+            let scene = ui.Scene.open<Msg>(4096,w.to_f32(),h.to_f32())
+            scene.prefer(.Instant)
+            frame(mut scene,s)
+            assert scene.rect_of(panel).is_none()
+            on(mut s,.Fleet(.Host),mut cmds)
+            assert s.memory.host
+            for state in [(false,true,true),(true,false,false),(true,true,false),(true,false,true),(true,true,true)] {
+                let (checked,screen,pointer) = state
+                s.device_status.checked = checked
+                s.device_status.capture = screen
+                s.device_status.pointer = pointer
+                scene.invalidate()
+                frame(mut scene,s)
+                assert inside_output(scene,page,refresh)
+                assert native_label(scene,panel.child("screen").child("name"))=="Screen Recording"
+                assert native_label(scene,panel.child("pointer").child("name"))=="Accessibility"
+                assert native_label(scene,panel.child("screen").child("status"))==(if !checked {"Not checked"} else if screen {"Available"} else {"Unavailable"})
+                assert native_label(scene,panel.child("pointer").child("status"))==(if !checked {"Not checked"} else if pointer {"Available"} else {"Unavailable"})
+                assert native_label(scene,refresh)==(if checked {"Recheck"} else {"Check access"})
+                assert inside_output(scene,reader,reader.child("chat-actions").child("continue"))
+                if checked && screen && pointer {assert capture(s,"plan/device-status-allowed",w,h)}
+                if checked && !screen && !pointer {assert capture(s,"plan/device-status-missing",w,h)}
+            }
+            assert click(mut scene,mut s,refresh)
+            assert s.memory.host && !s.fleet_session && s.bot.requests==0
+        }
+    }
+}
+
+test "device status picker ignores stale refresh after disabling Mac or starting chat" {
+    let s = fleet_picker_fixture()
+    let cmds = ui.Cmds.new<Msg>()
+    s.ctx_default = true
+    on(mut s,.Fleet(.Tab(4)),mut cmds)
+    on(mut s,.Fleet(.RefreshDevice),mut cmds)
+    assert !s.device_status.pending
+    on(mut s,.Fleet(.Host),mut cmds)
+    assert s.device_status.pending && device_status_visible(s)
+    s.device_status = DeviceStatus {checked:true,capture:true,pointer:true}
+    on(mut s,.Fleet(.RefreshDevice),mut cmds)
+    assert s.device_status.pending
+    on(mut s,.Fleet(.Host),mut cmds)
+    assert !s.device_status.pending && !s.device_status.checked
+    on(mut s,.Fleet(.Continue),mut cmds)
+    on(mut s,.Fleet(.RefreshDevice),mut cmds)
+    assert s.fleet_session && s.memory.ctx_only && !s.device_status.pending && !device_status_visible(s)
+}

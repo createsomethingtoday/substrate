@@ -1,0 +1,100 @@
+namespace substrate
+
+const MAX_SPACES: u64 = 64
+
+// Mirror Orca's 64 UTF-16 unit limit and disallow control characters.
+fn valid_name(name: str) -> bool { single_line(name, 64) }
+
+fn single_line(name: str, limit: u64) -> bool {
+    if name.is_empty() || name != name.trim() { return false }
+    let units = 0u64
+    for ch in name.chars() {
+        if ch < 32 || (ch >= 127 && ch <= 159) { return false }
+        units += if ch > 65535 { 2 } else { 1 }
+        if units > limit { return false }
+    }
+    true
+}
+
+fn valid_members(d: Desk, kind: Kind, members: [str]) -> bool {
+    if kind != .Group { return members.is_empty() }
+    if members.is_empty() || members.len() > 32 { return false }
+    let seen: Vec<str> = []
+    for key in members {
+        let .Some(i) = space_index(d, key) else { return false }
+        if d.spaces[i].entry.kind != .Bot || seen.contains(key) || !key.starts_with("local/") { return false }
+        seen.push(key.clone())
+    }
+    true
+}
+
+fn validate_entry(d: Desk, kind: Kind, title: str, members: [str], except_key: str) -> str {
+    if !valid_name(title) { return "Use a name of 1–64 characters on one line." }
+    if !valid_members(d, kind, members) { return "Select 1–32 local bots." }
+    for space in d.spaces {
+        if space.entry.key != except_key && space.entry.key.starts_with("local/") && std.text.ascii_lower_str(space.entry.name) == std.text.ascii_lower_str(title) {
+            return "That name is already in use on Local Mac."
+        }
+    }
+    ""
+}
+
+fn add_space(mut d: Desk, kind: Kind, name: str, members: [str]) -> str {
+    if d.spaces.len() >= MAX_SPACES { return "The local catalog is full." }
+    let title = name.trim()
+    let error = validate_entry(d, kind, title, members, "")
+    if !error.is_empty() { return error }
+    let key = "local/new-${d.spaces.len()}"
+    let summary = match kind { .Bot => "Local bot", .Group => "Local group", .Project => "Local workspace" }
+    let space = Space { entry: Entry { key: key.clone(), name: title.clone(), kind, summary, color: 0x3d6471 } }
+    for member in members { space.members.push(member.clone()) }
+    space.chats.push(Chat {})
+    d.active = d.spaces.len()
+    d.spaces.push(move space)
+    if kind == .Group { toggle_group(mut d, key) }
+    ""
+}
+
+struct Form {
+    visible: bool = false
+    edit: bool = false
+    kind: Kind = .Bot
+    name: str = ""
+    members: Vec<str> = []
+}
+
+fn toggle_member(mut form: Form, key: str) {
+    for n in 0..form.members.len() {
+        if form.members[n] == key {
+            let _ = form.members.remove(n) ?? ""
+            return
+        }
+    }
+    form.members.push(key.clone())
+}
+
+fn save_form(mut s: State) {
+    if !s.form.visible { return }
+    let before = current(s.desk)
+    let title = s.form.name.trim()
+    let kind = s.form.kind
+    if s.form.edit {
+        let i = s.desk.active
+        let key = s.desk.spaces[i].entry.key.clone()
+        if !key.starts_with("local/") || kind != s.desk.spaces[i].entry.kind { return }
+        s.notice = validate_entry(s.desk, kind, title, s.form.members, key)
+        if !s.notice.is_empty() { return }
+        s.desk.spaces[i].entry.name = title.clone()
+        s.desk.spaces[i].members = s.form.members.clone()
+    } else {
+        s.notice = add_space(mut s.desk, kind, title, s.form.members)
+        if !s.notice.is_empty() { return }
+        remember(mut s, before)
+    }
+    s.panel = if kind == .Project { .Projects } else { .Bots }
+    s.review = .None
+    s.log = .None
+    s.form = Form {}
+    s.dirty = true
+    reset_search(mut s)
+}

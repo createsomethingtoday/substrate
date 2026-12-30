@@ -1,0 +1,62 @@
+namespace substrate
+
+fn graph_excerpt_check(body:str) -> Vec<str> {
+    let parts=graph_excerpts(body)
+    assert !parts.is_empty()
+    assert std.text.join(parts,"")==body
+    for part in parts {
+        assert !part.is_empty() && part.len()<=480
+        // Iterating decoded scalars also exercises valid Unicode boundaries.
+        let bytes=0u64
+        for c in part.chars() {bytes+=if c<128 {1u64} else if c<2048 {2u64} else if c<65536 {3u64} else {4u64}}
+        assert bytes==part.len()
+    }
+    move parts
+}
+
+test "graph excerpts preserve complete answers and prefer paragraph line word breaks" {
+    let short="  Exact text.\n\nSecond paragraph.\n"
+    assert graph_excerpt_check(short)==[short]
+    let paragraph="${std.text.repeat("p",220)}\n\n${std.text.repeat("q",400)}"
+    assert graph_excerpt_check(paragraph)[0]=="${std.text.repeat("p",220)}\n\n"
+    let lines="${std.text.repeat("l",220)}\n${std.text.repeat("q",400)}"
+    assert graph_excerpt_check(lines)[0]=="${std.text.repeat("l",220)}\n"
+    let words="${std.text.repeat("w",220)} ${std.text.repeat("q",400)}"
+    assert graph_excerpt_check(words)[0]=="${std.text.repeat("w",220)} "
+    let _=graph_excerpt_check(std.text.repeat("long answer ",3000))
+    let _=graph_excerpt_check(std.text.repeat("x",65536))
+}
+
+test "graph excerpts cap UTF8 bytes without losing emoji combining marks or CJK" {
+    let _=graph_excerpt_check(std.text.repeat("🙂",400))
+    let _=graph_excerpt_check("${std.text.repeat("a",479)}🙂${std.text.repeat("漢é",200)}")
+    let _=graph_excerpt_check(std.text.repeat("漢字 café 🙂\n\n",100))
+}
+
+test "graph excerpts reject unsafe original even beyond first chunk" {
+    assert graph_excerpts("").is_empty()
+    assert graph_excerpts(std.text.repeat("x",65537)).is_empty()
+    let prefix=std.text.repeat("safe ordinary text ",100)
+    for unsafe in ["authorization: fixture","password=fixture","ghp_fixture","\u{0}","\u{7}","\u{7f}","\u{85}","\u{202e}","\u{2066}","\u{200f}","\u{61c}"] {
+        assert graph_excerpts("${prefix}${unsafe}").is_empty()
+    }
+}
+
+
+test "graph excerpts keep complete sentences before word or line fallback" {
+    let first="Retry upload is clearer than Retry because it tells people exactly what will happen when they select the button. Retry alone depends on nearby text to explain what failed, which can be confusing when several actions are available. Naming the upload removes that uncertainty and helps people decide whether to try again. It also makes the button easier to understand for people who use screen readers and navigate between controls without reading the surrounding message. "
+    let tail="For an upload action, the label should make the next step clear without requiring the reader to infer it."
+    let parts=graph_excerpt_check("${first}${tail}")
+    assert parts[0]==first
+    assert parts[1]==tail
+    let sentence="${std.text.repeat("a",200)}. "
+    let wrapped="${sentence}${std.text.repeat("b",180)}\n${std.text.repeat("c",180)}."
+    assert graph_excerpt_check(wrapped)[0]==sentence
+    let quoted="${std.text.repeat("a",200)}!\" "
+    assert graph_excerpt_check("${quoted}${std.text.repeat("b",400)}")[0]==quoted
+    let exact="${std.text.repeat("a ",239)}a."
+    assert graph_excerpt_check("${exact} Next sentence.")[0]==exact
+    let cjk="${std.text.repeat("漢",70)}。"
+    assert graph_excerpt_check("${cjk}${std.text.repeat("字",180)}")[0]==cjk
+    let _=graph_excerpt_check("${std.text.repeat("overlong ",100)}end.")
+}

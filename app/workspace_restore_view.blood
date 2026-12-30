@@ -1,0 +1,50 @@
+namespace substrate
+
+fn restore_rows(s:State,mut v:ui.View<Msg>) {
+    let avatar = if v.width()<700.0 {36.0f32} else {42.0f32}
+    let size = if v.width()<700.0 {14.0f32} else {15.5f32}
+    let title = label_style(mut v,size,INK,true)
+    let meta = label_style(mut v,13.0,0x4d5864,false)
+    let quiet = v.style(ui.Style {color:.Some(rgb(MUTED)),hover_bg:.Some(rgb(WASH)),pressed_bg:.Some(rgb(ACTIVE)),
+        radius:6.0,font:font(13.0,false),pad:ui.Insets.xy(8.0,5.0)})
+    let stamp = s.service_token
+    v.col("recovery",ui.Box {gap:8.0,pad:ui.Insets.xy(0.0,if v.height()<560.0 {2.0} else {14.0})}) {mut v =>
+        v.text("title","Previous workspace",title)
+        v.text_box("detail","Review a tab before connecting. Nothing is sent automatically.",.Fill,.Hug,meta)
+        for n in 0..s.recovery.previous.items.len() {
+            if s.recovery.removed.contains(n) {continue}
+            let item = s.recovery.previous.items[n]
+            let owner = restore_owner(s,item.key)
+            let name = if owner is .Some(i) {s.fleet[i].name.clone()} else {"Bot unavailable"}
+            let kind = if item.id.is_empty() {"New chat"} else {"Saved chat"}
+            let draft = if item.draft.is_empty() {""} else {" · Draft"}
+            let status = if item.interrupted {"Interrupted"} else {""}
+            separator(mut v,"divider-${n}",false)
+            let hot = v.is_hovered(v.scope_id().child("restore-${n}").child("review"))
+            let lift = v.spring("review-${n}",if hot {1.0} else {0.0},motion.SWIFT)
+            let review = v.style(ui.Style {bg:.Some(motion_mix(0xeff5ff,0xd6e7ff,lift)),color:.Some(motion_mix(LINK,0x104381,lift)),
+                radius:7.0,font:font(13.0,true),pressed_bg:.Some(rgb(ACTIVE)),pad:ui.Insets.xy(12.0,7.0)})
+            let wash = v.style(ui.Style {bg:.Some(motion_mix(PAPER,0xf4f8fe,lift)),radius:8.0})
+            v.row("restore-${n}",ui.Box {align:.Center,gap:10.0,style:wash,pad:ui.Insets.xy(5.0,if v.height()<560.0 {3.0} else {3.5})}) {mut v =>
+                if owner is .Some(i) {fleet_face(s,mut v,i,avatar)}
+                v.col("info",ui.Box {w:.Fill,gap:2.0}) {mut v =>
+                    v.row("identity",ui.Box {gap:9.0,align:.Center}) {mut v =>
+                        v.text("name",fit(mut v,name,if v.width()<700.0 {116.0} else {218.0},size,true),title)
+                        if item.interrupted {v.text("interrupted",status,label_style(mut v,12.5,ALERT,true))}
+                    }
+                    v.text_box("meta","Tab ${n+1} · ${kind}${draft}",.Fill,.Hug,meta)
+                }
+                if s.recovery.confirm == .Some(n) {
+                    v.button_styled("cancel","Keep",quiet,.Restore(stamp,n,.Cancel))
+                    v.button_styled("confirm","Forget tab & draft",quiet,.Restore(stamp,n,.Confirm))
+                } else {
+                    v.button_styled("forget","Forget",quiet,.Restore(stamp,n,.Forget))
+                    if owner.is_some() {
+                        v.button_styled("review","Review",review,.Restore(stamp,n,.Review))
+                        v.describe(0u8,"Review previous tab ${n+1} with ${name}${draft} ${status}")
+                    }
+                }
+            }
+        }
+    }
+}

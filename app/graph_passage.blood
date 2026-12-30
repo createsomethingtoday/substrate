@@ -1,0 +1,77 @@
+namespace substrate
+
+enum PassageOp { Open, Previous, Next, Add, Close }
+
+fn passage_fits(draft:str) -> bool {
+    draft.len()<=MAX_INPUT && detail_text_valid(draft) && harness_shareable(draft)
+}
+
+fn graph_return_pin(s:State) -> str {
+    let .Some(i)=graph_return_parent(s) else {return ""}
+    let body=s.bot.lines[s.bot.lines.len()-1].body
+    if !detail_text_valid(body) || !passage_fits(graph_return_draft(s,i,body,false)) {return ""}
+    passage_pin(s,i)
+}
+
+// The visible page, child answer and parked draft must all still match.
+fn passage_action(mut s:State,pin:str,page:u64,op:PassageOp,mut cmds:ui.Cmds<Msg>) {
+    if pin.is_empty() || passage_source(s)!=pin {return}
+    let chunks=graph_excerpts(s.bot.lines[s.bot.lines.len()-1].body)
+    if page>=chunks.len() {return}
+    if op is .Open {
+        if page!=0 || s.bot.passage==pin {return}
+        s.bot.passage=pin.clone()
+        s.bot.passage_page=0
+    } else {
+        if s.bot.passage!=pin || s.bot.passage_page!=page {return}
+        if op is .Previous && page>0 {s.bot.passage_page-=1}
+        if op is .Next && page+1<chunks.len() {s.bot.passage_page+=1}
+        if op is .Close {s.bot.passage="";s.bot.passage_page=0}
+        if op is .Add {apply_passage(mut s,chunks[page].clone(),true,mut cmds);return}
+    }
+    s.refresh=true
+}
+
+fn passage_view(s:State,mut v:ui.View<Msg>,small:bool) {
+    let b=s.bot
+    let parent=shorten(graph_return_name(s),18)
+    let .Some(i)=graph_return_parent(s) else {return}
+    let pin=passage_pin(s,i)
+    let body=b.lines[b.lines.len()-1].body
+    let button=action_style(mut v,WASH,LINK,12.5,true)
+    let at=current(s.desk)
+    let stamp=s.service_token
+    if b.passage!=pin {
+        let fits=detail_text_valid(body) && passage_fits(graph_return_draft(s,i,body,false))
+        if fits {
+            v.button_styled("return-answer","Add reply to ${parent}’s draft",button,.Bot(at,stamp,.GraphReturn(pin.clone())))
+            v.describe(0u8,"Return with the latest answer. Your existing draft stays intact. Nothing is sent.")
+        }
+        if (!fits || body.len()>480) && !graph_excerpts(body).is_empty() {
+            let label=if fits {"Choose a passage"} else {"Choose a passage for the draft"}
+            v.button_styled("review-excerpts",label,button,.Bot(at,stamp,.Passage(pin,0,.Open)))
+        }
+        return
+    }
+    let chunks=graph_excerpts(body)
+    let page=b.passage_page
+    if page>=chunks.len() {return}
+    let piece=chunks[page]
+    let fits=!piece.trim().is_empty() && passage_fits(graph_return_draft(s,i,piece,true))
+    let quiet=label_style(mut v,12.0,MUTED,true)
+    let normal=label_style(mut v,if small {13.0} else {15.0},BODY,false)
+    v.col("excerpt-panel",ui.Box {w:.Fill,gap:6.0,pad:ui.Insets.xy(10.0,8.0),style:surface(mut v,CHROME,10.0)}) {mut v =>
+        v.text("title","Passage ${page+1} of ${chunks.len()} · For ${parent}’s draft",quiet)
+        v.scroll("passage-${b.session}-${b.completions}-${page}",ui.Box {h:.Fixed(if small {129.0} else {175.0}),w:.Fill}) {mut v =>
+            v.text_box("text",piece,.Fill,.Hug,normal)
+        }
+        if !fits {v.text("limit","Shorten the original draft to make room.",quiet)}
+        v.row("controls",ui.Box {w:.Fill,gap:6.0,align:.Center}) {mut v =>
+            if page>0 {v.button_styled("previous","Previous",button,.Bot(at,stamp,.Passage(pin.clone(),page,.Previous)))}
+            if page+1<chunks.len() {v.button_styled("next","Next",button,.Bot(at,stamp,.Passage(pin.clone(),page,.Next)))}
+            v.space()
+            v.button_styled("close","Close",button,.Bot(at,stamp,.Passage(pin.clone(),page,.Close)))
+            if fits {v.button_styled("add","Add to draft",action_style(mut v,INK,PAPER,12.5,true),.Bot(at,stamp,.Passage(pin.clone(),page,.Add)))}
+        }
+    }
+}

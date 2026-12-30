@@ -1,0 +1,85 @@
+namespace substrate
+
+struct OutputPayload {
+    head: str
+    byte_length: u64
+    digest: str
+    truncated: bool
+}
+
+fn output_digest(text: str) -> str {
+    std.enc.hex_str_in(std.crypto.sha256(text),.Lower)
+}
+
+fn output_marker(bytes: u64) -> str {
+    "\n… output truncated when saved, ${bytes} bytes in total …\n"
+}
+
+const OUTPUT_RUNNING: u64 = 16384
+const OUTPUT_TERMINAL: u64 = 65536
+
+fn output_head(text: str, running: bool) -> str {
+    let limit = if running { OUTPUT_RUNNING } else { OUTPUT_TERMINAL }
+    if text.len() <= limit { return text.clone() }
+    if running { return text[0..text.floor_char_boundary(limit)].clone() }
+    let marker = output_marker(text.len())
+    let half = (limit - marker.len()) / 2
+    let tail = text.len() - half
+    while !text.is_char_boundary(tail) { tail += 1 }
+    let head = text[0..text.floor_char_boundary(half)].clone()
+    head.push(marker)
+    head.push(text[tail..text.len()])
+    move head
+}
+
+fn cap_output(text: str, running: bool) -> OutputPayload {
+    let limit = if running { OUTPUT_RUNNING } else { OUTPUT_TERMINAL }
+    OutputPayload { head:output_head(text,running), byte_length:text.len(),
+        digest:output_digest(text), truncated:text.len() > limit }
+}
+
+fn valid_output(saved: OutputPayload, running: bool) -> bool {
+    if saved.digest.len() != 64 { return false }
+    for i in 0..64u64 {
+        let b = saved.digest.byte(i)
+        if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) { return false }
+    }
+    if !saved.truncated {
+        // Previous journal revisions may have retained a terminal output whole.
+        return (!running || saved.head.len() <= OUTPUT_RUNNING) && saved.head.len() == saved.byte_length && output_digest(saved.head) == saved.digest
+    }
+    if running {
+        return saved.byte_length > OUTPUT_RUNNING && saved.head.len() <= OUTPUT_RUNNING && saved.head.len() >= OUTPUT_RUNNING - 3
+    }
+    if saved.byte_length <= OUTPUT_TERMINAL || saved.head.len() > OUTPUT_TERMINAL { return false }
+    let marker = output_marker(saved.byte_length)
+    let half = (OUTPUT_TERMINAL - marker.len()) / 2
+    // The inserted marker is near the midpoint; literal copies in either edge
+    // are ordinary source text and do not invalidate the payload.
+    for deficit in 0..4u64 {
+        let at = half - deficit
+        if at <= saved.head.len() && saved.head.is_char_boundary(at) && std.text.matches_at(saved.head,at,marker) {
+            let end = at + marker.len()
+            if end <= saved.head.len() {
+                let tail = saved.head.len() - end
+                if tail <= half && tail + 3 >= half { return true }
+            }
+        }
+    }
+    return false
+}
+
+// Orca first compares JavaScript string lengths, which are UTF-16 units.
+// Near the byte cap, the inserted marker can exceed the replaced middle
+// in those units. Keep that negative case even with matching bytes.
+fn output_units(text: str) -> u64 {
+    let units = 0u64
+    for ch in text.chars() { units += if ch > 65535 { 2 } else { 1 } }
+    units
+}
+
+fn verified_whole(saved: OutputPayload, running: bool, text: str) -> bool {
+    if running || !valid_output(saved, running) || text.len() != saved.byte_length || output_digest(text) != saved.digest { return false }
+    if !saved.truncated { return saved.head == text }
+    output_units(text) >= output_units(saved.head) && output_head(text,false) == saved.head
+}

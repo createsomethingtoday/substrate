@@ -1,0 +1,27 @@
+namespace substrate
+
+test "inventory leaf names reject traversal and ambiguous manifest rows" {
+    for s in ["",".","..","../x","x/y","a b","a\nb","a\\b"] { assert !inv_leaf(s) }
+    for s in ["main.blood","package.lock","frame-01.png",".blood"] { assert inv_leaf(s) }
+}
+test "inventory recognizes forbidden implementation helpers and frames" {
+    for s in ["helper.py","helper.mjs","test.sh","x.ts","x.rs"] { assert inv_forbidden(s) }
+    assert !inv_forbidden("inventory.blood")
+    assert inv_frame("x.png") && inv_frame("x.bgra")
+    assert !inv_frame("x.png.txt")
+}
+
+test "review inventory separates both account results from synthetic frames at every size" {
+    let first = review_names(false)
+    let full = review_names(true)
+    assert first.len() == 108 && full.len() == 111
+    let previous = ""
+    for name in full {
+        assert inv_leaf(name) && name != previous && name.ends_with(".png")
+        assert first.contains(name) == !name.starts_with("account-test")
+        previous = name.clone()
+    }
+    assert full.contains("bot-workspace-550x460.png") && full.contains("bot-checked-1120x740.png")
+    assert full.contains("synthetic-missing-550x460.png")
+    assert full.contains("account-test-550x460.png") && first.contains("first-unconfirmed-1120x740.png")
+}

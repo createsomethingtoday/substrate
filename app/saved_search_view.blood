@@ -1,0 +1,576 @@
+namespace substrate
+
+fn saved_msg(move op:SavedAction) -> Msg { .Fleet(.HistorySearch(move op)) }
+
+fn saved_plural(n:u64, one:str, many:str) -> str {
+    if n == 1 { "1 ${one}" } else { "${n} ${many}" }
+}
+
+fn saved_title_match(mut v:ui.View<Msg>, title:str, term:str, max_w:f32, strong:ui.StyleId) {
+    let shown = saved_fit_words(mut v, title, max_w, 13.5, true)
+    let spans = saved_multi_spans(shown, term)
+    if spans.is_empty() {
+        v.text("name", shown, strong)
+        return
+    }
+    let hi = label_style(mut v, 13.5, OB_PROGRESS_FG, true)
+    v.row("name", ui.Box { w:.Hug, align:.Center }) { mut v =>
+        let cur = 0u64
+        for k in 0..spans.len() {
+            let (pos, mlen) = spans[k]
+            if pos > cur {
+                v.text("t-pre-${k}", shown[cur..pos].clone(), strong)
+            }
+            v.text("t-hit-${k}", shown[pos..pos + mlen].clone(), hi)
+            cur = pos + mlen
+        }
+        if cur < shown.len() {
+            v.text("t-tail", shown[cur..shown.len()].clone(), strong)
+        }
+    }
+}
+
+fn saved_workspace_row(s:State, mut v:ui.View<Msg>, h:WorkspaceSearchHit, idx:u64, term:str, content_w:f32, featured:bool = false) {
+    let hover = v.is_hovered(v.scope_id().child("ws-${idx}").child("open"))
+    let wash = std.num.clamp(v.spring("ws-wash-${idx}", if hover {1.0} else {0.0}, motion.SWIFT), 0.0, 1.0)
+    let base_bg = if featured { 0xf5f9ffu32 } else { PAPER }
+    let hover_bg_c = if featured { 0xebf3ffu32 } else { CHROME }
+    let style = v.style(ui.Style {
+        bg:.Some(motion_mix(base_bg, hover_bg_c, wash)), pressed_bg:.Some(rgb(ACTIVE)),
+        border_w:if featured { 1.0 } else { 0.0 }, border:if featured { .Some(rgb(0xdbeafe)) } else { .None },
+        radius:9.0, pad:ui.Insets.zero(), color:.Some(ui.Color.clear()), font:font(1.0, false)
+    })
+    let strong = label_style(mut v, 13.5, INK, true)
+    let meta = label_style(mut v, 12.0, MUTED, false)
+    let badge_label = match h.kind {
+        .OpenChat => "Open chat"
+        .Skill => "Skill"
+        .MemoryRule => "Memory"
+        .Automation => "Automation"
+    }
+    let (bfg, bbg, bbd) = match h.kind {
+        .OpenChat => (OB_PROGRESS_FG, OB_PROGRESS_BG, OB_PROGRESS_BORDER)
+        .Skill => (OB_PROGRESS_FG, OB_PROGRESS_BG, OB_PROGRESS_BORDER)
+        .MemoryRule => (OB_SUCCESS_FG, OB_SUCCESS_BG, OB_SUCCESS_BORDER)
+        .Automation => (OB_WARNING_FG, OB_WARNING_BG, OB_WARNING_BORDER)
+    }
+    let action = match h.kind {
+        .OpenChat => saved_msg(.OpenLiveChat(h.session))
+        .Skill => saved_msg(.OpenSkill(h.bot_index ?? 0u64, h.skill_index))
+        .MemoryRule => saved_msg(.OpenMemory)
+        .Automation => saved_msg(.OpenAutomation(h.job_id.clone()))
+    }
+    let icon = match h.kind {
+        .OpenChat => "bubble.left"
+        .Skill => "book"
+        .MemoryRule => "bookmark"
+        .Automation => "clock"
+    }
+    let tile_st = v.style(ui.Style { bg:.Some(rgb(bbg)), border_w:1.0, border:.Some(rgb(bbd)), radius:9.0 })
+    v.stack("ws-${idx}", ui.Box { w:.Fill, h:.Fixed(64.0) }) { mut v =>
+        v.button_box("open", "${badge_label}: ${h.title}", .Fill, .Fill, style, move action)
+        v.describe(0u8, "${h.title} · ${h.subtitle} · ${h.excerpt}")
+        v.row("content", ui.Box { align:.Center, h:.Fill, gap:10.0, pad:ui.Insets.xy(10.0, 0.0) }) { mut v =>
+            v.decorative()
+            if h.kind == .OpenChat && h.bot_index is .Some(bi) && bi < s.desk.spaces.len() {
+                fleet_face(s, mut v, bi, 34.0)
+            } else {
+                v.col("icon-box", ui.Box { w:.Fixed(34.0), h:.Fixed(34.0), align:.Center, justify:.Center, style:tile_st }) { mut v =>
+                    workspace_icon(mut v, icon, 18.0, bfg)
+                }
+            }
+            v.col("text", ui.Box { w:.Fill, gap:4.0 }) { mut v =>
+                v.row("header", ui.Box { align:.Center, gap:7.0 }) { mut v =>
+                    saved_title_match(mut v, h.title, term, std.num.max(90.0, content_w - 250.0), strong)
+                    v.row("kind-pill", ui.Box { w:.Hug, style:surface(mut v, bbg, 5.5), pad:ui.Insets.xy(6.0, 1.5) }) { mut v =>
+                        v.text("k", badge_label, medium_style(mut v, 10.5, bfg))
+                    }
+                    v.space()
+                    v.text("sub", fit(mut v, h.subtitle, std.num.max(80.0, content_w * 0.34), 11.5, false), meta)
+                }
+                saved_match(mut v, h.excerpt, term, std.num.max(120.0, content_w - 92.0))
+            }
+            v.system_symbol("next", "chevron.right", 16.0, 12.0, 2, .Color(motion_mix(if featured { OB_PROGRESS_FG } else { MUTED }, OB_PROGRESS_FG, wash)))
+        }
+    }
+}
+
+fn saved_footer(mut v:ui.View<Msg>, compact:bool, left_primary:str, left_enter:str, right_note:str, show_nav:bool = false) {
+    separator(mut v, "foot-rule", false)
+    let cap_box = v.style(ui.Style { bg:.Some(rgb(OB_CARD_SURFACE)), border_w:1.0, border:.Some(rgb(LINE)), radius:5.0 })
+    let cap_txt = v.style(ui.Style { color:.Some(rgb(BODY)), font:md_font(.Code, 10.5, true) })
+    let hint_txt = label_style(mut v, 11.5, MUTED, false)
+    v.row("foot", ui.Box { align:.Center, gap:if compact { 8.0 } else { 12.0 }, pad:ui.Insets { top: 2.0 } }) { mut v =>
+        if !compact && show_nav {
+            v.row("k-nav", ui.Box { w:.Hug, align:.Center, gap:4.0 }) { mut v =>
+                v.row("up", ui.Box { w:.Hug, pad:ui.Insets.xy(4.5, 1.5), style:cap_box }) { mut v => v.text("t", "↑", cap_txt) }
+                v.row("dn", ui.Box { w:.Hug, pad:ui.Insets.xy(4.5, 1.5), style:cap_box }) { mut v => v.text("t", "↓", cap_txt) }
+                v.text("l", "Navigate", hint_txt)
+            }
+        }
+        if !left_enter.is_empty() {
+            v.row("k-ret", ui.Box { w:.Hug, align:.Center, gap:5.0 }) { mut v =>
+                v.row("cap", ui.Box { w:.Hug, pad:ui.Insets.xy(5.0, 1.5), style:cap_box }) { mut v => v.text("t", "↵", cap_txt) }
+                v.text("l", left_enter, hint_txt)
+            }
+        }
+        v.row("k-esc", ui.Box { w:.Hug, align:.Center, gap:5.0 }) { mut v =>
+            v.row("cap", ui.Box { w:.Hug, pad:ui.Insets.xy(5.5, 1.5), style:cap_box }) { mut v => v.text("t", "Esc", cap_txt) }
+            v.text("l", left_primary, hint_txt)
+        }
+        v.space()
+        v.text("privacy", right_note, label_style(mut v, 11.5, MUTED, false))
+    }
+}
+
+fn saved_view(s:State,mut v:ui.View<Msg>) {
+    let p = s.saved
+    let compact = v.width() < 680.0 || v.height() < 560.0
+    let shell_pad = if compact { 10.0f32 } else { std.num.max(24.0, (v.width() - 820.0) * 0.5) }
+    let card_pad_x = if compact { 12.0f32 } else { 24.0f32 }
+    let content_w = v.width() - 2.0 * shell_pad - 2.0 * card_pad_x
+    let title = label_style(mut v, if compact { 17.5 } else { 19.0 }, INK, true)
+    let strong = label_style(mut v, 14.0, INK, true)
+    let meta = label_style(mut v, 12.5, MUTED, false)
+    let body = label_style(mut v, 14.0, BODY, false)
+    let spare = v.style(ui.Style {bg:.Some(rgb(PAPER)),hover_bg:.Some(rgb(WASH)),pressed_bg:.Some(rgb(ACTIVE)),border_w:1.0,border:.Some(rgb(OB_NEUTRAL_BORDER)),color:.Some(rgb(INK)),font:font(12.5,true),radius:7.0,pad:ui.Insets.xy(11.0,5.5)})
+    let main = bot_primary(mut v)
+    let input = v.style(ui.Style {
+        bg:.Some(rgb(OB_CARD_SURFACE)),border_w:1.0,border:.Some(rgb(LINE)),
+        color:.Some(rgb(if p.query.is_empty() {0x7c828d} else {INK})),
+        font:font(14.0,false),radius:9.0,
+        pad:ui.Insets { left: 32.0, right: 10.0, top: 7.0, bottom: 7.0 },
+        caret_ink:.Some(rgb(OB_PROGRESS_FG))
+    })
+    let card = v.style(ui.Style {bg:.Some(rgb(PAPER)),border_w:1.0,border:.Some(rgb(LINE)),radius:if compact {10.0} else {13.0},shadow_dy:2.0,shadow_blur:10.0,shadow_alpha:0.05})
+
+    v.key(.Escape,ui.Mods {},saved_msg(.Back))
+    v.key(.Char(119u32),ui.Mods {cmd:true},saved_msg(.Back))
+    v.key(.Char(113u32),ui.Mods {cmd:true},.Quit)
+
+    let active_term = saved_active_term(p)
+    let arch_indices = saved_filtered_archive_indices(p)
+    let ws_all = saved_workspace_hits(s, active_term, p.bot_filter)
+    let n_saved = arch_indices.len()
+    let n_open = 0u64
+    let n_skills = 0u64
+    let n_mem = 0u64
+    for h in ws_all {
+        if h.kind == .OpenChat { n_open += 1 }
+        else if h.kind == .Skill { n_skills += 1 }
+        else { n_mem += 1 }
+    }
+    let total_all = n_saved + n_open + n_skills + n_mem
+
+    let shell = v.open_col("saved-shell", ui.Box {
+        h:.Fill,
+        pad:ui.Insets { left: shell_pad, right: shell_pad, top: if compact { 8.0 } else { 28.0 }, bottom: if compact { 8.0 } else { 24.0 } },
+        style:surface(mut v, if compact { PAPER } else { CHROME }, 0.0)
+    })
+    defer v.end(move shell)
+
+    v.col("saved", ui.Box {
+        h:.Fill,
+        pad:ui.Insets.xy(card_pad_x, if compact { 10.0 } else { 20.0 }),
+        gap:if compact { 7.0 } else { 10.0 },
+        style:if compact { surface(mut v, PAPER, 0.0) } else { card }
+    }) { mut v =>
+        // Pin focus scope directly to ui.key("saved") so all saved_search_tests IDs stay identical.
+        let card_index = v.open[v.open.len() - 1].to_u64()
+        v.decl.id[card_index] = ui.key("saved")
+
+        v.row("top",ui.Box {align:.Center,gap:8.0}) {mut v =>
+            v.text("title",if p.detail.is_some() {"Chat preview"} else {"Search"},title)
+            if p.detail.is_none() {
+                let pill_txt = if active_term.is_empty() { "Local · This Mac" }
+                    else if p.scanning { "Searching…" }
+                    else { saved_plural(total_all, "result", "results") }
+                v.row("count-pill", ui.Box { w:.Hug, style:surface(mut v, CHROME, 6.0), pad:ui.Insets.xy(7.5, 2.5) }) { mut v =>
+                    v.text("n", pill_txt, medium_style(mut v, 11.5, MUTED))
+                }
+            }
+            v.space()
+            v.button_styled("back",if p.detail.is_some() {"Back to results"} else {"Done"},spare,saved_msg(.Back))
+        }
+
+        if p.detail is .Some(at) {
+            let h = p.hits[at]
+            let name = s.fleet[h.index].name
+            v.row("who",ui.Box {align:.Center,gap:10.0}) {mut v =>
+                fleet_face(s,mut v,h.index,36.0)
+                v.col("meta", ui.Box { w:.Fill, gap:2.0 }) { mut v =>
+                    v.text_box("name","${name} · Turn ${h.line/2+1}",.Fill,.Hug,strong)
+                    v.text("sub", "Saved local archive · Previewing without sending", label_style(mut v, 11.5, MUTED, false))
+                }
+                v.button_styled("read","Open saved chat",main,saved_msg(.Read))
+            }
+            if !s.memory.resume.is_empty() || !s.memory.draft.is_empty() || s.fleet_skill.is_some() || s.memory.share {
+                let affected = if s.memory.draft.is_empty() {"chat setup"} else {"draft and chat setup"}
+                v.text_box("notice","Opening clears your ${affected}. Go back to keep changes.",.Fill,.Hug,label_style(mut v,13.0,ALERT,true))
+            }
+            separator(mut v,"divider",false)
+            let width = std.num.max(200.0, content_w - 36.0)
+            v.scroll("exchange-${at}",ui.Box {h:.Fill,gap:12.0}) {mut v =>
+                v.col("ask",ui.Box {w:.Fill,gap:6.0,pad:ui.Insets.xy(14.0,12.0),style:ob_card_style(mut v,OB_CARD_SURFACE,10.0)}) {mut v =>
+                    v.text("you","You",strong)
+                    saved_passage(mut v,p.question,p.term,h.line%2==0,width,body)
+                }
+                v.col("answer",ui.Box {w:.Fill,gap:6.0,pad:ui.Insets.xy(14.0,12.0),style:ob_card_style(mut v,PAPER,10.0)}) {mut v =>
+                    v.text("bot",name,strong)
+                    saved_passage(mut v,p.reply,p.term,h.line%2==1,width,body)
+                }
+            }
+            saved_footer(mut v, compact, "Back to results", "Open saved chat", "Saved local archive · Nothing sent to OpenAI", false)
+        } else {
+            v.stack("find-stack", ui.Box { w:.Fill, h:.Fixed(36.0) }) { mut v =>
+                v.row("find",ui.Box {w:.Fill,h:.Fill,align:.Center,gap:8.0}) {mut v =>
+                    let find_idx = v.open[v.open.len() - 1].to_u64()
+                    v.decl.id[find_idx] = ui.key("saved").child("find")
+                    v.field("query","Search chats, skills, memory, and automations",p.query,ui.FieldSpec {style:input,h:.Fixed(36.0)},{move q => saved_msg(.Edit(move q))})
+                    v.on_key(.Enter,ui.Mods {},saved_msg(.Run))
+                    if !p.query.is_empty() {
+                        v.button_styled("clear","Clear",spare,saved_msg(.Clear))
+                        v.describe(0u8,"Clear search and return to the search field")
+                    }
+                    v.button_styled("run","Search",main,saved_msg(.Run))
+                }
+                v.row("mark", ui.Box { h:.Fill, align:.Center, pad:ui.Insets { left: 10.0 } }) { mut v =>
+                    v.decorative()
+                    workspace_icon(mut v, "magnifyingglass", 17.0, MUTED)
+                }
+            }
+
+            // Scope filter tabs + Bot filter pills (ALL 5 scope pills rendered on both wide and compact!).
+            if !active_term.is_empty() || p.bot_filter.is_some() || p.scope != .All {
+                v.row("scopes", ui.Box { align:.Center, gap:if compact { 4.0 } else { 5.0 } }) { mut v =>
+                    let mem_lbl = if compact { "Memory" } else { "Memory & runs" }
+                    let px = if compact { 7.0f32 } else { 8.5f32 }
+                    let py = if compact { 3.5f32 } else { 4.0f32 }
+                    for pair in [(SearchScope.All, "All", total_all), (SearchScope.Saved, "Saved", n_saved), (SearchScope.Open, "Open", n_open), (SearchScope.Skills, "Skills", n_skills), (SearchScope.Memory, mem_lbl, n_mem)] {
+                        let (sc, lbl, cnt) = pair
+                        let chosen = p.scope == sc
+                        let pill_st = if chosen {
+                            v.style(ui.Style { bg:.Some(rgb(OB_PROGRESS_BG)), border_w:1.0, border:.Some(rgb(OB_PROGRESS_BORDER)), color:.Some(rgb(OB_PROGRESS_FG)), font:font(if compact { 11.5 } else { 12.0 }, true), radius:7.0, pad:ui.Insets.xy(px, py) })
+                        } else if cnt == 0 && sc != .All {
+                            v.style(ui.Style { bg:.Some(rgb(OB_CARD_SURFACE)), hover_bg:.Some(rgb(WASH)), pressed_bg:.Some(rgb(ACTIVE)), color:.Some(rgb(0x6b7280)), font:font(if compact { 11.5 } else { 12.0 }, false), radius:7.0, pad:ui.Insets.xy(px, py) })
+                        } else {
+                            v.style(ui.Style { bg:.Some(rgb(CHROME)), hover_bg:.Some(rgb(WASH)), pressed_bg:.Some(rgb(ACTIVE)), color:.Some(rgb(BODY)), font:font(if compact { 11.5 } else { 12.0 }, false), radius:7.0, pad:ui.Insets.xy(px, py) })
+                        }
+                        v.button_styled("sc-${lbl}", "${lbl} ${cnt}", pill_st, saved_msg(.Scope(sc)))
+                        v.describe(if chosen { ui.SELECTED } else { ui.SELECTABLE }, "${lbl}, ${cnt} matches")
+                    }
+                }
+                if s.fleet.len() > 1 {
+                    v.row("bot-filters", ui.Box { align:.Center, gap:if compact { 4.0 } else { 5.0 } }) { mut v =>
+                        v.text("bf-lbl", "Bot:", label_style(mut v, 11.5, MUTED, true))
+                        let all_on = p.bot_filter.is_none()
+                        let chip_on = v.style(ui.Style { bg:.Some(rgb(WASH)), border_w:1.0, border:.Some(rgb(OB_NEUTRAL_BORDER)), color:.Some(rgb(INK)), font:font(11.5, true), radius:6.0, pad:ui.Insets.xy(if compact { 6.5 } else { 7.5 }, 2.5) })
+                        let chip_off = v.style(ui.Style { bg:.Some(rgb(PAPER)), hover_bg:.Some(rgb(WASH)), pressed_bg:.Some(rgb(ACTIVE)), color:.Some(rgb(MUTED)), font:font(11.5, false), radius:6.0, pad:ui.Insets.xy(if compact { 6.5 } else { 7.5 }, 2.5) })
+                        v.button_styled("bf-all", if compact { "All" } else { "All bots" }, if all_on { chip_on } else { chip_off }, saved_msg(.BotFilter(.None)))
+                        let max_bots = std.num.min(s.fleet.len(), if compact { 4u64 } else { 6u64 })
+                        for bi in 0..max_bots {
+                            let on = p.bot_filter == .Some(bi)
+                            v.button_styled("bf-${bi}", s.fleet[bi].name, if on { chip_on } else { chip_off }, saved_msg(.BotFilter(.Some(bi))))
+                        }
+                    }
+                }
+            }
+
+            let is_empty_state = !active_term.is_empty() && total_all == 0 && !p.scanning
+            if !is_empty_state {
+                let parts:Vec<str> = []
+                if n_saved > 0 { parts.push("${n_saved} saved") }
+                if n_open > 0 { parts.push("${n_open} open") }
+                if n_skills > 0 { parts.push(saved_plural(n_skills, "skill", "skills")) }
+                if n_mem > 0 { parts.push(saved_plural(n_mem, "memory & run", "memory & runs")) }
+                let breakdown = ""
+                for pi in 0..parts.len() {
+                    if pi > 0 { breakdown.push(" · ") }
+                    breakdown.push(parts[pi])
+                }
+                let status = if active_term.is_empty() {
+                    "Search saved archives, open chats, skills, workspace memory, and automations locally on this Mac."
+                } else if p.scanning {
+                    "Searching ${p.cursor} of ${s.fleet.len()} bot archives…"
+                } else if n_saved == 0 && total_all > 0 {
+                    if p.term.is_empty() {
+                        "Showing ${saved_plural(total_all, "live match", "live matches")} (${breakdown}) · Press Search to scan saved archives."
+                    } else {
+                        "0 saved archives matched · Showing ${saved_plural(total_all, "live match", "live matches")} (${breakdown})."
+                    }
+                } else if p.term.is_empty() {
+                    "Showing ${saved_plural(total_all, "instant match", "instant matches")} (${breakdown}) · Press Enter to scan saved archives."
+                } else {
+                    "${saved_plural(total_all, "local match", "local matches")} (${breakdown}) · Preview locally without sending"
+                }
+                v.text_box("status",status,.Fill,.Hug,meta)
+            }
+
+            if p.failed > 0 || !p.note.is_empty() {
+                v.text_box("issue",if p.failed == 1 {"Couldn’t read one bot archive. Results may be incomplete."} else if p.failed > 1 {"Couldn’t read ${p.failed} bot archives. Results may be incomplete."} else {p.note.clone()},.Fill,.Hug,label_style(mut v,12.5,ALERT,true))
+            }
+
+            separator(mut v, "top-rule", false)
+
+            let show_saved = p.scope == .All || p.scope == .Saved
+            let count = arch_indices.len()
+            let start = p.page * SAVED_PAGE
+            let end = std.num.min(count, start + SAVED_PAGE)
+
+            v.scroll("matches-${p.page}",ui.Box {h:.Fill,gap:4.0}) {mut v =>
+                if active_term.is_empty() {
+                    // Calm Spotlight landing / browse surface.
+                    let chip_st = v.style(ui.Style { bg:.Some(rgb(PAPER)), hover_bg:.Some(rgb(WASH)), pressed_bg:.Some(rgb(ACTIVE)), border_w:1.0, border:.Some(rgb(LINE)), color:.Some(rgb(BODY)), font:font(12.0, true), radius:7.0, pad:ui.Insets.xy(10.0, 5.0) })
+                    v.col("browse-card", ui.Box { w:.Fill, gap:10.0, pad:ui.Insets.xy(14.0, 12.0), style:ob_card_style(mut v, OB_CARD_SURFACE, 10.0) }) { mut v =>
+                        v.text("head", "Try a quick search", label_style(mut v, 12.5, MUTED, true))
+                        v.row("chips", ui.Box { align:.Center, gap:6.0 }) { mut v =>
+                            for term_s in ["blood", "launch", "terminal", "typography"] {
+                                v.button_styled("try-${term_s}", term_s, chip_st, saved_msg(.PickQuery(term_s.clone())))
+                            }
+                        }
+                        let skill_total = 0u64
+                        for bot in s.fleet { skill_total += bot.skills.len() }
+                        let idx_line = "Indexed locally: ${saved_plural(s.parked.len(), "open chat", "open chats")} · ${saved_plural(s.fleet.len(), "bot", "bots")} · ${saved_plural(skill_total, "skill", "skills")} · ${saved_plural(s.workspace_memory.notes.len(), "memory rule", "memory rules")} · ${saved_plural(s.automations.registry.jobs.len(), "automation", "automations")}"
+                        v.text_box("index-meta", idx_line, .Fill, .Hug, label_style(mut v, 12.0, MUTED, false))
+                    }
+                    if !s.parked.is_empty() {
+                        v.row("open-head", ui.Box { align:.Center, pad:ui.Insets { top: 8.0, bottom: 2.0, left: 4.0 } }) { mut v =>
+                            v.text("lbl", "Open chats right now", label_style(mut v, 12.5, MUTED, true))
+                        }
+                        for idx in 0..s.parked.len() {
+                            let t = s.parked[idx]
+                            let b = t.bot
+                            let bi:Option<u64> = if b.at is .Some(at) && at.space < s.fleet.len() { .Some(at.space) } else { .None }
+                            let preview = if !b.lines.is_empty() { shorten(b.lines[b.lines.len() - 1].body.replace("\n", " "), 120) } else if !b.draft.is_empty() { "Draft: ${shorten(b.draft.replace("\n", " "), 110)}" } else { "Ready for your message" }
+                            let hit = WorkspaceSearchHit { kind: .OpenChat, bot_index: bi, session: b.session, title: session_label(s, b), subtitle: saved_plural(b.requests, "turn", "turns"), excerpt: move preview }
+                            saved_workspace_row(s, mut v, hit, idx, "", content_w, false)
+                        }
+                    }
+                    if !compact && !s.workspace_memory.notes.is_empty() {
+                        v.row("mem-head", ui.Box { align:.Center, pad:ui.Insets { top: 8.0, bottom: 2.0, left: 4.0 } }) { mut v =>
+                            v.text("lbl", "Workspace memory & automations", label_style(mut v, 12.5, MUTED, true))
+                        }
+                        let mem_show = std.num.min(s.workspace_memory.notes.len(), 2u64)
+                        for mi in 0..mem_show {
+                            let note = s.workspace_memory.notes[mi]
+                            let sub = if note.saved_by.is_empty() { "Local rule" } else { "via ${note.saved_by}" }
+                            let hit = WorkspaceSearchHit { kind: .MemoryRule, title: "Workspace rule ${mi + 1}", subtitle: move sub, excerpt: note.text.clone() }
+                            saved_workspace_row(s, mut v, hit, 100u64 + mi, "", content_w, false)
+                        }
+                        if !s.automations.registry.jobs.is_empty() {
+                            let j = s.automations.registry.jobs[0]
+                            let hit = WorkspaceSearchHit { kind: .Automation, job_id: j.id.clone(), title: j.name.clone(), subtitle: "${ob_schedule_sentence(j.schedule)} · ${j.bot_name}", excerpt: if !j.last_summary.is_empty() { j.last_summary.clone() } else { shorten(j.prompt, 120) } }
+                            saved_workspace_row(s, mut v, hit, 200u64, "", content_w, false)
+                        }
+                    }
+                } else if is_empty_state {
+                    // Consistently centered Apple ContentUnavailableView empty-state card.
+                    v.col("empty-card", ui.Box { w:.Fill, gap:10.0, pad:ui.Insets.xy(24.0, 28.0), style:ob_card_style(mut v, OB_CARD_SURFACE, 11.0), align:.Center }) { mut v =>
+                        let badge_ring = v.style(ui.Style { bg:.Some(rgb(PAPER)), border_w:1.0, border:.Some(rgb(LINE)), radius:18.0 })
+                        v.col("empty-icon", ui.Box { w:.Fixed(36.0), h:.Fixed(36.0), align:.Center, justify:.Center, style:badge_ring }) { mut v =>
+                            workspace_icon(mut v, "magnifyingglass", 18.0, MUTED)
+                        }
+                        v.text("head", "No results for “${shorten(p.query.trim(), 48)}”", label_style(mut v, 15.5, INK, true))
+                        v.col("detail-lines", ui.Box { w:.Hug, gap:3.0, align:.Center }) { mut v =>
+                            v.text("d1", "No saved archives, open chats, skills, memory rules, or automations matched.", meta)
+                            v.text("d2", "Tip: enable “Save locally” in Chat setup to archive future conversations on this Mac.", label_style(mut v, 12.0, MUTED, false))
+                        }
+                        v.row("actions", ui.Box { w:.Hug, align:.Center, gap:8.0, pad:ui.Insets { top: 6.0 } }) { mut v =>
+                            v.button_styled("clear-empty", "Clear search", spare, saved_msg(.Clear))
+                            if p.bot_filter.is_some() || p.scope != .All {
+                                v.button_styled("reset-filters", "Show all scopes", spare, saved_msg(.Scope(.All)))
+                            }
+                            v.button_styled("try-blood", "Try “blood”", spare, saved_msg(.PickQuery("blood")))
+                        }
+                    }
+                } else {
+                    let featured_used = false
+                    // 1. Saved disk archive hits (keep exact row-${i} / open / snippet / match IDs for all tests!).
+                    if show_saved && count > 0 {
+                        if !compact && ws_all.len() > 0 && p.scope == .All {
+                            v.row("sec-saved", ui.Box { align:.Center, pad:ui.Insets { left: 8.0, top: 2.0, bottom: 2.0 } }) { mut v =>
+                                v.text("lbl", "Saved chats (${count})", medium_style(mut v, 11.5, MUTED))
+                            }
+                        }
+                        for pos in start..end {
+                            let i = arch_indices[pos]
+                            let h = p.hits[i]
+                            let name = s.fleet[h.index].name
+                            let who = if h.line%2 == 0 {"Question"} else {"Reply"}
+                            let is_first = !featured_used
+                            featured_used = true
+                            let hover = v.is_hovered(v.scope_id().child("row-${i}").child("open"))
+                            let wash = std.num.clamp(v.spring("wash-${i}",if hover {1.0} else {0.0},motion.SWIFT),0.0,1.0)
+                            let base_bg = if is_first { 0xf5f9ffu32 } else { PAPER }
+                            let hover_bg_c = if is_first { 0xebf3ffu32 } else { CHROME }
+                            let style = v.style(ui.Style {
+                                bg:.Some(motion_mix(base_bg,hover_bg_c,wash)),pressed_bg:.Some(rgb(ACTIVE)),
+                                border_w:if is_first { 1.0 } else { 0.0 }, border:if is_first { .Some(rgb(0xdbeafe)) } else { .None },
+                                radius:9.0,pad:ui.Insets.zero(),color:.Some(ui.Color.clear()),font:font(1.0,false)
+                            })
+                            v.stack("row-${i}",ui.Box {w:.Fill,h:.Fixed(64.0)}) {mut v =>
+                                v.button_box("open","Preview ${name}, ${who}, turn ${h.line/2+1}",.Fill,.Fill,style,saved_msg(.Inspect(i)))
+                                v.describe(0u8,h.excerpt)
+                                v.row("content",ui.Box {align:.Center,h:.Fill,gap:10.0,pad:ui.Insets.xy(10.0,0.0)}) {mut v =>
+                                    v.decorative()
+                                    fleet_face(s,mut v,h.index,34.0)
+                                    v.col("text",ui.Box {w:.Fill,gap:4.0}) {mut v =>
+                                        v.row("header",ui.Box {align:.Center,gap:7.0}) {mut v =>
+                                            v.text("name",fit(mut v,name,180.0,14.0,true),strong)
+                                            if !compact {
+                                                v.row("saved-pill", ui.Box { w:.Hug, style:surface(mut v, CHROME, 5.5), pad:ui.Insets.xy(6.0, 1.5) }) { mut v =>
+                                                    v.text("k", "Saved", medium_style(mut v, 10.5, MUTED))
+                                                }
+                                            }
+                                            v.space()
+                                            v.text("turn","${who} · Turn ${h.line/2+1}",meta)
+                                        }
+                                        saved_match(mut v,h.excerpt,active_term,std.num.max(120.0, content_w - 92.0))
+                                    }
+                                    v.system_symbol("next","chevron.right",16.0,12.0,2,.Color(motion_mix(if is_first { OB_PROGRESS_FG } else { MUTED },LINK,wash)))
+                                }
+                            }
+                        }
+                    }
+
+                    // 2. Instant workspace matches (Open chats, Workspace memory, Automations, Skills).
+                    let shown_ws = 0u64
+                    for idx in 0..ws_all.len() {
+                        let h = ws_all[idx]
+                        let ok = match p.scope {
+                            .All => true
+                            .Saved => false
+                            .Open => h.kind == .OpenChat
+                            .Skills => h.kind == .Skill
+                            .Memory => h.kind == .MemoryRule || h.kind == .Automation
+                        }
+                        if !ok { continue }
+                        if shown_ws == 0 && !compact && p.scope == .All {
+                            if show_saved && count > 0 { separator(mut v, "ws-rule", false) }
+                            v.row("sec-ws", ui.Box { align:.Center, pad:ui.Insets { left: 8.0, top: 4.0, bottom: 2.0 } }) { mut v =>
+                                v.text("lbl", "Open chats, memory & runs (${ws_all.len()})", medium_style(mut v, 11.5, MUTED))
+                            }
+                        }
+                        let is_first = !featured_used
+                        featured_used = true
+                        saved_workspace_row(s, mut v, h, idx, active_term, content_w, is_first)
+                        shown_ws += 1
+                    }
+                }
+            }
+
+            if show_saved && count > SAVED_PAGE {
+                v.row("pages",ui.Box {align:.Center,gap:8.0}) {mut v =>
+                    v.text("range","${start+1}–${end} of ${count}",meta)
+                    v.space()
+                    if start > 0 {v.button_styled("prev","Previous",spare,saved_msg(.Page(p.page-1)))}
+                    if end < count {v.button_styled("next","Next",spare,saved_msg(.Page(p.page+1)))}
+                }
+            }
+
+            if !compact {
+                let enter_lbl = if total_all > 0 && !active_term.is_empty() { "Open result" } else { "Search" }
+                saved_footer(mut v, false, "Close", enter_lbl, "100% local search · Nothing sent to OpenAI", total_all > 0 && !active_term.is_empty())
+            } else if total_all > 0 && !active_term.is_empty() {
+                let note = if total_all > 3 { "Scroll for all ${total_all} local matches" } else { "100% local · This Mac" }
+                saved_footer(mut v, true, "Close", "", note, false)
+            }
+        }
+    }
+}
+
+// Keep long and multiline passages intact for accessibility readback; render
+// rich inline code pills & multi-word search match highlights on normal turns.
+fn saved_passage(mut v:ui.View<Msg>,text:str,term:str,matched:bool,width:f32,body:ui.StyleId) {
+    if text.len() > 512 || text.contains("\n") || text.contains("\r") || text.contains("\t") {
+        if matched {v.text("found",fit(mut v,"Match · ${term}",width,13.0,true),label_style(mut v,13.0,LINK,true))}
+        v.text_box("message",text,.Fill,.Hug,body)
+        return
+    }
+    let has_hit = !term.trim().is_empty() && !saved_multi_spans(text, term).is_empty()
+    let has_md = text.contains("`") || text.contains("**")
+    if has_hit || has_md {
+        md_prose(mut v, text, width, 14.0, false, StreamInk {}, false, if has_hit { term } else { "" }, false, true)
+    } else {
+        v.text_box("message",text,.Fill,.Hug,body)
+    }
+}
+
+// Highlight ALL matched query tokens with clean word-boundary snippet trimming.
+// Preserves the `"match"` child key on the first highlighted token for saved_polish_tests.
+fn saved_match(mut v:ui.View<Msg>,excerpt:str,term:str,width:f32) {
+    let line = excerpt.replace("\n"," ").replace("\r"," ").replace("\t"," ")
+    let plain = label_style(mut v,13.0,BODY,false)
+    let hit_st = label_style(mut v,13.0,OB_PROGRESS_FG,true)
+    if term.is_empty() {
+        v.text("plain", saved_fit_words(mut v, line, width, 13.0, false), plain)
+        return
+    }
+    let spans = saved_multi_spans(line, term)
+    if spans.is_empty() {
+        v.text("plain", saved_fit_words(mut v, line, width, 13.0, false), plain)
+        return
+    }
+    let (pos, mlen) = spans[0]
+    let first_end = std.num.min(line.len(), pos + mlen)
+    let normal = font(13.0,false)
+    let bold_f = font(13.0,true)
+    let mark0 = fit(mut v,line[pos..first_end].clone(),width,13.0,true)
+    let mark0_w = v.measure_text(mark0, bold_f)
+    let room = std.num.max(0.0f32, width - mark0_w)
+    let tail_full_w = v.measure_text(line[first_end..], normal)
+    let left_budget = std.num.max(room * 0.42, room - tail_full_w)
+    let prefix = line[..pos].clone()
+    if v.measure_text(prefix, normal) > left_budget {
+        let lo = 0u64
+        let hi = pos
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let start = line.floor_char_boundary(mid)
+            if v.measure_text("…${line[start..pos]}", normal) > left_budget { lo = mid + 1 } else { hi = mid }
+        }
+        let snapped = saved_snap_left_word(line, line.floor_char_boundary(lo), pos)
+        prefix = if snapped >= pos { "" } else { "…${line[snapped..pos]}" }
+    }
+    let used = v.measure_text(prefix, normal) + mark0_w
+    let rem = std.num.max(0.0f32, width - used)
+    v.row("snippet",ui.Box {align:.Center}) {mut v =>
+        if !prefix.is_empty() {v.text("before",prefix,plain)}
+        v.text("match",mark0,hit_st)
+        // Render remaining spans (highlighting additional query tokens like "terminal" in "blood terminal")
+        // within remaining horizontal budget, snapping final trailing trim cleanly to word boundaries.
+        let cursor = first_end
+        for k in 1..spans.len() {
+            if rem <= 16.0 { break }
+            let (sp_pos, sp_len) = spans[k]
+            if sp_pos < cursor { continue }
+            let gap_txt = line[cursor..sp_pos].clone()
+            let gap_w = v.measure_text(gap_txt, normal)
+            if gap_w >= rem - 14.0 {
+                v.text("after-gap-${k}", saved_fit_words(mut v, gap_txt, rem, 13.0, false), plain)
+                cursor = line.len()
+                rem = 0.0
+                break
+            }
+            if !gap_txt.is_empty() {
+                v.text("gap-${k}", gap_txt, plain)
+                rem -= gap_w
+            }
+            let tok_end = std.num.min(line.len(), sp_pos + sp_len)
+            let tok_txt = line[sp_pos..tok_end].clone()
+            let tok_w = v.measure_text(tok_txt, bold_f)
+            if tok_w > rem {
+                v.text("match-${k}", fit(mut v, tok_txt, rem, 13.0, true), hit_st)
+                cursor = line.len()
+                rem = 0.0
+                break
+            }
+            v.text("match-${k}", tok_txt, hit_st)
+            rem -= tok_w
+            cursor = tok_end
+        }
+        if cursor < line.len() && rem > 16.0 {
+            v.text("after", saved_fit_words(mut v, line[cursor..].clone(), rem, 13.0, false), plain)
+        }
+    }
+}

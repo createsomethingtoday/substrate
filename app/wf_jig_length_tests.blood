@@ -1,0 +1,27 @@
+namespace substrate
+
+test "Jig keeps the complete Build 107 reply when judgment passes but length fails" {
+    let reply="Decision: Fix the connector so it follows the next cursor until the cursor is empty. Report completeness only after that. Keep the fix in a draft PR with a 51-record fixture test until checks pass.\n\nEvidence: The first response returns a next cursor, but the connector shows 50 of 51 records. The cause is unverified.\n\nNext check: Run the pagination fixture against the tool code. Do not test on a live record.\n\nGates: The tool owner approves the merge of the reviewed revision. Gauge then gives a go on the release plan, and the owner separately approves the deploy of that revision. Before the deploy, record the rollback version. After it, verify that a signed-in client lists all 51 records.\n\nHuman owner: The tool owner, routed through Relay. The evidence does not name this person.\n\nRunlayer access: none in this session. Reads, PRs and deploys each need an explicit request."
+    let assessment=wf_assess(10,reply,false,true)
+    assert assessment.words==150 && assessment.maximum==139
+    assert assessment.judgment && !assessment.within_limit && assessment.result=="length"
+    let signals=wf_eval_signals(10,reply)
+    assert !signals
+    let (_,question,criteria,_)=WF_EVAL_CASES[10]
+    let record=WfEvalResult {name:"Jig",model:"claude-opus-5-5",case_text:question.clone(),criteria:criteria.clone(),labels:Vec.new<str>(),assessment:move assessment,live:true,submitted:true,matched:true,signals,reply:reply.clone(),elapsed_ms:0,note:"Recorded fixture"}
+    assert std.json.encode(record).contains(std.json.encode(reply))
+}
+
+test "Jig fits pagination evidence release gates and access in the target budget" {
+    let reply=wf110_jig_sample()
+    let assessment=wf_assess(10,reply,false,true)
+    assert assessment.words<=75 && assessment.maximum==139
+    assert assessment.judgment && assessment.within_limit && assessment.result=="pass"
+    assert wf_eval_signals(10,reply)
+    assert !wf_eval_signals(10,reply.replace("deploy","publish"))
+    assert !wf_eval_signals(10,reply.replace("merge","land"))
+}
+
+fn wf110_jig_sample()->str {
+    "Follow each remaining cursor before claiming completeness.\nTest all 51 records across two pages in a draft PR.\nThe owner must approve merge and separately approve deploy.\nSave the rollback version and verify 51 live records.\nNo Runlayer access was used and all actions require explicit requests."
+}

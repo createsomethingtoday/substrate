@@ -1,0 +1,62 @@
+namespace substrate
+
+fn stream_cost_report(label:str,mut samples:Vec<u64>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let count = samples.len()
+    assert count == 4 * 240
+    let total = 0u64
+    for i in 0..count {total += samples[i]}
+    samples.sort()
+    let mean = total / count / 1000
+    let p95 = samples[(count * 95 + 99) / 100 - 1] / 1000
+    up_print("Stream motion · ${label} · ${count} frames · mean ${mean} us · p95 ${p95} us")?
+}
+
+test "stream motion CPU scene step and offscreen submission cost" {
+    provide {ui.WindowHost,std.sys.Host} {
+        if std.sys.Env.var("SUBSTRATE_STREAM_MOVIE") == .Some("1") {
+            let win = ui.Window.open(910.0,600.0,"Stream cost",.Light,.Headless {scale:.Scale1x})
+            defer win.close()
+            assert win.is_open()
+            let regular = std.sys.Fs.resolve("fonts/OpenMono-Regular.ttf")?
+            let bold = std.sys.Fs.resolve("fonts/OpenMono-Bold.ttf")?
+            assert win.font(ui.FACE_USER,regular,0u8)
+            assert win.font(ui.FACE_USER + 1u8,bold,0u8)
+            let instant_step = Vec.new<u64>()
+            let instant_flush = Vec.new<u64>()
+            let motion_step = Vec.new<u64>()
+            let motion_flush = Vec.new<u64>()
+            // Warm both paths, then alternate which mode goes first in each pair.
+            for trial in 0..5u64 {
+                for first in [true,false] {
+                    let instant = first == (trial % 2 == 0)
+                    let scene = ui.Scene.open<Msg>(2048,910.0,600.0)
+                    scene.prefer(.Instant)
+                    let s = markdown_fixture("")
+                    s.instant_ink = instant
+                    for i in 0..240u64 {
+                        stream_fixture(mut s,i * 1000 / 60)
+                        scene.invalidate()
+                        let start = std.sys.Clock.now()
+                        let kind = scene.step_host_with(s,mut win,review_draw)
+                        let stepped = std.sys.Clock.now()
+                        let _ = win.flush_offscreen(scene.slab.v.decl.bytes.view_of(),kind,false)
+                        let submitted = std.sys.Clock.now()
+                        if trial > 0 {
+                            if instant {
+                                instant_step.push(stepped - start)
+                                instant_flush.push(submitted - stepped)
+                            } else {
+                                motion_step.push(stepped - start)
+                                motion_flush.push(submitted - stepped)
+                            }
+                        }
+                    }
+                }
+            }
+            stream_cost_report("instant ink scene step",mut instant_step)?
+            stream_cost_report("instant ink flush submission",mut instant_flush)?
+            stream_cost_report("animated ink scene step",mut motion_step)?
+            stream_cost_report("animated ink flush submission",mut motion_flush)?
+        }
+    }
+}

@@ -1,0 +1,134 @@
+namespace substrate
+
+test "history compact desktop enters the sample pages conflicts retries and confirms explicitly" {
+    provide { std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let pool = Vec.new<Worker>()
+        defer shutdown(move pool)
+        let s = State { desk: new_desk() }
+        new_chat(mut s.desk)
+        let start = current(s.desk)
+        let scene = ui.Scene.open<Msg>(1024,550.0,460.0)
+        frame(mut scene,s)
+        let page = ui.key("root").child("workspace").child("page")
+        let controls = page.child("composer").child("controls")
+        let history = page.child("history")
+        let footer = history.child("actions")
+        assert click(mut scene,mut s,controls.child("codex"))
+        assert click(mut scene,mut s,controls.child("sample"))
+        let at = current(s.desk)
+        assert at != start && s.desk.spaces[at.space].chats[at.chat].archive.is_some()
+        let before = std.json.encode(s.desk)
+        assert click(mut scene,mut s,page.child("context").child("history"))
+        assert s.history.stage == .Queued && scene.rect_of(controls.child("send")).is_none()
+        assert drain_processes(mut pool,mut s,exe)
+        scene.invalidate()
+        frame(mut scene,s)
+        for target in [history.child("heading").child("back"),footer.child("restore"),footer.child("change"),history.child("pages").child("next")] {
+            let .Some(rect) = scene.rect_of(target) else { assert false; return }
+            assert rect.x >= 188.0 && rect.y > 36.0 && rect.x+rect.w < 548.0 && rect.y+rect.h < 440.0
+        }
+        assert click(mut scene,mut s,history.child("pages").child("next")) && s.history.offset == 2
+        assert click(mut scene,mut s,history.child("pages").child("prev")) && s.history.offset == 0
+        assert click(mut scene,mut s,footer.child("change"))
+        assert drain_processes(mut pool,mut s,exe)
+        scene.invalidate()
+        frame(mut scene,s)
+        assert s.history.stage == .Failed && scene.rect_of(footer.child("restore")).is_none()
+        assert click(mut scene,mut s,footer.child("retry"))
+        assert drain_processes(mut pool,mut s,exe)
+        scene.invalidate()
+        frame(mut scene,s)
+        assert s.history.stage == .Ready && std.json.encode(s.desk) == before
+        event(mut scene,mut s,.Key { key: .Enter })
+        assert s.history.stage == .Ready && std.json.encode(s.desk) == before
+        assert click(mut scene,mut s,footer.child("restore"))
+        assert s.history.stage == .Saving && std.json.encode(s.desk) == before
+        pump_once(mut pool,mut s,exe)
+        scene.invalidate()
+        frame(mut scene,s)
+        assert s.history.stage == .Restored && scene.rect_of(footer.child("restore")).is_none()
+        event(mut scene,mut s,.Key { key: .Escape })
+        assert s.history.stage == .Closed && scene.rect_of(controls.child("send")).is_some()
+        assert valid_desk(s.desk) && s.desk.items.is_empty()
+    }
+}
+
+test "history headless accessibility cancels a real child and releases a stale result after navigation" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let pool = Vec.new<Worker>()
+        defer shutdown(move pool)
+        let runner = ui.app.Runner.open_headless<ui.app.Main,Msg>(.Scale1x)
+        defer runner.close()
+        runner.set_idle_wait_ms(0)
+        let s = State { desk: new_desk() }
+        assert open_history_sample(mut s.desk)
+        let at = current(s.desk)
+        let original = std.json.encode(s.desk)
+        let page = ui.key("root").child("workspace").child("page")
+        let read = page.child("context").child("history")
+        let cancel = page.child("history").child("heading").child("back")
+        assert desktop_step(mut runner,mut pool,mut s,exe)
+        assert host_press(mut runner,read)
+        assert desktop_step(mut runner,mut pool,mut s,exe)
+        assert desktop_step(mut runner,mut pool,mut s,exe)
+        assert pool.len() == 1 && s.history.stage == .Reading
+        let child = pool[0].child.pid()
+        assert host_press(mut runner,cancel)
+        assert desktop_step(mut runner,mut pool,mut s,exe)
+        assert pool.is_empty() && reaped(child) && s.history.stage == .Closed && std.json.encode(s.desk) == original
+        assert desktop_step(mut runner,mut pool,mut s,exe)
+        assert host_press(mut runner,read)
+        for _ in 0..130u64 {
+            assert desktop_step(mut runner,mut pool,mut s,exe)
+            if s.history.stage == .Ready { break }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        assert s.history.stage == .Ready && pool.is_empty()
+        let token = s.history.token
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s,.Draft("/codex task Must never run"),mut cmds)
+        on(mut s,.Send,mut cmds)
+        on(mut s,.Recover(at,"stale"),mut cmds)
+        assert std.json.encode(s.desk) == original && !s.dirty
+        assert desktop_step(mut runner,mut pool,mut s,exe)
+        assert host_press(mut runner,ui.key("root").child("workspace").child("tabs").child("home"))
+        assert desktop_step(mut runner,mut pool,mut s,exe)
+        assert current(s.desk) != at && s.history.stage == .Closed
+        on(mut s,.Select(at.chat),mut cmds)
+        on(mut s,.History(at,token,.Restore),mut cmds)
+        assert desktop_step(mut runner,mut pool,mut s,exe)
+        assert pool.is_empty() && std.json.encode(s.desk) == original
+    }
+}
+
+test "history sidebar clearing a search keeps the current preview and page" {
+    provide { std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let pool = Vec.new<Worker>()
+        defer shutdown(move pool)
+        let s = State { desk: new_desk() }
+        assert open_history_sample(mut s.desk)
+        assert read_history(mut pool,mut s,exe)
+        let at = current(s.desk)
+        let token = s.history.token
+        history_action(mut s,at,token,.Later(2))
+        let original = std.json.encode(s.desk)
+        let scene = ui.Scene.open<Msg>(1024,550.0,460.0)
+        frame(mut scene,s)
+        let clear = ui.key("root").child("sidebar").child("search").child("clear").child("action")
+        event(mut scene,mut s,.Key { key: .Char(102u32), mods: ui.Mods { cmd: true } })
+        event(mut scene,mut s,.Commit { text: "Bobbin" })
+        assert s.query == "Bobbin"
+        assert click(mut scene,mut s,clear)
+        assert s.query.is_empty() && s.history.stage == .Ready && s.history.offset == 2
+        event(mut scene,mut s,.Key { key: .Char(102u32), mods: ui.Mods { cmd: true } })
+        event(mut scene,mut s,.Commit { text: "Kata" })
+        assert s.query == "Kata"
+        event(mut scene,mut s,.Key { key: .Escape })
+        assert s.query.is_empty() && s.history.stage == .Ready && s.history.token == token
+        event(mut scene,mut s,.Key { key: .Escape })
+        assert s.history.stage == .Closed && std.json.encode(s.desk) == original && !s.dirty
+    }
+}

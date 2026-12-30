@@ -1,0 +1,133 @@
+namespace substrate
+
+test "MCP integration checks all new catalogs and rejects additional parameters" {
+    for key in ["chrome-devtools","canon-todo","delivery-evidence","scoped-input","stripe","cloudflare","runway","resend","composio"] {
+        let .Some(page) = mcp_page(mcp_server_result("2",mcp_server_catalog(key)),2) else {assert false;return}
+        assert page.tools.len() == 1 && page.tools[0].name == mcp_tool_for(key)
+        assert mcp_compatible(key,page.tools[0].schema)
+        let name = page.tools[0].name.clone()
+        let args = if key == "scoped-input" {"{\"digest\":\"${output_digest("fixture")}\"}"} else {"{}"}
+        let state = mcp_server_test_ready()
+        let valid = mcp_server_test_json(mcp_call(3,name,args))
+        assert mcp_server_call(key,rpc_field(valid,"params")).is_some()
+        let invalid = mcp_server_test_json(mcp_call(3,name,r#"{"path":"private"}"#))
+        assert mcp_server_call(key,rpc_field(invalid,"params")).is_none()
+        if ext_provider(key) {
+            let .Some(read) = ext_response(key,true,"${ext_fixture(key,true)}\n200") else {assert false;return}
+            let reply = mcp_server_reply(key,valid,mut state,.Some(read.clone()))
+            assert mcp_result(reply,3) == .Some(read.clone())
+            assert !reply.contains("Hidden") && !reply.contains("NEVER_DISPLAY")
+        }
+    }
+    let metadata = Vec.new<str>()
+    for i in 0..182 {metadata.push("\"card${i}\":0")}
+    assert mcp_todo_projection("{\"todos\":[],\"other\":{${std.text.join(metadata,",")}}}").is_some()
+    let pages = r#"[{"type":"worker","title":"private"},{"type":"page","title":"Public title","url":"private","webSocketDebuggerUrl":"private"}]"#
+    assert mcp_pages("${pages}\n200") == .Some("Public title")
+    assert mcp_pages("${pages}\n403").is_none()
+    assert mcp_pages("${pages.replace("Public title","Bad\\nTitle")}\n200").is_none()
+}
+
+test "MCP integration grant UX requires assignment check list and opt in" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for key in ["stripe","cloudflare","runway","resend","composio"] {
+            let s = access_fixture()
+            let owner = "fleet/kata"
+            assert !profile_eligible(s.fleet[0],key)
+            s.fleet[0].connectors = ["MCP · ${key}"]
+            assert grant_slots(s.fleet[0],key) == 1
+            assert vault_account("kata",key) != vault_account("other",key)
+            memory_action(mut s,owner,.Grant(key.clone(),.List))
+            assert s.memory.access.pending.is_none()
+            let scene = ui.Scene.open<Msg>(4096,1120.0,740.0)
+            scene.prefer(.Instant)
+            frame(mut scene,s)
+            let panel = ui.key("fleet").child("reader").child("page-0-2-0").child(key)
+            assert click(mut scene,mut s,panel.child("actions").child("check"))
+            assert grant_valid(s,key,"kata")
+            let .Some(identity) = profile_response(key,"${ext_fixture(key,false)}\n200") else {assert false;return}
+            let token = if key == "stripe" {"rk_test_synthetic_fixture_12345"} else if key == "resend" {"re_synthetic_fixture_12345"} else {"synthetic_fixture_token_12345"}
+            let _ = grant_finish(mut s,.Check,identity,false,output_digest(token))
+            assert grant_token_matches(s.memory,key,token)
+            assert !grant_token_matches(s.memory,key,"${token}changed")
+            s.memory.access.pending = .None
+            scene.invalidate()
+            frame(mut scene,s)
+            assert click(mut scene,mut s,panel.child("list"))
+            assert mcp_account_pending(s)
+            scene.invalidate()
+            frame(mut scene,s)
+            assert click(mut scene,mut s,panel.child("cancel"))
+            assert !mcp_account_pending(s) && s.memory.channels.is_empty()
+            memory_action(mut s,owner,.Grant(key.clone(),.List))
+            assert mcp_account_pending(s)
+            let .Some(names) = ext_response(key,true,"${ext_fixture(key,true)}\n200") else {assert false;return}
+            let _ = grant_finish(mut s,.List,names,false,"")
+            s.memory.access.pending = .None
+            assert !s.memory.share && snapshot_bound(s.memory,s.fleet[0])
+            scene.invalidate()
+            frame(mut scene,s)
+            assert native_label(scene,panel.child("result")) == names
+            if key == "stripe" {
+                assert capture(s,"plan/mcp-grant",550,460)
+                assert capture(s,"plan/mcp-grant",1120,740)
+            }
+            assert click(mut scene,mut s,panel.child("share"))
+            assert s.memory.share && s.fleet_tab == 4
+            s.memory.access.owner = "other"
+            assert !snapshot_bound(s.memory,s.fleet[0])
+        }
+    }
+}
+
+test "MCP integration installed roster maps eleven assignments and verifies both fixed archives" {
+    provide {std.sys.Host,std.os.Libc} {
+        if std.sys.Env.var("SUBSTRATE_MCP_QA") != .Some("1") || std.sys.Env.var("SUBSTRATE_CHECK_CONNECTOR_FILES") != .Some("1") {return}
+        let exe = mcp_test_worker()?
+        let .Some(home) = sub_user_home() else {assert false;return}
+        let .Some(s) = fleet_open("../substrate-blood-roster/.cs-fleet") else {assert false;return}
+        let pool = Vec.new<McpWorker>()
+        defer {for p in move pool {mcp_close(move p)}}
+        let count = 0u64
+        let reads = 0u64
+        for bot in s.fleet {
+            for label in bot.connectors {
+                if !label.starts_with("MCP · ") {continue}
+                let key = label["MCP · ".len()..].clone()
+                if mcp_extra_tool(key).is_empty() {continue}
+                assert !connector_support(bot,label).contains("Unavailable")
+                count += 1
+                if key == "scoped-input" {
+                    assert mcp_command(exe,key,bot,home,"../../private").is_none()
+                    continue
+                }
+                let .Some(cmd) = mcp_command(exe,key,bot,home) else {assert false;return}
+                let net = ext_provider(key) || key == "chrome-devtools"
+                let token = if key == "stripe" {"rk_test_synthetic_fixture_12345"} else if key == "resend" {"re_synthetic_fixture_12345"} else {"synthetic_fixture_token_12345"}
+                if net {
+                    // Deny the HTTP helper entirely. The native worker must still
+                    // initialize and reach the approved read, then fail closed.
+                    cmd.args[1].push(" (deny process-exec (literal \"/usr/bin/curl\")) (deny network*)")
+                }
+                assert mcp_start(mut pool,cmd,1,bot.id,key,"",token)
+                loop {
+                    if mcp_poll(mut pool[0]) is .Some(text) {
+                        if net {
+                            assert pool[0].phase == .Reading && text.is_empty()
+                        } else {
+                            std.sys.Stdio.eprintln("${key} reader=${mcp_source_preview(home,bot,key).is_some()} request=${pool[0].id} received=${!text.is_empty()}")
+                            assert !text.is_empty()
+                            assert mcp_source_preview(home,bot,key) == .Some(text.clone())
+                            reads += 1
+                        }
+                        break
+                    }
+                    std.sys.Clock.sleep(std.time.millis(8))
+                }
+                mcp_stop(mut pool)
+            }
+        }
+        assert count == 11 && reads == 2
+    }
+}

@@ -1,0 +1,47 @@
+namespace substrate
+
+// Two single-line fields separated by NUL, delivered through a private pipe.
+// A final newline from the secret file transport is framing, never trim spaces.
+fn identity_pair(raw:str) -> Option<IdentityInput> {
+    if raw.len()>2373 {return .None}
+    let pair = try {raw.split_once("\0")?} catch {_ => return .None}
+    let email = pair.before.trim()
+    let password = if pair.after.ends_with("\n") {pair.after[0..pair.after.len()-1].clone()} else {pair.after.clone()}
+    if email.contains("\n") || email.contains("\r") || password.contains("\0") || password.contains("\n") || password.contains("\r") {return .None}
+    let input = IdentityInput {email:email.clone(),password:move password}
+    if identity_body(input).is_empty() {return .None}
+    .Some(move input)
+}
+
+fn verify_identity_stdin() -> u8 needs {std.sys.Process,std.sys.Clock,std.sys.Stdio} {
+    let pool = Vec.new<SlackProbe>()
+    defer {for p in move pool {slack_close(move p)}}
+    try {
+        let bytes = std.bytes.Bytes.new()
+        while bytes.len()<2374 {
+            if std.sys.Stdio.read_in_max(mut bytes,2374-bytes.len())? == 0 {break}
+        }
+        let .Some(input) = identity_pair(bytes.to_str()?) else {return 2}
+        let access = ConnectorAccess {}
+        if !identity_pipe(mut pool,access,identity_body(input),input.email,"","") {return 3}
+        let deadline = std.sys.Clock.now().saturating_add(16000000000)
+        while std.sys.Clock.now()<deadline {
+            let checking = !pool[0].pending_secret.is_empty()
+            if identity_progress(mut pool,access) is .Some(valid) {
+                if !valid {return if checking {5u8} else {4u8}}
+                std.sys.Stdio.eprintln("Substrate Identity verified. No session saved.")
+                return 0
+            }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        6u8
+    } catch {_ => 7u8}
+}
+
+test "identity login private verification input is bounded and preserves password spaces" {
+    let .Some(input) = identity_pair("fixture@example.test\n\0  pass \"\\ \n") else {assert false;return}
+    assert input.email=="fixture@example.test" && input.password=="  pass \"\\ "
+    for bad in ["","fixture@example.test","fixture@example.test\0","fixture@example.test\0x\0y","a@b\0x\ny","a@b\0x\r","a@b\0${std.text.repeat("x",2049)}"] {
+        assert identity_pair(bad).is_none()
+    }
+}

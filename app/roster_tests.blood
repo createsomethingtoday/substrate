@@ -1,0 +1,56 @@
+namespace substrate
+
+test "roster same-name activated bots keep roles and drafts separate and reject stale connects" {
+    provide {std.sys.Host,ui.WindowHost} {
+        let root = sub_scratch()?
+        defer {let _ = try std.sys.Fs.remove_tree(root)}
+        let store = "${root}/store"
+        let settings = "${root}/settings"
+        assert roster_load(store,settings).is_none()
+        for role in ["Check layout only.","Review grammar only."] {
+            let bytes = activation_archive_fixture(role)
+            let .Some(info) = import_preview(bytes) else {assert false;return}
+            assert import_store(bytes,info.sha256,store)
+            let .Some(bot) = activation_candidate(info.sha256,store) else {assert false;return}
+            assert activation_save(bot,store)
+        }
+        let .Some(initial) = roster_load(store,settings) else {assert false;return}
+        assert initial.roster.len() == 2
+        let a = initial.roster[0]
+        let b = initial.roster[1]
+        assert a.name == b.name && a.key != b.key && a.role != b.role
+        assert daily_save(settings,b.key,DailyConfig {model:"synthetic-review"})
+        let .Some(s) = roster_load(store,settings) else {assert false;return}
+        let scene = ui.Scene.open<Msg>(1024,1120.0,740.0)
+        let list = ui.key("root").child("sidebar").child("entries-Bots")
+        let first = list.child("${a.key}--0").child("target").child("open")
+        let second = list.child("${b.key}--1").child("target").child("open")
+        frame(mut scene,s)
+        assert click(mut scene,mut s,composer_id(current(s.desk)))
+        event(mut scene,mut s,.Commit {text:"Unsent first draft"})
+        assert click(mut scene,mut s,provider_button())
+        assert s.daily.role == a.role && s.daily.model.is_empty()
+        let stale = s.service_token
+        let owner = current(s.desk)
+        assert click(mut scene,mut s,second)
+        assert s.service.is_none() && s.desk.spaces[1].chats[0].draft.is_empty()
+        assert click(mut scene,mut s,provider_button())
+        assert s.daily.role == b.role && s.daily.model == "synthetic-review"
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s,.Bot(owner,stale,.Connect),mut cmds)
+        assert s.bot.at.is_none()
+        bot_test_event(mut s,.Connect)
+        assert s.bot.imported == .Some(b.clone()) && s.bot.config.role == b.role && bot_target(s)
+        assert s.bot.requests == 0 && !s.bot.open_requested
+        scene.invalidate()
+        frame(mut scene,s)
+        assert click(mut scene,mut s,first)
+        assert bot_target(s) && !bot_visible(s) && s.bot.imported == .Some(b.clone())
+        assert s.desk.spaces[0].chats[0].draft == "Unsent first draft"
+        assert s.bot.requests == 0
+        s.bot.imported = .Some(a.clone())
+        assert !bot_target(s)
+        std.sys.Fs.write_atomic("${store}/${b.hash}.activation.json",std.bytes.of_str("{}"))?
+        assert roster_load(store,settings).is_none()
+    }
+}

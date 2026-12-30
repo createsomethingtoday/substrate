@@ -1,0 +1,56 @@
+namespace substrate
+
+// Require one exact saved Canon assignment; callers load the digest-verified fleet.
+fn linear_check_canon(bots:Vec<FleetBot>) -> Option<u64> {
+    let found:Option<u64> = .None
+    for i in 0..bots.len() {
+        if bots[i].name != "Canon" {continue}
+        if found.is_some() || !profile_eligible(bots[i],"linear") {return .None}
+        found = .Some(i)
+    }
+    found
+}
+
+// The only detail target is the first record in this exact validated list.
+fn linear_check_first(bytes:Vec<u8>,display:str) -> Option<str> {
+    let choices = preview_choices("linear",bytes,display)
+    if choices.is_empty() {return .None}
+    .Some(choices[0].id.clone())
+}
+
+// Manual one-shot read receipt. No IDs, account data, issue text or secrets are
+// printed or persisted. Each stage uses one bounded transport without retries.
+fn verify_canon_linear() -> u8 needs {std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Env,std.sys.Stdio} {
+    let .Some(s) = fleet_open(FLEET_ROOT) else {return 2}
+    let .Some(index) = linear_check_canon(s.fleet) else {return 2}
+    let .Some(token) = std.sys.Env.var("LINEAR_API_KEY") else {return 2}
+    if !profile_token_valid("linear",token) {return 2}
+    let pool = Vec.new<SlackProbe>()
+    defer {for p in move pool {slack_close(move p)}}
+    try {
+        if !(std.sys.Fs.lstat("/usr/bin/curl")?.kind is .File) {return 2}
+        std.sys.Stdio.eprintln("Canon Linear preflight verified.")
+        let selected = ""
+        for stage in 0..3 {
+            let cmd = if stage == 0 {profile_command("linear")} else if stage == 1 {titles_command("linear")} else {detail_command("linear",selected)}
+            if !profile_pipe(mut pool,s.fleet[index],"linear",token,cmd,stage != 0) {return 3}
+            if stage == 2 {pool[0].detail_id = selected.clone()}
+            loop {
+                if slack_poll(mut pool[0]) is .Some(result) {
+                    let valid = !result.is_empty()
+                    if stage == 1 && valid {
+                        selected = linear_check_first(pool[0].data,result) ?? ""
+                    }
+                    slack_close(pool.swap_remove(0)?)
+                    // Polling uses empty text as its failure sentinel, so empty
+                    // descriptions conservatively leave this receipt unverified.
+                    if !valid || (stage == 1 && selected.is_empty()) {return 4}
+                    std.sys.Stdio.eprintln(if stage == 0 {"Linear viewer verified."} else if stage == 1 {"Linear assigned issue first page verified."} else {"Linear first listed issue description verified."})
+                    break
+                }
+                std.sys.Clock.sleep(std.time.millis(12))
+            }
+        }
+        0u8
+    } catch {_ => 5u8}
+}

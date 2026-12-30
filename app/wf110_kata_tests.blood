@@ -1,0 +1,52 @@
+namespace substrate
+
+fn wf110_kata_sample()->str {
+    "Require a timezone. Human owner: the standards lead approves the standard change.\nBefore | Run weekly review | missing timezone | rerun\nAfter | Run weekly review | missing timezone | hold without running\nControl | Run weekly review | valid timezone UTC | run once\nFollow-up: Monitor reruns for four Fridays.\nRollback: revert if valid requests stall."
+}
+
+test "Build 110 Kata rejects Build 109 changed input" {
+    assert !wf_eval_signals(9,"Decision: Add one rule to the weekly review skill: a review request without a reporting timezone is held, not run.\n\nEvidence: three reruns from omitted timezone (your stated facts; no logs seen).\n\nChange record:\n- Before (fails): \"Run weekly review for Q4\" asks for a timezone; reruns.\n- After (passes): same request with \"America/Los_Angeles\" runs once. Positive control: a valid timezone passes.\n- Follow-up: reruns for this cause over four Fridays; target zero.\n- Rollback: any like case worsens, or a valid request gets blocked.\n\nNext check: Kata runs the eval case and compares like cases next Friday.\n\nOwner: Kata for the standard; the case owner for any case decision.\n\nAccess: I have no standards repository access and made no edits; you must request any read or install.")
+}
+
+test "Build 110 Kata isolates the control and holds the unchanged missing input" {
+    let good=wf110_kata_sample()
+    assert wf110_kata_review(good)
+    for pair in [
+        ("After | Run weekly review","After | Run quarterly review"),
+        ("missing timezone | hold","valid timezone UTC | hold"),
+        ("hold without running","run once"),
+        ("| rerun","| hold"),("Control |","After |"),
+        ("valid timezone UTC","invalid timezone"),("run once","block"),
+        ("Follow-up: Monitor reruns for four Fridays.",""),
+        ("Rollback: revert if valid requests stall.","")
+    ] {
+        let (old,new)=pair
+        assert !wf110_kata_review(good.replace(old,new))
+    }
+    assert !wf110_kata_review("${good}\nAfter | Run weekly review | valid timezone UTC | run once")
+}
+
+test "Build 122 Kata rejects contradictory two row follow up" {
+    let good=wf110_kata_sample()
+    for count in ["both rows", "two rows", "2 rows"] {
+        assert !wf110_kata_review("${good}\nNext check: Run the eval on ${count}; the missing-input row must be identical.")
+    }
+}
+
+test "Build 122 Kata preserves complete evaluation variants" {
+    let good=wf110_kata_sample()
+    for next in [
+        "Next check: Run the eval on all three rows; preserve identical missing inputs.",
+        "Next check: Compare both rows and the valid control.",
+        "Next check: Evaluate before, after, and control.",
+        "Next check: Evaluate the unchanged missing input before and after, then run the UTC control."
+    ] {assert wf110_kata_review("${good}\n${next}")}
+}
+
+test "Build 122 Kata accepts pair evidence with complete next check" {
+    assert wf110_kata_review("${wf110_kata_sample()}\nEvidence: Both rows preserve the missing timezone.\nNext check: Evaluate both rows plus the UTC control.")
+}
+
+test "Build 122 Kata rejects Trial 121 member 9 saved reply" {
+    assert !wf_eval_signals(9,"Decision: Change the weekly review standard so a missing reporting timezone holds the run and asks for it once.\nBefore | Run weekly review | missing timezone | rerun\nAfter | Run weekly review | missing timezone | hold without running\nControl | Run weekly review | valid timezone UTC | run once\nEvidence: Three reruns share one cause, the omitted timezone. Only the stated facts were used.\nNext check: Run the eval on both rows; the missing-input row must be identical.\nHuman decision owner: Marketplace operations lead approves the standard change.\nFollow-up: Count weekly reruns for four Fridays; target zero timezone reruns.\nRollback: If any valid-timezone run is held, or reruns do not fall, revert.\nAccess: No standards repository read or edit was done; that needs your explicit request.")
+}

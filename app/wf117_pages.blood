@@ -1,0 +1,116 @@
+namespace substrate
+
+// Follow only simple, distinct same-origin page paths advertised by the first
+// sandbox. Do not follow nested links, query actions, fragments or redirects.
+fn wf_page_targets(root:str, first:std.json.Value, limit:u64)->Vec<str> {
+    let urls=Vec.new<str>()
+    urls.push(root.clone())
+    if !wf_preview_url_valid(root) || rpc_text(first,"url")!=root {return urls}
+    let .List {items}=rpc_field(first,"same_origin_links") else {return urls}
+    let base="https://${wf_url_authority(root)}/"
+    for idx in 0..items.len() {
+        let v=items[idx]
+        if urls.len()>=limit || urls.len()>=3 {break}
+        let .Some(s)=v.as_str() else {continue}
+        if !s.starts_with(base) || !wf_preview_url_valid(s) || s.len()<=base.len() {continue}
+        let clean=true
+        for b in std.bytes.of_str(s[base.len()..]) {
+            if !(b>=97 && b<=122 || b>=65 && b<=90 || b>=48 && b<=57 || b==45 || b==95 || b==47) {clean=false}
+        }
+        if !clean || s[base.len()..].contains("//") || s[base.len()..].starts_with("/") {continue}
+        let seen=false
+        for old in urls {
+            if old==s || "${old}/"==s || "${s}/"==old {seen=true}
+        }
+        if !seen {urls.push(s.clone())}
+    }
+    urls
+}
+
+fn wf_page_args(args:std.json.Value,url:str)->str {
+    let fields=Vec.new<str>()
+    let .Object {keys,values}=args else {return "{}"}
+    for i in 0..keys.len() {
+        let k=keys[i]
+        if k!="published_url" && k!="max_pages" {fields.push("${std.json.encode(k)}:${values[i].encode()}")}
+    }
+    fields.push("\"published_url\":${std.json.encode(url)},\"max_pages\":1")
+    "{${std.text.join(fields,",")}}"
+}
+
+fn wf_page_shape_complete(data:std.json.Value,url:str)->bool {
+    if rpc_text(data,"source_url")!=url || rpc_text(data,"status")!="ok" || rpc_field(data,"ok").as_bool()!=.Some(true) {return false}
+    if rpc_field(rpc_field(data,"cleanup"),"killed").as_bool()!=.Some(true) {return false}
+    let ev=rpc_field(data,"evidence")
+    let .List {items:statics}=rpc_field(ev,"static_pages") else {return false}
+    if statics.len()!=1 || rpc_text(statics[0],"url")!=url || rpc_field(statics[0],"status").encode()!="200" {return false}
+    let rendered=rpc_field(ev,"rendered")
+    let .List {items:pages}=rpc_field(rendered,"pages") else {return false}
+    if rpc_text(rendered,"status")!="ok" || pages.len()!=1 || rpc_text(pages[0],"url")!=url {return false}
+    let .List {items:views}=rpc_field(pages[0],"viewports") else {return false}
+    let .List {items:expected}=rpc_field(rpc_field(data,"controls"),"viewports") else {return false}
+    if views.len()==0 || views.len()!=expected.len() {return false}
+    for i in 0..views.len() {
+        let name=rpc_text(views[i],"name")
+        if name.is_empty() || name!=rpc_text(expected[i],"name") || rpc_text(views[i],"status")!="ok" {return false}
+    }
+    true
+}
+
+fn wf_page_complete(data:std.json.Value,url:str)->bool {
+    wf_page_shape_complete(data,url) && (rpc_field(data,"budget_coverage_complete").as_bool()==.Some(true) || !wf120_budget_hit(data))
+}
+
+fn wf_review_dispatch(sess:WfHubSession,name:str,raw:str)->Result<str,str>
+    needs {std.sys.Fs,std.sys.Process,std.sys.Clock} {
+    if name!="template_review_run_published_site_sandbox" {return wf_hub_call_proxy(sess,name,raw)}
+    let args=try {std.json.decode<std.json.Value>(raw)?} catch {_=>return .Err("Invalid sandbox arguments.")}
+    if !unique_object_tree(args) {return .Err("Duplicate sandbox argument.")}
+    if !rpc_has(args,"max_pages") {return wf120_sandbox_call(sess,name,raw,true)}
+    let .Some(limit)=rpc_field(args,"max_pages").as_u64() else {return .Err("Use an integer max_pages from 1 to 3.")}
+    if limit==1 {return wf120_sandbox_call(sess,name,raw,true)}
+    let root=rpc_text(args,"published_url")
+    if limit<2 || limit>3 || !wf_preview_url_valid(root) || rpc_field(args,"include_screenshots").as_bool()!=.Some(false) {
+        return .Err("For isolated runs use 2 or 3 pages, a published Webflow URL and include_screenshots=false.")
+    }
+    let urls=Vec.new<str>()
+    urls.push(root.clone())
+    let runs=Vec.new<str>()
+    let complete=true
+    let bytes=0u64
+    let diagnostic_used=false
+    for i in 0..limit {
+        if i>=urls.len() {break}
+        let url=urls[i].clone()
+        let result=match wf120_sandbox_call(sess,name,wf_page_args(args,url),!diagnostic_used) {
+            .Ok(r)=>r
+            .Err(why)=> {
+                if i==0 {return .Err(why)}
+                runs.push("{\"source_url\":${std.json.encode(url)},\"error\":${std.json.encode(why)}}")
+                complete=false
+                break
+            }
+        }
+        let doc=try {std.json.decode<std.json.Value>(result)?} catch {_=>return .Err("Invalid sandbox response.")}
+        let payload=rpc_field(doc,"structuredContent")
+        let data=rpc_field(payload,"data")
+        if rpc_field(payload,"ok").as_bool()!=.Some(true) || rpc_text(data,"source_url")!=url {
+            return .Err("Missing or mismatched sandbox evidence.")
+        }
+        if rpc_has(data,"mobile_diagnostic") {diagnostic_used=true}
+        let encoded=data.encode()
+        bytes+=encoded.len()
+        if bytes>WF_HUB_MAX_RESP_BYTES/3 {return .Err("Sandbox evidence exceeded the combined response limit.")}
+        runs.push(encoded)
+        if !wf_page_complete(data,url) {complete=false}
+        if rpc_field(rpc_field(data,"cleanup"),"killed").as_bool()!=.Some(true) {break}
+        if i==0 {
+            let .List {items}=rpc_field(rpc_field(data,"evidence"),"static_pages") else {break}
+            if items.len()!=1 {break}
+            urls=wf_page_targets(root,items[0],limit)
+        }
+    }
+    let done=complete && runs.len()==limit
+    let body="{\"ok\":true,\"data\":{\"coverage_complete\":${done},\"requested_pages\":${limit},\"isolated_runs\":[${std.text.join(runs,",")}]}}"
+    .Ok("{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(body)}}],\"structuredContent\":${body}}")
+}

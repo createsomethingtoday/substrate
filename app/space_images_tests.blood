@@ -1,0 +1,71 @@
+namespace substrate
+
+test "workspace image input is PNG bounded square and identity restricted" {
+    assert space_image_id("create-something") && space_image_id("webflow")
+    for id in ["","../webflow","Webflow","local/kata","webflow.png"] {assert !space_image_id(id)}
+    let bytes=std.enc.base64_decode_vec_with(std.bytes.of_str(CREATIVE_TEST_PNG),.Standard,.Strict)?
+    let .Some(img)=space_image_decode(bytes.view_of()) else {assert false;return}
+    assert img.w==96 && img.h==96 && img.pixels.len()==36864
+    assert space_image_decode(std.bytes.of_str("not PNG")).is_none()
+    bytes[16]=127u8
+    assert space_image_decode(bytes.view_of()).is_none()
+}
+
+test "workspace image command uses private dedicated store and safe reset" {
+    provide {std.sys.Host} {
+        let (pid,seed)=std.sys.Fs.temp_seed("space-images")
+        let relative=".blood/space-images-${pid}-${seed}"
+        std.sys.Fs.create_dir_mode(relative,448u32)?
+        defer {let _=try std.sys.Fs.remove_tree(relative)}
+        let home=std.sys.Fs.resolve(relative)?
+        let bytes=std.enc.base64_decode_vec_with(std.bytes.of_str(CREATIVE_TEST_PNG),.Standard,.Strict)?
+        let input="${home}/input.png"
+        std.sys.Fs.write_atomic(input,bytes.view_of())?
+        assert space_image_command(relative,"webflow",input)==2u8
+        assert space_image_command(home,"../webflow",input)==2u8
+        assert space_image_command(home,"webflow",input)==0u8
+        let .Some(root)=space_image_root(home,false) else {assert false;return}
+        assert root=="${home}/Library/Application Support/${SPACE_IMAGE_FOLDER}"
+        assert archive_directory(root)
+        assert space_image_read(root,"webflow",true).is_some()
+        assert space_image_read(root,"create-something",true).is_none()
+        assert space_image_command(home,"create-something",input)==0u8
+        std.sys.Fs.write_atomic(input,std.bytes.of_str("bad PNG"))?
+        assert space_image_command(home,"webflow",input)==2u8
+        assert space_image_read(root,"webflow",true).is_some()
+        assert space_image_command(home,"webflow","")==0u8
+        assert space_image_read(root,"webflow",true).is_none()
+        assert space_image_read(root,"create-something",true).is_some()
+        assert space_image_command(home,"webflow","")==0u8
+        std.sys.Fs.symlink("${root}/create-something.png","${root}/webflow.png")?
+        assert space_image_command(home,"webflow","")==2u8
+        assert space_image_read(root,"webflow",true).is_none()
+        let link="${home}/linked.png"
+        std.sys.Fs.symlink("${root}/create-something.png",link)?
+        assert space_image_command(home,"create-something",link)==2u8
+        std.sys.Fs.remove_tree(root)?
+        std.sys.Fs.symlink(home,root)?
+        assert space_image_root(home,false).is_none()
+        assert space_image_command(home,"webflow",input)==2u8
+    }
+}
+
+test "workspace loader falls back from invalid override to bundled assets" {
+    provide {std.sys.Host,ui.WindowHost} {
+        let (pid,seed)=std.sys.Fs.temp_seed("space-image-fallback")
+        let relative=".blood/space-image-fallback-${pid}-${seed}"
+        std.sys.Fs.create_dir_mode(relative,448u32)?
+        defer {let _=try std.sys.Fs.remove_tree(relative)}
+        let home=std.sys.Fs.resolve(relative)?
+        std.sys.Fs.create_dir_mode("${home}/spaces",448u32)?
+        let bytes=std.enc.base64_decode_vec_with(std.bytes.of_str(CREATIVE_TEST_PNG),.Standard,.Strict)?
+        for id in SPACE_IMAGE_IDS {std.sys.Fs.write_atomic("${home}/spaces/${id}.png",bytes.view_of())?}
+        let .Some(root)=space_image_root(home,true) else {assert false;return}
+        std.sys.Fs.write_atomic("${root}/webflow.png",std.bytes.of_str("bad PNG"))?
+        let win=ui.Window.open(200.0,200.0,"Workspace images",.Light,.Headless {scale:.Scale1x})
+        defer win.close()
+        let art=space_images(home,home,mut win)
+        assert art.len()==2 && art[0].key=="create-something" && art[1].key=="webflow"
+        assert space_images(home,"${home}/missing",mut win).is_empty()
+    }
+}

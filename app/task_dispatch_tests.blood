@@ -1,0 +1,183 @@
+namespace substrate
+
+test "task dispatch normalizes GitHub issues and pull requests" {
+    let .Some(issue) = task_parse_ref("  https://GitHub.com/acme/desk.ui/issues/123456789012/?view=all#issuecomment-17  ") else { assert false; return }
+    assert issue.provider == .GitHub && issue.kind == .Issue && issue.key == "acme/desk.ui#123456789012"
+    assert issue.url == "https://github.com/acme/desk.ui/issues/123456789012" && issue.title.is_empty()
+    let .Some(pr) = task_parse_ref("https://github.com/acme/desk/pull/42#issuecomment-9") else { assert false; return }
+    assert pr.provider == .GitHub && pr.kind == .PullRequest && pr.key == "acme/desk#42"
+    assert pr.url == "https://github.com/acme/desk/pull/42"
+
+    for invalid in ["https://user:pass@github.com/acme/desk/issues/42", "http://github.com/acme/desk/issues/42",
+        "https://github.com/acme/desk/issues/nope", "https://github.com/acme/desk/pull/1234567890123",
+        "https://github.com/acme/desk/issues/", "https://github.com/acme/desk/issues/42/extra",
+        "https://github.com/acme/desk/issues/42//", "https://github.com/ac me/desk/issues/42",
+        "https://github.com/acme/%2e%2e/issues/42", "https://github.com.evil.test/acme/desk/issues/42"] {
+        assert task_parse_ref(invalid).is_none()
+    }
+}
+
+test "task dispatch preserves GitLab subgroups and distinguishes merge requests" {
+    let .Some(issue) = task_parse_ref("https://gitlab.com/org/repo/-/issues/7?view=all") else { assert false; return }
+    assert issue.provider == .GitLab && issue.kind == .Issue && issue.key == "org/repo#7"
+    assert issue.url == "https://gitlab.com/org/repo/-/issues/7"
+    let .Some(mr) = task_parse_ref("https://gitlab.com/org/sub/repo/-/merge_requests/42/#note_7") else { assert false; return }
+    assert mr.provider == .GitLab && mr.kind == .MergeRequest && mr.key == "org/sub/repo!42"
+    assert mr.url == "https://gitlab.com/org/sub/repo/-/merge_requests/42"
+    assert task_parse_ref("https://gitlab.com/org/-/issues/7").is_none()
+    assert task_parse_ref("https://gitlab.com/org/repo/issues/7").is_none()
+    assert task_parse_ref("https://gitlab.com/org//repo/-/issues/7").is_none()
+}
+
+test "task dispatch parses Linear URLs and assigns bare keys to Linear" {
+    let with_slug = "https://linear.app/create-something/issue/CRE-2982/draft-composer"
+    let without_slug = "https://linear.app/create-something/issue/CRE-2982"
+    for raw in [with_slug.clone(), without_slug.clone()] {
+        let .Some(task) = task_parse_ref(raw) else { assert false; return }
+        assert task.provider == .Linear && task.kind == .Issue && task.key == "CRE-2982" && task.url == raw
+    }
+    let .Some(bare) = task_parse_ref(" CRE-2982 ") else { assert false; return }
+    let .Some(explicit) = task_parse_ref("linear:ENG-12") else { assert false; return }
+    assert bare.provider == .Linear && bare.kind == .Issue && bare.key == "CRE-2982" && bare.url.is_empty()
+    assert explicit.provider == .Linear && explicit.kind == .Issue && explicit.key == "ENG-12" && explicit.url.is_empty()
+    assert task_parse_ref("ABCDEFGH-12345678").is_some()
+    for invalid in ["ABCDEFGHI-12345678", "A-1", "CR3-21", "CRE-123456789", "cre-2982",
+        "CRE-1-", "linear: ENG-12", "https://linear.app/acme/issue/ENG-12/slug/more"] {
+        assert task_parse_ref(invalid).is_none()
+    }
+}
+
+test "task dispatch parses Jira tickets with explicit provider and strict hosts" {
+    let url = "https://acme.atlassian.net/browse/PLAT-99"
+    let .Some(link) = task_parse_ref(url) else { assert false; return }
+    let .Some(ticket) = task_parse_ref("jira:PLAT-99") else { assert false; return }
+    let .Some(bare) = task_parse_ref("PLAT-99") else { assert false; return }
+    assert link.provider == .Jira && link.kind == .Ticket && link.key == "PLAT-99" && link.url == url
+    assert ticket.provider == .Jira && ticket.kind == .Ticket && ticket.key == "PLAT-99" && ticket.url.is_empty()
+    assert bare.provider == .Linear && bare.kind == .Issue
+    assert task_parse_ref("jira:P2-12345678").is_some()
+    assert task_parse_ref("jira:SK-123").is_some()
+    for invalid in ["jira:P-2", "jira:2P-3", "jira:ABCDEFGHIJK-12", "jira:PLAT-123456789",
+        "https://atlassian.net/browse/PLAT-99", "https://acme.atlassian.net.evil.test/browse/PLAT-99",
+        "https://acme..atlassian.net/browse/PLAT-99", "https://-acme.atlassian.net/browse/PLAT-99",
+        "https://ac_me.atlassian.net/browse/PLAT-99", "https://acme.atlassian.net:443/browse/PLAT-99"] {
+        assert task_parse_ref(invalid).is_none()
+    }
+}
+
+test "task dispatch rejects control characters and bounds the original reference" {
+    let url = "https://github.com/acme/desk/issues/42"
+    for invalid in ["", "   ", "javascript:alert(1)", "CRE-12\n", "\tCRE-12", "CRE-\r12", "CRE-12\0",
+        "${url}\n#issuecomment-42", "${url}?space=un escaped", "${url}?control=%0a"] {
+        assert task_parse_ref(invalid).is_none()
+    }
+    let fragment = std.text.repeat("x", 512-url.len()-1)
+    assert task_parse_ref("${url}#${fragment}").is_some()
+    assert task_parse_ref("${url}#${fragment}x").is_none()
+}
+
+test "task dispatch rejects credential material even in discarded URL suffixes" {
+    let url = "https://github.com/acme/desk/issues/42"
+    for suffix in ["?token=ghp_fake_fixture", "?ToKeN=fixture", "?key=fixture", "#secret=fixture",
+        "?auth=sk-synthetic-fixture", "?%74oken=fixture", "?%256bey=fixture",
+        "?auth=%73k%2Dfixture", "?auth=Authorization%3A%20Bearer%20fixture", "#@fixture"] {
+        assert task_parse_ref("${url}${suffix}").is_none()
+    }
+    let .Some(task) = task_parse_ref("${url}?label=good%20first%20issue#issuecomment-17") else { assert false; return }
+    assert task.url == url
+    assert task_build_draft(task, "Authorization: Bearer fixture", "").is_none()
+    assert task_build_draft(task, "", "Authorization: Bearer fixture").is_none()
+    assert task_build_draft(task, "", "Review sk-synthetic-fixture today.").is_none()
+    assert task_build_draft(task, "", "Review ghp_fake_fixture today.").is_none()
+    assert task_build_draft(task, "", "Review the task-oriented flow.").is_some()
+}
+
+test "task dispatch formats provider context, a link, and an optional multiline note" {
+    let .Some(pr) = task_parse_ref("https://github.com/acme/desk/pull/42") else { assert false; return }
+    let .Some(full) = task_build_draft(pr, "Review draft", "Check the first turn.\nPreserve the current draft.") else { assert false; return }
+    assert full == "[GitHub PR] acme/desk#42 — Review draft\nLink: https://github.com/acme/desk/pull/42\n\nCheck the first turn.\nPreserve the current draft."
+    let .Some(issue) = task_parse_ref("ENG-12") else { assert false; return }
+    let .Some(short) = task_build_draft(issue, "", "") else { assert false; return }
+    assert short == "[Linear Issue] ENG-12"
+    let .Some(note_only) = task_build_draft(issue, "", "Check the first turn.") else { assert false; return }
+    assert note_only == "[Linear Issue] ENG-12\n\nCheck the first turn."
+    assert task_build_draft(issue, "Two\nlines", "").is_none()
+    assert task_build_draft(issue, "", "Control\0character").is_none()
+    assert task_provider_label(.GitLab) == "GitLab" && task_kind_label(.MergeRequest) == "MR"
+    assert task_provider_label(.Jira) == "Jira" && task_kind_label(.Ticket) == "Ticket"
+}
+
+test "task dispatch enforces byte limits for title, note, and assembled draft" {
+    let task = TaskRef { provider: .Linear, kind: .Issue, key: "ENG-12" }
+    let title = std.text.repeat("é", 100)
+    let note = std.text.repeat("é", 1000)
+    assert task_build_draft(task, title, note).is_some()
+    assert task_build_draft(task, "${title}x", "").is_none()
+    assert task_build_draft(task, "", "${note}x").is_none()
+    let fixed = "[Linear Issue] ".len()
+    let ref = TaskRef { provider: .Linear, kind: .Issue, key: std.text.repeat("x", MAX_INPUT-fixed) }
+    let .Some(draft) = task_build_draft(ref, "", "") else { assert false; return }
+    assert draft.len() == MAX_INPUT
+    assert task_build_draft(ref, "", "x").is_none()
+}
+
+fn task_dispatch_test_bot(id: str, paused: bool = false) -> FleetBot {
+    FleetBot { id: id.clone(), folder: id.clone(), name: id.clone(), agent: "codex", avatar: "",
+        soul: "Review the operator's draft.", skills: [], connectors: [], paused }
+}
+
+test "task dispatch opens, selects a bot, returns a draft, and clears the modal" {
+    let fleet: Vec<FleetBot> = [task_dispatch_test_bot("scout"), task_dispatch_test_bot("canon")]
+    let state = TaskDispatchState {}
+    assert task_dispatch_apply(mut state, .Stage, fleet).is_none()
+    assert task_dispatch_apply(mut state, .Open, fleet).is_none()
+    assert state.open && state.epoch == 1
+    assert task_dispatch_apply(mut state, .PickBot(1), fleet).is_none()
+    assert task_dispatch_apply(mut state, .SetReference("jira:PLAT-99"), fleet).is_none()
+    assert task_dispatch_apply(mut state, .SetTitle("Check parity"), fleet).is_none()
+    assert task_dispatch_apply(mut state, .SetNote("Review the modal."), fleet).is_none()
+    assert task_dispatch_apply(mut state, .Open, fleet).is_none()
+    assert state.open && state.epoch == 1 && state.note == "Review the modal."
+    let .Some((index, draft)) = task_dispatch_apply(mut state, .Stage, fleet) else { assert false; return }
+    assert index == 1 && draft == "[Jira Ticket] PLAT-99 — Check parity\n\nReview the modal."
+    assert !state.open && state.epoch == 2 && state.bot_index == 0
+    assert state.raw_ref.is_empty() && state.title.is_empty() && state.note.is_empty() && state.error.is_empty()
+    assert task_dispatch_apply(mut state, .Stage, fleet).is_none()
+}
+
+test "task dispatch preserves inputs after invalid reference, paused bot, or rejected note" {
+    let fleet: Vec<FleetBot> = [task_dispatch_test_bot("scout"), task_dispatch_test_bot("canon", true)]
+    let state = TaskDispatchState {}
+    let _ = task_dispatch_apply(mut state, .Open, fleet)
+    let _ = task_dispatch_apply(mut state, .PickBot(1), fleet)
+    let _ = task_dispatch_apply(mut state, .SetReference("invalid reference"), fleet)
+    let _ = task_dispatch_apply(mut state, .SetTitle("Confirm parity"), fleet)
+    let _ = task_dispatch_apply(mut state, .SetNote("Keep this note."), fleet)
+    assert task_dispatch_apply(mut state, .Stage, fleet).is_none()
+    assert state.open && state.epoch == 1 && state.error.contains("valid")
+    assert state.raw_ref == "invalid reference" && state.title == "Confirm parity" && state.note == "Keep this note."
+    let _ = task_dispatch_apply(mut state, .SetReference("CRE-2982"), fleet)
+    assert state.error.is_empty()
+    assert task_dispatch_apply(mut state, .Stage, fleet).is_none()
+    assert state.open && state.error == "Choose an available bot." && state.bot_index == 1
+    assert state.raw_ref == "CRE-2982" && state.note == "Keep this note."
+    let _ = task_dispatch_apply(mut state, .PickBot(2), fleet)
+    assert state.bot_index == 1 && !state.error.is_empty()
+    let _ = task_dispatch_apply(mut state, .PickBot(0), fleet)
+    let _ = task_dispatch_apply(mut state, .SetNote("Authorization: Bearer fixture"), fleet)
+    assert task_dispatch_apply(mut state, .Stage, fleet).is_none()
+    assert state.open && state.error.contains("credentials") && state.note == "Authorization: Bearer fixture"
+    let _ = task_dispatch_apply(mut state, .Close, fleet)
+    assert !state.open && state.epoch == 2 && state.raw_ref.is_empty() && state.note.is_empty() && state.error.is_empty()
+}
+
+test "task dispatch rechecks the selected bot against the current fleet before staging" {
+    let fleet: Vec<FleetBot> = [task_dispatch_test_bot("scout"), task_dispatch_test_bot("canon")]
+    let state = TaskDispatchState {}
+    let _ = task_dispatch_apply(mut state, .Open, fleet)
+    let _ = task_dispatch_apply(mut state, .PickBot(1), fleet)
+    let _ = task_dispatch_apply(mut state, .SetReference("CRE-2982"), fleet)
+    let smaller: Vec<FleetBot> = [task_dispatch_test_bot("scout")]
+    assert task_dispatch_apply(mut state, .Stage, smaller).is_none()
+    assert state.open && state.error == "Choose an available bot." && state.raw_ref == "CRE-2982"
+}

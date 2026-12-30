@@ -1,0 +1,41 @@
+namespace substrate
+
+test "connector artwork resolves exact names while keeping unknown tools generic" {
+    assert connector_brand("Slack (2)")=="slack"
+    assert connector_brand("Linear (21)")=="linear"
+    assert connector_brand("Google Drive")=="google"
+    assert connector_brand("MCP · webflow-zendesk")=="zendesk"
+    assert connector_brand("MCP · chrome-devtools")=="googlechrome"
+    assert connector_brand("MCP · repository-context")=="mcp"
+    assert connector_brand("MCP · runway")=="runway"
+    assert connector_brand("Slack (02)").is_empty()
+    assert connector_brand("Slack (2)/../").is_empty()
+    assert connector_brand("MCP · ../slack")=="mcp"
+    assert connector_brand("GitHub Mirror").is_empty()
+    for id in CONNECTOR_MARKS {assert connector_brand(id)==id}
+}
+
+test "connector artwork uploads bundled marks once and renders compact and desktop lists" {
+    provide {ui.WindowHost,std.sys.Host} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let win=ui.Window.open(300.0,300.0,"Marks",.Light,.Headless {scale:.Scale1x})
+        defer win.close()
+        assert connector_images(".",mut win).len()==CONNECTOR_MARKS.len()
+        assert connector_images("fixtures/missing",mut win).is_empty()
+        let s=space_view_fixture()
+        s.spaces_open=true
+        s.spaces[0].members=[SpaceProfile {id:"kata",name:"Kata",skills:[],connectors:["Slack (2)","Linear","Google","MCP · notion","GitHub","MCP · cloudflare","MCP · runway","MCP · repository-context"]}]
+        let more=s.clone()
+        more.spaces[0].members[0].connectors=["MCP · composio","MCP · resend","MCP · stripe","MCP · chrome-devtools","MCP · webflow-zendesk","Example service"]
+        assert capture(more,"plan/guide-canon-integrations-more",550,460,true)
+        let b=fleet_picker_fixture()
+        b.fleet[b.desk.active].connectors=["Slack (2)","Linear","Google","MCP · notion"]
+        b.fleet_tab=2
+        for size in [(550u64,460u64),(1120u64,740u64)] {
+            let (w,h)=size
+            assert capture(s,"plan/guide-canon-integrations",w,h,true)
+            assert capture(b,"plan/guide-canon-connector-bot",w,h)
+        }
+        assert s.bot.requests==0 && b.bot.requests==0
+    }
+}

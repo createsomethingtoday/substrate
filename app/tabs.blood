@@ -1,0 +1,192 @@
+namespace substrate
+
+enum TabAction { Home,Switch(u64),Pin(str,str),Open(u64),Unpin(u64),Reload }
+struct ParkedChat {
+    unread:bool = false
+    bot:BotChat
+    memory:FleetMemory
+    side:SideChat
+    skill:Option<u64>
+    daily:DailyConfig
+    page:u64
+}
+struct TabPins {
+    shelf:TabShelf = TabShelf {}
+    failed:bool = false
+    pending:Option<TabAction> = .None
+    missing:Option<u64> = .None
+}
+
+fn tab_dispatched(b:BotChat) -> bool {
+    b.stage == .Sending && b.uncertain && b.action_stamp == 0 && b.requests == b.completions+1
+}
+
+// A stopped worker can be parked for inspection without granting the
+// automation and extension privileges of a usable foreground chat.
+fn tab_uncertain(b:BotChat) -> bool {
+    b.stage==.Failed && b.uncertain && b.requests>0 && b.route==.Codex && b.issue!=.Cleanup
+}
+
+fn tab_navigable(s:State) -> bool {
+    tab_switchable(s) || (tab_uncertain(s.bot) && tab_clear(s) && !s.bot.picker.open)
+}
+
+fn tab_switchable(s:State) -> bool {
+    let b=s.bot
+    (((b.stage == .Ready || b.stage == .Completed) && !b.uncertain) || tab_dispatched(b)) && tab_clear(s)
+}
+
+fn tab_clear(s:State) -> bool {
+    let b = s.bot
+    s.fleet_session && bot_visible(s) && s.branch.mode == .Closed && !s.aside.shown && !aside_running(s.aside.chat) &&
+        !s.aside.copy && !s.compact.open && !s.save_preference && s.copy_target.is_none() &&
+        b.opened && !b.leaving && !b.oversized && b.read_request.is_empty() && b.read_choice.is_none() &&
+        !s.memory.failed && (!s.memory.saving || s.memory.committed == b.completions)
+}
+
+fn tab_saved_busy(s:State,key:str) -> bool {
+    for t in s.parked {if t.memory.saving && t.bot.key == key {return true}}
+    false
+}
+
+fn tab_action(mut s:State,stamp:u64,op:TabAction,mut cmds:ui.Cmds<Msg>) {
+    if stamp != s.service_token || !s.fleet_chat_enabled || s.local || s.fleet.is_empty() ||
+        s.aside.shown || s.compact.open || s.saved.open || s.memory.load || s.memory.erase ||
+        s.memory.slack || s.memory.access.pending.is_some() || s.pins.pending.is_some() {return}
+    if !(op is .Home || op is .Switch(_)) {
+        if s.fleet_session || s.totals.open {return}
+        if op is .Pin(key,id) && (s.fleet_tab != 6 || s.memory.owner != key || s.memory.selected != id ||
+            s.memory.failed || s.memory.confirm || !saved_owner(s,s.desk.active,key)) {return}
+        s.pins.pending = .Some(op.clone())
+        return
+    }
+    let target:Option<ParkedChat> = .None
+    if s.fleet_session && (!tab_navigable(s) || !bot_target(s)) {return}
+    if op is .Switch(session) {
+        for i in 0..s.parked.len() {
+            let b = s.parked[i].bot
+            if b.session != session {continue}
+            let .Some(at) = b.at else {return}
+            if !saved_owner(s,at.space,b.key) || at.chat != 0 || !fleet_route(b) {return}
+            target = try {.Some(s.parked.remove(i)?)} catch {_ => .None}
+            break
+        }
+        if target.is_none() {return}
+    } else if !s.fleet_session || s.parked.len() >= 4 {return}
+    if s.fleet_session {
+        s.bot.reply_menu = 0
+        s.bot.image_picking = false
+        let parked_bot = s.bot.clone()
+        if parked_bot.suggestions.loading {
+            parked_bot.suggestions.loading = false
+            if parked_bot.suggestions.items.is_empty() { parked_bot.suggestions.requested = false }
+        }
+        s.parked.push(ParkedChat {bot:move parked_bot,memory:s.memory.clone(),side:s.aside.clone(),
+            skill:s.fleet_skill,daily:s.daily.clone(),page:s.page})
+        fleet_exit(mut s,mut cmds)
+    }
+    s.totals = UsageHistory {}
+    s.refresh = true
+    s.ink = StreamInk {}
+    s.fleet_tab = 4
+    s.fleet_doc = 0
+    s.fleet_skill = .None
+    s.preference_note = ""
+    s.service_token += 1
+    if target is .Some(t) {
+        let .Some(at) = t.bot.at else {return}
+        s.desk.active = at.space
+        s.fleet_session = true
+        s.fleet_skill = t.skill
+        s.bot = t.bot.clone()
+        s.memory = t.memory.clone()
+        s.aside = t.side.clone()
+        s.daily = t.daily.clone()
+        s.page = t.page
+        if !s.bot.read_request.is_empty() {
+            s.bot.focus_read = false
+            cmds.focus(if s.autonomous {bot_page().child("stop-tool")} else {bot_page().child("read-actions").child("deny")})
+        } else if tab_uncertain(s.bot) {cmds.focus(ui.key("root").child("tabs").child("inbox"))}
+        else {cmds.focus(bot_field())}
+    } else {
+        cmds.focus(profile_control(s,if s.sidebar {"search"} else {"find"}))
+    }
+}
+
+// Move ownership before bot_step can reap an inactive pipe. No launches,
+// sends or history replay are allowed on this path.
+fn tab_route(mut primary:Vec<BotWorker>,mut held:Vec<BotWorker>,mut s:State)
+    needs {std.sys.Fs,std.sys.Process} {
+    if !primary.is_empty() {
+        for t in s.parked {
+            if primary[0].session == t.bot.session && t.bot.at == .Some(primary[0].owner) {
+                let w = try {primary.swap_remove(0)?} catch {_ => return}
+                held.push(move w)
+                break
+            }
+        }
+    }
+    if !primary.is_empty() || !s.fleet_session || !s.bot.opened {return}
+    for i in 0..held.len() {
+        if held[i].session == s.bot.session && s.bot.at == .Some(held[i].owner) && held[i].route == s.bot.route {
+            let w = try {held.swap_remove(i)?} catch {_ => return}
+            primary.push(move w)
+            return
+        }
+    }
+}
+
+fn tab_pin_index(s:State,key:str,id:str) -> Option<u64> {
+    for i in 0..s.pins.shelf.refs.len() {
+        let r = s.pins.shelf.refs[i]
+        if r.key == key && r.id == id {return .Some(i)}
+    }
+    .None
+}
+
+fn tab_load(mut s:State,root:str) needs {std.sys.Fs} {
+    let result = tab_shelf_load(root)
+    s.pins = TabPins {failed:result.is_none(),shelf:result ?? TabShelf {}}
+}
+
+fn tab_disk(mut s:State,root:str) needs {std.sys.Fs} {
+    let .Some(op) = s.pins.pending.clone() else {return}
+    s.pins.pending = .None
+    s.refresh = true
+    if !s.fleet_chat_enabled || s.fleet_session || s.local {return}
+    if op is .Reload {tab_load(mut s,root);return}
+    if s.pins.failed {return}
+    let next = s.pins.shelf.clone()
+    if op is .Open(i) && i < next.refs.len() {
+        let r = next.refs[i]
+        s.pins.missing = .Some(i)
+        for n in 0..s.fleet.len() {
+            if !saved_owner(s,n,r.key) {continue}
+            let .Some(a) = archive_load(root,r.key) else {return}
+            for c in a.chats {
+                if c.id != r.id {continue}
+                s.desk.active = n
+                s.fleet_query = ""
+                s.roster_filter = .All
+                s.fleet_tab = 6
+                s.fleet_doc = 0
+                s.fleet_skill = .None
+                s.memory = FleetMemory {owner:r.key.clone(),selected:r.id.clone(),archive:a.clone()}
+                s.pins.missing = .None
+                return
+            }
+        }
+        return
+    }
+    if op is .Pin(key,id) && next.refs.len() < 4 && tab_pin_index(s,key,id).is_none() {
+        let .Some(a) = archive_load(root,key) else {s.memory.failed = true;return}
+        let found = false
+        for c in a.chats {if c.id == id {found = true}}
+        if !found || a.revision != s.memory.archive.revision {s.memory.failed = true;return}
+        next.refs.push(TabRef {key:key.clone(),id:id.clone()})
+    } else if op is .Unpin(i) && i < next.refs.len() {
+        let _ = try next.refs.remove(i)
+    } else {return}
+    if tab_shelf_save(root,mut next) {s.pins = TabPins {shelf:move next}}
+    else {s.pins.failed = true}
+}

@@ -1,0 +1,105 @@
+namespace substrate
+
+test "operator observer only follows explicit browser targets and approved diagnostics" {
+    assert host_request_valid("browser_open","https://example.org/path")
+    assert !host_request_valid("browser_open","file:///etc/hosts")
+    assert !host_request_valid("browser_open","https://name:secret@example.org/")
+    assert !host_request_valid("browser_open","https://example.org/\n")
+    assert !host_request_valid("browser_open","https://example.org/?token=abc")
+    assert !harness_command("pwd; date")
+    let b=failed_question().bot.clone()
+    b.stage=.Sending
+    b.host_kind="browser_open"
+    b.host_input="https://example.org/docs"
+    assert !harness_permits(b,true)
+    b.lines[2].body="open https://example.org/docs"
+    assert harness_permits(b,true) && !harness_permits(b,false)
+    b.host_input="https://example.org/other"
+    assert !harness_permits(b,true)
+}
+
+fn observer_draw(s:State,mut v:ui.View<Msg>) {browser_view(s,mut v)}
+
+test "operator observer attached to the active turn only" {
+    provide {ui.WindowHost,std.sys.Host} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let s=conversation_sample()
+        s.autonomous=true
+        s.bot.stage=.Sending
+        s.bot.auto_working=true
+        s.bot.host_kind="mac_command"
+        s.bot.host_input="uname -s"
+        s.bot.read_request="bound"
+        assert terminal_visible(s.bot)
+        assert terminal_record("pwd","access_token private").is_empty()
+        assert terminal_record("env","Exit 0").is_empty()
+        s.tool_ms=1360
+        assert capture(s,"plan/cook-workspace-running",550,460)
+        if std.sys.Env.var("SUBSTRATE_OBSERVER_FRAMES")==.Some("1") {
+            for i in 0..23u64 {
+                s.tool_ms=1100+i*50
+                assert capture(s,"plan/cook-workspace-pulse-${i}",550,460)
+            }
+        }
+        s.bot.read_request=""
+        s.bot.beat=ToolBeat {turn:s.bot.requests,terminal:terminal_record("uname -s",host_run("mac_command","uname -s")),name:"Mac command",shared:true}
+        assert terminal_visible(s.bot)
+        assert capture(s,"plan/cook-workspace-done",910,600)
+        s.observer=BrowserWatch {session:s.bot.session,turn:s.bot.requests,url:"https://example.org/docs",status:"Loading"}
+        assert browser_visible(s)
+        let win=ui.Window.open(640.0,360.0,"Navigation review",.Light,.Headless {scale:.Scale1x})
+        defer win.close()
+        let scene=ui.Scene.open<Msg>(512,640.0,360.0)
+        let kind=scene.step_host_with(s,mut win,observer_draw)
+        let _=win.flush_offscreen(scene.slab.v.decl.bytes.view_of(),kind,false)
+        let pixels=Vec.filled<u8>(640*360*4,0u8)
+        let n={let dst:[u8]=std.buf.slice_u8_mut(mut pixels.items,0u64,640*360*4);win.read_pixels(mut dst)}
+        assert n==640*360*4
+        assert save_frame_png(".blood/plan/browser.png",640,360,pixels.view_of())
+        s.bot.requests+=1
+        assert !browser_visible(s) && !terminal_visible(s.bot)
+    }
+}
+
+test "operator observer provider pipe shows a real diagnostic and respects a closed browser" {
+    provide {std.sys.Host,ui.WindowHost,DeskWebNative} {
+        if std.sys.Env.var("SUBSTRATE_HOST_PEER")!=.Some("1") {return}
+        for scenario in ["observe-shell","observe-page"] {
+            let s=fleet_picker_fixture()
+            s.autonomous=true
+            s.ctx_default=true
+            let cmds=ui.Cmds.new<Msg>()
+            on(mut s,.Fleet(.Tab(4)),mut cmds)
+            on(mut s,.Fleet(.Continue),mut cmds)
+            bot_test_event(mut s,.Connect)
+            let pool=Vec.new<BotWorker>()
+            defer bot_shutdown(move pool)
+            let cmd=bot_fixture_command(std.sys.Fs.resolve(".blood/host-candidate")?,scenario)
+            assert cmd.program==SUB_SANDBOX && cmd.args[1].contains("(deny network*)")
+            assert bot_child(mut pool,s.bot,cmd,"")
+            assert daily_wait(mut pool[0],mut s,.Checked)
+            bot_test_event(mut s,.StartChat)
+            assert daily_wait(mut pool[0],mut s,.Ready)
+            bot_test_send(mut s,if scenario=="observe-shell" {"uname -s"} else {"open https://example.org/docs"})
+            let r=ui.app.Runner.open<DesktopWindow,Msg>()
+            defer r.close()
+            let web=DeskWeb {}
+            defer web_close(mut web)
+            let seen=false
+            let until=std.sys.Clock.now()+8_000_000_000
+            while std.sys.Clock.now()<until && !pool.is_empty() && (s.bot.stage==.Sending || s.bot.stage==.Queued) {
+                bot_step(mut pool,mut s,"",BotAccess {desktop:true})
+                if scenario=="observe-page" {
+                    assert web.view==0
+                    browser_tick(mut web,mut s,mut pool,mut r)
+                    if browser_visible(s) {seen=true;on(mut s,.HideBrowser,mut cmds)}
+                } else if terminal_visible(s.bot) {seen=true}
+                std.sys.Clock.sleep(std.time.millis(8))
+            }
+            if scenario=="observe-shell" {assert seen;assert s.bot.stage==.Completed}
+            else {assert seen;assert s.bot.stage==.Completed}
+            if scenario=="observe-shell" {assert s.bot.beat.terminal.contains("Darwin")}
+            else {assert !browser_visible(s) && !s.observer.sent && web.view==0}
+        }
+    }
+}

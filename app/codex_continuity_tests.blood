@@ -1,0 +1,110 @@
+namespace substrate
+
+const CONTINUITY_FRAME:str=r#"{"method":"error","params":{"threadId":"t","turnId":"v","willRetry":true,"error":{"message":"private failure","codexErrorInfo":{"responseStreamConnectionFailed":{"httpStatusCode":503}}}}}"#
+
+fn continuity_wire() -> ChatWire {
+    ChatWire {phase:.Streaming,thread:"t",turn:"v",accepted:true,started:true,requests:1,task_pin:output_digest("fixture")}
+}
+
+test "fleet continuity waits for the same accepted Codex turn without another write" {
+    let w=continuity_wire()
+    assert chat_wire_frame(mut w,CONTINUITY_FRAME).is_empty()
+    assert w.phase==.Streaming && w.fault==.None && w.requests==1
+    assert chat_wire_send(mut w,"duplicate").is_none()
+    for line in [
+        r#"{"method":"item/started","params":{"threadId":"t","turnId":"v","item":{"type":"agentMessage","id":"a","text":""}}}"#,
+        r#"{"method":"item/completed","params":{"threadId":"t","turnId":"v","item":{"type":"agentMessage","id":"a","text":"Ready"}}}"#,
+        r#"{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"v","status":"completed"}}}"#
+    ] {assert chat_wire_frame(mut w,line).is_empty()}
+    assert w.phase==.Complete && w.text=="Ready" && w.requests==1
+}
+
+test "fleet continuity carries a typed follow-up instead of the uncertain prompt on dropped pipes" {
+    for cause in [BotIssue.Transport,BotIssue.Offline,BotIssue.Retry] {
+        let s=failed_question()
+        s.bot.issue=cause
+        s.bot.retry_cause=.Offline
+        s.bot.draft="A different follow-up"
+        bot_test_event(mut s,.RecoverDraft)
+        assert s.bot.recovering_draft && s.bot.requests==2
+        bot_test_event(mut s,.ConfirmDraft)
+        assert !s.fleet_session && s.memory.draft=="A different follow-up"
+    }
+}
+
+test "fleet continuity rejects ambiguous retries and keeps existing stop and deadline bounds" {
+    for frame in [
+        CONTINUITY_FRAME.replace("503","401"),CONTINUITY_FRAME.replace("503","429"),
+        CONTINUITY_FRAME.replace("503","403"),CONTINUITY_FRAME.replace("503","400"),
+        CONTINUITY_FRAME.replace("true","false"),CONTINUITY_FRAME.replace("503","false"),
+        CONTINUITY_FRAME.replace("\"v\"","\"stale\""),CONTINUITY_FRAME.replace("\"t\"","\"elsewhere\""),
+        CONTINUITY_FRAME.replace("responseStreamConnectionFailed","responseTooManyFailedAttempts")
+    ] {
+        let w=continuity_wire()
+        assert chat_wire_frame(mut w,frame).is_empty()
+        assert w.phase==.Failed && w.requests==1
+    }
+    for case in ["tool","image","unbound","probe","stopping"] {
+        let w=continuity_wire()
+        if case=="tool" {w.tool.item="tool"}
+        if case=="image" {w.image_item="img"}
+        if case=="unbound" {w.accepted=false}
+        if case=="probe" {w.task_pin=""}
+        if case=="stopping" {w.phase=.Stopping}
+        assert chat_wire_frame(mut w,CONTINUITY_FRAME).is_empty()
+        assert w.phase==.Failed
+    }
+    let w=continuity_wire()
+    for i in 0..3u64 {
+        assert chat_wire_frame(mut w,CONTINUITY_FRAME).is_empty()
+        assert w.phase==.Streaming && w.stream_notices==i+1
+    }
+    let stop=w.clone()
+    assert chat_wire_stop(mut stop).is_some() && stop.phase==.Stopping
+    assert chat_wire_frame(mut w,CONTINUITY_FRAME).is_empty()
+    assert w.phase==.Failed && w.fault==.Retry && w.requests==1
+}
+
+test "fleet continuity partial reply resumes in place with follow-up, message identity intact" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let w=continuity_wire()
+        w.message="a"
+        w.text="Here is"
+        let s=conversation_sample()
+        s.bot.elapsed_replies.clear()
+        s.bot.lines=[Line {id:1,body:"Review the work so far."}]
+        s.bot.stage=.Sending
+        s.bot.requests=1
+        s.bot.completions=0
+        s.bot.uncertain=true
+        let draft=s.bot.draft.clone()
+        bot_progress(mut s.bot,w)
+        assert chat_wire_frame(mut w,CONTINUITY_FRAME).is_empty()
+        bot_progress(mut s.bot,w)
+        assert s.bot.recovering_stream && !bot_can_send(s.bot) && s.bot.lines.len()==2
+        assert bot_status(s.bot)=="Codex reconnecting…" && bot_expired(s.bot,0,0,1000000000000,1000000000000)
+        assert capture(s,"plan/guide-canon-reconnecting",550,460)
+        assert capture(s,"plan/guide-canon-reconnecting",1120,740)
+        let interrupted=w.clone()
+        let delta=r#"{"method":"item/agentMessage/delta","params":{"threadId":"t","turnId":"v","itemId":"a","delta":" the review."}}"#
+        chat_wire_frame(mut interrupted,delta.replace("\"a\"","\"other\""))
+        assert interrupted.fault==.Mismatch
+        for line in [delta,
+            r#"{"method":"item/completed","params":{"threadId":"t","turnId":"v","item":{"type":"agentMessage","id":"a","text":"Here is the review."}}}"#,
+            r#"{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"v","status":"completed"}}}"#
+        ] {
+            assert chat_wire_frame(mut w,line).is_empty()
+            bot_progress(mut s.bot,w)
+        }
+        assert s.bot.stage==.Completed && !s.bot.recovering_stream && s.bot.completions==1
+        assert s.bot.lines.len()==2 && s.bot.lines[1].body=="Here is the review." && s.bot.draft==draft
+        assert s.bot.requests==1 && !s.bot.uncertain
+        let failed=failed_question()
+        failed.bot.issue=.Transport
+        failed.bot.draft=draft.clone()
+        bot_test_event(mut failed,.RecoverDraft)
+        assert capture(failed,"plan/guide-canon-keep-draft",550,460)
+        assert capture(failed,"plan/guide-canon-keep-draft",1120,740)
+    }
+}

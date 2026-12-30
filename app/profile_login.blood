@@ -1,0 +1,76 @@
+namespace substrate
+
+// Run only the signed vendor login, after a direct button action. A fresh
+// home prevents browser login from replacing any existing session.
+struct ProfileLogin {
+    child:std.sys.IoChild
+    slot:str
+    token:u64
+    started:u64
+}
+
+fn fresh_account(home:str) -> Option<str> needs {std.sys.Fs} {
+    try {
+        let parent="${home}/Library/Application Support"
+        if std.sys.Fs.resolve(parent)?!=parent {return .None}
+        for path in ["${parent}/Substrate Blood",profile_folder(home)] {
+            if !std.sys.Fs.exists(path)? {std.sys.Fs.create_dir_mode(path,448u32)?}
+            if std.sys.Fs.resolve(path)?!=path || !archive_directory(path) {return .None}
+        }
+        for n in 2..100u64 {
+            let slot="account-${n}"
+            let path="${profile_folder(home)}/${slot}"
+            if std.sys.Fs.exists(path)? {continue}
+            std.sys.Fs.create_dir_mode(path,448u32)?
+            std.sys.Fs.create_dir_mode("${path}/.codex",448u32)?
+            return .Some(move slot)
+        }
+        .None
+    } catch {_=>.None}
+}
+
+fn profile_login_command(cli:str,path:str) -> std.sys.Command {
+    let cmd=std.sys.command(cli)
+    cmd.cwd=path.clone()
+    cmd.env=.Some([SUB_PATH,"HOME=${path}","CODEX_HOME=${path}/.codex","LC_ALL=en_US.UTF-8"])
+    cmd.args=["-c",r#"cli_auth_credentials_store="file""#,"-c",r#"forced_login_method="chatgpt""#,"-c","check_for_update_on_startup=false","login"]
+    cmd
+}
+
+fn profile_launch(home:str,token:u64) -> Option<ProfileLogin> needs {std.sys.Fs,std.sys.Process,std.sys.Clock} {
+    let .Some(cli)=sub_cli_path(home) else {return .None}
+    let .Some(slot)=fresh_account(home) else {return .None}
+    let cmd=profile_login_command(cli,"${profile_folder(home)}/${slot}")
+    let child=try {std.sys.spawn_io(cmd,std.sys.SpawnOptions {stdin:.Null,stdout:.Null,stderr:.Null,own_group:true,reset_sigpipe:true})?} catch {_=>return .None}
+    .Some(ProfileLogin {child:move child,slot,token,started:std.sys.Clock.now()})
+}
+
+fn profile_tick(mut jobs:Vec<ProfileLogin>,mut s:State,home:str) needs {std.sys.Fs,std.sys.Process,std.sys.Clock} {
+    let setup=s.onboarding.open && s.onboarding.setup.waiting && s.onboarding.step==0 && !s.fleet_session && !s.local
+    let active=setup || (s.fleet_session && s.service==.Some(.Codex) && s.profiles.choosing && s.profiles.adding && !s.local)
+    if active && jobs.is_empty() {
+        if profile_launch(home,s.service_token) is .Some(job) {jobs.push(move job);return}
+    }
+    let success=false
+    if !jobs.is_empty() {
+        let job=try {jobs.swap_remove(0)?} catch {_=>return}
+        if !active || job.token!=s.service_token {job.child.abort();return}
+        if std.sys.Clock.now()-job.started<180_000_000_000 {
+            let exit=try {job.child.try_wait()?} catch {_=>.Some(.Code(1u8))}
+            if exit.is_none() {jobs.push(move job);return}
+            success=exit==.Some(.Code(0u8)) && profile_home(home,job.slot).is_some()
+        }
+        job.child.abort()
+        if success {
+            s.profiles.aliases=profile_catalog(home).aliases
+            if setup {setup_finish(mut s,job.slot);return}
+            s.profiles.note="Added ${job.slot}. Select it below to use it with this bot."
+        }
+    }
+    if setup {setup_finish(mut s,"");return}
+    if active {
+        s.profiles.adding=false
+        if !success {s.profiles.note="Sign-in didn’t finish. Your selected profile is unchanged."}
+        s.refresh=true
+    }
+}

@@ -1,0 +1,668 @@
+namespace substrate
+
+// The account check, thread opening and individual messages share one pipe.
+// Each step needs its own action. Interrupts refer only to the active turn.
+struct BotWorker {
+    linear_jobs:Vec<SlackProbe> = []
+    linear_request:str = ""
+    jobs:Vec<HostJob> = []
+    session: u64
+    owner: Visit
+    route: BotRoute
+    root: str
+    child: std.sys.IoChild
+    wire: ChatWire = ChatWire {}
+    read_id:str = ""
+    pending: Vec<u8> = []
+    bytes: u64 = 0
+    frames: u64 = 0
+    since: u64
+    wall: i64
+    // A bounded verification is never an interactive desktop session.
+    fixed: bool = false
+    observe_only: bool = false
+    ready_sent: bool = false
+    account_reads: u64 = 0
+    read_written: bool = false
+    after_read: bool = false
+    allow_open: bool = false
+    role_written: bool = false
+    allow_turn: bool = false
+    turn_written: bool = false
+}
+
+fn bot_cleanup(move w: BotWorker) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let BotWorker {child,root,jobs,linear_jobs,..} = move w
+    for job in move linear_jobs {slack_close(move job)}
+    for job in move jobs {job.child.abort()}
+    child.abort()
+    bot_remove(root)
+}
+
+fn bot_shutdown(move workers: Vec<BotWorker>) needs { std.sys.Fs, std.sys.Process } {
+    for w in move workers { let _ = bot_cleanup(move w) }
+}
+
+fn bot_reap(mut pool: Vec<BotWorker>) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if pool.is_empty() { return true }
+    try {
+        let ended = pool.swap_remove(0)?
+        bot_cleanup(move ended)
+    } catch { std.NotFound {} => false }
+}
+
+// Keep spawn and initialize distinct. A closed input pipe does not erase
+// the fact that a process existed and needs to be reaped.
+fn bot_spawn(mut pool: Vec<BotWorker>, b: BotChat, cmd: std.sys.Command, root: str) -> bool
+    needs { std.sys.Process, std.sys.Clock } {
+    let .Some(owner) = b.at else { return false }
+    if !pool.is_empty() || b.stage != .Connecting || b.requests != 0 { return false }
+    let options = std.sys.SpawnOptions {stdin:.Pipe,stdout:.Capture,stderr:.Null,own_group:true,reset_sigpipe:true}
+    let child = try { std.sys.spawn_io(cmd,options)? } catch { _ => return false }
+    pool.push(BotWorker {session:b.session,owner,route:b.route,root:root.clone(),child:move child,
+        since:std.sys.Clock.now(),wall:std.sys.Clock.wall().ns})
+    true
+}
+
+fn bot_child(mut pool: Vec<BotWorker>, b: BotChat, cmd: std.sys.Command, root: str) -> bool
+    needs { std.sys.Process, std.sys.Clock } {
+    if !bot_spawn(mut pool,b,cmd,root) { return false }
+    let init = if b.fleet_context is .Some(c) && (c.worker || c.quick || !c.channels.is_empty()) {FLEET_TOOL_INIT} else {PLAN_INIT}
+    if send_line(mut pool[0].child,init) { return true }
+    try {
+        let failed = pool.swap_remove(0)?
+        let BotWorker {child,jobs,linear_jobs,..} = move failed
+        for job in move linear_jobs {slack_close(move job)}
+        host_shutdown(move jobs)
+        child.abort()
+    } catch { std.NotFound {} => {} }
+    false
+}
+
+fn bot_launch(mut pool: Vec<BotWorker>, b: BotChat, exe: str, access: BotAccess) -> BotIssue
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    if b.stage != .Connecting || b.at.is_none() || b.requests != 0 || !activation_route(b) { return .Unsupported }
+    if b.route == .Preview {
+        if !chat_peer_scenario(access.scenario) || exe.is_empty() { return .Unsupported }
+        if !bot_child(mut pool,b,bot_fixture_command(exe,access.scenario),"") { return .Launch }
+        return .None
+    }
+    // Never fall back to the account when an offline example fails.
+    if !bot_account_allowed(access,b) { return .Unsupported }
+    if live_ca_digest().is_empty() { return .Launch }
+    let .Some(home) = sub_user_home() else { return .Version }
+    let .Some(cli) = sub_cli_path(home) else { return .Version }
+    let .Some(account)=profile_home(home,b.profile) else {return .SignIn}
+    try {
+        let root = sub_scratch()?
+        let started = false
+        defer { if !started { let _ = bot_remove(root) } }
+        if !sub_prepare(root) || !bot_link_signin(root,account) { return .SignIn }
+        let cmd = bot_server_command(cli,root,account,true,creative_chat(b))
+        started = bot_child(mut pool,b,cmd,root)
+        if started { .None } else { .Launch }
+    } catch { _ => .Launch }
+}
+
+fn bot_fault(fault: ChatFault) -> BotIssue {
+    match fault {
+        .Auth => .SignIn
+        .ChangedAccount => .AccountChanged
+        .OtherAccount => .DifferentAccount
+        .Limit => .Capacity
+        .Tool => .Tool
+        .Retry => .Retry
+        .Network => .Offline
+        .Service => .Service
+        .Interrupted => .StopUnknown
+        .TurnFailed => .FailedTurn
+        .Mismatch => .WrongThread
+        .None | .Protocol => .BadReply
+    }
+}
+
+fn bot_reset_clock(mut w: BotWorker, now: u64, wall: i64) {
+    w.since = now
+    w.wall = wall
+    w.bytes = 0
+    w.frames = 0
+}
+
+fn host_timed(b:BotChat) -> bool {
+    let .Some(c) = b.fleet_context else {return false}
+    b.stage==.Sending && c.provider=="host" && (c.channels==CTX_MARK || c.channels==HOST_MARK)
+}
+
+// Keep the original dispatch clocks for elapsed time and the absolute cap.
+// Only a new approval, a local result or a sent decision starts a new phase.
+fn bot_expired(b: BotChat, since: u64, began: i64, now: u64, wall: i64) -> bool {
+    if host_timed(b) {
+        let cap = 900_000_000_000u64
+        if now<since || wall<began || now-since>=cap || wall-began>=cap.to_i64() {return true}
+        let phase = match b.host_phase {
+            .Some(p) => p
+            .None => BotBudget {mono:since,wall:began}
+        }
+        let limit = if b.generating {600_000_000_000u64} else if b.read_request.is_empty() {180_000_000_000u64} else {300_000_000_000u64}
+        return now<phase.mono || wall<phase.wall || now-phase.mono>=limit || wall-phase.wall>=limit.to_i64()
+    }
+    let budget = match b.stage {
+        .Connecting | .Opening => 15_000_000_000u64
+        .Checked | .Starting => 120_000_000_000u64
+        .Stopping => 3_000_000_000u64
+        .Sending => if creative_chat(b) {600_000_000_000u64} else {60_000_000_000u64}
+        _ => 900_000_000_000u64
+    }
+    now < since || wall < began || now - since >= budget || wall - began >= budget.to_i64()
+}
+
+fn bot_dispatch(mut w: BotWorker, mut b: BotChat, access: BotAccess, now: u64, wall: i64)
+    needs { std.sys.Clock, std.sys.Process } {
+    if b.missing_thread || b.picker.open || b.stage != .Queued || !b.opened || !b.account_checked || b.session != w.session ||
+        b.route != w.route || b.at != .Some(w.owner) || b.requests != w.wire.requests || b.requests >= turn_limit(b) ||
+        b.oversized || b.draft.trim().is_empty() || b.draft.len() > MAX_INPUT || b.leaving || !w.pending.is_empty() {
+        bot_failed(mut b,.BadReply)
+        return
+    }
+    if w.fixed && !live_may_send(w,b,access) { bot_failed(mut b,.Unsupported); return }
+    let configured = !w.fixed && b.route == .Codex && !b.sample_check
+    let fleet = b.fleet_context.is_some()
+    if fleet!=!w.wire.task_pin.is_empty() || (fleet && !configured) {bot_failed(mut b,.Unsupported);return}
+    let resume = b.requests==0 && b.fleet_context is .Some(ctx) && !ctx.history.is_empty()
+    let sent_imgs = upload_paths(b.pending_images)
+    let request = if fleet {
+        let brief = thread_brief(b,w.wire.task_pin)
+        task_turn(mut w.wire,b,TaskProposal {brief:move brief})
+    } else if configured {daily_launch_send_images(mut w.wire,b.draft,b.config,sent_imgs)} else {chat_wire_send(mut w.wire,b.draft)}
+    let .Some(wire) = request else { bot_failed(mut b,.BadReply); return }
+    if wire.contains("\n") || wire.len() > (if resume || !b.attachment.data.is_empty() || b.consultation.started || !sent_imgs.is_empty() {FLEET_WIRE_MAX} else {32768}) { bot_failed(mut b,.Capacity); return }
+    // A failed or partial write remains unconfirmed. Never retry a prompt.
+    if access.budget is .Some(budget) {
+        if bot_left(budget) <= 18_000_000_000 { bot_failed(mut b,.Deadline); return }
+    }
+    if w.fixed {
+        w.allow_turn = false
+        if wire != bot_expected_wire(w.wire.thread) { bot_failed(mut b,.BadReply); return }
+    } else if b.route == .Codex && !bot_may_write(access,b,w.wire.thread) {
+        bot_failed(mut b,.Unsupported)
+        return
+    }
+    b.submitted_task = .None
+    b.consultation.report=""
+    let id = b.lines.len() + 1
+    b.lines.push(Line {id,body:b.draft.clone(),images:move sent_imgs})
+    b.dispatch_ns=now
+    record_context(mut b,id)
+    b.attachment=ThreadClip {};b.inspecting=false;b.clip_note=""
+    b.pending_images=[];b.image_picking=false;b.image_upload_note=""
+    b.team_picks=[];b.team_open=false
+    b.group_id="";b.group_name="";b.group_critic="";b.group_rubric=""
+    b.draft = ""
+    b.revision += 1
+    b.requests += 1
+    b.search_limit_note=""
+    b.action_stamp = 0
+    b.host_phase = .None
+    b.review_expired = false
+    b.first_text_ms = .None
+    b.started = false
+    b.acknowledged = false
+    b.reasoning = false
+    think_reset(mut b.think)
+    b.think_total_ms = 0
+    b.uncertain = true
+    b.stage = .Sending
+    bot_reset_clock(mut w,now,wall)
+    let line = "${wire}\n"
+    try { w.child.write_all(std.bytes.of_str(line))? } catch { _ => { bot_failed(mut b,.Transport); return } }
+    w.turn_written = true
+}
+
+// Commit only text validated against the active turn and item. All server
+// notices, errors, reasoning and account metadata stay outside the transcript.
+fn bot_progress(mut b: BotChat, wire: ChatWire) {
+    if b.route == .Codex && !b.sample_check {
+        b.usage = wire.usage
+        b.usage_turn = wire.usage_turn
+        if wire.limits_changed {
+            b.catalog.session_used = wire.session_used
+            b.catalog.week_used = wire.week_used
+        }
+    }
+    b.recovering_stream=wire.phase==.Streaming && wire.recovering_stream
+    b.generating = wire.creative && wire.phase==.Streaming && !wire.image_item.is_empty()
+    b.warnings = wire.warnings
+    b.deltas = wire.deltas
+    if wire.phase == .Checked && b.stage == .Connecting {
+        b.account_checked = true
+        b.stage = if b.route == .Preview { .Starting } else { .Checked }
+        return
+    }
+    if wire.phase == .Failed {
+        if b.requests == 0 && !b.opened { b.detail = wire.detail }
+        if wire.fault == .Retry { b.retry_cause = bot_fault(wire.retry_cause) }
+        if wire.fault==.Mismatch {b.mismatch=wire.mismatch}
+        bot_failed(mut b,bot_fault(wire.fault))
+        return
+    }
+    if wire.phase == .Ready && b.stage == .Opening && b.account_checked {
+        b.opened = true
+        b.stage = .Ready
+        return
+    }
+    if b.requests == 0 || b.requests != wire.requests { return }
+    b.started = wire.started
+    b.acknowledged = wire.accepted
+    if wire.accepted {confirm_context(mut b)}
+    if b.stage == .Stopping {
+        if wire.phase == .Cancelled {
+            b.stage = .Cancelled
+            b.reasoning = false
+            b.uncertain = false
+        }
+        return
+    }
+    if b.stage != .Sending || !wire.accepted || !wire.started { return }
+    b.reasoning = wire.reasoning
+    // The provider may classify a streamed message only on item/completed.
+    // Retract that provisional line before an image or a new final item.
+    if wire.phase==.Streaming && wire.message.is_empty() && !wire.interim.is_empty() {
+        let n = b.lines.len()
+        if n>=2 && !b.lines[n-1].author.is_empty() && b.lines[n-2].author.is_empty() {
+            let _ = try b.lines.pop()
+            b.reply_epoch+=1
+        }
+        b.expression = .Wave
+        return
+    }
+    if wire.message_phase=="commentary" || wire.message_phase=="partial_answer" {return}
+    if !wire.text.is_empty() {
+        let skip=0u64
+        b.expression=.Wave
+        if b.fleet_context is .Some(c) && expression_enabled(c) {
+            let (mode,count)=reply_expression(wire.text,wire.phase==.Complete)
+            if count==wire.text.len() {return}
+            b.expression=mode
+            skip=count
+        }
+        let shown=wire.text[skip..wire.text.len()]
+        let last = b.lines.len()
+        if last == 0 { bot_failed(mut b,.BadReply); return }
+        if b.lines[last-1].author.is_empty() {
+            b.lines.push(Line {id:last+1,parent:last,author:if quick_chat(b) {"Codex"} else {b.name.clone()},body:shown.clone()})
+        } else if b.lines[last-1].body != shown {
+            b.lines[last-1].body = shown.clone()
+        }
+    }
+    if wire.phase == .Complete {
+        if wire.creative && !wire.image_result.is_empty() && wire.text.is_empty() {
+            let last = b.lines.len()
+            if last==0 || !b.lines[last-1].author.is_empty() {bot_failed(mut b,.BadReply);return}
+            b.lines.push(Line {id:last+1,parent:last,author:b.name.clone(),body:""})
+        }
+        if (wire.text.trim().is_empty() && (!wire.creative || wire.image_result.is_empty())) || b.completions + 1 != b.requests { bot_failed(mut b,.BadReply); return }
+        b.completions += 1
+        b.stage = .Completed
+        b.reasoning = false
+        b.uncertain = false
+        if !b.lines.is_empty() {b.settled_line = b.lines[b.lines.len()-1].id}
+        b.reveal=ReplyReveal {pending:true}
+    }
+}
+
+fn bot_consume(mut w: BotWorker, mut b: BotChat, bytes: [u8]) needs { std.sys.Process } {
+    let capacity = if w.wire.creative {2*CREATIVE_FRAME+4194304} else {4194304u64}
+    if w.bytes>capacity || bytes.len() > capacity - w.bytes { bot_failed(mut b,.Capacity); return }
+    w.bytes += bytes.len()
+    let prior_read = w.read_written
+    let preview_echo=preview_count(w.wire.tool)>0
+    for byte in bytes {
+        if w.pending.is_empty() { w.after_read = prior_read }
+        if byte != 10 {
+            let limit = if w.wire.creative && b.stage==.Sending {CREATIVE_FRAME} else if !w.fixed && b.stage == .Checked && b.catalog.pending.is_some() { 1048576u64 } else if w.wire.large_echo || preview_echo {196608u64} else { 65536u64 }
+            if w.pending.len() >= limit { bot_failed(mut b,.Capacity); return }
+            w.pending.push(byte)
+            continue
+        }
+        if w.frames >= 8192 { bot_failed(mut b,.Capacity); return }
+        w.frames += 1
+        let raw = try { std.text.from_utf8(w.pending)? } catch { _ => { bot_failed(mut b,.BadReply); return } }
+        w.pending.clear()
+        if w.fixed && !live_accept_line(w.wire.phase,raw,w.after_read) {
+            bot_failed(mut b,.BadReply)
+            return
+        }
+        if !w.fixed && daily_consume(mut b,raw) {
+            if b.stage == .Failed { return }
+            continue
+        }
+        if !w.fixed && b.route == .Codex && !b.sample_check && !daily_launch_ack(w.wire,b.config,raw) {
+            bot_failed(mut b,.BadReply)
+            return
+        }
+        let responses = chat_wire_frame(mut w.wire,raw)
+        if !w.read_id.is_empty() && (w.wire.tool.done || w.wire.phase != .Streaming) {
+            bot_failed(mut b,.Tool)
+            return
+        }
+        if w.wire.phase == .Failed && b.requests == 0 {
+            b.signal = w.wire.signal
+            b.reason = w.wire.reason
+            b.auth_unconfirmed = w.wire.fault == .Auth && !w.wire.signed_out
+        }
+        bot_progress(mut b,w.wire)
+        if w.wire.phase == .Complete {w.wire.tool.device = DeviceReview {}}
+        w.wire.limits_changed = false
+        if b.stage == .Failed || b.stage == .Cancelled { return }
+        if !responses.is_empty() {
+            if !w.fixed && b.stage == .Sending && w.wire.tool.called && responses.len() == 1 {
+                let .Some(ctx) = b.fleet_context else {bot_failed(mut b,.Unsupported);return}
+                if !fleet_route(b) || !b.account_checked || !b.opened || ctx.channels.is_empty() ||
+                    ctx.detail != w.wire.tool.detail || ctx.provider != w.wire.tool.provider || ctx.channels != w.wire.tool.channels || w.session != b.session || b.leaving ||
+                    !b.read_request.is_empty() || !w.read_id.is_empty() || w.wire.tool.request_ids.is_empty() {bot_failed(mut b,.Unsupported);return}
+                w.read_id = w.wire.tool.request_ids[w.wire.tool.request_ids.len()-1].clone()
+                b.host_kind = w.wire.tool.kind.clone()
+                b.ctx_followup = w.wire.tool.prior_ctx.is_some()
+                b.host_input = w.wire.tool.input.clone()
+                b.host_output = ""
+                b.read_request = fleet_read_key(w)
+                b.read_choice = .None
+                if w.wire.tool.search_limited {
+                    b.read_choice=.Some(false)
+                    fleet_answer_read(mut w,mut b,false)
+                    if b.stage==.Failed {return}
+                    b.search_limit_note=if w.wire.tool.kind=="ctx_search" {"CTX search limit reached. The extra search did not run."} else {"Repository search limit reached. The extra search did not run."}
+                    continue
+                }
+                b.focus_read = true
+                continue
+            }
+            if b.stage != .Connecting || w.ready_sent || w.account_reads != 0 || responses.len() != 2 ||
+                !account_can_write(1,responses[0]) || !account_can_write(2,responses[1]) {
+                bot_failed(mut b,.BadReply)
+                return
+            }
+            if !send_line(mut w.child,CODEX_READY) { bot_failed(mut b,.Transport); return }
+            w.ready_sent = true
+            w.account_reads = 1
+            if !send_line(mut w.child,PLAN_ACCOUNT) { bot_failed(mut b,.Transport); return }
+            w.read_written = true
+        }
+    }
+}
+
+// Only an explicit Start chat action or a local sample can enter Starting.
+// Poll incoming events first so a pending account change wins over a click.
+fn bot_open_thread(mut w: BotWorker, mut b: BotChat, access: BotAccess, now: u64, wall: i64) needs { std.sys.Process } {
+    if b.stage != .Starting || !b.account_checked || b.opened || b.open_requested || b.requests != 0 ||
+        (b.route == .Codex && b.leaving) ||
+        !w.pending.is_empty() || b.session != w.session || b.route != w.route || b.at != .Some(w.owner) ||
+        (w.fixed && !live_may_open(w,b,access)) ||
+        (b.route == .Codex && (b.action_stamp == 0 || (!w.fixed && !bot_account_allowed(access,b)))) {
+        bot_failed(mut b,.Unsupported)
+        return
+    }
+    let configured = !w.fixed && b.route == .Codex && !b.sample_check
+    let fleet = b.fleet_context.is_some()
+    if fleet && !configured {bot_failed(mut b,.Unsupported);return}
+    let request = if fleet {fleet_launch_open(mut w.wire,b)} else if configured { daily_launch_open(mut w.wire,b.key,b.config) } else { chat_wire_open(mut w.wire,b.key) }
+    let .Some(opening) = request else { bot_failed(mut b,.BadReply); return }
+    if w.fixed {
+        w.allow_open = false
+        if opening != bot_opening("local/kata") { bot_failed(mut b,.BadReply); return }
+    }
+    b.stage = .Opening
+    b.open_requested = true
+    b.action_stamp = 0
+    bot_reset_clock(mut w,now,wall)
+    let sent = if fleet {fleet_write_open(mut w.child,opening)} else {send_line(mut w.child,opening)}
+    if !sent { bot_failed(mut b,.Transport); return }
+    w.role_written = true
+}
+
+fn bot_poll(mut w: BotWorker, mut b: BotChat, access: BotAccess) needs { std.sys.Clock, std.sys.Process } {
+    let now = std.sys.Clock.now()
+    let wall = std.sys.Clock.wall().ns
+    if w.observe_only && !daily_read_only(b) { bot_failed(mut b,.Unsupported); return }
+    if w.fixed && b.stage == .Stopping { bot_failed(mut b,.Unsupported); return }
+    if b.stage == .Stopping && w.wire.phase != .Stopping {
+        linear_fetch_close(mut w.linear_jobs)
+        w.linear_request = ""
+        w.read_id = ""
+        b.device = DeviceReview {}
+        b.host_input = ""; b.host_output = ""; b.host_kind = ""; b.ctx_followup = false
+        b.read_request = ""
+        b.read_choice = .None
+        b.focus_read = false
+        let .Some(request) = chat_wire_stop(mut w.wire) else { bot_failed(mut b,.StopUnknown); return }
+        if !send_line(mut w.child,request) { bot_failed(mut b,.StopUnknown); return }
+        bot_reset_clock(mut w,now,wall)
+    }
+    if bot_expired(b,w.since,w.wall,now,wall) { bot_failed(mut b,.Deadline); return }
+    // Drain any pending account or termination notice before sending.
+    let bytes = std.bytes.Bytes.new()
+    let count = try { w.child.read_stdout_within(mut bytes,0)? } catch {
+        std.sys.IoError {kind:.TimedOut,..} => {
+            if !w.pending.is_empty() { return }
+            if !w.read_id.is_empty() {
+                if w.wire.tool.provider == "host" && (w.wire.tool.kind == "save_memory" || (w.wire.tool.output.is_empty() && b.read_choice == .Some(true))) {return}
+                if b.read_choice is .Some(allow) {
+                    fleet_answer_read(mut w,mut b,allow)
+                    if host_timed(b) && w.read_id.is_empty() {b.host_phase = .Some(BotBudget {mono:now,wall})}
+                }
+                return
+            }
+            if !w.fixed && b.stage == .Checked && w.pending.is_empty() { daily_dispatch(mut w,mut b,access) }
+            if b.stage == .Starting { bot_open_thread(mut w,mut b,access,now,wall) }
+            else if b.stage == .Queued && !b.consultation.waiting { bot_dispatch(mut w,mut b,access,now,wall) }
+            return
+        }
+        _ => { bot_failed(mut b,.Transport); return }
+    }
+    if count == 0 { bot_failed(mut b,if w.pending.is_empty() { .Transport } else { .BadReply }); return }
+    let prior = b.stage
+    let awaiting = !w.read_id.is_empty()
+    bot_consume(mut w,mut b,bytes.view_of())
+    if !awaiting && !w.read_id.is_empty() && host_timed(b) {b.host_phase = .Some(BotBudget {mono:now,wall})}
+    // Measure the first accepted visible text, including single-frame completions.
+    if prior == .Sending && b.first_text_ms.is_none() && now >= w.since &&
+        (b.stage == .Sending || b.stage == .Completed) && !b.lines.is_empty() &&
+        !b.lines[b.lines.len()-1].author.is_empty() && !b.lines[b.lines.len()-1].body.is_empty() {
+        b.first_text_ms = .Some((now-w.since)/1000000)
+    }
+    if prior == .Sending && b.stage == .Completed {record_reply_time(mut b,w.since,now)}
+    if b.stage != prior && (b.stage == .Completed || b.stage == .Ready || b.stage == .Checked || b.stage == .Starting) {
+        bot_reset_clock(mut w,now,wall)
+    }
+}
+
+fn bot_step(mut pool: Vec<BotWorker>, mut s: State, exe: str, access: BotAccess, store_root: str = STORE_DIR)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    if !pool.is_empty() && (pool[0].session != s.bot.session || s.bot.at != .Some(pool[0].owner) ||
+        s.bot.route != pool[0].route || !bot_watching(s.bot)) {
+        if !bot_reap(mut pool) { s.notice = "Couldn’t remove the temporary chat folder."; s.refresh = true; return }
+    }
+    if !bot_watching(s.bot) { return }
+    if !bot_target(s) { bot_failed(mut s.bot,.Unsupported) }
+    // Until launch, the connection belongs to the exact click that created
+    // the session. Going away and back cannot silently reuse that click.
+    if pool.is_empty() && s.bot.stage == .Connecting && s.bot.route == .Codex &&
+        (!bot_visible(s) || s.bot.session != s.service_token) {
+        bot_failed(mut s.bot,.CheckCancelled)
+        s.service_token += 1
+        s.refresh = true
+        return
+    }
+    if s.bot.stage == .Starting && s.bot.route == .Codex &&
+        (!bot_visible(s) || s.bot.leaving || s.bot.action_stamp == 0 || s.bot.action_stamp != s.service_token) {
+        s.bot.stage = .Checked
+        s.bot.direct_open=false
+        s.bot.action_stamp = 0
+        s.refresh = true
+    }
+    if s.bot.stage == .Queued && (!bot_visible(s) || s.bot.leaving || s.bot.action_stamp != s.service_token) {
+        s.bot.submitted_task = .None
+        s.bot.consultation=Consultation {}
+        s.bot.stage = if s.bot.completions > 0 { .Completed } else { .Ready }
+        s.bot.action_stamp = 0
+        s.refresh = true
+    }
+    if pool.is_empty() {
+        if s.bot.stage == .Connecting && bot_visible(s) {
+            if access.desktop && access.budget.is_none() && s.autonomous && s.fleet_session && !quick_chat(s.bot) && s.bot.route==.Codex && !s.bot.sample_check {
+                s.bot.discover = true
+            }
+            let issue = bot_launch(mut pool,s.bot,exe,access)
+            if issue != .None { bot_failed(mut s.bot,issue) }
+        } else { bot_failed(mut s.bot,.Transport) }
+        s.refresh = true
+        return
+    }
+    if bot_watching(s.bot) {
+        if s.autonomous && s.bot.host_kind != "save_memory" {s.bot.read_choice = .None}
+        if !s.autonomous && s.fleet_session && !s.bot.read_request.is_empty() && s.bot.read_choice.is_none() &&
+            !s.bot.leaving && bot_visible(s) && bot_target(s) &&
+            ob_has_conversation_allowance(s.bot,s.memory.host,s.bot.host_kind,!s.bot.host_output.is_empty(),s.memory.snapshot_provider) {
+            s.bot.read_choice = .Some(true)
+        }
+        bot_pump(mut pool[0],mut s,access)
+        creative_collect(mut pool[0],mut s.bot,store_root)
+        if s.autonomous && access.desktop && access.budget.is_none() && bot_target(s) {
+            let foreground = !s.aside.shown && !s.inbox.open && bot_visible(s)
+            let waiting = !s.bot.read_request.is_empty()
+            if s.bot.host_kind=="save_memory" {
+                if !foreground {s.bot.read_choice = .None}
+                else if s.bot.read_choice.is_some() {let _ = workspace_memory_request(mut pool[0],mut s,store_root,foreground)}
+            } else if s.bot.host_kind!="ask_teammate" && !console_request(mut pool[0],mut s,foreground) {harness_step(mut pool[0],mut s.bot,foreground)}
+            if waiting && s.bot.read_request.is_empty() {s.refresh = true;s.service_token += 1}
+        } else if !s.autonomous && s.memory.host && s.bot.read_choice == .Some(true) && s.bot.host_output.is_empty() {
+            if !s.aside.shown && !s.inbox.open && bot_visible(s) && bot_target(s) {
+                host_execute(mut pool[0],mut s.bot,access)
+                if s.bot.read_choice.is_none() {s.service_token += 1;s.refresh = true}
+            } else {s.bot.read_choice = .None}
+        }
+    }
+    if !bot_watching(s.bot) {
+        if !bot_reap(mut pool) { s.bot.issue = .Cleanup; s.notice = "Couldn’t remove the temporary chat folder." }
+        s.refresh = true
+    }
+}
+
+// Operate on an existing pipe only. No launcher, environment access or
+// filesystem capability is available at the point that consumes events.
+fn bot_pump(mut w: BotWorker, mut s: State, access: BotAccess) needs { std.sys.Clock, std.sys.Process } {
+    let prior = s.bot.stage
+    let usage = s.bot.usage
+    let session_used = s.bot.catalog.session_used
+    let week_used = s.bot.catalog.week_used
+    let recovering=s.bot.recovering_stream
+    let reasoning = s.bot.reasoning
+    let deltas = s.bot.deltas
+    let lines = s.bot.lines.len()
+    let started = s.bot.started
+    let accepted = s.bot.acknowledged
+    let ready = s.bot.catalog.ready
+    let waiting = !s.bot.read_request.is_empty()
+    if s.bot.read_choice.is_some() && (!bot_visible(s) || !bot_target(s) || (!s.memory.share && !s.memory.host) || s.bot.leaving) {
+        s.bot.read_choice = .None
+    }
+    let prior_sec = if s.bot.think.active {think_elapsed_ms(s.bot.think,s.observed_at)/1000u64} else {0u64}
+    bot_poll(mut w,mut s.bot,access)
+    let now_ns = std.sys.Clock.now()
+    if s.bot.reasoning && !reasoning {
+        think_start(mut s.bot.think,now_ns)
+    } else if !s.bot.reasoning && reasoning {
+        s.bot.think_total_ms += think_stop(mut s.bot.think,now_ns)
+    } else if s.bot.stage != .Sending && s.bot.think.active {
+        s.bot.think_total_ms += think_stop(mut s.bot.think,now_ns)
+    }
+    if s.bot.think.active && think_elapsed_ms(s.bot.think,now_ns)/1000u64 != prior_sec {s.refresh = true}
+    if s.fleet_session && !w.fixed && ((s.bot.catalog.ready && !ready) || session_used!=s.bot.catalog.session_used || week_used!=s.bot.catalog.week_used || (s.bot.stage==.Failed && prior!=.Failed)) {
+        profile_observe(mut s.profiles,s.bot,s.observed_at)
+    }
+    if reasoning != s.bot.reasoning || recovering!=s.bot.recovering_stream || usage != s.bot.usage || session_used != s.bot.catalog.session_used || week_used != s.bot.catalog.week_used {s.refresh = true}
+    if waiting != !s.bot.read_request.is_empty() {
+        s.service_token += 1
+        s.refresh = true
+    }
+    if s.bot.stage == .Checked && !ready && s.bot.catalog.ready {
+        select_primary_model(mut s)
+        s.service_token += 1
+        s.refresh = true
+    }
+    if prior != s.bot.stage && s.bot.route == .Codex && bot_visible(s) {
+        if s.bot.stage == .Checked || s.bot.stage == .Ready || s.bot.stage == .Failed { s.service_token += 1 }
+        if s.bot.stage == .Ready && prior == .Opening {
+            s.bot.focus_draft = true
+            if s.fleet_session && !s.memory.resume.is_empty() && bot_target(s) {
+                s.bot.lines = s.memory.prior.clone()
+                if !s.memory.prior_notes.is_empty() {
+                    s.bot.consultation = Consultation {notes:s.memory.prior_notes.clone()}
+                }
+            }
+            fleet_transfer_draft(mut s)
+        }
+    }
+    if !w.fixed {direct_advance(mut s)}
+    if !w.fixed {ob_queue_on_settled(mut s,prior)}
+    if prior != s.bot.stage || deltas != s.bot.deltas || lines != s.bot.lines.len() || started != s.bot.started || ((s.bot.status_open || !s.bot.receipts.is_empty()) && accepted != s.bot.acknowledged) { s.refresh = true }
+}
+
+// Only ordinary interactive sessions use bot preferences. Keep the original
+// builders as the state-machine authority and leave default wires identical.
+// Orca's native thread/start uses model; native turn/start uses model + effort.
+fn daily_launch_open(mut wire: ChatWire, key: str, config: DailyConfig) -> Option<str> {
+    if config.agent != .Codex || !daily_config_valid(config) { return .None }
+    if activation_key(key) {
+        if config.role.is_empty() || !chat_wire_can_open(wire) { return .None }
+        wire.phase = .Opening
+    } else {
+        let .Some(request) = chat_wire_open(mut wire,key) else { return .None }
+        if config.model.is_empty() && config.role.is_empty() { return .Some(move request) }
+    }
+    let role = daily_role(key,config)
+    let instruction = "${role} This is a temporary, text-only conversation. Follow the user's requested reply format exactly. Never call tools, browse, read files or claim access to saved work, other chats or private bot context."
+    let model = if config.model.is_empty() { "" } else { "\"model\":${std.json.encode(config.model)}," }
+    .Some("{\"id\":3,\"method\":\"thread/start\",\"params\":{${model}\"modelProvider\":\"openai\",\"ephemeral\":true,\"sandbox\":\"read-only\",\"approvalPolicy\":\"on-request\",\"developerInstructions\":${std.json.encode(instruction)}}}")
+}
+
+fn daily_launch_send(mut wire: ChatWire, prompt: str, config: DailyConfig) -> Option<str> {
+    daily_launch_send_images(mut wire,prompt,config,[])
+}
+
+fn daily_launch_send_images(mut wire: ChatWire, prompt: str, config: DailyConfig, images: [str]) -> Option<str> {
+    if config.agent != .Codex || !daily_config_valid(config) { return .None }
+    let .Some(request) = chat_wire_send_bounded_images(mut wire,prompt,4096,images) else { return .None }
+    .Some(turn_config(request,config))
+}
+
+fn turn_config(request:str,config:DailyConfig) -> str {
+    let fields = "\"params\":{"
+    if !config.model.is_empty() { fields = "${fields}\"model\":${std.json.encode(config.model)}," }
+    if !config.effort.is_empty() { fields = "${fields}\"effort\":${std.json.encode(config.effort)}," }
+    request.replace("\"params\":{",fields)
+}
+
+// The selected model must be acknowledged by the opening response before
+// the normal decoder may transition the interactive session to Ready.
+fn daily_launch_ack(wire: ChatWire, config: DailyConfig, raw: str) -> bool {
+    if wire.phase != .Opening || config.model.is_empty() { return true }
+    let frame = try { std.json.decode<std.json.Value>(raw)? } catch { _ => return false }
+    if rpc_field(frame,"id").as_u64() != .Some(3) || !rpc_has(frame,"result") { return true }
+    rpc_text(rpc_field(frame,"result"),"model") == config.model
+}
+
+// On a fresh connection the local handoff only populates the editable field.
+fn fleet_transfer_draft(mut s:State) {
+    if s.bot.stage!=.Ready || !s.fleet_session || (s.memory.draft.is_empty() && !s.memory.missing_thread) || !s.bot.draft.is_empty() || !bot_target(s) {return}
+    if s.memory.guide_draft {
+        if !held_matches(s) || s.bot.key!=s.onboarding.held_owner {return}
+        release_starter(mut s)
+    }
+    s.bot.draft=s.memory.draft.clone()
+    s.bot.missing_thread=s.memory.missing_thread
+    s.memory.missing_thread=false
+    s.bot.revision+=1
+    s.memory.draft=""
+    s.memory.guide_draft=false
+}

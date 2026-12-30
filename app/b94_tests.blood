@@ -1,0 +1,54 @@
+namespace substrate
+
+test "b94 swarm is explicit and exclusive with the single Codex turn" {
+    let .Some(base)=trial_options(["--test-ui"]) else {assert false;return}
+    assert !base.live && !base.swarm
+    let .Some(single)=trial_options(["--test-ui","--live-codex"]) else {assert false;return}
+    assert single.live && !single.swarm
+    let .Some(group)=trial_options(["--test-ui","--out","new run","--live-swarm"]) else {assert false;return}
+    assert group.swarm && !group.live && group.out=="new run"
+    assert trial_options(["--test-ui","--live-codex","--live-swarm"]).is_none()
+    assert trial_options(["--test-ui","--live-swarm","--live-codex"]).is_none()
+    assert trial_options(["--test-ui","--live-swarm","--live-swarm"]).is_none()
+    assert trial_options(["--test-ui","--help","--live-swarm"]).is_none()
+    assert trial_options(["--test-ui","--out","--live-swarm"]).is_none()
+    assert trial_options(["--test-ui","--live-swarm","arbitrary prompt"]).is_none()
+}
+
+test "b94 missing fonts stop the trial before any swarm reservation" {
+    provide {ui.WindowHost,std.sys.Host} {
+        let root=sub_scratch()?
+        defer {let _=try std.sys.Fs.remove_tree(root)}
+        assert sub_write_once(root,"anchor","empty asset root")
+        let path="${root}/failed"
+        assert trial_cli(["--test-ui","--live-swarm","--out",path.clone()],"${root}/anchor")==1
+        let raw=sub_artifact("${path}/report.json")?
+        let report=std.json.decode<TrialReport>(raw)?
+        assert report.exit_code==1 && report.swarm=="skipped" && report.codex=="disabled"
+        assert !report.composer_compact && !report.composer_wide && !report.return_compact && !report.return_wide
+        assert !std.sys.Fs.exists("${path}/swarm-reserved.json")?
+        assert !std.sys.Fs.exists("${path}/swarm-result.json")?
+        assert !std.sys.Fs.exists("${path}/before-codex.json")?
+    }
+}
+
+test "b94 offline swarm plan has exactly three independent jobs" {
+    let s=trial_swarm_state()
+    assert bot_target(s) && s.bot.stage==.Connecting && s.memory.host && !s.memory.saving
+    s.bot.opened=true
+    s.bot.account_checked=true
+    s.bot.stage=.Ready
+    s.bot.catalog.ready=true
+    assert trial_swarm_queue(mut s)
+    let .Some(plan)=consultation_plan(s) else {assert false;return}
+    assert plan.jobs.len()==3 && plan.local && plan.queued.is_empty()
+    assert plan.name=="Flick, Nib, Loupe"
+}
+
+test "b94 validates the labels and attribution independently" {
+    assert trial_label("Flick","Try again") && trial_label("Nib","Retry") && trial_label("Loupe","Retry upload")
+    assert !trial_label("Nib","Retry upload") && !trial_label("unknown","Retry")
+    assert trial_credits("Flick: Try again\nNib: Retry\nLoupe: Retry upload\n\nChoose Retry upload.")
+    assert !trial_credits("Flick: Try again\nNib: Retry upload\nLoupe: Retry upload")
+    assert !trial_credits("Nib: Retry\nLoupe: Retry upload")
+}

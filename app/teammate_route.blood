@@ -1,0 +1,73 @@
+namespace substrate
+
+struct TeammatePick {index:u64,skill:Option<u64>}
+
+// Deterministic lexical hints only: routing never grants a capability.
+fn teammate_words(raw:str) -> str {
+    let text=std.text.ascii_lower_str(raw)
+    for mark in ["\n","\r","\t","/","\\","-","_",".",",",":",";","!","?","(",")","[","]","{","}","\"","'","`","@","#"] {text = text.replace(mark," ")}
+    let words:Vec<str> = []
+    for word in text.split(" ") {if !word.is_empty() {words.push(word.clone())}}
+    " ${std.text.join(words," ")} "
+}
+
+fn teammate_tokens(task:str) -> Vec<str> {
+    let words:Vec<str> = []
+    for word in teammate_words(task).split(" ") {
+        if word.len()<5 || word.len()>64 || words.contains(word) {continue}
+        let common:Vec<str> = ["please","could","would","should","about","their","there","these","those","using","skill","skills","review","check","create","write","update","implement","teammate","context","instructions","something"]
+        if common.contains(word) {continue}
+        words.push(word.clone())
+        if words.len()>=32 {break}
+    }
+    move words
+}
+
+fn teammate_overlap(words:Vec<str>,raw:str) -> u64 {
+    let text = teammate_words(raw)
+    let score = 0u64
+    for word in words {if text.contains(" ${word} ") {score+=1}}
+    score
+}
+
+fn teammate_pick(fleet:Vec<FleetBot>,owner:str,task:str) -> Option<TeammatePick> {
+    if fleet.len()>128 || task.trim().is_empty() || task.len()>4096 || !owner.starts_with("fleet/") || !inv_leaf(owner[6..]) {return .None}
+    let words = teammate_tokens(task)
+    let normalized = teammate_words(task)
+    let target:Option<u64> = .None
+    for i in 0..fleet.len() {
+        let bot=fleet[i]
+        if (bot.name.len()>=3 && normalized.contains(teammate_words(bot.name))) || normalized.contains(teammate_words("fleet/${bot.id}")) {
+            if target.is_some() {return .None}
+            target=.Some(i)
+        }
+    }
+    let chosen:Option<TeammatePick> = .None
+    let best = 0u64
+    let tied = false
+    for i in 0..fleet.len() {
+        let bot = fleet[i]
+        if target.is_some() && target!=.Some(i) {continue}
+        if owner=="fleet/${bot.id}" || !fleet_role_available(bot) || bot.skills.len()>64 || fleet_instructions(bot,.None).is_empty() {continue}
+        let named = target==.Some(i)
+        let role = teammate_overlap(words,bot.soul)
+        let score = if role>=2 {role} else {0u64}
+        let selected:Option<u64> = .None
+        let skill_tie = false
+        for j in 0..bot.skills.len() {
+            let item = bot.skills[j]
+            if item.path.len()>1024 || item.body.len()>49152 || item.body.trim().is_empty() {continue}
+            let path = teammate_overlap(words,item.path)
+            let body = teammate_overlap(words,item.body)
+            let hits = if path==0 {body} else {teammate_overlap(words,"${item.path} ${item.body}")}
+            let value = if hits>=2 && (path>0 || body>=3) {hits+path*2} else {0u64}
+            if value>score {score=value;selected=.Some(j);skill_tie=false} else if value>0 && value==score && selected.is_some() {skill_tie=true}
+        }
+        if skill_tie {if !named {continue};selected=.None}
+        if selected.is_some() && fleet_instructions(bot,selected).is_empty() {continue}
+        if named {score=1000}
+        if score==0 {continue}
+        if score>best {best=score;chosen=.Some(TeammatePick {index:i,skill:selected});tied=false} else if score==best {tied=true}
+    }
+    if tied {.None} else {move chosen}
+}

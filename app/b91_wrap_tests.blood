@@ -1,0 +1,94 @@
+namespace substrate
+
+// Offline native retained scenes only: no bot_step, providers, or desktop GUI.
+fn b91_wrap_fixture(w:u64,h:u64) needs {std.sys.Host,ui.WindowHost} fails {std.sys.IoError} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let s=graph_return_fixture()
+        s.bot.stage=.Ready
+        s.bot.draft=""
+        s.instant_ink=true
+        let requests=s.bot.requests
+        let completions=s.bot.completions
+        let lines=std.json.encode(s.bot.lines)
+        let field=bot_field()
+        let panel=bot_page().child("bot-input")
+        let scene=ui.Scene.open<Msg>(4096,w.to_f32(),h.to_f32())
+        scene.prefer(.Instant)
+        frame(mut scene,s)
+        let .Some(short)=scene.rect_of(field) else {assert false;return}
+        assert click(mut scene,mut s,field)
+        assert scene.focused()==field
+        let paragraph="Please review this composer directly in the conversation. Keep the editable message readable as it wraps over several lines, preserve the existing conversation, and leave Send reachable. The same field must retain focus, selection, and the exact draft while its height changes."
+        event(mut scene,mut s,.Commit {text:paragraph.clone()})
+        event(mut scene,mut s,.Key {key:.Enter})
+        event(mut scene,mut s,.Key {key:.Enter})
+        event(mut scene,mut s,.Commit {text:"Second paragraph stays in this same editable surface."})
+        let expected="${paragraph}\n\nSecond paragraph stays in this same editable surface."
+        assert s.bot.draft==expected
+        assert scene.focused()==field && field==bot_field()
+        assert s.bot.stage==.Ready && s.bot.requests==requests && s.bot.completions==completions
+        assert std.json.encode(s.bot.lines)==lines
+        let .Some(grown)=scene.rect_of(field) else {assert false;return}
+        assert capture(s,"plan/b91-wrap",w,h,false)
+        // Styled spacers participate in layout but do not paint a caret.
+        let bytes=std.sys.Fs.read_regular_bounded_nofollow(".blood/plan/b91-wrap-${w}x${h}.bgra",w*h*4)?
+        let raw=bytes.view_of()
+        let blue=0u64
+        for y in (h-130)..(h-64) {
+            for x in (w/3)..(w-45) {
+                let p=4*(w*y+x)
+                if raw[p]>150 && raw[p].to_u64()>raw[p+2].to_u64()+60 {blue+=1}
+            }
+        }
+        assert blue>=12
+        // A duplicate read-only preview does not satisfy native multiline editing.
+        assert grown.h>60.0 && grown.h>short.h
+        assert scene.rect_of(panel.child("draft-review")).is_none()
+        assert inside_output(scene,panel,field)
+        assert inside_output(scene,panel,panel.child("buttons").child("send"))
+        assert grown.y>=0.0 && grown.y+grown.h<=h.to_f32()
+        // Exercise command Return through the same focused field after checking layout.
+        event(mut scene,mut s,.Key {key:.Enter,mods:ui.Mods {cmd:true}})
+        assert s.bot.stage==.Queued && s.bot.draft==expected
+        assert s.bot.requests==requests && s.bot.completions==completions
+        assert std.json.encode(s.bot.lines)==lines
+}
+
+test "b91 compact long paragraphs grow the same focused native editor" {
+    provide {ui.WindowHost,std.sys.Host} { b91_wrap_fixture(550u64,460u64)? }
+}
+
+test "b91 wide long paragraphs grow the same focused native editor" {
+    provide {ui.WindowHost,std.sys.Host} { b91_wrap_fixture(1120u64,740u64)? }
+}
+test "draft row lookup distinguishes soft edges and raw CRLF gaps" {
+    let rows:Vec<DraftRow> = [DraftRow {start:0,end:3},DraftRow {start:3,end:6},DraftRow {start:8,end:8},DraftRow {start:10,end:12}]
+    assert draft_row_at(rows,0)==0
+    assert draft_row_at(rows,3)==1
+    assert draft_row_at(rows,6)==1
+    assert draft_row_at(rows,7)==1
+    assert draft_row_at(rows,8)==2
+    assert draft_row_at(rows,9)==2
+    assert draft_row_at(rows,10)==3
+    assert draft_row_at(rows,99)==3
+    assert draft_row_at(Vec.new<DraftRow>(),0)==0
+}
+
+test "b91 pointer and vertical selection edit the second visible row" {
+    let s=graph_return_fixture()
+    s.bot.stage=.Ready
+    s.bot.draft="one\ntwo\nthree"
+    let scene=ui.Scene.open<Msg>(4096,550.0,460.0)
+    frame(mut scene,s)
+    let .Some(r)=scene.rect_of(bot_field()) else {assert false;return}
+    let x=r.x+8.0
+    let y=r.y+33.0
+    event(mut scene,mut s,.Down {x,y})
+    event(mut scene,mut s,.Up {x,y})
+    assert scene.focused()==bot_field()
+    assert composer_field(s).selection.caret==4
+    event(mut scene,mut s,.Key {key:.Down,mods:ui.Mods {shift:true}})
+    assert composer_field(s).selection.caret==8
+    event(mut scene,mut s,.Commit {text:"new "})
+    assert s.bot.draft=="one\nnew three"
+}

@@ -1,0 +1,136 @@
+namespace substrate
+
+fn media_key(t: MediaTab) -> str {
+    match t { .Saved => "saved", .Later => "later", .Text => "plain" }
+}
+
+fn media_kind(p: MediaPiece) -> str {
+    match p.kind { .Text => "Text", .Image => "Image", .Audio => "Audio" }
+}
+
+fn unavailable_media(state: PieceList) -> str {
+    match state {
+        .Absent => "The later record left out the output field."
+        .Null => "The later record marked its output as null."
+        .Empty => "The later record supplied an empty list."
+        .Present => ""
+    }
+}
+
+fn media_title(content: MediaReview) -> str {
+    match content.proof {
+        .Missing => "Later output omitted"
+        .SameLayout => "Same item types and text"
+        .SameText => "Text matches"
+        .Changed => {
+            if content.saved.items.len() != content.later.items.len() { return "Item counts differ" }
+            for i in 0..content.saved.items.len() {
+                if content.saved.items[i].kind != content.later.items[i].kind { return "Item types differ" }
+            }
+            "Text differs"
+        }
+    }
+}
+
+fn media_note(content: MediaReview) -> str {
+    match content.proof {
+        .Missing => "The saved items remain available. Missing output cannot replace them."
+        .SameLayout => "The entries line up. Image and audio files were never opened or compared."
+        .SameText => "Each text item matches in the same position."
+        .Changed => if media_projection(content.saved) == media_projection(content.later) {
+            "Both lists look the same as plain text. Their original items differ."
+        } else { "The two lists differ. The saved items stay unchanged." }
+    }
+}
+
+fn media_rows(mut v: ui.View<Msg>, list: MediaList, small: bool) {
+    let body = label_style(mut v,if small { 13.0 } else { 15.0 },BODY,false)
+    let quiet = label_style(mut v,if small { 12.5 } else { 13.5 },MUTED,false)
+    let title = label_style(mut v,if small { 13.0 } else { 14.0 },INK,true)
+    if list.state != .Present {
+        v.text_box("empty",unavailable_media(list.state),.Fill,.Hug,body)
+        return
+    }
+    for i in 0..list.items.len() {
+        let p = list.items[i]
+        let text = p.kind == .Text
+        let label = if !text { "Placeholder only" } else if p.text.is_empty() { "Empty text" } else { p.text.clone() }
+        let style = surface(mut v,if text { CHROME } else { WASH },7.0)
+        let pad: f32 = if small { 7.0 } else { 11.0 }
+        v.row("item-${i}",ui.Box {w:.Fill,align:.Center,gap:7.0,style,pad:ui.Insets.xy(pad,pad)}) { mut v =>
+            v.text_box("number","${i+1}",.Fixed(16.0),.Hug,quiet)
+            v.text_box("kind",media_kind(p),.Fixed(if small { 47.0 } else { 66.0 }),.Hug,title)
+            v.text_box("value",label,.Fill,.Hug,if text && !p.text.is_empty() { body } else { quiet })
+        }
+    }
+}
+
+fn plain_block(mut v: ui.View<Msg>, key: str, label: str, list: MediaList, small: bool) {
+    let card = surface(mut v,CHROME,8.0)
+    let pad: f32 = if small { 8.0 } else { 13.0 }
+    v.col(key,ui.Box { w:.Fill,style:card,pad:ui.Insets.xy(pad,pad),gap:5.0 }) { mut v =>
+        v.text("label",label,label_style(mut v,if small { 13.0 } else { 14.0 },INK,true))
+        let shown = if media_projection(list) is .Some(s) {
+            if s.is_empty() { "Empty text" } else { s.clone() }
+        } else { unavailable_media(list.state) }
+        v.text_box("text",shown,.Fill,.Hug,label_style(mut v,if small { 13.0 } else { 15.0 },BODY,false))
+    }
+}
+
+fn media_view(h: HistoryPanel, row: ComparedResult, index: u64, content: MediaReview, mut v: ui.View<Msg>, compact: bool, searching: bool) {
+    let small = compact || v.height() < 600.0
+    let link = action_style(mut v,WASH,INK,12.5,true)
+    let quiet = label_style(mut v,if small { 12.5 } else { 13.5 },MUTED,false)
+    let tab = content.tab
+    if !searching {
+        if tab != .Saved { v.key(.PageUp,ui.Mods {},.History(h.at,h.token,.MediaSide(index,tab,if tab == .Later { .Saved } else { .Later }))) }
+        if tab != .Text { v.key(.PageDown,ui.Mods {},.History(h.at,h.token,.MediaSide(index,tab,if tab == .Saved { .Later } else { .Text }))) }
+    }
+    v.row("heading",ui.Box {align:.Center,gap:4.0}) { mut v =>
+        v.text("title","Result items",label_style(mut v,if small { 16.5 } else { 19.0 },INK,true))
+        v.space()
+        v.button_styled("return","Back to results",link,.History(h.at,h.token,.Back))
+        v.describe(0u8,"Back to results (Escape)")
+    }
+    v.row("identity",ui.Box {align:.Center,gap:6.0}) { mut v =>
+        v.text("name","${result_name(row)} · ${outcome_name(row.pair.saved.kind)}",quiet)
+        v.space()
+        v.text("scope","Read-only sample",quiet)
+    }
+    v.row("sides",ui.Box {align:.Center,gap:6.0}) { mut v =>
+        for side in [MediaTab.Saved,.Later,.Text] {
+            let chosen = side == tab
+            let label = match side { .Saved => "Saved", .Later => "Later", .Text => "As text" }
+            let feel = action_style(mut v,if chosen { ACTIVE } else { CHROME },if chosen { INK } else { LINK },13.0,true)
+            v.button_styled(media_key(side),label,feel,.History(h.at,h.token,.MediaSide(index,tab,side)))
+            v.describe(if chosen { ui.SELECTED } else { 0u8 },match side {
+                .Saved => "Show the saved items"
+                .Later => "Show the later items"
+                .Text => "Compare the plain text of the two records"
+            })
+        }
+        v.space()
+        let count = if tab == .Later { content.later.items.len() } else { content.saved.items.len() }
+        if tab != .Text && count > 0 { v.text("count","${count} items",quiet) }
+    }
+    separator(mut v,"rule",false)
+    let color = if content.proof == .Changed { ALERT } else { INK }
+    v.text("verdict",media_title(content),label_style(mut v,if small { 14.0 } else { 16.0 },color,true))
+    v.text_box("note",media_note(content),.Fill,.Hug,label_style(mut v,if small { 13.0 } else { 14.0 },BODY,false))
+    let key = "list-${index}-${media_key(tab)}"
+    v.scroll(key,ui.Box {h:.Fill,gap:if small { 5.0 } else { 8.0 }}) { mut v =>
+        if tab == .Text {
+            if content.proof == .Missing {
+                plain_block(mut v,"saved","Saved text",content.saved,small)
+                v.text_box("empty",unavailable_media(content.later.state),.Fill,.Hug,quiet)
+            } else if media_projection(content.saved) == media_projection(content.later) {
+                plain_block(mut v,"both","Plain text in both records",content.saved,small)
+            } else {
+                plain_block(mut v,"saved","Saved text",content.saved,small)
+                plain_block(mut v,"later","Later text",content.later,small)
+            }
+            v.text_box("hint","Plain text uses [image] and [audio] for media.",.Fill,.Hug,quiet)
+        } else if tab == .Saved { media_rows(mut v,content.saved,small) }
+        else { media_rows(mut v,content.later,small) }
+    }
+}

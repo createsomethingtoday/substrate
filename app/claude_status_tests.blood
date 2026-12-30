@@ -1,0 +1,96 @@
+namespace substrate
+
+test "Claude status failed process without evidence cannot imply a signed out account" {
+    provide {std.sys.Host} {
+        let jobs=Vec.new<HostJob>()
+        defer host_shutdown(move jobs)
+        assert claude_start(mut jobs,std.sys.command("/usr/bin/false"),"failure","")
+        let end=std.sys.Clock.now()+2000000000
+        while !jobs.is_empty() && std.sys.Clock.now()<end {
+            if claude_poll(mut jobs[0],true) is .Some(raw) {
+                host_stop(mut jobs)
+                assert raw.is_empty()
+            } else {std.sys.Clock.sleep(std.time.millis(5))}
+        }
+        assert jobs.is_empty()
+    }
+}
+
+test "Claude status only accepts explicit logout evidence on failure and redacts details" {
+    assert claude_failed_status(CLAUDE_SIGNED).is_empty()
+    assert !claude_account(CLAUDE_SIGNED.replace("{",r#"{"error":"failed","#))
+    assert claude_failed_status("{}").is_empty()
+    assert claude_failed_status(r#"{"loggedIn":false,"loggedIn":true}"#).is_empty()
+    let raw=r#"{"loggedIn":false,"email":"private@example.invalid"}"#
+    assert claude_failed_status(raw)==r#"{"loggedIn":false}"#
+    assert claude_status(raw)==.SignedOut
+    assert claude_status("")==.Unavailable
+    assert claude_status("{}")==.Invalid
+    assert claude_status(CLAUDE_SIGNED.replace("max","other"))==.Plan
+    assert claude_status(CLAUDE_SIGNED.replace("firstParty","other"))==.Provider
+    assert claude_status(CLAUDE_SIGNED.replace("claude.ai","other"))==.Login
+    assert !claude_signin_note(raw).contains("private")
+}
+
+test "Claude status standalone inspection preserves draft and cannot submit even after success" {
+    provide {std.sys.Host,ui.WindowHost} {
+        let root=sub_scratch()?
+        defer {let _=try std.sys.Fs.remove_tree(root)}
+        let s=space_view_fixture()
+        let m=claude_fixture()
+        s.spaces.push(SpaceOverview {id:"webflow",name:"Webflow Marketplace",members:[m.clone()]})
+        s.webflow_root=root.clone()
+        s.spaces_open=true
+        s.space_index=1
+        let cmds=ui.Cmds.new<Msg>()
+        on(mut s,.SpaceOp("webflow",.Open(0)),mut cmds)
+        space_draft(mut s.studio_space,root,m.id)
+        claude_open(mut s.studio_space,root,m)
+        let question="Review the page hierarchy."
+        on(mut s,.SpaceOp("webflow",.Edit("swatch",question.clone())),mut cmds)
+        let before=std.json.encode(s.studio_space.chat.history)
+        let jobs=Vec.new<HostJob>()
+        defer host_shutdown(move jobs)
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for size in [(550.0f32,460.0f32),(1120.0f32,740.0f32)] {
+            let (w,h)=size
+            let scene=ui.Scene.open<Msg>(1024,w,h)
+            scene.prefer(.Instant)
+            frame(mut scene,s)
+            let detail=ui.key("detail")
+            let check=detail.child("controls").child("check")
+            assert native_label(scene,check)=="Check sign-in"
+            assert click(mut scene,mut s,check)
+            assert s.studio_space.chat.phase==.Inspect
+            assert scene.rect_of(detail.child("status").child("send")).is_none()
+            assert click(mut scene,mut s,detail.child("heading").child("stop"))
+            claude_tick(mut s,mut jobs)
+            assert s.studio_space.chat.phase==.Idle && s.studio_space.value==question
+        }
+        on(mut s,.SpaceOp("webflow",.InspectClaude("wrong")),mut cmds)
+        assert s.studio_space.chat.phase==.Idle
+        for raw in [CLAUDE_SIGNED,r#"{"loggedIn":false}"#,CLAUDE_SIGNED.replace("max","other")] {
+            on(mut s,.SpaceOp("webflow",.InspectClaude("swatch")),mut cmds)
+            on(mut s,.SpaceOp("webflow",.Send("swatch",claude_send_key(s.studio_space,m,s.claude_generation))),mut cmds)
+            assert s.studio_space.chat.phase==.Inspect
+            if claude_account(raw) {assert capture(s,"plan/guide-canon-claude-checking",550,460)}
+            assert claude_start(mut jobs,std.sys.command("/bin/cat"),claude_key(m,s.studio_space.chat.history),raw)
+            let end=std.sys.Clock.now()+2000000000
+            while !jobs.is_empty() && std.sys.Clock.now()<end {
+                claude_tick(mut s,mut jobs)
+                std.sys.Clock.sleep(std.time.millis(3))
+            }
+            assert jobs.is_empty() && s.studio_space.chat.phase==.Idle
+            assert s.studio_space.note==claude_signin_note(raw)
+            assert s.studio_space.value==question && s.studio_space.dirty
+            assert std.json.encode(s.studio_space.chat.history)==before
+            let tag=if claude_account(raw) {"verified"} else if claude_status(raw)==.Plan {"plan"} else {"login"}
+            assert capture(s,"plan/guide-canon-claude-${tag}",550,460)
+            assert capture(s,"plan/guide-canon-claude-${tag}",1120,740)
+        }
+        on(mut s,.SpaceOp("webflow",.InspectClaude("swatch")),mut cmds)
+        on(mut s,.SpaceOp("webflow",.StopClaude),mut cmds)
+        claude_tick(mut s,mut jobs)
+        assert s.studio_space.chat.phase==.Idle && jobs.is_empty() && s.studio_space.value==question
+    }
+}

@@ -1,0 +1,181 @@
+namespace substrate
+
+// Separate from the imported snapshot. No credentials, skills, connector labels
+// or model settings can be supplied by this file.
+@derive(Eq,std.Json)
+struct CustomBot {id:str,name:str,role:str,paused:bool}
+@derive(Eq,std.Json)
+struct CustomFile {revision:u64 = 0,bots:Vec<CustomBot> = []}
+const CUSTOM_LEAF:str = "local-bots-v1.json"
+const CUSTOM_BYTES:u64 = 262144
+
+struct CustomEditor {
+    dressing:bool=false
+    look:u64=0
+    undo_look:Option<u64>=.None
+    chosen_look:Option<u64>=.None
+    demo:ReplyDemo = ReplyDemo {}
+    copying:bool = false
+    file:CustomFile = CustomFile {}
+    ready:bool = false
+    open:bool = false
+    pending:bool = false
+    id:str = ""
+    name:str = ""
+    role:str = ""
+    paused:bool = false
+    note:str = ""
+}
+
+fn custom_valid(file:CustomFile) -> bool {
+    if file.bots.len()>MAX_SPACES {return false}
+    let ids:Vec<str> = []
+    let names:Vec<str> = []
+    for b in file.bots {
+        let lower = std.text.ascii_lower_str(b.name)
+        if !b.id.starts_with("custom-") || !sub_digest(b.id[7..]) || ids.contains(b.id) ||
+            !inv_leaf(b.name) || b.name.len()>32 || names.contains(lower) ||
+            b.role.is_empty() || !daily_role_valid(b.role) {return false}
+        ids.push(b.id.clone())
+        names.push(move lower)
+    }
+    true
+}
+
+fn custom_load(root:str) -> Option<CustomFile> needs {std.sys.Fs} {
+    try {
+        if !std.sys.Fs.exists(root)? {
+            let linked = try {let _ = std.sys.Fs.lstat(root)?;true} catch {_ => false}
+            if linked {return .None}
+            return .Some(CustomFile {})
+        }
+        if !archive_directory(root) {return .None}
+        let present = false
+        for e in std.sys.Fs.list(root)? {if e.name==CUSTOM_LEAF {present=true}}
+        if !present {return .Some(CustomFile {})}
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow("${root}/${CUSTOM_LEAF}",CUSTOM_BYTES)?
+        let raw = bytes.to_str()?
+        let file = std.json.decode<CustomFile>(raw)?
+        if file.revision==0 || !custom_valid(file) || raw!="${std.json.encode(file)}\n" {return .None}
+        .Some(move file)
+    } catch {_ => .None}
+}
+
+fn custom_save(root:str,old:CustomFile,next:CustomFile) -> bool needs {std.sys.Fs} {
+    if old.revision==18446744073709551615u64 || next.revision!=old.revision+1 || !custom_valid(next) {return false}
+    let raw = "${std.json.encode(next)}\n"
+    if raw.len()>CUSTOM_BYTES {return false}
+    try {
+        if !std.sys.Fs.exists(root)? {std.sys.Fs.create_dir_mode(root,448u32)?}
+        if !archive_directory(root) {return false}
+        let lock = "${root}/${CUSTOM_LEAF}.lock"
+        std.sys.Fs.create_dir_mode(lock,448u32)?
+        defer {let _ = try std.sys.Fs.remove_tree(lock)}
+        if custom_load(root)!=.Some(old.clone()) {return false}
+        std.sys.Fs.write_atomic("${root}/${CUSTOM_LEAF}",std.bytes.of_str(raw))?
+        custom_load(root)==.Some(next.clone())
+    } catch {_ => false}
+}
+
+fn custom_append(mut s:State,b:CustomBot) {
+    let entry = Entry {key:"fleet/${b.id}",name:b.name.clone(),summary:"Local bot",color:0x477075}
+    s.desk.spaces.push(Space {entry:move entry,chats:[Chat {}]})
+    s.fleet.push(FleetBot {id:b.id.clone(),folder:"",name:b.name.clone(),avatar:"",agent:"codex",
+        soul:b.role.clone(),paused:b.paused,skills:[],connectors:[]})
+}
+
+fn custom_restore(mut s:State,root:str) needs {std.sys.Fs} {
+    if s.custom.ready || s.local || s.fleet.is_empty() || s.fleet.len()!=s.desk.spaces.len() {return}
+    let .Some(file) = custom_load(root) else {return}
+    if file.bots.len()+s.fleet.len()>MAX_SPACES {return}
+    for b in file.bots {
+        for original in s.fleet {
+            if std.text.ascii_lower_str(original.id)==b.id || std.text.ascii_lower_str(original.name)==std.text.ascii_lower_str(b.name) {return}
+        }
+    }
+    for b in file.bots {custom_append(mut s,b)}
+    s.custom = CustomEditor {ready:true,file:move file}
+}
+
+fn custom_owned(s:State,i:u64) -> bool {
+    if !s.custom.ready || i>=s.fleet.len() || !s.fleet[i].folder.is_empty() {return false}
+    for b in s.custom.file.bots {
+        if s.fleet[i].id==b.id && saved_owner(s,i,"fleet/${b.id}") {return true}
+    }
+    false
+}
+
+fn custom_problem(s:State) -> str {
+    let e = s.custom
+    if !e.ready {return "Local profiles unavailable. Check the workspace folder and restart."}
+    if e.id.is_empty() && s.fleet.len()>=MAX_SPACES {return "This workspace has reached its bot limit."}
+    if !e.id.is_empty() {
+        if !custom_owned(s,s.desk.active) || s.fleet[s.desk.active].id!=e.id {return "Select the local bot again."}
+        if s.memory.recovered.is_some() || !s.memory.draft.is_empty() {return "Finish or close the current draft before editing."}
+        for n in 0..s.recovery.previous.items.len() {
+            if !s.recovery.removed.contains(n) && s.recovery.previous.items[n].key=="fleet/${e.id}" {
+                return "Review this bot’s previous chats before editing."
+            }
+        }
+        for t in s.parked {
+            if t.bot.key=="fleet/${e.id}" || (t.bot.at is .Some(at) && at.space==s.desk.active) {return "Close this bot’s open chats before editing."}
+        }
+    }
+    if !inv_leaf(e.name) || e.name.len()>32 {return "Use 1–32 letters (A–Z), digits, dots, dashes or underscores."}
+    for bot in s.fleet {
+        if bot.id!=e.id && std.text.ascii_lower_str(bot.name)==std.text.ascii_lower_str(e.name) {return "Choose a name that isn’t already in the sidebar."}
+    }
+    if e.role.is_empty() || !daily_role_valid(e.role) {return "Enter a role on one line, up to 240 characters. Remove extra spaces at either end."}
+    ""
+}
+
+fn custom_commit(mut s:State,root:str) needs {std.sys.Fs} {
+    if !s.custom.pending {return}
+    s.custom.pending = false
+    s.refresh = true
+    if !s.custom.open || !s.fleet_chat_enabled || s.local || s.fleet_session || !custom_problem(s).is_empty() {return}
+    s.custom.note = "Couldn’t save. Check the folder or reopen the workspace if another window made changes."
+    let next = s.custom.file.clone()
+    if next.revision==18446744073709551615u64 {return}
+    next.revision += 1
+    let b = CustomBot {id:s.custom.id.clone(),name:s.custom.name.clone(),role:s.custom.role.clone(),paused:s.custom.paused}
+    let creating = b.id.is_empty()
+    if creating {
+        let .Some(random) = google_browser_random() else {return}
+        b.id = "custom-${random}"
+        for bot in s.fleet {if std.text.ascii_lower_str(bot.id)==b.id {return}}
+        next.bots.push(b.clone())
+    } else {
+        for j in 0..next.bots.len() {if next.bots[j].id==b.id {next.bots[j]=b.clone()}}
+    }
+    if !custom_save(root,s.custom.file,next) {return}
+    if creating {
+        custom_append(mut s,b)
+        s.preferences.push(DailyPreference {key:"fleet/${b.id}",config:DailyConfig {}})
+        s.fleet_query = ""
+        if s.memory.draft.is_empty() && s.memory.recovered.is_none() {
+            s.desk.active = s.fleet.len()-1
+            s.roster_filter = .Local
+            s.memory = FleetMemory {}
+            s.fleet_tab = 4
+            s.fleet_skill = .None
+            s.fleet_doc = 0
+            s.context_expanded = false
+        } else {s.sidebar = true}
+    } else {
+        let i = s.desk.active
+        s.fleet[i].name = b.name.clone()
+        s.fleet[i].soul = b.role.clone()
+        s.fleet[i].paused = b.paused
+        if s.roster_filter==.Paused && !b.paused {s.roster_filter=.Local}
+        s.desk.spaces[i].entry.name = b.name.clone()
+        s.fleet_query = ""
+    }
+    if s.custom.chosen_look is .Some(index) {
+        s.art_note="Bot saved. Portrait could not be saved."
+        if store_look(s.art_base,root,b.id,index) {s.art_refresh=b.id.clone();s.art_note=""}
+    }
+    for p in mut s.portraits {if p.key=="fleet/${b.id}" {p.name=b.name.clone()}}
+    s.custom = CustomEditor {ready:true,file:move next}
+    s.service_token += 1
+}

@@ -1,0 +1,64 @@
+namespace substrate
+
+// Follow the completed turn across reflows until the reader takes control.
+// A nonzero height records the last measured viewport after the initial reveal.
+struct ReplyReveal {
+    pending:bool=false
+    height:f32=0.0
+    width:f32=0.0
+    offset:f32=0.0
+}
+
+fn reveal_latest_reply(mut b:BotChat,mut scene:ui.Scene<Msg>) -> bool {
+    if !b.reveal.pending && b.reveal.height==0.0 {return false}
+    if b.stage!=.Completed || b.lines.is_empty() || (b.reveal.pending && !b.draft.is_empty()) || b.consultation.expanded {
+        b.reveal=ReplyReveal {}
+        return false
+    }
+    let end=b.lines.len()
+    let last=b.lines[end-1]
+    if last.id!=b.settled_line || last.author.is_empty() {
+        b.reveal=ReplyReveal {}
+        return false
+    }
+    let list=bot_page().child(transcript_scroll_key(b,end))
+    let .Some(view)=scene.rect_of(list) else {return false}
+    let moved=scene.scroll_of(list)!=b.reveal.offset
+    let resized=view.w!=b.reveal.width || view.h!=b.reveal.height
+    if !moved && !resized && !b.reveal.pending {return false}
+    let .Some(answer)=scene.rect_of(list.child("reply-${last.id}").child("answer")) else {return false}
+    let .Some(range)=scene.scroll_range(view.x+view.w*0.5,view.y+view.h*0.5) else {return false}
+    if range.key!=list.bits {return false}
+    // Enlarging the viewport can clamp an old offset to the new maximum.
+    if moved && !(resized && b.reveal.offset>range.most && scene.scroll_of(list)==range.most) {
+        b.reveal=ReplyReveal {}
+        return false
+    }
+    b.reveal=ReplyReveal {width:view.w,height:view.h,offset:scene.scroll_of(list)}
+    // Accepting a draft suspends movement. Clearing it may restore the card.
+    if !b.draft.is_empty() {return false}
+    let bottom=answer.y+answer.h
+    if scene.rect_of(list.child("actions-${last.id}")) is .Some(bar) && bar.y+bar.h-answer.y+24.0<=view.h {
+        bottom=bar.y+bar.h
+    }
+    let start=answer.y-view.y-12.0
+    let dy=if start<0.0 {start} else {std.num.min(start,bottom+12.0-(view.y+view.h))}
+    if (start>=0.0 && dy<=0.0) || !scene.eph.scroll_by(list,dy,range.most,scene.now_ns) {return false}
+    b.reveal.offset=scene.scroll_of(list)
+    scene.invalidate()
+    true
+}
+
+fn desktop_reply_reveal(mut runner:ui.app.Runner<DesktopWindow,Msg>,mut s:State) {
+    if !s.bot.reveal.pending && s.bot.reveal.height==0.0 {return}
+    if s.page!=0 || !bot_visible(s) || s.aside.shown || s.inbox.open {
+        s.bot.reveal=ReplyReveal {}
+        return
+    }
+    let .Some(index)=runner.find_slot(.Main) else {return}
+    let lease=runner.take_slot(index)
+    if move lease is .Some(slot) {
+        defer runner.restore_slot(index,move slot)
+        if reveal_latest_reply(mut s.bot,mut slot.session.scene) {slot.session.invalidate()}
+    }
+}

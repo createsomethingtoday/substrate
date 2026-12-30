@@ -1,0 +1,59 @@
+namespace substrate
+
+test "markdown table recognizes header alignment and body before paragraph merging" {
+    let b = md_blocks("before\nName | Result\n:--- | ---:\nHéllo | **ready**\n\nafter")
+    assert b.len()==3 && b[0].text=="before" && b[2].text=="after"
+    assert b[1].kind==.Table && b[1].cells.len()==2
+    assert b[1].cells[0].len()==2 && b[1].cells[0][0]=="Name" && b[1].cells[0][1]=="Result"
+    assert b[1].cells[1][0]=="Héllo" && b[1].cells[1][1]=="**ready**"
+    assert b[1].text=="Name | Result\n:--- | ---:\nHéllo | **ready**"
+    assert md_blocks("\n| A | B |\n| :---: | --- |\n| 1 | 2 |")[0].gap
+}
+
+test "markdown table accepts optional outer pipes and header only tables" {
+    let b = md_blocks("| A | B\n--- | --- |\n| x | y |")
+    assert b.len()==1 && b[0].kind==.Table && b[0].cells.len()==2
+    assert b[0].cells[1][0]=="x" && b[0].cells[1][1]=="y"
+    assert md_blocks("| One |\n| --- |")[0].cells[0][0]=="One"
+    let empty = md_blocks("| A | B |\n| --- | --- |\n| | value |")
+    assert empty[0].cells[1][0]=="" && empty[0].cells[1][1]=="value"
+}
+
+test "markdown table pipes in escapes and code spans stay in cells" {
+    let b = md_blocks("A \\| B | Code\n--- | ---\nx\\|y | `a|b`\nλ | ``a`|b``")
+    assert b.len()==1 && b[0].kind==.Table && b[0].cells.len()==3
+    assert b[0].cells[0][0]=="A | B"
+    assert b[0].cells[1][0]=="x|y" && b[0].cells[1][1]=="`a|b`"
+    assert b[0].cells[2][0]=="λ" && b[0].cells[2][1]=="``a`|b``"
+}
+
+test "markdown malformed tables preserve source" {
+    for raw in ["A | B\n-- | ---\nx | y", "A | B\n--- | :--:\nx | y",
+        "A | B\n--- | --- | ---\nx | y", "A | B\n--- | ---\nx | y | z",
+        "A | B\n--- | ---\nx | `unfinished", "    A | B\n    --- | ---\n    x | y",
+        "A | B\n---x | ---\nx | y", "A | B\n: --- | ---\nx | y"] {
+        let b = md_blocks(raw)
+        assert b.len()==1 && b[0].kind==.Paragraph && b[0].text==raw
+    }
+}
+
+test "markdown table leaves fences and following blocks untouched" {
+    let raw = "```\n| A | B |\n| --- | --- |\n| x | y |\n```"
+    let fence = md_blocks(raw)
+    assert fence.len()==1 && fence[0].kind==.Fence
+    assert fence[0].text=="| A | B |\n| --- | --- |\n| x | y |"
+    let b = md_blocks("A | B\n--- | ---\nx | y\n```\na | b\n```\n# Next")
+    assert b.len()==3 && b[0].kind==.Table && b[1].kind==.Fence && b[2].kind==.Heading
+}
+
+test "markdown table bounds preserve oversized source as literal" {
+    let wide = ""
+    for _ in 0..17u64 {wide.push("| a ")}
+    wide.push("|\n")
+    for _ in 0..17u64 {wide.push("| --- ")}
+    wide.push("|")
+    assert md_blocks(wide)[0].kind==.Paragraph && md_blocks(wide)[0].text==wide
+    let tall = "A | B\n--- | ---"
+    for _ in 0..64u64 {tall.push("\nx | y")}
+    assert md_blocks(tall)[0].kind==.Paragraph && md_blocks(tall)[0].text==tall
+}

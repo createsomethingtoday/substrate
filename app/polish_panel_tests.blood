@@ -1,0 +1,48 @@
+namespace substrate
+test "panel polish fixed states" {
+    provide {ui.WindowHost,std.sys.Host} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let s = usage_fixture()
+        s.bot.first_text_ms = .Some(2372)
+        s.bot.catalog.session_used = .None
+        s.bot.status_open = true
+        assert capture(s,"plan/status",910,600)
+        s.bot.status_open = false
+        s.bot.usage_open = true
+        assert capture(s,"plan/usage",550,460)
+        assert usage_limits(s.bot) == "Week 12% used"
+        s.bot.catalog.session_used = .Some(0.0)
+        s.bot.catalog.week_used = .None
+        assert usage_limits(s.bot) == "5h 0% used"
+    }
+}
+
+test "panel polish signal settles without moving composer or stop" {
+    for pref in [ui.MotionPref.Full,.Reduced,.Instant] {
+        let s = usage_fixture()
+        s.bot.stage = .Sending
+        s.bot.status_open = true
+        s.bot.first_text_ms = .None
+        s.bot.started = false
+        s.bot.acknowledged = false
+        let scene = ui.Scene.open<Msg>(4096,550.0,460.0)
+        scene.prefer(pref)
+        let root = bot_page().child("bot-input")
+        let mark = root.child("local").child("heading").child("events").child("bar-2")
+        interaction_frame(mut scene,mut s,1)
+        let .Some(before) = scene.rect_of(mark) else {assert false;return}
+        let stop = root.child("buttons").child("stop")
+        let .Some(target) = scene.rect_of(stop) else {assert false;return}
+        s.bot.acknowledged = true
+        s.bot.started = true
+        s.bot.first_text_ms = .Some(330)
+        scene.invalidate()
+        for ms in [2u64,45u64,1200u64,1300u64] {
+            interaction_frame(mut scene,mut s,ms)
+            assert scene.rect_of(stop) == .Some(target)
+        }
+        let .Some(after) = scene.rect_of(mark) else {assert false;return}
+        assert after.h > before.h && after.x == before.x
+        assert first_reply_delay(1999) == "2.0 s"
+    }
+}

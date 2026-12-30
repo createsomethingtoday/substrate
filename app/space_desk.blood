@@ -1,0 +1,212 @@
+namespace substrate
+
+enum SpaceAction {SwitchWorkspace,OpenInWorkspace(u64),Grant(str,str,str,u64),InspectClaude(str),Send(str,str),StopClaude,PickImage,RemoveImage(str),ReviewPending,CancelPending,RecoverPending(str),ClearPending(str),History(u64),Role,Picture,Path(str),Apply,Reset,Open(u64),Edit(str,str),Save,Discard}
+struct SpaceDesk {
+    grants:WfGrantPanel=WfGrantPanel {}
+    chat:ClaudeChat=ClaudeChat {}
+    pending_images:Vec<UploadedImage>=[]
+    image_picking:bool=false
+    member:Option<u64> = .None
+    image:bool=false
+    busy:bool=false
+    loading:bool=false
+    dirty:bool=false
+    ready:bool=false
+    value:str=""
+    note:str=""
+    file:WorkspaceFile=WorkspaceFile {}
+}
+
+fn space_action(mut s:State,id:str,op:SpaceAction,mut cmds:ui.Cmds<Msg>) {
+    if !s.spaces_open || s.space_index>=s.spaces.len() || s.studio_space.busy {return}
+    let space=s.spaces[s.space_index]
+    if space.id!=id || (!space_image_id(id) && !migrate_space_is_migrated(s,id)) {return}
+    s.refresh=true
+    if s.studio_space.image {
+        if op is .Path(path) && path.len()<=4096 {s.studio_space.value=path.clone();s.studio_space.note=""}
+        if op is .Reset {s.studio_space.value="";s.studio_space.busy=true}
+        if op is .Apply {
+            if s.studio_space.value.starts_with("/") {s.studio_space.busy=true}
+            else {s.studio_space.note="Enter the full path to a PNG."}
+        }
+        return
+    }
+    if s.studio_space.member is .Some(index) {
+        if index>=space.members.len() {return}
+        let m=space.members[index]
+        if !(id=="webflow" || migrate_space_is_migrated(s,id)) || !space_uses_claude(id,m) {return}
+        if op is .Grant(owner,service,verb,stamp) {
+            if id=="webflow" {wf_panel_action(mut s,m,owner,service,verb,stamp)}
+            return
+        }
+        if s.studio_space.grants.open {return}
+        if s.studio_space.chat.phase!=.Idle {
+            if op is .StopClaude {s.studio_space.chat.phase=.Stop}
+            return
+        }
+        if s.studio_space.chat.available {
+            let chat=s.studio_space.chat
+            if op is .ReviewPending && claude_pending(chat.history) {
+                let latest=chat.history.turns.len()
+                s.studio_space.note="Nothing will be resent automatically."
+                s.studio_space.chat.review=true
+                s.studio_space.chat.page=latest
+                s.studio_space.chat.profile=false
+                return
+            }
+            if op is .CancelPending {s.studio_space.chat.review=false;return}
+            if chat.review {
+                if !claude_pending(chat.history) || chat.profile || chat.page!=chat.history.turns.len() {return}
+                let key=claude_key(m,chat.history,id)
+                if op is .RecoverPending(stamp) && stamp==key {s.studio_space.chat.phase=.Recover}
+                if op is .ClearPending(stamp) && stamp==key {s.studio_space.chat.phase=.Dismiss}
+                return
+            }
+            if op is .Role {s.studio_space.chat.profile = !chat.profile;return}
+            if op is .History(n) && n>0 && n<=chat.history.turns.len() {s.studio_space.chat.page=n;s.studio_space.chat.profile=false;return}
+            if op is .InspectClaude(owner) && owner==m.id && s.studio_space.ready &&
+                owner==chat.history.owner && chat.history.model==m.model && !claude_pending(chat.history) {
+                s.studio_space.chat.phase=.Inspect
+                return
+            }
+            if op is .PickImage && s.studio_space.ready && !claude_pending(chat.history) && s.studio_space.pending_images.len() < UPLOAD_MAX_IMAGES {
+                s.studio_space.image_picking = true
+                s.claude_generation += 1
+                return
+            }
+            if op is .RemoveImage(path) {
+                let kept: Vec<UploadedImage> = []
+                for it in s.studio_space.pending_images {
+                    if it.path != path { kept.push(it.clone()) }
+                }
+                s.studio_space.pending_images = move kept
+                s.claude_generation += 1
+                return
+            }
+            if op is .Send(owner,stamp) && owner==m.id {
+                if s.studio_space.image_picking { return }
+                if stamp!=claude_send_key(s.studio_space,m,s.claude_generation,id) {return}
+                s.claude_generation+=1
+                if s.studio_space.value.trim().is_empty() && !s.studio_space.pending_images.is_empty() {
+                    s.studio_space.value = UPLOAD_DEFAULT_PROMPT
+                }
+                if !claude_prompt(s.studio_space,m).is_empty() {s.studio_space.chat.phase=.Check}
+                else {s.studio_space.note="Message unavailable. Check length, sensitive content or chat limit."}
+                return
+            }
+        }
+        if op is .Discard {s.claude_generation+=1;s.studio_space=SpaceDesk {};return}
+        if !s.studio_space.ready {return}
+        if op is .Edit(owner,body) && owner==m.id {
+            s.claude_generation+=1
+            s.studio_space.image_picking=false
+            s.studio_space.value=body.clone()
+            s.studio_space.dirty=true
+            s.studio_space.note=if body.len()>MAX_INPUT {"Draft exceeds the local size limit."} else {"Unsaved draft"}
+        }
+        if op is .Save && s.studio_space.dirty && s.studio_space.value.len()<=MAX_INPUT {s.studio_space.busy=true}
+        return
+    }
+    if op is .Picture {s.studio_space=SpaceDesk {image:true};return}
+    if op is .SwitchWorkspace {
+        if id == "webflow" { return }
+        if id == s.active_space_id { s.spaces_open = false; s.studio_space = SpaceDesk {}; return }
+        let blocked = space_can_switch(s)
+        if !blocked.is_empty() { s.studio_space.note = blocked; return }
+        s.pending_space_switch = .Some(id.clone())
+        s.pending_space_bot = .None
+        return
+    }
+    if op is .OpenInWorkspace(i) && i < space.members.len() {
+        if id == "webflow" { return }
+        if id == s.active_space_id {
+            if i < s.fleet.len() && s.fleet[i].id == space.members[i].id && !s.fleet_session {
+                s.spaces_open = false
+                fleet_action(mut s, .Pick(i), mut cmds)
+                fleet_action(mut s, .Tab(4), mut cmds)
+            }
+            return
+        }
+        let blocked = space_can_switch(s)
+        if !blocked.is_empty() { s.studio_space.note = blocked; return }
+        s.pending_space_switch = .Some(id.clone())
+        s.pending_space_bot = .Some(i)
+        return
+    }
+    if op is .Open(i) && i<space.members.len() {
+        let m=space.members[i]
+        if id=="webflow" {
+            s.claude_generation+=1
+            s.studio_space=SpaceDesk {member:.Some(i),busy:true,loading:true}
+        } else if migrate_space_is_migrated(s,id) {
+            if claude_model(m.model) {
+                s.claude_generation+=1
+                s.studio_space=SpaceDesk {member:.Some(i),busy:true,loading:true}
+            } else {
+                s.studio_space=SpaceDesk {member:.Some(i),busy:false,loading:false,ready:true}
+            }
+        } else if i<s.fleet.len() && s.fleet[i].id==m.id && s.fleet[i].name==m.name && !s.fleet_session {
+            s.spaces_open=false
+            fleet_action(mut s,.Pick(i),mut cmds)
+            fleet_action(mut s,.Tab(4),mut cmds)
+        }
+    }
+}
+
+// One private revision stream per Webflow bot, outside the active chat archive.
+fn space_draft(mut d:SpaceDesk,root:str,id:str) needs {std.sys.Fs} {
+    d.busy=false
+    d.note="Local draft unavailable. Nothing sent."
+    if !archive_directory(root) || !inv_leaf(id) {return}
+    let dir="${root}/draft-${id}"
+    let key="fleet/${id}"
+    if d.loading {
+        d.loading=false
+        let .Some(file)=workspace_load(dir) else {return}
+        if file.revision!=0 {
+            if file.owner!=key || file.items.len()!=1 || file.items[0].key!=key || !file.items[0].id.is_empty() {return}
+            d.value=file.items[0].draft.clone()
+        }
+        d.file=file.clone()
+        d.file.owner=key.clone()
+        d.ready=true
+        d.note="Local draft only · Claude is offline"
+    } else if d.ready && d.dirty && d.file.owner==key {
+        let next=d.file.clone()
+        next.owner=key.clone()
+        next.items=[WorkspaceItem {key:key.clone(),draft:d.value.clone()}]
+        if workspace_save(dir,mut next) {
+            d.file=next.clone()
+            d.note="Saved on this Mac · Nothing sent"
+            d.dirty=false
+        } else {d.note="Couldn’t save. Copy your draft before leaving."}
+    }
+}
+
+fn space_service<W: std.Storable>(mut runner:ui.app.Runner<W,Msg>,mut s:State) needs {ui.WindowHost,std.sys.Fs} {
+    if !s.spaces_open || s.space_index>=s.spaces.len() {s.studio_space.busy=false;return}
+    let space=s.spaces[s.space_index]
+    if s.studio_space.member is .Some(i) && i<space.members.len() &&
+        (space.id=="webflow" || migrate_space_is_migrated(s,space.id)) &&
+        space_uses_claude(space.id,space.members[i]) {
+        let root=space_storage_root(s,space.id)
+        let owner=space.members[i].id.clone()
+        let opening=s.studio_space.loading
+        space_draft(mut s.studio_space,root,owner)
+        if opening {claude_open(mut s.studio_space,root,space.members[i])}
+        return
+    }
+    s.studio_space.busy=false
+    if !s.studio_space.image {return}
+    s.studio_space.note="Couldn’t update the image. Check the PNG and its path."
+    let lease=runner.take_slot(0)
+    if move lease is .Some(slot) {
+        defer runner.restore_slot(0,move slot)
+        if space_image_command(s.space_home,space.id,s.studio_space.value)!=0 {return}
+        let fresh=space_images(s.space_home,s.art_base,mut slot.sh)
+        for p in s.space_art {slot.sh.release_image(p.handle);slot.sh.release_image(p.circle)}
+        s.space_art=move fresh
+        s.studio_space.note=if s.space_art.len()==2 {"Workspace image updated."} else {"Saved. Reopen to refresh images."}
+        s.studio_space.value=""
+    }
+}

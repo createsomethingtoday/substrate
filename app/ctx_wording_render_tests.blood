@@ -1,0 +1,58 @@
+namespace substrate
+
+test "CTX wording stays grounded after a long path request wide" {
+    provide {std.sys.Host,ui.WindowHost} {ctx_wording_render_regression(1120,740,"wide")?}
+}
+
+test "CTX wording stays grounded after a long path request compact" {
+    provide {std.sys.Host,ui.WindowHost} {ctx_wording_render_regression(550,460,"compact")?}
+}
+
+fn ctx_wording_render_regression(w:u64,h:u64,label:str) needs {std.sys.Host,ui.WindowHost} fails {std.sys.IoError} {
+    std.sys.Fs.make_dir_all(".blood/plan")?
+    let prompt=""
+    for i in 1..23u64 {
+        prompt.push("Sample ${i} tests whether the latest answer stays visible in a lengthy conversation. ")
+    }
+    prompt.push("Return only this path: docs/THREE_TIER_FRAMEWORK.md")
+    let reply="docs/THREE_TIER_FRAMEWORK.md"
+    let req=SuggestRequest {bot_name:"Canon",user_prompt:prompt.clone(),assistant_reply:reply.clone()}
+    let query=suggest_extract_query(prompt,reply,"Canon")
+    let sources:Vec<SuggestionSource>=[SuggestionSource {
+        kind:"local_ctx",label:"CTX",citation:"session-framework-path",
+        excerpt:"Earlier context identifies docs/THREE_TIER_FRAMEWORK.md as the Database, Automation, and Judgment framework."
+    }]
+    let items=suggest_build_items(req,query,"Local CTX",sources,TurbopufferResult {},[])
+    assert items.len()==1 && suggest_source_has(items[0],"local_ctx")
+    assert !suggest_source_has(items[0],"turbopuffer")
+    let s=team_picker_ready_fixture()
+    s.instant_ink=true
+    s.bot.stage=.Completed
+    s.bot.reveal.pending=true
+    s.bot.settled_line=2
+    s.bot.requests=1
+    s.bot.completions=1
+    s.bot.draft=""
+    s.bot.lines=[Line {id:1,body:prompt.clone()},Line {id:2,parent:1,author:"Canon",body:reply.clone()}]
+    s.bot.suggestions=BotSuggestionState {session:s.bot.session,turn:1,items:items.clone()}
+    let win=ui.Window.open(w.to_f32(),h.to_f32(),"Blood CTX wording regression",.Light,.Headless {scale:.Scale1x})
+    defer win.close()
+    assert win.is_open()
+    assert win.font(ui.FACE_USER,std.sys.Fs.resolve("fonts/OpenMono-Regular.ttf")?,0u8)
+    assert win.font(ui.FACE_USER+1u8,std.sys.Fs.resolve("fonts/OpenMono-Bold.ttf")?,0u8)
+    let scene=ui.Scene.open<Msg>(4096,w.to_f32(),h.to_f32())
+    scene.prefer(.Instant)
+    s.portraits=cook_workspace_faces(s,mut win)
+    let frame=scene.step_host_with(s,mut win,review_draw)
+    if reveal_latest_reply(mut s.bot,mut scene) {frame=scene.step_host_with(s,mut win,review_draw)}
+    let _=win.flush_offscreen(scene.slab.v.decl.bytes.view_of(),frame,false)
+    assert team_scroll_save(win,".blood/plan/ctx-wording-${label}.png",w,h)
+    let suggestion=bot_page().child("bot-input").child("suggestion")
+    assert suggest_visible(s,s.bot,false)
+    assert scene.rect_of(suggestion).is_some()
+    assert scene.rect_of(suggestion.child("use-inline")).is_some()
+    assert scene.rect_of(suggestion.child("bar").child("use")).is_some()
+    assert native_label(scene,suggestion.child("bar").child("use"))==(if w<600 {"Use"} else {"Tab · Use"})
+    let shown=native_label(scene,suggestion.child("use-inline"))
+    assert shown==items[0].text && shown=="Does this reply conflict with any decisions in CTX?" && !shown.contains("whether visible lengthy") && !shown.contains("visible lengthy")
+}

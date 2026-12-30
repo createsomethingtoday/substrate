@@ -1,0 +1,100 @@
+namespace substrate
+
+// Core Foundation is called from the main event loop, never a renderer.
+// The system owns the secure field. No secret enters UI state or messages.
+extern service ConnectorPrompt {
+    fn string_create(allocator:u64,@ptr bytes:[u8],length:i64,encoding:u32,external:u8) -> u64 = "CFStringCreateWithBytes"
+    fn string_copy(value:u64,@ptr mut output:[u8],capacity:i64,encoding:u32) -> u8 = "CFStringGetCString"
+    fn array_create(allocator:u64,@ptr values:[u64],count:i64,callbacks:u64) -> u64 = "CFArrayCreate"
+    fn dictionary_create(allocator:u64,@ptr keys:[u64],@ptr values:[u64],count:i64,kcb:u64,vcb:u64) -> u64 = "CFDictionaryCreate"
+    fn create(allocator:u64,timeout:f64,flags:u64,mut error:i32,settings:u64) -> u64 = "CFUserNotificationCreate"
+    fn receive(note:u64,timeout:f64,mut flags:u64) -> i32 = "CFUserNotificationReceiveResponse"
+    fn response(note:u64,key:u64,index:i64) -> u64 = "CFUserNotificationGetResponseValue"
+    fn cancel(note:u64) -> i32 = "CFUserNotificationCancel"
+    fn drop_ref(value:u64) = "CFRelease"
+    @c_symbol("kCFUserNotificationAlertHeaderKey")
+    fn title() -> std.ffi.Ptr<u64>
+    @c_symbol("kCFUserNotificationAlertMessageKey")
+    fn message() -> std.ffi.Ptr<u64>
+    @c_symbol("kCFUserNotificationDefaultButtonTitleKey")
+    fn accept() -> std.ffi.Ptr<u64>
+    @c_symbol("kCFUserNotificationAlternateButtonTitleKey")
+    fn dismiss() -> std.ffi.Ptr<u64>
+    @c_symbol("kCFUserNotificationTextFieldTitlesKey")
+    fn labels() -> std.ffi.Ptr<u64>
+    @c_symbol("kCFUserNotificationTextFieldValuesKey")
+    fn values() -> std.ffi.Ptr<u64>
+}
+
+const CONNECTOR_UTF8:u32 = 0x08000100
+const CONNECTOR_SECURE:u64 = 65536
+
+fn prompt_string(value:str) -> u64 needs {ConnectorPrompt} {
+    ConnectorPrompt.string_create(0,std.bytes.of_str(value),value.len().to_i64(),CONNECTOR_UTF8,0)
+}
+
+fn prompt_text(value:u64) -> str needs {ConnectorPrompt} {
+    if value == 0 {return ""}
+    let output = std.bytes.Bytes.zeroed(2050)
+    if ConnectorPrompt.string_copy(value,mut output.slice_mut(0,2050),2050,CONNECTOR_UTF8) == 0 {return ""}
+    let n = 0u64
+    while n < 2050 && output.byte(n) != 0 {n += 1}
+    try {std.text.from_utf8_slice(output.view_of()[0..n])?} catch {_ => ""}
+}
+
+fn connector_prompt(bot:FleetBot,provider:str,slot:u64,replace:bool = false) -> Option<str> needs {ConnectorPrompt,std.Unsafe} {
+        if !profile_eligible(bot,provider) || !inv_leaf(bot.name) {return .None}
+        let who = if grant_slots(bot,provider) > 1 {"${bot.name} · Account ${slot}"} else {bot.name.clone()}
+        let message = if replace {"Verify a replacement ${grant_name(provider)} token. Review the result in Substrate before replacing the saved token."} else {"Verify your ${grant_name(provider)} token with the service and save it to this Mac’s Keychain for this bot only."}
+        let .Some(input) = private_prompt("Substrate · ${who}",message,if replace {"Verify"} else {"Verify and Save"},false) else {return .None}
+        .Some(input.password.clone())
+}
+
+struct IdentityInput {email:str,password:str}
+
+fn private_prompt(heading:str,description:str,button:str,login:bool) -> Option<IdentityInput> needs {ConnectorPrompt,std.Unsafe} {
+        let keys = [ConnectorPrompt.title().read(),ConnectorPrompt.message().read(),ConnectorPrompt.accept().read(),ConnectorPrompt.dismiss().read(),ConnectorPrompt.labels().read()]
+        let title = prompt_string(heading)
+        let message = prompt_string(description)
+        let accept = prompt_string(button)
+        let cancel = prompt_string("Cancel")
+        let label = prompt_string(if login {"Password"} else {"Token"})
+        let email = prompt_string("Email")
+        defer {for ref in [title,message,accept,cancel,label,email] {if ref != 0 {ConnectorPrompt.drop_ref(ref)}}}
+        for ref in [title,message,accept,cancel,label,email] {if ref == 0 {return .None}}
+        let fields = if login {ConnectorPrompt.array_create(0,[email,label],2,0)} else {ConnectorPrompt.array_create(0,[label],1,0)}
+        if fields == 0 {return .None}
+        defer ConnectorPrompt.drop_ref(fields)
+        let options = ConnectorPrompt.dictionary_create(0,keys,[title,message,accept,cancel,fields],5,0,0)
+        if options == 0 {return .None}
+        defer ConnectorPrompt.drop_ref(options)
+        let err = 0i32
+        let note = ConnectorPrompt.create(0,120.0,if login {(CONNECTOR_SECURE << 1)+1} else {CONNECTOR_SECURE+1},mut err,options)
+        if note == 0 {return .None}
+        defer ConnectorPrompt.drop_ref(note)
+        let flags = 3u64
+        if err != 0 || ConnectorPrompt.receive(note,121.0,mut flags) != 0 {
+            let _ = ConnectorPrompt.cancel(note)
+            return .None
+        }
+        if (flags & 3u64) != 0 {return .None}
+        let value = ConnectorPrompt.response(note,ConnectorPrompt.values().read(),0)
+        if login {
+            let password = ConnectorPrompt.response(note,ConnectorPrompt.values().read(),1)
+            return .Some(IdentityInput {email:prompt_text(value),password:prompt_text(password)})
+        }
+        .Some(IdentityInput {email:"",password:prompt_text(value)})
+}
+
+test "fleet native secure prompt resolves system constants without opening a dialog" {
+    provide {ConnectorPrompt,std.Unsafe} {
+        let value = prompt_string("Substrate fixture")
+        assert value != 0
+        defer ConnectorPrompt.drop_ref(value)
+        assert prompt_text(value) == "Substrate fixture"
+        assert CONNECTOR_SECURE == 1u64 << 16
+        for key in [ConnectorPrompt.title().read(),ConnectorPrompt.message().read(),ConnectorPrompt.accept().read(),ConnectorPrompt.dismiss().read(),ConnectorPrompt.labels().read(),ConnectorPrompt.values().read()] {
+            assert key != 0 && !prompt_text(key).is_empty()
+        }
+    }
+}

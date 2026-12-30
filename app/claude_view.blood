@@ -1,0 +1,43 @@
+namespace substrate
+
+fn claude_view(mut v:ui.View<Msg>,d:SpaceDesk,m:SpaceProfile,small:bool,catalog:ClaudeModelCatalog = ClaudeModelCatalog {}) {
+    let c=d.chat
+    let page=c.page
+    let count=c.history.turns.len()
+    let show=c.available && !c.profile && page>0 && page<=count
+    let quiet=label_style(mut v,12.5,MUTED,false)
+    let button=action_style(mut v,CHROME,INK,12.0,true)
+    let text=label_style(mut v,14.0,BODY,false)
+    let width=v.width()-if small {32.0} else {56.0}
+    v.row("controls",ui.Box {align:.Center,gap:6.0}) {mut v =>
+        let provider_label = if catalog.models.is_empty() {m.model.clone()} else {claude_model_label(m.model,catalog)}
+        v.text_box("provider",provider_label,.Fill,.Hug,quiet)
+        if c.available && d.ready && c.phase==.Idle && !claude_pending(c.history) && count<CLAUDE_JOURNAL_TURNS {
+            v.button_styled("check","Check sign-in",button,.SpaceOp("webflow",.InspectClaude(m.id.clone())))
+        }
+        if c.available && count>0 && c.phase==.Idle && !c.review {
+            if show {
+                if page>1 {v.button_styled("earlier","Earlier",button,.SpaceOp("webflow",.History(page-1)))}
+                v.text("index","${page} / ${count}",quiet)
+                if page<count {v.button_styled("later","Later",button,.SpaceOp("webflow",.History(page+1)))}
+            }
+            v.button_styled("toggle",if show {"Role"} else {"Chat"},button,.SpaceOp("webflow",.Role))
+        }
+    }
+    v.scroll("conversation-${m.id}-${page}-${c.history.revision}-${show}",ui.Box {w:.Fill,h:.Fill,gap:10.0}) {mut v =>
+        if show {
+            let turn=c.history.turns[page-1]
+            let bubble=v.style(ui.Style {bg:.Some(rgb(CHROME)),radius:12.0,pad:ui.Insets.xy(12.0,10.0),color:.Some(rgb(INK)),font:font(14.0,false)})
+            v.text_box("prompt",turn.prompt,.Fill,.Hug,bubble)
+            if turn.reply.is_empty() {
+                v.text_box("waiting",if c.phase==.Waiting {"Claude is working…"} else if c.review {"No confirmed reply"} else {"No confirmed reply. This message won’t be sent again automatically."},.Fill,.Hug,quiet)
+            } else {
+                markdown_answer(mut v,shorten(turn.reply,32768),width,14.0,text)
+                if turn.reply.len()>32768 {v.text_box("limit","Showing the first 32 KiB. Full reply saved locally.",.Fill,.Hug,quiet)}
+            }
+        } else {
+            markdown_answer(mut v,shorten(m.role,16384),width,14.0,text)
+        }
+    }
+    if c.available && !c.review {v.text_box("scope","${wf_read_hint(m)}. Send shares your message, role, guidance, read results and up to four prior turns.",.Fill,.Hug,quiet)}
+}

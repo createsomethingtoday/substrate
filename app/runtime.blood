@@ -1,0 +1,161 @@
+namespace substrate
+
+// An intentionally local executor. Plain text stays a note. Only the explicit
+// commands below do work, and they can only read or change this experiment.
+@derive(std.Json)
+struct Item {
+    owner: str
+    chat: u64
+    body: str
+    done: bool = false
+    origin: str = ""
+    question: bool = false
+    options: Vec<str> = []
+    reason: str = ""
+    answer: str = ""
+}
+
+const MAX_ITEMS: u64 = 500
+@derive(Eq, Copy) enum Outcome { Empty, Busy, Full, Note, Started, BadPrompt, BadTask, Limit, ReviewFirst }
+
+fn shorten(text: str, bytes: u64) -> str {
+    if text.len() <= bytes { return text.clone() }
+    let end = text.floor_char_boundary(bytes)
+    "${text[0..end]}…"
+}
+
+fn submit(mut d: Desk) -> Outcome {
+    let i = d.active
+    let n = d.spaces[i].current
+    let c = d.spaces[i].chats[n]
+    if c.pending != 0 || active_chat(c) { return .Busy }
+    let text = c.draft.trim()
+    if text.is_empty() { return .Empty }
+    if text == "/run" || text == "/codex" { return .BadPrompt }
+    if text.starts_with("/codex ") {
+        let prompt = text[7..text.len()].trim().clone()
+        return start_turn(mut d, prompt, .Codex)
+    }
+    if text.starts_with("/run ") {
+        let prompt = text[5..text.len()].trim().clone()
+        return start_turn(mut d, prompt)
+    }
+    let command = text.starts_with("/")
+    let id = c.lines.len() + 1
+    if id > MAX_LINES || (command && id == MAX_LINES) { return .Full }
+    if n != 0 && id == 1 && c.archive.is_none() { d.spaces[i].chats[n].title = shorten(text, 42) }
+    d.spaces[i].chats[n].lines.push(Line { id, body: text.clone() })
+    d.spaces[i].chats[n].draft = ""
+    if command {
+        d.spaces[i].chats[n].pending = id
+        return .Started
+    }
+    .Note
+}
+
+fn pending_count(d: Desk) -> u64 {
+    let total = 0u64
+    for space in d.spaces {
+        for c in space.chats { if c.pending > 0 { total += 1 } }
+    }
+    total
+}
+
+fn task_count(d: Desk) -> u64 {
+    let total = 0u64
+    for item in d.items { if !item.done { total += 1 } }
+    total
+}
+
+fn command_result(mut d: Desk, i: u64, n: u64, text: str) -> str {
+    let key = d.spaces[i].entry.key.clone()
+    if text == "/id" { return "orca_session_id:${chat_id(i, n)}" }
+    if text == "/rename" { return "Use /rename followed by a title, or /rename @address title." }
+    if text.starts_with("/rename ") {
+        let error = rename_chat(mut d, i, n, text[8..text.len()])
+        if !error.is_empty() { return error }
+        return "Chat renamed."
+    }
+    if text == "/members" {
+        let names: Vec<str> = []
+        for space in d.spaces {
+            if d.spaces[i].members.contains(space.entry.key) { names.push(space.entry.name.clone()) }
+        }
+        if names.is_empty() { return "Open a group to list its members." }
+        return shorten(std.text.join(names, ", "), MAX_INPUT - 3)
+    }
+    if text == "/ask" { return ASK_USAGE }
+    if text.starts_with("/ask ") { return ask(mut d, key, n, text[5..text.len()]) }
+    if text == "/task" { return "Use /task followed by a short description." }
+    if text.starts_with("/task ") {
+        let body = text[6..text.len()].trim()
+        if body.is_empty() || body.len() > 512 { return "Use a description of 1–512 bytes." }
+        if d.items.len() >= MAX_ITEMS { return "The local item list is full." }
+        d.items.push(Item { owner: key.clone(), chat: n, body: body.clone() })
+        return "Added to Items: ${body}"
+    }
+    if text == "/tasks" {
+        let names: Vec<str> = []
+        for item in d.items {
+            if item.owner == key && !item.done && names.len() < 6 { names.push(shorten(item.body, 96)) }
+        }
+        if names.is_empty() { return "No open items in this workspace." }
+        return std.text.join(names, "  ·  ")
+    }
+    if text == "/status" {
+        let count = d.spaces[i].chats.len()
+        return "${key}  ·  ${count} chats here  ·  ${task_count(d)} open items across the local demo"
+    }
+    if text.starts_with("/count ") {
+        let words = 0u64
+        let input = text[7..text.len()].clone()
+        for word in input.split(" ") {
+            if !word.trim().is_empty() { words += 1 }
+        }
+        return "Word count: ${words}"
+    }
+    "Try /codex for the offline Codex fixture or /run for the local script. Other commands include /members, /status, /count text, /task description, /tasks, /ask, /id and /rename title. Plain text stays here as a note."
+}
+
+fn reply(mut d: Desk, i: u64, n: u64, body: str) {
+    let parent = d.spaces[i].chats[n].pending
+    if parent == 0 { return }
+    d.spaces[i].chats[n].lines.push(Line { id: parent + 1, parent, author: "Local tools", body: body.clone() })
+    d.spaces[i].chats[n].pending = 0
+}
+
+fn finish_pending(mut d: Desk) {
+    for i in 0..d.spaces.len() {
+        for n in 0..d.spaces[i].chats.len() {
+            let pending = d.spaces[i].chats[n].pending
+            if pending == 0 { continue }
+            let text = d.spaces[i].chats[n].lines[pending - 1].body.clone()
+            let result = command_result(mut d, i, n, text)
+            reply(mut d, i, n, result)
+        }
+    }
+}
+
+// A delayed action must still refer to the command that owned its button.
+fn stop_token(at: Visit, c: Chat) -> str {
+    if c.opening.is_some() { return acquire_token(at, c.epoch) }
+    if running(c) {
+        let events = c.turns[c.turns.len() - 1].events
+        let last = events[events.len() - 1].kind
+        if last == .StopRequest || last == .StopAccepted || last == .Stopped || last == .Done || last == .Fail || last == .ContextLimit { return "" }
+        return events[0].run.clone()
+    }
+    if c.pending > 0 { return "local-${at.space}-${at.chat}-${c.pending}" }
+    ""
+}
+
+fn stop_pending(mut d: Desk) {
+    let i = d.active
+    let n = d.spaces[i].current
+    if d.spaces[i].chats[n].opening.is_some() {
+        leave_unsent(mut d.spaces[i].chats[n], .Cancelled)
+        return
+    }
+    if running(d.spaces[i].chats[n]) { cancel_turn(mut d, Visit { space: i, chat: n }); return }
+    reply(mut d, i, n, "Stopped before running the command.")
+}

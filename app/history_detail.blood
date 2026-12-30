@@ -1,0 +1,106 @@
+namespace substrate
+
+fn detail_label(e: HistoryEntry) -> str {
+    let tools = 0u64
+    for part in e.middle { if history_tool(part) { tools += 1 } }
+    let messages = e.middle.len() + 2 - tools
+    if tools == 0 { return "View ${messages} messages" }
+    let result = if tools == 1 { "1 tool result" } else { "${tools} tool results" }
+    "View ${messages} messages · ${result}"
+}
+
+// Static text only, shared between preview and the restored transcript.
+// No interaction is derived from the tool name, arguments or output.
+fn recorded_tool(mut v: ui.View<Msg>, p: HistoryPart, key: str, compact: bool) {
+    let title = history_result_title(p)
+    let failed = p.kind == .Failed
+    let color = if failed { ALERT } else { MUTED }
+    let panel = surface(mut v,CHROME,8.0)
+    let body = label_style(mut v,if compact { 13.5 } else { 15.0 },BODY,false)
+    let muted = label_style(mut v,12.5,MUTED,false)
+    let pad = if compact { 8.0 } else { 12.0 }
+    v.col(key,ui.Box { gap: 5.0, pad: ui.Insets.xy(pad,pad), style:panel }) { mut v =>
+        v.row("header",ui.Box { align:.Center, gap:6.0 }) { mut v =>
+            v.system_symbol("symbol",if failed { "exclamationmark.circle" } else { "checkmark.circle" },18.0,15.0,2,.Color(rgb(color)))
+            v.decorative()
+            v.text("title",title,label_style(mut v,13.0,color,true))
+            if p.duration_ms is .Some(ms) { v.text("time","${ms} ms",muted) }
+        }
+        for k in 0..p.text.len() {
+            v.text_box("output-${k}",p.text[k],.Fill,.Hug,body)
+        }
+        v.text_box("input","Recorded input · ${p.input_json}",.Fill,.Hug,muted)
+    }
+}
+
+fn detail_message(mut v: ui.View<Msg>, key: str, text: str, user: bool, compact: bool) {
+    let large = !compact && v.width() >= 1500.0
+    let point = if compact {14.0} else if large {19.0} else {15.5}
+    if user {
+        let bubble = v.style(ui.Style {bg:.Some(rgb(0xf6f6f6)),border_w:1.0,border:.Some(rgb(0xe4e4e4)),radius:if large {20.0} else {14.0},
+            pad:ui.Insets.xy(if compact {10.0} else {16.0},if compact {6.0} else {11.0})})
+        let measured = v.measure_text(text,font(point,false)) + (if compact {24.0} else {36.0})
+        let available = if compact {v.width()-260.0} else {v.width()-520.0}
+        let w = std.num.min(std.num.max(180.0,available),measured)
+        v.row(key,ui.Box {justify:.End}) {mut v =>
+            v.col("bubble",ui.Box {style:bubble,w:.Fixed(w)}) {mut v =>
+                v.text_box("text",text,.Fill,.Hug,label_style(mut v,point,INK,false))
+                v.describe(0u8,"You · Recorded message")
+            }
+        }
+        return
+    }
+    let role = "Codex fixture"
+    let color = BODY
+    v.col(key,ui.Box {gap:3.0}) { mut v =>
+        v.row("identity",ui.Box {align:.Center,gap:6.0}) {mut v =>
+            chat_badge(mut v,if compact {16.0} else if large {30.0} else {23.0})
+            v.text("role",role,label_style(mut v,if large {17.0} else {13.0},MUTED,false))
+        }
+        v.text_box("text",text,.Fill,.Hug,label_style(mut v,point,color,false))
+    }
+}
+
+fn history_detail(h: HistoryPanel, row: u64, mut v: ui.View<Msg>, compact: bool) {
+    let e = h.reader.entries[row]
+    let total = e.middle.len()+2
+    let short = v.height() < 660.0
+    let split = if compact { v.height() < 600.0 } else { v.height() < 540.0 }
+    let step = if split && total > 4 { 3u64 } else { total }
+    let start = history_start(h.item_offset,step)
+    let end = if start + step < total { start+step } else { total }
+    let link = action_style(mut v,WASH,INK,12.5,true)
+    let tight = compact || short
+    let pad = if tight { 3.0 } else { 10.0 }
+    v.row("heading",ui.Box { align:.Center, gap:4.0 }) { mut v =>
+        v.text("title","Exchange ${row+1} of ${h.reader.entries.len()}",label_style(mut v,if compact { 16.5 } else { 19.0 },INK,true))
+        v.space()
+        v.button_styled("list","Back to history",link,.History(h.at,h.token,.Back))
+        v.describe(0u8,"Return to the history list (Escape)")
+    }
+    v.row("items",ui.Box { align:.Center, gap:5.0 }) { mut v =>
+        let description = if step < total { "Read only · ${start+1}–${end} of ${total} items" } else { "Launch notes · Offline sample · Read only" }
+        v.text("scope",description,label_style(mut v,12.5,MUTED,false))
+        v.space()
+        if start > 0 {
+            v.button_styled("previous","Previous",link,.History(h.at,h.token,.DetailPage(row,start-step)))
+            v.describe(0u8,"Show previous items in exchange ${row+1}")
+        }
+        if end < total {
+            v.button_styled("next","Next",link,.History(h.at,h.token,.DetailPage(row,end)))
+            v.describe(0u8,"Show next items in exchange ${row+1}")
+        }
+    }
+    separator(mut v,"rule",false)
+    v.scroll("detail-${h.token}-${row}-${start}",ui.Box { h:.Fill, gap:if tight { 9.0 } else { 17.0 }, pad:ui.Insets.xy(pad,3.0) }) { mut v =>
+        for i in start..end {
+            if i == 0 { detail_message(mut v,"prompt",e.prompt,true,tight) }
+            else if i+1 == total { detail_message(mut v,"answer",e.answer,false,tight) }
+            else {
+                let p = e.middle[i-1]
+                if history_tool(p) { recorded_tool(mut v,p,"tool-${i}",tight) }
+                else { detail_message(mut v,"message-${i}",p.text[0],p.kind == .User,tight) }
+            }
+        }
+    }
+}

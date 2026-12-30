@@ -1,0 +1,185 @@
+namespace substrate
+
+fn history_problem(issue: HistoryIssue) -> (str, str) {
+    match issue {
+        .Changed => ("History changed", "The pages no longer match. Read them again to review a fresh copy.")
+        .Repeat => ("History repeated", "A page or an exchange appeared twice. The incomplete read was discarded.")
+        .Limit => ("History is too large", "The offline reader reached its size limit.")
+        .Source => ("Couldn’t open history", "The local history process did not finish.")
+        .Timeout => ("History took too long", "The local read stopped. You can try again.")
+        .Storage => ("Couldn’t save history", "Check the local demo folder, then read the history again.")
+        _ => ("Couldn’t verify history", "An exchange was incomplete or used an unsupported format.")
+    }
+}
+
+fn history_status(h: HistoryPanel, local: bool, mut v: ui.View<Msg>, compact: bool) {
+    let r = h.reader
+    let title = "Checking history…"
+    let detail = "Opening a read-only copy of this conversation."
+    let symbol = "clock.arrow.circlepath"
+    let color = LINK
+    if h.stage == .Failed {
+        let (summary,reason) = history_problem(r.issue)
+        title = move summary
+        detail = "${reason} Nothing was saved."
+        symbol = "exclamationmark.triangle"
+        color = ALERT
+    } else if h.stage == .Saving {
+        title = "Restoring history…"
+        detail = "Checking the selected conversation again."
+    } else if h.stage == .Restored {
+        title = if h.upgrading { "Details added to ${h.missing} exchanges" } else { "${h.missing} exchanges restored" }
+        let where = if local { "in this local demo" } else { "until you close this window" }
+        detail = "The history is now part of this chat ${where}. No prompts or tools were run."
+        symbol = "checkmark.circle"
+    } else if r.phase == .Summary {
+        detail = "Found ${r.seen.len()} exchanges so far. Checking for earlier pages."
+    } else if r.phase == .Full || r.phase == .Split || r.phase == .Done {
+        detail = "Verified ${r.entries.len()} of ${r.seen.len()} exchanges. Nothing has been saved."
+    }
+    let pad = if compact { 9.0 } else { 20.0 }
+    v.col("result", ui.Box { h: .Fill, gap: 10.0, justify: .Center, pad: ui.Insets.xy(pad,8.0) }) { mut v =>
+        v.system_symbol("icon", symbol, 30.0, 24.0, 1, .Color(rgb(color)))
+        v.decorative()
+        v.text_box("title", title, .Fill, .Hug, label_style(mut v,19.0,INK,true))
+        v.text_box("detail", detail, .Fill, .Hug, label_style(mut v,14.0,BODY,false))
+    }
+}
+
+fn history_missing(c: Chat, entry: HistoryEntry) -> bool {
+    let .Some(a) = c.archive else { return false }
+    if !entry.id.starts_with("hist_") { return false }
+    for old in a.entries { if old.id == entry.id { return !same_entry(old,entry) } }
+    true
+}
+
+fn history_list(h: HistoryPanel, c: Chat, mut v: ui.View<Msg>, compact: bool) {
+    let count = h.reader.entries.len()
+    // Keep the current exchange on screen when the window changes size.
+    let step = if v.height() < 640.0 { 2u64 } else { 3u64 }
+    let start = history_start(h.offset,step)
+    let end = if start + step < count { start + step } else { count }
+    let muted = label_style(mut v,12.5,MUTED,false)
+    let link = action_style(mut v,WASH,INK,12.5,true)
+    let label = if h.upgrading { "${h.missing} with new details" }
+        else if h.missing > 0 && compact && count > 9 { "${h.missing} missing" }
+        else if h.missing > 0 { "${h.missing} missing · ${count - h.missing} in chat" }
+        else if count == 0 { "No completed exchanges" }
+        else { "Up to date" }
+    let first = if count == 0 { 0u64 } else { start + 1 }
+    v.row("pages", ui.Box { align: .Center, gap: 5.0 }) { mut v =>
+        v.text("summary", label,label_style(mut v,13.0,INK,true))
+        v.space()
+        if count > 0 { v.text("position",if first == end { "${first} of ${count}" } else { "${first}–${end} of ${count}" },muted) }
+        if start > 0 {
+            v.button_styled("prev","Earlier",link,.History(h.at,h.token,.Earlier(step)))
+            v.describe(0u8,"Show earlier exchanges")
+        }
+        if end < count {
+            v.button_styled("next","Newer",link,.History(h.at,h.token,.Later(step)))
+            v.describe(0u8,"Show newer exchanges")
+        }
+    }
+    separator(mut v,"rule",false)
+    let body = label_style(mut v,if compact { 13.5 } else { 15.0 },BODY,false)
+    let question = label_style(mut v,if compact { 14.0 } else { 15.5 },INK,true)
+    let pad = if compact { 3.0 } else { 9.0 }
+    v.scroll("exchanges-${h.token}-${h.list_key}",ui.Box { h: .Fill, gap: if compact { 8.0 } else { 15.0 }, pad: ui.Insets.xy(pad,4.0) }) { mut v =>
+        if count == 0 {
+            v.text_box("empty","Only completed Codex replies appear here. Unconfirmed turns stay in the chat for review.",.Fill,.Hug,body)
+        }
+        for i in start..end {
+            let e = h.reader.entries[i]
+            let missing = history_missing(c,e)
+            let color = if missing { LINK } else { MUTED }
+            let status = if missing && h.upgrading && compact { "Partial" } else if missing && h.upgrading { "New details" } else if missing { "Missing" } else { "In chat" }
+            if i != start { separator(mut v,"line-${i}",false) }
+            v.col("entry-${i}",ui.Box { gap: 6.0 }) { mut v =>
+                v.row("status",ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                    v.system_symbol("mark",if missing { "plus.circle" } else { "checkmark.circle" },15.0,12.0,1,.Color(rgb(color)))
+                    v.decorative()
+                    v.text("label","${i+1} · ${status}",label_style(mut v,12.5,color,true))
+                    if !e.middle.is_empty() {
+                        v.space()
+                        let title = detail_label(e)
+                        v.button_styled("details",title,action_style(mut v,WASH,LINK,12.5,true),.History(h.at,h.token,.Inspect(i,step)))
+                        v.describe(0u8,"Exchange ${i+1}. Read only.")
+                    }
+                }
+                v.text_box("prompt",e.prompt,.Fill,.Hug,question)
+                v.text_box("answer",e.answer,.Fill,.Hug,body)
+            }
+        }
+    }
+}
+
+fn history_view(s: State, c: Chat, mut v: ui.View<Msg>, compact: bool) {
+    let h = s.history
+    let muted = label_style(mut v,12.5,MUTED,false)
+    let link = action_style(mut v,WASH,INK,13.0,true)
+    let primary = v.style(ui.Style {
+        bg: .Some(rgb(INK)), color: .Some(rgb(PAPER)), hover_bg: .Some(rgb(0x374858)),
+        pressed_bg: .Some(rgb(0x4b6078)), radius: 8.0, font: font(13.5,true), pad: ui.Insets.xy(14.0,7.0)
+    })
+    let short = v.height() < 640.0
+    let source = if c.archive.is_some() { "Launch notes · Offline sample · Read only" } else { "Offline copy · Completed Codex text only" }
+    if h.comparison is .Some(review) {
+        v.col("history",ui.Box { h:.Fill, gap:if short { 7.0 } else { 14.0 } }) { mut v =>
+            if h.at == current(s.desk) && can_compare(h,c) && review.thread == h.reader.thread &&
+               review.index < review.rows.len() {
+                comparison_view(h,review,mut v,compact,!s.query.is_empty() || s.browsing)
+            } else {
+                v.text("closed","This comparison is no longer available.",muted)
+                v.button_styled("close","Close comparison",link,.History(h.at,h.token,.Back))
+            }
+        }
+        return
+    }
+    if h.detail is .Some(row) {
+        v.col("history", ui.Box { h:.Fill, gap: if short { 8.0 } else { 14.0 } }) { mut v =>
+            history_detail(h,row,mut v,compact)
+        }
+        return
+    }
+    let busy = h.stage == .Queued || h.stage == .Reading
+    v.col("history",ui.Box { h: .Fill, gap: if compact { 8.0 } else { 14.0 } }) { mut v =>
+        v.row("heading",ui.Box { align: .Center,gap: 5.0 }) { mut v =>
+            v.text("title","Conversation history",label_style(mut v,if compact { 16.5 } else { 19.0 },INK,true))
+            v.space()
+            v.button_styled("back",if busy { "Cancel" } else { "Back to chat" },link,.History(h.at,h.token,.Back))
+            v.describe(0u8,"Close history without making any further changes (Escape)")
+        }
+        v.text("source",source,muted)
+        if h.stage == .Ready { history_list(h,c,mut v,compact) }
+        else { history_status(h,s.local,mut v,compact) }
+        if h.stage == .Ready && h.missing > 0 && !short {
+            separator(mut v,"footer-rule",false)
+            let note = if h.upgrading { "Add the missing messages and recorded tool results. Your saved replies stay in place." }
+                else { "Restore the missing messages and recorded results. No tools will run." }
+            v.text_box("notice",note,.Fill,.Hug,muted)
+        }
+        if can_compare(h,c) {
+            v.row("actions",ui.Box { align:.Center, gap:6.0 }) { mut v =>
+                let note = if compact { "3 sample results" } else { "Compare with a second offline sample." }
+                v.text("sample",note,muted)
+                v.space()
+                v.button_styled("compare","Compare results",action_style(mut v,WASH,LINK,13.0,true),.History(h.at,h.token,.Compare))
+                v.describe(0u8,"Compare three tool results with a second offline sample. Read only.")
+            }
+        } else if h.stage == .Failed || (h.stage == .Ready && h.missing > 0) {
+            v.row("actions",ui.Box { align: .Center, gap: 5.0 }) { mut v =>
+                if h.stage == .Failed {
+                    v.button_styled("retry","Read again",primary,.History(h.at,h.token,.Retry))
+                    v.describe(0u8,"Discard this read and check history again")
+                } else {
+                    v.button_styled("change","Test conflict",link,.History(h.at,h.token,.Change))
+                    v.describe(0u8,"Simulate a changed page in the offline sample")
+                    v.space()
+                    let text = if h.upgrading { "Add details" } else { "Restore ${h.missing}" }
+                    v.button_styled("restore",text,primary,.History(h.at,h.token,.Restore))
+                    v.describe(0u8,"Save the missing history for ${h.missing} exchanges. No prompts or tools will run.")
+                }
+            }
+        }
+    }
+}

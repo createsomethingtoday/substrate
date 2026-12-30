@@ -1,0 +1,32 @@
+namespace substrate
+
+const CLAUDE_SIGNED:str=r#"{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"max"}"#
+const CLAUDE_EXAMPLE:str=r#"{"type":"result","subtype":"success","is_error":false,"result":"SUBSTRATE_BLOOD_OK","modelUsage":{"claude-sonnet-5-5":{}}}"#
+
+test "Claude account rejects other routes and missing plans" {
+    assert claude_account(CLAUDE_SIGNED)
+    for wrong in ["true","max","firstParty","claude.ai"] {assert !claude_account(CLAUDE_SIGNED.replace(wrong,"incorrect"))}
+    assert !claude_model("default") && !claude_model("claude-sonnet-5-5 · Paused")
+}
+
+test "Claude transport handles an isolated echo process and one bounded result" {
+    provide {std.sys.Host} {
+        let jobs=Vec.new<HostJob>()
+        defer host_shutdown(move jobs)
+        for auth in [true,false] {
+            let cmd=std.sys.command("/bin/cat")
+            cmd.cwd="/var/empty"
+            cmd.env=.Some(["PATH=/usr/bin:/bin"])
+            assert claude_start(mut jobs,cmd,"fixture",if auth {CLAUDE_SIGNED} else {CLAUDE_EXAMPLE})
+            let end=std.sys.Clock.now()+2000000000
+            while !jobs.is_empty() && std.sys.Clock.now()<end {
+                if claude_poll(mut jobs[0],auth) is .Some(raw) {
+                    host_stop(mut jobs)
+                    if auth {assert claude_account(raw)}
+                    else {assert claude_reply(raw,"claude-sonnet-5-5")==.Some("SUBSTRATE_BLOOD_OK")}
+                } else {std.sys.Clock.sleep(std.time.millis(5))}
+            }
+            assert jobs.is_empty()
+        }
+    }
+}

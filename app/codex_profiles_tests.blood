@@ -1,0 +1,126 @@
+namespace substrate
+
+test "Codex profiles choose before sign in and keep the bot scoped connection" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for (w,h) in [(550u64,460u64),(1120u64,740u64)] {
+            let s=fleet_picker_fixture()
+            s.profiles.aliases=["studio","work"]
+            let cmds=ui.Cmds.new<Msg>()
+            on(mut s,.Fleet(.Tab(4)),mut cmds)
+            on(mut s,.Fleet(.Continue),mut cmds)
+            let token=s.service_token
+            let at=current(s.desk)
+            let scene=ui.Scene.open<Msg>(4096,w.to_f32(),h.to_f32())
+            scene.prefer(.Instant);frame(mut scene,s)
+            let box=bot_page().child("account")
+            assert click(mut scene,mut s,box.child("profile").child("change"))
+            assert scene.focused()==box.child("slot-0")
+            assert scene.rect_of(bot_page().child("check-signin")).is_none()
+            assert capture(s,"plan/profile-choose",w,h)
+            on(mut s,.Bot(at,s.service_token,.Profile("unregistered")),mut cmds)
+            assert s.profiles.choosing
+            assert click(mut scene,mut s,box.child("slot-1"))
+            assert scene.focused()==bot_page().child("check-signin")
+            assert s.bot.at.is_none() && s.bot.requests==0
+            assert capture(s,"plan/profile-selected",w,h)
+            on(mut s,.Bot(at,token,.Connect),mut cmds)
+            assert s.bot.at.is_none()
+            assert click(mut scene,mut s,bot_page().child("check-signin"))
+            assert s.bot.profile=="studio" && bot_source(s.bot)=="Codex · studio"
+            assert profile_for(s.profiles,s.bot.key)=="studio"
+            assert profile_for(s.profiles,"fleet/other").is_empty()
+            on(mut s,.Bot(at,s.service_token,.Profile("work")),mut cmds)
+            assert s.bot.profile=="studio" && s.bot.requests==0
+        }
+    }
+}
+
+test "Codex profiles reject redirected and missing credentials without fallback" {
+    provide {std.sys.Host} {
+        let root=sub_scratch()?
+        defer {let _=try std.sys.Fs.remove_tree(root)}
+        let folder=profile_folder(root)
+        let chosen="${folder}/work"
+        for home in [root.clone(),chosen.clone()] {
+            std.sys.Fs.make_dir_all("${home}/.codex")?
+            std.sys.Fs.write_atomic("${home}/.codex/auth.json",b"synthetic")?
+        }
+        std.sys.Fs.symlink(chosen,"${folder}/redirect")?
+        assert profile_catalog(root).aliases==["work"]
+        for bad in ["../work","work/.codex","default","redirect","missing"] {
+            assert profile_home(root,bad).is_none()
+        }
+        let .Some(account)=profile_home(root,"work") else {assert false;return}
+        let scratch=sub_scratch()?
+        defer {let _=bot_remove(scratch)}
+        assert sub_prepare(scratch) && bot_link_signin(scratch,account)
+        assert std.sys.Fs.read_link("${scratch}/profile/auth.json")?=="${chosen}/.codex/auth.json"
+        let command=bot_server_command("/test/codex",scratch,account,true)
+        assert command.args[1].contains("${chosen}/.codex/auth.json") && !command.args[1].contains("${root}/.codex/auth.json")
+        std.sys.Fs.remove("${chosen}/.codex/auth.json")?
+        assert profile_home(root,"work").is_none() && profile_home(root,"").is_some()
+    }
+}
+
+test "Codex profiles keep the parent profile in side chat" {
+    let s=parallel_fixture()
+    s.bot.profile="studio"
+    parallel_act(mut s,.Show)
+    parallel_act(mut s,.Check)
+    assert s.aside.chat.profile=="studio"
+}
+
+test "Codex profiles add requires a direct action and Cancel returns without connecting" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let s=fleet_picker_fixture()
+        let cmds=ui.Cmds.new<Msg>()
+        on(mut s,.Fleet(.Tab(4)),mut cmds)
+        on(mut s,.Fleet(.Continue),mut cmds)
+        let at=current(s.desk)
+        on(mut s,.Bot(at,s.service_token,.Profile("+")),mut cmds)
+        assert !s.profiles.adding
+        let scene=ui.Scene.open<Msg>(4096,550.0,460.0)
+        scene.prefer(.Instant);frame(mut scene,s)
+        let box=bot_page().child("account")
+        let change=box.child("profile").child("change")
+        assert click(mut scene,mut s,change) && !s.profiles.adding
+        assert capture(s,"plan/profile-first",550,460)
+        assert click(mut scene,mut s,box.child("add")) && s.profiles.adding
+        assert capture(s,"plan/profile-login",550,460)
+        assert click(mut scene,mut s,change)
+        assert !s.profiles.adding && !s.profiles.choosing && s.bot.at.is_none()
+        assert scene.focused()==bot_page().child("check-signin")
+    }
+}
+
+test "Codex profiles vendor login reserves distinct private homes and ignores stale exits" {
+    provide {std.sys.Host} {
+        let home=sub_scratch()?
+        defer {let _=try std.sys.Fs.remove_tree(home)}
+        std.sys.Fs.make_dir_all("${home}/Library/Application Support")?
+        let .Some(slot)=fresh_account(home) else {assert false;return}
+        assert slot=="account-2" && fresh_account(home)==.Some("account-3")
+        let path="${profile_folder(home)}/${slot}"
+        assert archive_directory(path) && archive_directory("${path}/.codex")
+        let cmd=profile_login_command("/test/codex",path)
+        assert cmd.cwd==path && cmd.args[cmd.args.len()-1]=="login"
+        let .Some(env)=cmd.env else {assert false;return}
+        assert env[1]=="HOME=${path}" && env[2]=="CODEX_HOME=${path}/.codex"
+        std.sys.Fs.write_atomic("${path}/.codex/auth.json",b"fixture")?
+        for stale in [true,false] {
+            let s=fleet_picker_fixture()
+            s.fleet_session=true;s.service=.Some(.Codex);s.profiles.choosing=true;s.profiles.adding=true
+            let jobs=Vec.new<ProfileLogin>()
+            defer {for job in move jobs {job.child.abort()}}
+            let child=std.sys.spawn_io(std.sys.command("/usr/bin/true"),std.sys.SpawnOptions {stdin:.Null,stdout:.Null,stderr:.Null,own_group:true,reset_sigpipe:true})?
+            jobs.push(ProfileLogin {slot:slot.clone(),child:move child,started:std.sys.Clock.now(),token:s.service_token+(if stale {1u64} else {0u64})})
+            let end=std.sys.Clock.now()+2_000_000_000
+            while !jobs.is_empty() && std.sys.Clock.now()<end {profile_tick(mut jobs,mut s,home)}
+            assert jobs.is_empty() && s.profiles.choices.is_empty() && s.bot.requests==0
+            if stale {assert s.profiles.aliases.is_empty()}
+            else {assert s.profiles.aliases==["account-2"] && !s.profiles.adding}
+        }
+    }
+}

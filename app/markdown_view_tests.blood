@@ -1,0 +1,69 @@
+namespace substrate
+
+fn markdown_fixture(raw:str) -> State {
+    let s = bot_view_fixture("completed")
+    s.fleet = fleet_sample_ui().fleet.clone()
+    s.fleet_session = true
+    s.desk.spaces[s.desk.active].entry.name = "Canon"
+    s.daily_enabled = true
+    s.bot.key = s.desk.spaces[s.desk.active].entry.key.clone()
+    record_reply_time(mut s.bot,0,8000000000)
+    s.bot.route = .Codex
+    s.bot.name = "Canon"
+    s.bot.lines[0].body = "What should we review before sharing?"
+    s.bot.lines[1].body = raw.clone()
+    s.bot.lines[1].author = "Canon"
+    move s
+}
+
+test "markdown bot reply renders strong list prefix and retains original copy source" {
+    let raw = "- **Orca** organizes team conversations.\n- **Canon** reviews creative work."
+    let s = markdown_fixture(raw)
+    let scene = ui.Scene.open<Msg>(2048,910.0,600.0)
+    frame(mut scene,s)
+    let answer = bot_page().child("bot-lines-${s.bot.session}-2").child("reply-2").child("answer")
+    assert scene.rect_of(answer.child("item-0").child("text").child("row-0").child("strong-0")).is_some()
+    assert native_label(scene,answer.child("item-0").child("text").child("row-0").child("strong-0")) == "Orca"
+    assert reply_text(s,reply_target(s,s.bot.lines[1])) == .Some(raw)
+}
+
+test "markdown offscreen chat at compact and desktop sizes" {
+    provide {ui.WindowHost,std.sys.Host} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let s = markdown_fixture("Start with the **team brief**, then check each handoff.\n\n- **Orca** organizes team conversations and keeps each decision with the work it affects.\n- **Canon** reviews creative direction, production notes, and the final presentation before anything goes out.\n- **Loupe** checks technical readiness.\n- **Linear** tracks follow-up work.\n\nCheck the [guide](https://example.org/guide) for details.")
+        assert capture(s,"plan/cook-markdown",910,600)
+        s.bot.draft = "Show me the handoff checklist."
+        assert capture(s,"plan/cook-markdown",550,460)
+        assert capture(s,"plan/cook-markdown-end",550,460,true)
+        let mixed = markdown_fixture("## Review checklist\n\n1. Check the *latest* draft.\n2. Run `blood check` locally.\n\n> Keep **source files** unchanged.\n\n```blood\nlet label = \"**literal**\"\n```\n---\n- [x] Ready for review")
+        assert capture(mixed,"plan/cook-markdown",1120,740)
+    }
+}
+
+test "inline code has a padded surface and preserves literal copy" {
+    let raw = "Run `blood check` to verify the local build."
+    let s = markdown_fixture(raw)
+    let scene = ui.Scene.open<Msg>(2048,910.0,600.0)
+    frame(mut scene,s)
+    let answer = bot_page().child("bot-lines-${s.bot.session}-2").child("reply-2").child("answer")
+    let code = answer.child("item-0").child("text").child("row-0").child("run-1")
+    let literal = code.child("literal")
+    let surface_rect = scene.rect_of(code)
+    let literal_rect = scene.rect_of(literal)
+    assert surface_rect.is_some() && literal_rect.is_some()
+    if surface_rect is .Some(box) && literal_rect is .Some(text) {
+        assert box.w >= text.w + MD_CODE_INSET*2.0 - 0.1
+        assert box.w <= text.w + MD_CODE_INSET*2.0 + 0.1
+    }
+    assert native_label(scene,literal) == "blood check"
+    assert reply_text(s,reply_target(s,s.bot.lines[1])) == .Some(raw)
+}
+
+test "inline code only reply retains its surface" {
+    let s = markdown_fixture("`blood check`")
+    let scene = ui.Scene.open<Msg>(2048,550.0,460.0)
+    frame(mut scene,s)
+    let literal = bot_page().child("bot-lines-${s.bot.session}-2").child("reply-2").child("answer").child("item-0").child("text").child("row-0").child("run-0").child("literal")
+    assert scene.rect_of(literal).is_some()
+    assert native_label(scene,literal) == "blood check"
+}

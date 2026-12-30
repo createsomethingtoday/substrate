@@ -1,0 +1,452 @@
+namespace substrate
+
+// Conversation branching, cross-bot handoff, direct attachment to another
+// open chat, and local reusable prompts. No provider turn is ever dispatched
+// automatically from any branch or prompt action.
+
+@derive(Eq)
+struct BranchOrigin {
+    session:u64 = 0
+    bot_key:str = ""
+    bot_name:str = ""
+    exchange:u64 = 0
+    total:u64 = 0
+}
+
+@derive(Copy,Eq)
+enum BranchMode { Closed, AskBot, AttachTo, Prompts }
+
+enum BranchOp {
+    Cancel,
+    OpenAsk(u64),
+    PickBot(u64),
+    OpenAttach(u64),
+    PickChat(u64),
+    OpenPrompts,
+    SavePrompt(str),
+    InsertPrompt(u64),
+    DeletePrompt(u64),
+    RetrySavePrompts,
+    JumpOrigin(u64)
+}
+
+struct BranchPanel {
+    mode:BranchMode = .Closed
+    epoch:u64 = 0
+    line_id:u64 = 0
+    note:str = ""
+}
+
+@derive(Eq,std.Json)
+struct SavedPrompt {
+    id:str
+    title:str
+    body:str
+}
+
+@derive(Eq,std.Json)
+struct SavedPromptFile {
+    revision:u64 = 0
+    items:Vec<SavedPrompt> = []
+}
+
+const SAVED_PROMPTS_LEAF:str = "saved-prompts-v1.json"
+const SAVED_PROMPTS_MAX:u64 = 16
+const SAVED_PROMPTS_BYTES:u64 = 98304
+
+fn saved_prompts_valid(file:SavedPromptFile) -> bool {
+    if file.items.len() > SAVED_PROMPTS_MAX {return false}
+    let seen:Vec<str> = []
+    for item in file.items {
+        if !sub_digest(item.id) || seen.contains(item.id) ||
+            item.title.trim().is_empty() || item.title.len() > 80 ||
+            item.body.trim().is_empty() || item.body.len() > MAX_INPUT {return false}
+        seen.push(item.id.clone())
+    }
+    true
+}
+
+fn saved_prompts_load(root:str) -> Option<SavedPromptFile> needs {std.sys.Fs} {
+    try {
+        if !std.sys.Fs.exists(root)? {
+            let linked = try {let _ = std.sys.Fs.lstat(root)?; true} catch {_ => false}
+            if linked {return .None}
+            return .Some(SavedPromptFile {})
+        }
+        if !archive_directory(root) {return .None}
+        let present = false
+        for entry in std.sys.Fs.list(root)? {if entry.name == SAVED_PROMPTS_LEAF {present = true}}
+        if !present {return .Some(SavedPromptFile {})}
+        let raw = sub_artifact("${root}/${SAVED_PROMPTS_LEAF}",SAVED_PROMPTS_BYTES)?
+        let file = std.json.decode<SavedPromptFile>(raw)?
+        if file.revision == 0 || !saved_prompts_valid(file) {return .None}
+        if raw != "${std.json.encode(file)}\n" {return .None}
+        .Some(move file)
+    } catch {_ => .None}
+}
+
+fn saved_prompts_save(root:str,mut file:SavedPromptFile) -> bool needs {std.sys.Fs} {
+    if !saved_prompts_valid(file) || file.revision == 18446744073709551615u64 {return false}
+    let next = file.clone()
+    next.revision += 1
+    let raw = "${std.json.encode(next)}\n"
+    if raw.len() > SAVED_PROMPTS_BYTES {return false}
+    try {
+        if !std.sys.Fs.exists(root)? {std.sys.Fs.create_dir_mode(root,448u32)?}
+        if !archive_directory(root) {return false}
+        let lock = "${root}/${SAVED_PROMPTS_LEAF}.lock"
+        std.sys.Fs.create_dir_mode(lock,448u32)?
+        defer {let _ = try std.sys.Fs.remove_tree(lock)}
+        let .Some(current) = saved_prompts_load(root) else {return false}
+        if current.revision != file.revision {return false}
+        std.sys.Fs.write_atomic("${root}/${SAVED_PROMPTS_LEAF}",std.bytes.of_str(raw))?
+        file.revision = next.revision
+        true
+    } catch {_ => false}
+}
+
+fn prompts_restore(mut s:State,root:str) needs {std.sys.Fs} {
+    if saved_prompts_load(root) is .Some(file) {
+        s.saved_prompts = file.items.clone()
+        s.prompts_revision = file.revision
+        s.prompts_dirty = false
+        s.prompts_save_failed = false
+    } else {
+        s.prompts_save_failed = true
+    }
+}
+
+fn prompts_commit(mut s:State,root:str) needs {std.sys.Fs} {
+    if !s.prompts_dirty {return}
+    let file = SavedPromptFile {revision:s.prompts_revision,items:s.saved_prompts.clone()}
+    if saved_prompts_save(root,mut file) {
+        s.prompts_revision = file.revision
+        s.prompts_dirty = false
+        s.prompts_save_failed = false
+    } else {
+        s.prompts_dirty = false
+        s.prompts_save_failed = true
+        s.notice = "Couldn’t save reusable prompts to disk."
+        if s.fleet_session {s.bot.clip_note = "Couldn’t save reusable prompts to disk. Open Prompts to retry."}
+    }
+    s.refresh = true
+}
+
+fn prompt_title_from(body:str) -> str {
+    let first = body.trim().split("\n")[0].trim()
+    let clean = shorten(first,48)
+    if clean.is_empty() {"Saved prompt"} else {move clean}
+}
+
+fn prompt_add(mut s:State,raw:str) -> str {
+    let body = raw.trim()
+    if body.is_empty() {return "Nothing to save as a prompt."}
+    if body.len() > MAX_INPUT {return "Prompt exceeds 4,096 bytes. Shorten it first."}
+    let id = output_digest(body)
+    for item in s.saved_prompts {
+        if item.id == id {return "Already saved in reusable prompts."}
+    }
+    if s.saved_prompts.len() >= SAVED_PROMPTS_MAX {
+        return "Saved prompts limit (${SAVED_PROMPTS_MAX}) reached. Remove one first."
+    }
+    let next:Vec<SavedPrompt> = [SavedPrompt {id,title:prompt_title_from(body),body:body.clone()}]
+    for old in s.saved_prompts {next.push(old.clone())}
+    s.saved_prompts = move next
+    s.prompts_dirty = true
+    s.refresh = true
+    "Saved to reusable prompts"
+}
+
+fn branch_msg(s:State,op:BranchOp) -> Msg {
+    .Branch(s.service_token,s.branch.epoch,op.clone())
+}
+
+fn branch_close(mut s:State) {
+    s.branch = BranchPanel {epoch:s.branch.epoch+1}
+    s.refresh = true
+}
+
+fn branch_origin_live(s:State,session:u64) -> bool {
+    if session == 0 {return false}
+    for t in s.parked {if t.bot.session == session && t.bot.opened {return true}}
+    false
+}
+
+fn branch_session_ready(s:State) -> bool {
+    let b = s.bot
+    s.fleet_session && bot_visible(s) && fleet_route(b) && !quick_chat(b) &&
+        b.stage == .Completed && !b.uncertain && !b.leaving && !b.verification_done &&
+        !s.aside.shown && !aside_running(s.aside.chat) && !s.aside.copy &&
+        !s.compact.open && !s.save_preference && s.copy_target.is_none() &&
+        b.opened && !b.oversized && b.read_request.is_empty() && b.read_choice.is_none() &&
+        !s.memory.failed && (!s.memory.saving || s.memory.committed == b.completions) &&
+        !b.picker.open && bot_target(s)
+}
+
+fn branch_can_fork(s:State) -> bool {
+    s.branch.mode == .Closed && branch_session_ready(s) && tab_navigable(s)
+}
+
+fn branch_reply_index(b:BotChat,line_id:u64) -> Option<u64> {
+    for i in 0..b.lines.len() {
+        if b.lines[i].id == line_id && !b.lines[i].author.is_empty() && i >= 1 && i%2 == 1 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn branch_exchange_prompt(b:BotChat,line_id:u64) -> str {
+    for i in 0..b.lines.len() {
+        if b.lines[i].id == line_id {
+            if b.lines[i].author.is_empty() {return b.lines[i].body.clone()}
+            if i >= 1 && b.lines[i-1].author.is_empty() {return b.lines[i-1].body.clone()}
+            return b.lines[i].body.clone()
+        }
+    }
+    ""
+}
+
+fn branch_from_reply(mut s:State,line_id:u64,mut cmds:ui.Cmds<Msg>) {
+    if !branch_can_fork(s) {return}
+    let .Some(idx) = branch_reply_index(s.bot,line_id) else {return}
+    if s.parked.len() >= 3 || restore_full(s) {
+        s.bot.clip_note = "All 4 chat slots are in use. Close a chat in Inbox before branching."
+        s.refresh = true
+        return
+    }
+    let prior:Vec<Line> = []
+    for i in 0..idx+1 {
+        let src = s.bot.lines[i]
+        let id = i+1
+        let parent = if i%2 == 1 {i} else {0u64}
+        prior.push(Line {id,parent,author:src.author.clone(),body:src.body.clone()})
+    }
+    if prior.len() >= FLEET_ARCHIVE_LINES {
+        s.bot.clip_note = "Selected exchanges reach the chat limit. Use + Context to attach a subset."
+        s.refresh = true
+        return
+    }
+    let fork_id = output_digest("branch-${s.bot.session}-${line_id}")
+    let resume = fleet_resume_context(FleetRecordChat {id:fork_id.clone(),lines:prior.clone()})
+    if resume.is_empty() || !fleet_resume_fits(resume) {
+        s.bot.clip_note = "Selected history exceeds the branch limit. Attach specific exchanges instead."
+        s.refresh = true
+        return
+    }
+    let origin = BranchOrigin {
+        session:s.bot.session,
+        bot_key:s.bot.key.clone(),
+        bot_name:session_label(s,s.bot),
+        exchange:(idx+1)/2,
+        total:s.bot.lines.len()/2
+    }
+    let owner = s.bot.key.clone()
+    let space = s.desk.active
+    s.bot.reply_menu = 0
+    branch_close(mut s)
+    let stamp = s.service_token
+    tab_action(mut s,stamp,.Home,mut cmds)
+    if s.fleet_session {return}
+    s.desk.active = space
+    s.fleet_tab = 4
+    s.fleet_skill = .None
+    s.memory = FleetMemory {
+        owner,
+        fork_from:fork_id,
+        branch_origin:.Some(move origin),
+        prior:move prior,
+        resume:move resume
+    }
+    s.refresh = true
+}
+
+fn branch_attach_targets(s:State) -> Vec<u64> {
+    let out:Vec<u64> = []
+    for t in s.parked {
+        let b = t.bot
+        if quick_chat(b) || !fleet_route(b) || !b.opened || b.leaving || b.uncertain ||
+            (b.stage != .Ready && b.stage != .Completed) ||
+            (b.requests == 0 && b.fleet_context is .Some(c) && !c.history.is_empty()) {continue}
+        out.push(b.session)
+    }
+    move out
+}
+
+fn branch_ask_excerpt(b:BotChat,idx:u64) -> str {
+    let q = quoted_excerpt(b.lines[idx-1].body,1000)
+    let a = quoted_excerpt(b.lines[idx].body,1960)
+    let from = b.lines[idx].author
+    "Context from ${from} (quoted):\nPrompt: ${q}\nReply: ${a}\n\n"
+}
+
+fn branch_action(mut s:State,stamp:u64,epoch:u64,op:BranchOp,mut cmds:ui.Cmds<Msg>) {
+    if stamp != s.service_token || epoch != s.branch.epoch || s.local || !s.fleet_chat_enabled {return}
+    if op is .JumpOrigin(origin_session) {
+        if !branch_origin_live(s,origin_session) {
+            if s.fleet_session {s.bot.clip_note = "Original conversation was closed."}
+            else {s.notice = "Original conversation was closed."}
+            s.refresh = true
+            return
+        }
+        branch_close(mut s)
+        tab_action(mut s,stamp,.Switch(origin_session),mut cmds)
+        return
+    }
+    if op is .Cancel {
+        if s.branch.mode != .Closed {
+            branch_close(mut s)
+            if s.fleet_session {cmds.focus(bot_field())}
+        }
+        return
+    }
+    if op is .SavePrompt(body) {
+        let note = prompt_add(mut s,body)
+        if s.fleet_session {s.bot.clip_note = note;s.bot.reply_menu = 0}
+        s.refresh = true
+        return
+    }
+    if op is .OpenPrompts {
+        if !s.fleet_session || !bot_visible(s) || bot_busy(s.bot) || s.bot.leaving || s.bot.picker.open || quick_chat(s.bot) {return}
+        s.bot.team_open = false
+        s.bot.reply_menu = 0
+        s.bot.clip_note = ""
+        s.branch = BranchPanel {mode:.Prompts,epoch:epoch+1}
+        s.refresh = true
+        cmds.focus(ui.key("branch-drawer").child("head").child("close"))
+        return
+    }
+    if op is .OpenAsk(line_id) {
+        if !branch_can_fork(s) || branch_reply_index(s.bot,line_id).is_none() {return}
+        s.bot.team_open = false
+        s.bot.reply_menu = 0
+        s.bot.clip_note = ""
+        s.branch = BranchPanel {mode:.AskBot,epoch:epoch+1,line_id}
+        s.refresh = true
+        cmds.focus(ui.key("branch-drawer").child("head").child("close"))
+        return
+    }
+    if op is .OpenAttach(line_id) {
+        if !branch_can_fork(s) || branch_reply_index(s.bot,line_id).is_none() {return}
+        s.bot.team_open = false
+        s.bot.reply_menu = 0
+        s.bot.clip_note = ""
+        s.branch = BranchPanel {mode:.AttachTo,epoch:epoch+1,line_id}
+        s.refresh = true
+        cmds.focus(ui.key("branch-drawer").child("head").child("close"))
+        return
+    }
+    if s.branch.mode == .Closed {return}
+    if op is .InsertPrompt(i) && s.branch.mode == .Prompts {
+        if !s.fleet_session || !bot_visible(s) || bot_busy(s.bot) || s.bot.leaving || i >= s.saved_prompts.len() {return}
+        let body = s.saved_prompts[i].body.clone()
+        let combined = if s.bot.draft.trim().is_empty() {body} else {"${s.bot.draft}\n\n${body}"}
+        if combined.len() > MAX_INPUT {
+            s.branch.note = "Draft too long to insert this prompt (4,096-byte limit)."
+            s.refresh = true
+            return
+        }
+        s.bot.draft = move combined
+        s.bot.oversized = false
+        s.bot.revision += 1
+        branch_close(mut s)
+        cmds.focus(bot_field())
+        return
+    }
+    if op is .DeletePrompt(i) && s.branch.mode == .Prompts {
+        if i >= s.saved_prompts.len() {return}
+        let _ = try s.saved_prompts.remove(i)
+        s.prompts_dirty = true
+        s.branch.note = ""
+        s.branch.epoch += 1
+        s.refresh = true
+        return
+    }
+    if op is .RetrySavePrompts && s.branch.mode == .Prompts {
+        if !s.prompts_save_failed {return}
+        s.prompts_dirty = true
+        s.branch.note = ""
+        s.refresh = true
+        return
+    }
+    if op is .PickBot(target_index) && s.branch.mode == .AskBot {
+        if !branch_session_ready(s) || target_index >= s.fleet.len() || target_index >= s.desk.spaces.len() {return}
+        if !fleet_role_available(s.fleet[target_index]) {
+            s.branch.note = "That bot is paused or unavailable."
+            s.refresh = true
+            return
+        }
+        if s.parked.len() >= 3 || restore_full(s) {
+            s.branch.note = "All 4 chat slots are in use. Close a chat in Inbox first."
+            s.refresh = true
+            return
+        }
+        let .Some(idx) = branch_reply_index(s.bot,s.branch.line_id) else {branch_close(mut s);return}
+        let excerpt = branch_ask_excerpt(s.bot,idx)
+        let origin = BranchOrigin {
+            session:s.bot.session,
+            bot_key:s.bot.key.clone(),
+            bot_name:session_label(s,s.bot),
+            exchange:(idx+1)/2,
+            total:s.bot.lines.len()/2
+        }
+        branch_close(mut s)
+        let token = s.service_token
+        tab_action(mut s,token,.Home,mut cmds)
+        if s.fleet_session {return}
+        s.desk.active = target_index
+        s.fleet_tab = 4
+        s.fleet_skill = .None
+        s.memory = FleetMemory {
+            draft:move excerpt,
+            branch_origin:.Some(move origin)
+        }
+        s.refresh = true
+        return
+    }
+    if op is .PickChat(target_session) && s.branch.mode == .AttachTo {
+        if !branch_session_ready(s) {return}
+        let .Some(idx) = branch_reply_index(s.bot,s.branch.line_id) else {branch_close(mut s);return}
+        let slot = s.parked.len()
+        for i in 0..s.parked.len() {if s.parked[i].bot.session == target_session {slot = i;break}}
+        if slot >= s.parked.len() {
+            s.branch.note = "That chat is no longer open."
+            s.refresh = true
+            return
+        }
+        let dest = s.parked[slot].bot
+        if quick_chat(dest) || !fleet_route(dest) || !dest.opened || dest.leaving || dest.uncertain ||
+            (dest.stage != .Ready && dest.stage != .Completed) ||
+            (dest.requests == 0 && dest.fleet_context is .Some(c) && !c.history.is_empty()) {
+            s.branch.note = "That chat is busy or not ready for attachments."
+            s.refresh = true
+            return
+        }
+        if !dest.attachment.data.is_empty() {
+            s.branch.note = "That chat already has an attachment. Remove it there first."
+            s.refresh = true
+            return
+        }
+        let pair:Vec<FleetResumeLine> = [
+            FleetResumeLine {author:s.bot.lines[idx-1].author.clone(),body:s.bot.lines[idx-1].body.clone()},
+            FleetResumeLine {author:s.bot.lines[idx].author.clone(),body:s.bot.lines[idx].body.clone()}
+        ]
+        let data = std.json.encode(pair)
+        if !fleet_resume_valid(data) || !fleet_resume_fits(data) {
+            s.branch.note = "This exchange exceeds the attachment size limit."
+            s.refresh = true
+            return
+        }
+        let origin = session_label(s,s.bot)
+        let exchange = (idx+1)/2
+        let title = "${origin} · Exchange ${exchange}"
+        s.parked[slot].bot.attachment = ThreadClip {data,origin,title}
+        s.parked[slot].bot.missing_thread = false
+        s.parked[slot].bot.inspecting = false
+        s.parked[slot].bot.oversized = false
+        s.parked[slot].bot.clip_note = ""
+        branch_close(mut s)
+        tab_action(mut s,stamp,.Switch(target_session),mut cmds)
+        return
+    }
+}

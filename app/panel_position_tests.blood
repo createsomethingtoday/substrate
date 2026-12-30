@@ -1,0 +1,65 @@
+namespace substrate
+
+test "floating activity clamps negative secondary and disconnected coordinates in logical points" {
+    let d = ui.DisplayMetrics.zero()
+    assert panel_fit(d,.None).is_none()
+    d.visible = std.simd.f32x4.from_array([-1920.0,-100.0,1920.0,1000.0])
+    d.scale = 2.0
+    let left = PanelPoint {x:-1800,y:-20}
+    assert panel_fit(d,.Some(left)) == .Some(left)
+    assert panel_fit(d,.None) == .Some(PanelPoint {x:-360,y:588})
+    d.flags = ui.DISPLAY_TOP_LEFT_ORIGIN
+    assert panel_fit(d,.None) == .Some(PanelPoint {x:-360,y:-84})
+    d.visible = std.simd.f32x4.from_array([10.0,64.0,1440.0,808.0])
+    assert panel_fit(d,.Some(left)) == .Some(PanelPoint {x:10,y:64})
+    assert panel_fit(d,.Some(PanelPoint {x:1300,y:790})) == .Some(PanelPoint {x:1106,y:576})
+    assert panel_recover(left,.None,.Some(d)) == .Some(PanelPoint {x:1090,y:80})
+    assert panel_recover(left,.None,.None).is_none()
+    assert panel_recover(left,.Some(d),.None) == .Some(PanelPoint {x:10,y:64})
+    d.visible = std.simd.f32x4.from_array([0.0,0.0,300.0,250.0])
+    assert panel_fit(d,.None) == .Some(PanelPoint {x:0,y:0})
+}
+
+test "floating activity debounces movement saves on hide and refuses redirected preferences" {
+    provide {std.sys.Host} {
+        let root = sub_scratch()?
+        defer {let _ = try std.sys.Fs.remove_tree(root)}
+        let path = "${root}/${PANEL_FILE}"
+        let t = PanelTracker {}
+        let a = PanelPoint {x:152,y:243}
+        let b = PanelPoint {x:-1900,y:615}
+        assert !panel_observe(mut t,a,0)
+        assert !panel_observe(mut t,b,300_000_000)
+        assert !panel_observe(mut t,b,650_000_000)
+        assert panel_load(root).is_none()
+        assert panel_observe(mut t,b,700_000_000)
+        assert panel_flush(mut t,root) && panel_load(root) == .Some(b)
+        assert !panel_observe(mut t,a,800_000_000)
+        assert panel_flush(mut t,root) && panel_load(root) == .Some(a)
+        assert !panel_save(root,PanelPoint {x:9999999,y:0})
+        std.sys.Fs.write_atomic(path,b"invalid")?
+        assert panel_load(root).is_none()
+        let link = "${root}/link"
+        std.sys.Fs.create_dir_mode(link,448u32)?
+        std.sys.Fs.symlink(path,"${link}/${PANEL_FILE}")?
+        assert !panel_save(link,b) && panel_load(link).is_none()
+        assert sub_artifact(path)? == "invalid"
+    }
+}
+
+test "floating activity move here keeps the selected chat and inbox intact" {
+    provide {std.sys.Host,ui.WindowHost} {
+        let s = inbox_fixture()
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s,.Inbox(s.service_token,.Show),mut cmds)
+        on(mut s,.Float(.Show),mut cmds)
+        let stamp = s.service_token
+        let scene = ui.Scene.open<Msg>(4096,550.0,460.0)
+        scene.prefer(.Instant)
+        frame(mut scene,s)
+        assert click(mut scene,mut s,ui.key("inbox").child("heading").child("move"))
+        assert s.floating.recenter && s.inbox.open && s.parked.len() == 4 && s.service_token == stamp
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        assert capture(s,"plan/cook-position-inbox",550,460)
+    }
+}

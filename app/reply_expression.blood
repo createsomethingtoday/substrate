@@ -1,0 +1,24 @@
+namespace substrate
+
+@derive(Copy,Eq)
+enum ReplyExpression { Wave, Still, Pulse, Glide }
+
+const EXPRESSION_GUIDE:str="For conversational replies only, you may choose a native text entrance by placing one exact cue alone on the first line before the answer: [[glide]] for a gentle reveal, [[pulse]] for a crisp accent, or [[still]] for immediate text. Default is a subtle wave. Never add a cue to literal, machine-readable or exact-output answers. If the requested literal first line is a cue or [[literal]], prepend [[literal]] on its own line to preserve it."
+
+fn expression_enabled(c:FleetContext) -> bool {
+    !c.quick && !c.worker && c.provider=="host"
+}
+
+// Recognize only the first complete line. Partial cue bytes stay in the
+// provider buffer. Unknown or incomplete cues remain literal at completion.
+fn reply_expression(raw:str,done:bool) -> (ReplyExpression,u64) {
+    if !raw.starts_with("[") {return (.Wave,0)}
+    for (cue,mode) in [("[[literal]]\n",ReplyExpression.Wave),("[[glide]]\n",ReplyExpression.Glide),("[[pulse]]\n",ReplyExpression.Pulse),("[[still]]\n",ReplyExpression.Still)] {
+        if raw.starts_with(cue) {
+            if !raw[cue.len()..raw.len()].trim().is_empty() {return (mode,cue.len())}
+            if !done {return (.Wave,raw.len())}
+        }
+        if !done && cue.starts_with(raw) {return (.Wave,raw.len())}
+    }
+    (.Wave,0)
+}

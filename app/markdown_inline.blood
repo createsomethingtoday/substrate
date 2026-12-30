@@ -1,0 +1,131 @@
+namespace substrate
+
+@derive(Copy,Eq) enum MdKind {Plain,Strong,Em,Code,Link,FindHit,FindActive}
+struct MdSpan {kind:MdKind,text:str,offset:u64 = 0,phase:f32 = 1.0}
+
+// These spans carry presentation only: links have no URL capability or action.
+// All offsets advance to UTF-8 boundaries. Work is bounded by the literal limit.
+fn md_next(raw:str,at:u64) -> u64 {
+    let next = at + 1
+    while next < raw.len() && !raw.is_char_boundary(next) {next += 1}
+    next
+}
+
+fn md_has(raw:str,at:u64,token:str) -> bool {
+    at <= raw.len() && raw[at..raw.len()].starts_with(token)
+}
+
+fn md_close(raw:str,start:u64,token:str) -> u64 {
+    let at = start
+    while at < raw.len() {
+        if md_has(raw,at,"\\") {
+            at += 1
+            if at < raw.len() {at = md_next(raw,at)}
+        } else {
+            if md_has(raw,at,token) {return at}
+            at = md_next(raw,at)
+        }
+    }
+    raw.len()
+}
+
+fn md_add(mut spans:Vec<MdSpan>,kind:MdKind,text:str,offset:u64 = 0) from {} {
+    if text.is_empty() {return}
+    if kind == .Plain && !spans.is_empty() && spans[spans.len()-1].kind == .Plain {
+        spans[spans.len()-1].text.push(text)
+    } else {spans.push(MdSpan {kind:kind,text:text.clone(),offset})}
+}
+
+fn md_word_byte(c:u8) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c >= 128
+}
+
+fn md_inline(raw:str) -> Vec<MdSpan> {
+    let spans = Vec.new<MdSpan>()
+    // Bound repeated delimiter searches even in hostile or partial replies.
+    let marks = 0u64
+    for n in 0..raw.len() {
+        let c = raw.byte(n)
+        if c == 91 || c == 42 || c == 95 || c == 96 {
+            marks += 1
+            if marks > 256 {return [MdSpan {kind:.Plain,text:raw.clone()}]}
+        }
+    }
+    if raw.len() > 8192 || raw.contains("```") || raw.contains("~~~") {
+        md_add(mut spans,.Plain,raw.clone())
+        return move spans
+    }
+    let at = 0u64
+    while at < raw.len() {
+        if md_has(raw,at,"\\") && at + 1 < raw.len() {
+            let next = md_next(raw,at+1)
+            let escaped = raw[at+1..next]
+            if escaped == "*" || escaped == "_" || escaped == "`" || escaped == "[" || escaped == "]" || escaped == "(" || escaped == ")" || escaped == "\\" {
+                md_add(mut spans,.Plain,escaped.clone(),at+1)
+                at = next
+                continue
+            }
+        }
+        if md_has(raw,at,"`") {
+            // Backslashes inside code are literal, including before a backtick.
+            let end = at + 1
+            while end < raw.len() && !md_has(raw,end,"`") {end = md_next(raw,end)}
+            if end < raw.len() && end > at + 1 {
+                md_add(mut spans,.Code,raw[at+1..end].clone(),at+1)
+                at = end + 1
+                continue
+            }
+            // Streaming code is wholly literal until its delimiter arrives.
+            md_add(mut spans,.Plain,raw[at..raw.len()].clone(),at)
+            break
+        }
+        if md_has(raw,at,"[") {
+            let label_end = md_close(raw,at+1,"](")
+            if label_end < raw.len() && label_end > at+1 {
+                let url_start = label_end + 2
+                let url_end = md_close(raw,url_start,")")
+                if url_end < raw.len() {
+                    let url = raw[url_start..url_end]
+                    if url.starts_with("https://") && url.len() > 8 && !url.contains(" ") && !url.contains("\n") && !url.contains("\r") && !url.contains("\t") && !url.contains("(") && !url.contains("\\") {
+                        md_add(mut spans,.Link,"${raw[at+1..label_end]} (${url})",at+1)
+                        at = url_end + 1
+                        continue
+                    }
+                }
+            }
+        }
+        let token = if md_has(raw,at,"**") {"**"} else if md_has(raw,at,"__") {"__"}
+            else if md_has(raw,at,"*") {"*"} else if md_has(raw,at,"_") {"_"} else {""}
+        if !token.is_empty() {
+            if token.starts_with("_") && at > 0 && md_word_byte(raw.byte(at-1)) {
+                md_add(mut spans,.Plain,token,at)
+                at += token.len()
+                continue
+            }
+            let start = at + token.len()
+            let end = md_close(raw,start,token)
+            let after = end + token.len()
+            if end < raw.len() && end > start && !(token.starts_with("_") && after < raw.len() && md_word_byte(raw.byte(after))) {
+                let content = raw[start..end]
+                // Keep complex nesting literal; inline code takes precedence.
+                if content.trim() == content && !content.contains("`") && !content.contains("\n") && !content.contains("\\") {
+                    md_add(mut spans,if token.len() == 2 {.Strong} else {.Em},content.clone(),start)
+                    at = end + token.len()
+                    continue
+                }
+            }
+            md_add(mut spans,.Plain,token,at)
+            at += token.len()
+            continue
+        }
+        let next = md_next(raw,at)
+        while next < raw.len() {
+            let c = raw.byte(next)
+            if c == 92 || c == 91 || c == 42 || c == 95 || c == 96 {break}
+            next = md_next(raw,next)
+        }
+        md_add(mut spans,.Plain,raw[at..next].clone(),at)
+        at = next
+    }
+    move spans
+}

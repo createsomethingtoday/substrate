@@ -1,0 +1,95 @@
+namespace substrate
+
+test "custom role starters render and preserve editable text at both window sizes offline" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for pair in [(550u64,460u64),(1120u64,740u64)] {
+            let (w,h) = pair
+            for i in 0..3u64 {
+                let root = sub_scratch()?
+                defer {let _ = try std.sys.Fs.remove_tree(root)}
+                let s = fleet_picker_fixture()
+                fleet_enable(mut s,root)
+                s.autonomous=true
+                let fleet_before = std.json.encode(s.fleet)
+                let scene = ui.Scene.open<Msg>(4096,w.to_f32(),h.to_f32())
+                scene.prefer(.Instant)
+                let form = ui.key("custom")
+                let choices = form.child("starters").child("choices")
+                scene.invalidate();frame(mut scene,s)
+                assert click(mut scene,mut s,ui.key("fleet").child("roster").child("group").child("new-bot"))
+                assert capture(s,"plan/custom-starters-empty-${i}",w,h)
+                assert click(mut scene,mut s,choices.child("starter-${i}"))
+                assert s.custom.role==custom_starter_role(i) && daily_role_valid(s.custom.role) && output_units(s.custom.role)<240
+                assert s.custom.name.is_empty() && s.custom.id.is_empty() && !s.custom.pending
+                assert std.json.encode(s.fleet)==fleet_before
+                if w==550 {assert scene.rect_of(form.child("preview").child("instructions")).is_some()}
+                assert capture(s,"plan/custom-starters-selected-${i}",w,h)
+                assert click(mut scene,mut s,form.child("role"))
+                event(mut scene,mut s,.Commit {text:" Keep proposals concise."})
+                let edited = s.custom.role.clone()
+                assert edited!=custom_starter_role(i) && edited.contains("Keep proposals concise.")
+                for j in 0..3u64 {assert click(mut scene,mut s,choices.child("starter-${j}"));assert s.custom.role==edited}
+                assert capture(s,"plan/custom-starters-edited-${i}",w,h)
+                assert click(mut scene,mut s,form.child("actions").child("cancel"))
+                assert !s.custom.open && std.json.encode(s.fleet)==fleet_before
+            }
+        }
+    }
+}
+
+test "custom starters refuse invalid index manual roles edit mode and pending saves" {
+    let s = fleet_picker_fixture()
+    s.custom = CustomEditor {ready:true,open:true}
+    custom_apply_starter(mut s,3)
+    assert s.custom.role.is_empty()
+    s.custom.role = "My own role."
+    custom_apply_starter(mut s,0)
+    assert s.custom.role=="My own role."
+    s.custom.role = ""
+    s.custom.id = "custom-existing"
+    custom_apply_starter(mut s,1)
+    assert s.custom.role.is_empty()
+    s.custom.id = ""
+    s.custom.pending = true
+    custom_apply_starter(mut s,2)
+    assert s.custom.role.is_empty()
+    s.custom.pending = false
+    s.custom.open = false
+    custom_apply_starter(mut s,0)
+    assert s.custom.role.is_empty()
+}
+
+test "workspace guide opens a new editable role without sending or saving it" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let root=sub_scratch()?
+        defer {let _=try std.sys.Fs.remove_tree(root)}
+        let s=fleet_picker_fixture()
+        fleet_enable(mut s,root)
+        s.autonomous=true
+        onboarding_start(mut s,root)
+        let scene=ui.Scene.open<Msg>(4096,550.0,460.0)
+        scene.prefer(.Instant)
+        let actions=ui.key("guide").child("actions")
+        frame(mut scene,s)
+        assert scene.rect_of(actions.child("create")).is_none()
+        for _ in 0..2u64 {assert click(mut scene,mut s,actions.child("next"))}
+        assert capture(s,"plan/guide-new",550,460)
+        assert capture(s,"plan/guide-new",1120,740)
+        assert click(mut scene,mut s,actions.child("create"))
+        assert s.custom.open && !s.onboarding.open && scene.focused()==ui.key("custom").child("name")
+        assert click(mut scene,mut s,ui.key("custom").child("starters").child("choices").child("starter-1"))
+        assert s.custom.role==custom_starter_role(1) && !s.custom.pending
+        assert s.bot.requests==0 && custom_load(root)==.Some(CustomFile {})
+    }
+}
+
+test "custom starters avoid duplicate preview when text fits the role field" {
+    let s=fleet_picker_fixture()
+    s.custom=CustomEditor {open:true,ready:true,role:std.text.repeat("a",70)}
+    let scene=ui.Scene.open<Msg>(4096,1120.0,740.0)
+    frame(mut scene,s)
+    assert scene.rect_of(ui.key("custom").child("role")).is_some()
+    assert scene.rect_of(ui.key("custom").child("preview").child("instructions")).is_none()
+}

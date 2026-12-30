@@ -1,0 +1,752 @@
+namespace substrate
+
+// Migrated Business Spaces: first-class local workspace containers created by
+// migrating an Orca.dev group/profile (e.g. Half Dozen) or OpenBot workspace
+// into Substrate Blood. Strictly read-only against source apps; zero secrets
+// copied; SHA-256 verified on disk; fully reversible via migration receipts.
+
+const MIGRATE_SPACES_FOLDER: str = "Substrate Blood Spaces"
+
+fn migrate_spaces_root(home: str) -> str {
+    "${home}/Library/Application Support/${MIGRATE_SPACES_FOLDER}"
+}
+
+fn migrate_space_id_reserved(id: str) -> bool {
+    id == "create-something" || id == "webflow"
+}
+
+fn migrate_space_overview_valid(space: SpaceOverview) -> bool {
+    if !import_part(space.id) || migrate_space_id_reserved(space.id) { return false }
+    if space.name.trim().is_empty() || space.name.len() > 96 || !harness_shareable(space.name) { return false }
+    if space.members.is_empty() || space.members.len() > MAX_SPACES { return false }
+    let ids: Vec<str> = []
+    for m in space.members {
+        if !inv_leaf(m.id) || m.name.trim().is_empty() || ids.contains(m.id) { return false }
+        ids.push(m.id.clone())
+    }
+    true
+}
+
+fn migrate_space_read_one(spaces_root: str, id: str) -> Option<SpaceOverview> needs { std.sys.Fs } {
+    if !import_part(id) || migrate_space_id_reserved(id) { return .None }
+    let dir = "${spaces_root}/${id}"
+    if !archive_directory(dir) { return .None }
+    try {
+        let raw = sub_artifact("${dir}/space.json", 16777216)?
+        let digest = sub_artifact("${dir}/space.sha256", 64)?
+        if output_digest(raw) != digest { return .None }
+        let space = std.json.decode<SpaceOverview>(raw)?
+        if space.id != id || !migrate_space_overview_valid(space) { return .None }
+        .Some(move space)
+    } catch { _ => .None }
+}
+
+fn migrate_spaces_read_all(home: str) -> Vec<SpaceOverview> needs { std.sys.Fs } {
+    let out: Vec<SpaceOverview> = []
+    if !portable_home(home) { return move out }
+    let root = migrate_spaces_root(home)
+    if !archive_directory(root) { return move out }
+    let names = migrate_s_list_dir_sorted(root)
+    for name in names {
+        if out.len() >= 16u64 { break }
+        if migrate_space_read_one(root, name) is .Some(space) {
+            out.push(move space)
+        }
+    }
+    move out
+}
+
+fn migrate_space_is_migrated(s: State, id: str) -> bool {
+    if id == "create-something" || id == "webflow" { return false }
+    for sp in s.spaces {
+        if sp.id == id { return true }
+    }
+    false
+}
+
+fn migrate_spaces_portraits(s: State, mut win: ui.Window) -> Vec<Portrait> needs { std.sys.Fs, ui.WindowHost } {
+    let images = Vec.new<Portrait>()
+    if !portable_home(s.space_home) { return move images }
+    let root = migrate_spaces_root(s.space_home)
+    if !archive_directory(root) { return move images }
+    for space in s.spaces {
+        if space.id == "create-something" || space.id == "webflow" { continue }
+        let dir = "${root}/${space.id}"
+        if !archive_directory(dir) { continue }
+        for m in space.members {
+            if !inv_leaf(m.folder) { continue }
+            let .Some(img) = read_portrait(dir, m.folder, m.avatar) else { continue }
+            let tile = portrait_texture(img.pixels.view_of(), 23.0)
+            let handle = win.upload_image(tile.view_of(), 96, 96)
+            if !handle.is_none() {
+                images.push(Portrait { key: "${space.id}/${m.id}", name: m.name.clone(), handle, circle: handle })
+            }
+        }
+    }
+    move images
+}
+
+fn migrate_space_monogram(name: str) -> str {
+    let words: Vec<str> = []
+    for w in name.trim().split(" ") {
+        if !w.trim().is_empty() { words.push(w.trim().clone()) }
+    }
+    if words.is_empty() { return "SP" }
+    let first = std.text.ascii_upper_str(words[0][0..words[0].floor_char_boundary(1)].clone())
+    if words.len() >= 2 {
+        let second = std.text.ascii_upper_str(words[1][0..words[1].floor_char_boundary(1)].clone())
+        return "${first}${second}"
+    }
+    if words[0].len() >= 2 {
+        return std.text.ascii_upper_str(words[0][0..words[0].floor_char_boundary(2)].clone())
+    }
+    move first
+}
+
+fn migrate_space_rollback_dir(home: str, space_id: str) -> bool needs { std.sys.Fs } {
+    if !portable_home(home) || !import_part(space_id) || migrate_space_id_reserved(space_id) { return false }
+    let root = migrate_spaces_root(home)
+    let dir = "${root}/${space_id}"
+    if !archive_directory(root) || !archive_directory(dir) { return false }
+    try {
+        let canon_root = std.sys.Fs.resolve(root)?
+        let canon_dir = std.sys.Fs.resolve(dir)?
+        if canon_dir != "${canon_root}/${space_id}" { return false }
+        std.sys.Fs.remove_tree(canon_dir)?
+        true
+    } catch { _ => false }
+}
+
+// Resolve member bot IDs for a named Orca group from orchestration.db (readonly).
+fn migrate_orca_group_member_ids(support_root: str, group_name: str) -> Option<Vec<str>> needs { std.sys.Fs, std.sys.Process } {
+    let wanted = std.text.ascii_lower_str(group_name.trim())
+    if wanted.is_empty() { return .None }
+    let orch = "${support_root}/orchestration.db"
+    let sql = "SELECT json_group_array(json_object('name', json_extract(record,'$.name'), 'ids', (SELECT json_group_array(CASE WHEN j.type='object' THEN json_extract(j.value,'$.botId') WHEN j.type='text' THEN j.value END) FROM json_each(record,'$.members') j))) FROM bot_groups;"
+    let .Some(raw) = migrate_sqlite_readonly(orch, sql) else { return .None }
+    let .Some(doc) = migrate_s_json_parse(raw) else { return .None }
+    let .Some(groups) = migrate_s_unwrap_list(doc, []) else { return .None }
+    for g in groups {
+        let gname = std.text.ascii_lower_str(rpc_text(g, "name").trim())
+        if gname != wanted { continue }
+        let ids: Vec<str> = []
+        if rpc_field(g, "ids") is .List { items } {
+            for i in 0..items.len() {
+                if items[i].as_str() is .Some(id) && !id.trim().is_empty() {
+                    ids.push(id.trim().clone())
+                }
+            }
+        }
+        return .Some(move ids)
+    }
+    .None
+}
+
+// List up to 16 non-empty Orca group names from orchestration.db (readonly).
+fn migrate_orca_group_names(support_root: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
+    let out: Vec<str> = []
+    let clean = migrate_s_trim_slash(support_root)
+    if clean.is_empty() { return move out }
+    let orch = "${clean}/orchestration.db"
+    let sql = "SELECT json_group_array(json_extract(record,'$.name')) FROM bot_groups ORDER BY rowid;"
+    let .Some(raw) = migrate_sqlite_readonly(orch, sql) else { return move out }
+    let .Some(doc) = migrate_s_json_parse(raw) else { return move out }
+    let .Some(items) = migrate_s_unwrap_list(doc, []) else { return move out }
+    for item in items {
+        if out.len() >= 16u64 { break }
+        if item.as_str() is .Some(name) {
+            let trimmed = name.trim().clone()
+            if !trimmed.is_empty() && !out.contains(trimmed) {
+                out.push(move trimmed)
+            }
+        }
+    }
+    move out
+}
+
+fn migrate_title_word(word: str) -> str {
+    let w = word.trim().clone()
+    if w.is_empty() { return "" }
+    let low = std.text.ascii_lower_str(w)
+    let special = match low {
+        "hd" => "HD"
+        "mcp" => "MCP"
+        "api" => "API"
+        "ui" => "UI"
+        "ux" => "UX"
+        "qa" => "QA"
+        "sql" => "SQL"
+        "ci" => "CI"
+        "cd" => "CD"
+        "signudoc" => "SignuDoc"
+        "halfdozen" => "Half Dozen"
+        _ => ""
+    }
+    if !special.is_empty() { return move special }
+    let b = w.floor_char_boundary(1)
+    if b == 0 { return move w }
+    let head = std.text.ascii_upper_str(w[0..b].clone())
+    if b >= w.len() { return move head }
+    "${head}${w[b..w.len()]}"
+}
+
+fn migrate_skill_title(slug_or_path: str) -> str {
+    let parts = slug_or_path.split("/")
+    let last = parts.len() - 1
+    let base = if last > 0 && parts[last] == "SKILL.md" {
+        parts[last - 1].clone()
+    } else {
+        parts[last].clone()
+    }
+    let normalized = base.replace("_", "-").replace(" ", "-")
+    let words: Vec<str> = []
+    for part in normalized.split("-") {
+        let titled = migrate_title_word(part)
+        if !titled.is_empty() { words.push(move titled) }
+    }
+    if words.is_empty() { return slug_or_path.clone() }
+    std.text.join(words, " ")
+}
+
+fn migrate_orca_profile_label(folder_name: str) -> str {
+    let lower = std.text.ascii_lower_str(folder_name.trim())
+    let tail = if lower.starts_with("orca-dev-") {
+        lower[9..lower.len()].clone()
+    } else if lower.starts_with("orca-") {
+        lower[5..lower.len()].clone()
+    } else {
+        lower.clone()
+    }
+    let normalized = tail.replace("_", "-")
+    let words: Vec<str> = []
+    for part in normalized.split("-") {
+        let titled = migrate_title_word(part)
+        if !titled.is_empty() { words.push(move titled) }
+    }
+    if words.is_empty() { return "Orca · Profile" }
+    "Orca · ${std.text.join(words, " ")}"
+}
+
+fn migrate_orca_resolve_bots_root(support_root: str, bots_root: str) -> str needs { std.sys.Fs } {
+    let explicit = migrate_s_trim_slash(bots_root)
+    if !explicit.is_empty() { return move explicit }
+    let support = migrate_s_trim_slash(support_root)
+    if !support.is_empty() && migrate_s_is_dir("${support}/bots") {
+        return "${support}/bots"
+    }
+    if support.contains("/Library/Application Support/") {
+        let parts = support.split("/Library/Application Support/")
+        if !parts.is_empty() && !parts[0].is_empty() {
+            let fallback = "${parts[0]}/.orca/bots"
+            if migrate_s_is_dir(fallback) { return move fallback }
+        }
+    }
+    ""
+}
+
+// Discover up to 4 additional Orca profiles (orca-*) under ~/Library/Application Support/.
+fn migrate_detect_extra_orca_profiles(home: str) -> Vec<MigrateSourceSummary> needs { std.sys.Fs, std.sys.Process } {
+    let out: Vec<MigrateSourceSummary> = []
+    let clean_home = migrate_s_trim_slash(home)
+    if clean_home.is_empty() || !portable_home(clean_home) { return move out }
+    let app_support = "${clean_home}/Library/Application Support"
+    if !migrate_s_is_dir(app_support) { return move out }
+    for name in migrate_s_list_dir_sorted(app_support) {
+        if out.len() >= 4u64 { break }
+        if !inv_leaf(name) || !name.starts_with("orca-") { continue }
+        let dir = "${app_support}/${name}"
+        if !migrate_s_is_dir(dir) { continue }
+        let db = "${dir}/profiles/local-default/profile-state.db"
+        if !migrate_s_is_file(db) { continue }
+        let bots_dir = "${dir}/bots"
+        let plan = migrate_scan_orca(dir, bots_dir)
+        let label = migrate_orca_profile_label(name)
+        let note = if plan.items.is_empty() {
+            "Orca profile detected with no importable items."
+        } else {
+            "Detected local Orca profile (read-only scan)."
+        }
+        let summary = migrate_s_summary_from_plan(plan, true, dir.clone(), bots_dir.clone(), note)
+        summary.label = move label
+        summary.groups = migrate_orca_group_names(dir).len()
+        out.push(move summary)
+    }
+    move out
+}
+
+// Scan an Orca profile, optionally filtering bots, connectors, memory, and automations
+// strictly to a named Orca group from orchestration.db.
+fn migrate_scan_orca_filtered(support_root: str, bots_root: str, group_name: str) -> MigratePlan needs { std.sys.Fs, std.sys.Process } {
+    let support = migrate_s_trim_slash(support_root)
+    let bots_dir = migrate_orca_resolve_bots_root(support, bots_root)
+    let clean_group = group_name.trim().clone()
+    if clean_group.is_empty() {
+        return migrate_scan_orca(support, bots_dir)
+    }
+    let source_path = if !support.is_empty() && migrate_s_is_dir(support) { support.clone() } else { bots_dir.clone() }
+    let plan = MigratePlan {
+        source: .Orca,
+        source_label: "Orca.dev · ${clean_group}",
+        source_path: move source_path,
+    }
+    let .Some(allowed_ids) = migrate_orca_group_member_ids(support, clean_group) else {
+        return move plan
+    }
+    if allowed_ids.is_empty() { return move plan }
+
+    let bot_ids: Vec<str> = []
+    let bot_names: Vec<str> = []
+    let profile_db = if !support.is_empty() { "${support}/profiles/local-default/profile-state.db" } else { "" }
+
+    let found_db_bots = false
+    if !profile_db.is_empty() {
+        if migrate_sqlite_readonly(profile_db, MIGRATE_ORCA_BOTS_SQL) is .Some(raw_bots) {
+            if migrate_s_json_parse(raw_bots) is .Some(doc) {
+                if migrate_s_unwrap_list(doc, ["bots", "items"]) is .Some(items) {
+                    if !items.is_empty() { found_db_bots = true }
+                    for i in 0..items.len() {
+                        if plan.items.len() >= MIGRATE_MAX_ITEMS { break }
+                        let bid = rpc_text(items[i], "id").trim().clone()
+                        if bid.is_empty() || !allowed_ids.contains(bid) { continue }
+                        migrate_s_add_orca_bot(mut plan, mut bot_ids, mut bot_names, items[i], support, bots_dir, "", "")
+                    }
+                }
+            }
+        }
+    }
+
+    if !found_db_bots {
+        let scan_dir = if !bots_dir.is_empty() && migrate_s_is_dir(bots_dir) {
+            bots_dir.clone()
+        } else if !support.is_empty() && migrate_s_is_dir("${support}/bots") {
+            "${support}/bots"
+        } else {
+            ""
+        }
+        if !scan_dir.is_empty() {
+            for folder in migrate_s_list_dir_sorted(scan_dir) {
+                if plan.items.len() >= MIGRATE_MAX_ITEMS { break }
+                if folder.starts_with(".") || !inv_leaf(folder) { continue }
+                let child_dir = "${scan_dir}/${folder}"
+                if !migrate_s_is_dir(child_dir) { continue }
+                let .Some(raw_bot) = migrate_read_text("${child_dir}/bot.json", 65536) else { continue }
+                let .Some(bot_val) = migrate_s_json_parse(raw_bot) else { continue }
+                let bid = rpc_text(bot_val, "id").trim().clone()
+                if bid.is_empty() || !allowed_ids.contains(bid) { continue }
+                migrate_s_add_orca_bot(mut plan, mut bot_ids, mut bot_names, bot_val, support, scan_dir, folder, child_dir)
+            }
+        }
+    }
+
+    if !profile_db.is_empty() {
+        if migrate_sqlite_readonly(profile_db, MIGRATE_ORCA_AUTOS_SQL) is .Some(raw_autos) {
+            if migrate_s_json_parse(raw_autos) is .Some(doc) {
+                if migrate_s_unwrap_list(doc, ["automations", "items"]) is .Some(items) {
+                    for i in 0..items.len() {
+                        if plan.items.len() >= MIGRATE_MAX_ITEMS { break }
+                        let a = items[i]
+                        if !(a is .Object { .. }) { continue }
+                        let bot_obj = rpc_field(a, "bot")
+                        let raw_bot_id = migrate_s_first_text(bot_obj, ["botId", "id", "name"])
+                        if raw_bot_id.is_empty() {
+                            raw_bot_id = migrate_s_first_text(a, ["botId", "bot_id", "botName"])
+                        }
+                        if raw_bot_id.is_empty() || !allowed_ids.contains(raw_bot_id) { continue }
+                        let aid = rpc_text(a, "id").trim().clone()
+                        if aid.is_empty() { aid = "orca-auto-${i}" }
+                        let aname = migrate_s_first_text(a, ["name", "title"])
+                        if aname.is_empty() { aname = "Automation ${i + 1}" }
+                        let raw_sched = migrate_s_first_text(a, ["rrule", "cron", "schedule"])
+                        let raw_tz = migrate_s_first_text(a, ["timezone", "tz"])
+                        let raw_prompt = migrate_s_first_text(a, ["prompt", "instructions", "message"])
+                        let cwd = migrate_s_first_text(a, ["cwd", "workingDirectory", "workdir"])
+                        let bot_ref = migrate_s_resolve_bot_ref(bot_ids, bot_names, raw_bot_id)
+                        let redacted_fields: Vec<str> = []
+                        let stripped = migrate_s_redact_object_secrets(a, false, true, mut redacted_fields)
+                        plan.redacted_secrets += stripped
+                        let warnings: Vec<str> = []
+                        migrate_s_add_automation_item(
+                            mut plan, .Orca, aid, aname, raw_sched, raw_tz,
+                            raw_prompt, bot_ref, cwd, profile_db.clone(),
+                            redacted_fields, warnings
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    move plan
+}
+
+// Read clean skill titles from a bot folder's skills/ directory (no symlink traversal).
+fn migrate_space_skill_titles(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let skills_root = "${folder}/skills"
+    if !migrate_s_is_dir(skills_root) { return move out }
+    for name in migrate_s_list_dir_sorted(skills_root) {
+        if out.len() >= 32u64 { break }
+        if !inv_leaf(name) { continue }
+        let sub = "${skills_root}/${name}"
+        if migrate_s_is_file("${sub}/SKILL.md") {
+            out.push(migrate_skill_title(name))
+        }
+    }
+    move out
+}
+
+// Extract sanitized connector labels + count excluded secret fields for one Orca bot.
+fn migrate_space_bot_connectors(bot_json: std.json.Value, folder: str) -> (Vec<str>, u64) needs { std.sys.Fs } {
+    let labels: Vec<str> = []
+    let redacted = 0u64
+    let oauth_pairs: Vec<(str, str, str)> = [
+        ("Slack", "slack", "slackApps"),
+        ("Linear", "linear", "linearWorkspaces"),
+        ("Google", "google", "googleAccounts"),
+        ("GitHub", "github", "githubAccounts"),
+    ]
+    for p in oauth_pairs {
+        let (title, k1, k2) = p
+        let c = migrate_s_orca_conn_count(bot_json, k1, k2)
+        if c > 0u64 {
+            labels.push(if c == 1u64 { title.clone() } else { "${title} (${c})" })
+        }
+    }
+    let tools_path = "${folder}/.orca/bot-tools.json"
+    if migrate_read_text(tools_path, 524288) is .Some(raw) {
+        if migrate_s_json_parse(raw) is .Some(doc) {
+            if migrate_s_unwrap_list(doc, ["servers", "mcpServers", "tools"]) is .Some(servers) {
+                for sv in servers {
+                    let sname = rpc_text(sv, "name").trim().clone()
+                    if sname.is_empty() { continue }
+                    labels.push("MCP · ${sname}")
+                    let fields: Vec<str> = []
+                    redacted += migrate_s_redact_object_secrets(sv, true, true, mut fields)
+                }
+            }
+        }
+    }
+    (move labels, redacted)
+}
+
+// Migrate an Orca.dev profile (optionally filtered to one Orca group like "Half Dozen")
+// into a dedicated, verified Substrate Business Space + paused automations + SHA-256 receipt.
+fn migrate_orca_to_space(
+    support_root_in: str,
+    bots_root_in: str,
+    group_name: str,
+    space_id_in: str,
+    space_name_in: str,
+    home: str,
+    store_root: str,
+    now_s: i64,
+    dry_run: bool
+) -> Option<MigrateReceipt> needs { std.sys.Fs, std.sys.Process } {
+    let support_root = migrate_s_trim_slash(support_root_in)
+    let bots_root = if !bots_root_in.trim().is_empty() {
+        migrate_s_trim_slash(bots_root_in)
+    } else if migrate_s_is_dir("${support_root}/bots") {
+        "${support_root}/bots"
+    } else {
+        "${home}/.orca/bots"
+    }
+    let space_id = migrate_slugify(if space_id_in.trim().is_empty() { group_name.clone() } else { space_id_in.clone() }, 48)
+    let space_name = if space_name_in.trim().is_empty() {
+        if group_name.trim().is_empty() { "Migrated Workspace" } else { group_name.trim().clone() }
+    } else { space_name_in.trim().clone() }
+    if !import_part(space_id) || migrate_space_id_reserved(space_id) || !portable_home(home) {
+        return .None
+    }
+
+    let filter_ids: Option<Vec<str>> = if !group_name.trim().is_empty() {
+        let .Some(ids) = migrate_orca_group_member_ids(support_root, group_name) else { return .None }
+        if ids.is_empty() { return .None }
+        .Some(move ids)
+    } else { .None }
+
+    let db = "${support_root}/profiles/local-default/profile-state.db"
+    let .Some(bots_raw) = migrate_sqlite_readonly(db, "SELECT payload FROM profile_state_documents WHERE domain='bots';") else { return .None }
+    let .Some(bots_doc) = migrate_s_json_parse(bots_raw) else { return .None }
+    let .Some(bots_list) = migrate_s_unwrap_list(bots_doc, []) else { return .None }
+
+    let members: Vec<SpaceProfile> = []
+    let member_ids: Vec<str> = []
+    let member_names: Vec<str> = []
+    let portrait_sources: Vec<(str, str)> = []
+    let skill_sources: Vec<(str, str, str)> = []
+    let entries: Vec<MigrateReceiptEntry> = []
+    let redacted_total = 0u64
+    let connectors_total = 0u64
+
+    for b in bots_list {
+        let bid = rpc_text(b, "id").trim().clone()
+        if bid.is_empty() || !inv_leaf(bid) { continue }
+        if filter_ids is .Some(allowed) && !allowed.contains(bid) { continue }
+        let bname = rpc_text(b, "name").trim().clone()
+        let folder = rpc_text(b, "folder").trim().clone()
+        if bname.is_empty() || !inv_leaf(folder) { continue }
+        let fdir = "${bots_root}/${folder}"
+        if !migrate_s_is_dir(fdir) { continue }
+
+        let soul = migrate_read_text("${fdir}/SOUL.md", 262144) ?? "Migrated from Orca.dev."
+        let avatar_raw = rpc_text(b, "avatar").trim().clone()
+        let avatar_hash = if avatar_raw.starts_with("upload:") { avatar_raw[7..].clone() } else { "" }
+        let launch_model = rpc_text(rpc_field(b, "launch"), "model").trim().clone()
+        let agent = rpc_text(b, "agent").trim().clone()
+        let model = if !launch_model.is_empty() { launch_model } else if !agent.is_empty() { agent } else { "codex" }
+        let paused = migrate_s_json_bool(b, "paused", false)
+        let model_label = if paused { "${model} · Paused" } else { model }
+        let skills = migrate_space_skill_titles(fdir)
+        let (connectors, red) = migrate_space_bot_connectors(b, fdir)
+        redacted_total += red
+        connectors_total += connectors.len()
+
+        let groups: Vec<str> = if !group_name.trim().is_empty() { [group_name.trim().clone()] } else { [space_name.clone()] }
+        if migrate_s_is_file("${fdir}/avatar.png") {
+            portrait_sources.push((std.text.ascii_lower_str(folder), "${fdir}/avatar.png"))
+        }
+        let skills_dir = "${fdir}/skills"
+        if migrate_s_is_dir(skills_dir) {
+            for sname in migrate_s_list_dir_sorted(skills_dir) {
+                if !inv_leaf(sname) { continue }
+                let spath = "${skills_dir}/${sname}/SKILL.md"
+                if migrate_s_is_file(spath) {
+                    skill_sources.push((std.text.ascii_lower_str(folder), sname.clone(), spath))
+                }
+            }
+        }
+
+        members.push(SpaceProfile {
+            role: move soul,
+            folder: folder.clone(),
+            avatar: move avatar_hash,
+            id: bid.clone(),
+            name: bname.clone(),
+            model: move model_label,
+            groups: move groups,
+            skills: skills.clone(),
+            connectors: connectors.clone(),
+        })
+        member_ids.push(bid.clone())
+        member_names.push(bname.clone())
+        entries.push(MigrateReceiptEntry {
+            kind: .Bot,
+            source_id: bid.clone(),
+            target_id: "${space_id}/${bid}",
+            name: bname.clone(),
+            action: if dry_run { "preview" } else { "imported_space" },
+            note: "${skills.len()} skills · ${connectors.len()} connectors (${red} secrets excluded)",
+        })
+    }
+
+    if members.is_empty() { return .None }
+    let overview = SpaceOverview { id: space_id.clone(), name: space_name.clone(), members: move members }
+    if !migrate_space_overview_valid(overview) { return .None }
+
+    // Collect matching group automations (ALWAYS paused on import!)
+    let auto_jobs: Vec<AutomationJob> = []
+    if migrate_sqlite_readonly(db, "SELECT payload FROM profile_state_documents WHERE domain='automations';") is .Some(araw) {
+        if migrate_s_json_parse(araw) is .Some(adoc) {
+            if migrate_s_unwrap_list(adoc, []) is .Some(alist) {
+                for a in alist {
+                    let bot_obj = rpc_field(a, "bot")
+                    let abid = rpc_text(bot_obj, "botId").trim().clone()
+                    if abid.is_empty() || !member_ids.contains(abid) { continue }
+                    let aname = rpc_text(a, "name").trim().clone()
+                    let aid = rpc_text(a, "id").trim().clone()
+                    if aname.is_empty() || aid.is_empty() { continue }
+                    let bname = "Bot"
+                    for i in 0..member_ids.len() {
+                        if member_ids[i] == abid { bname = member_names[i].clone(); break }
+                    }
+                    let raw_sched = rpc_text(a, "rrule").trim().clone()
+                    if raw_sched.is_empty() { raw_sched = rpc_text(a, "schedule").trim().clone() }
+                    let tz_in = rpc_text(a, "timezone").trim().clone()
+                    let tz = migrate_normalize_tz(tz_in)
+                    let (sched, _warn) = migrate_normalize_schedule(raw_sched, tz_in)
+                    let prompt = rpc_text(a, "prompt").trim().clone()
+                    if prompt.is_empty() || !harness_shareable(prompt) {
+                        prompt = "Review migrated automation prompt before enabling."
+                    }
+                    let job_id = "mig-${migrate_slugify(space_id, 18)}-${migrate_slugify(aid, 32)}"
+                    if !auto_id_valid(job_id) { continue }
+                    let clean_name = shorten(aname, 150)
+                    let job = AutomationJob {
+                        id: job_id.clone(),
+                        name: clean_name.clone(),
+                        bot_id: abid.clone(),
+                        bot_name: shorten(bname, 76),
+                        enabled: false,
+                        retired: false,
+                        blocked_reason: "",
+                        schedule: sched.clone(),
+                        timezone: tz.clone(),
+                        cwd: "",
+                        prompt: shorten(prompt, 22000),
+                        results_to: "chat",
+                        execution_mode: "codex",
+                        last_status: "never",
+                        source_origin: "migration:orca:space:${space_id}:${shorten(aid, 40)}",
+                    }
+                    if auto_job_valid(job) {
+                        entries.push(MigrateReceiptEntry {
+                            kind: .Automation,
+                            source_id: aid.clone(),
+                            target_id: job_id.clone(),
+                            name: clean_name.clone(),
+                            action: if dry_run { "preview_paused" } else { "paused" },
+                            note: "${ob_schedule_sentence(sched)} (${tz}) · ${bname} · Paused on import",
+                        })
+                        auto_jobs.push(move job)
+                    }
+                }
+            }
+        }
+    }
+
+    let auto_ids: Vec<str> = []
+    if !dry_run {
+        // 1. Write verified Space directory + portraits atomically.
+        let spaces_root = migrate_spaces_root(home)
+        let space_dir = "${spaces_root}/${space_id}"
+        try {
+            if !std.sys.Fs.exists(spaces_root)? { std.sys.Fs.create_dir_mode(spaces_root, 448u32)? }
+            if !archive_directory(spaces_root) { return .None }
+            if std.sys.Fs.exists(space_dir)? { std.sys.Fs.remove_tree(space_dir)? }
+            std.sys.Fs.create_dir_mode(space_dir, 448u32)?
+            std.sys.Fs.create_dir_mode("${space_dir}/portraits", 448u32)?
+            for p in portrait_sources {
+                let (key_lower, src_png) = p
+                let bytes = std.sys.Fs.read_regular_bounded_nofollow(src_png, 2097152)?
+                std.sys.Fs.write_atomic("${space_dir}/portraits/${key_lower}.png", bytes.view_of())?
+            }
+            if !skill_sources.is_empty() {
+                std.sys.Fs.create_dir_mode("${space_dir}/skills", 448u32)?
+                for sk in skill_sources {
+                    let (folder_lower, sname, src_md) = sk
+                    let bdir = "${space_dir}/skills/${folder_lower}"
+                    if !std.sys.Fs.exists(bdir)? { std.sys.Fs.create_dir_mode(bdir, 448u32)? }
+                    if migrate_read_text(src_md, 131072) is .Some(body) && harness_shareable(body) {
+                        std.sys.Fs.write_atomic("${bdir}/${sname}.md", std.bytes.of_str(body))?
+                    }
+                }
+            }
+            let raw = std.json.encode(overview)
+            std.sys.Fs.write_atomic("${space_dir}/space.json", std.bytes.of_str(raw))?
+            std.sys.Fs.write_atomic("${space_dir}/space.sha256", std.bytes.of_str(output_digest(raw)))?
+            if migrate_space_read_one(spaces_root, space_id).is_none() { return .None }
+        } catch { _ => return .None }
+
+        // 2. Write paused automations atomically (preserving existing jobs).
+        if !auto_jobs.is_empty() {
+            let .Some(dir) = auto_resolve_dir(store_root, true) else { return .None }
+            let lock = auto_reg_lock(dir)
+            if !auto_path_safe(lock) { return .None }
+            let ok = try {
+                std.sys.Fs.with_lock(lock, .Exclusive) {
+                    let .Some(cur) = auto_load_registry_exact(store_root) else { return false }
+                    let next = cur.clone()
+                    next.schema = 1
+                    for j in auto_jobs {
+                        let exists = false
+                        for i in 0..next.jobs.len() {
+                            if next.jobs[i].id == j.id {
+                                next.jobs[i] = j.clone()
+                                exists = true
+                                break
+                            }
+                        }
+                        if !exists && next.jobs.len() < AUTO_MAX_JOBS {
+                            next.jobs.push(j.clone())
+                        }
+                        auto_ids.push(j.id.clone())
+                    }
+                    next.revision += 1
+                    auto_write_registry_locked(dir, next)
+                }?
+            } catch { _ => false }
+            if !ok { return .None }
+        }
+    } else {
+        for j in auto_jobs { auto_ids.push(j.id.clone()) }
+    }
+
+    let entries_digest = output_digest(std.json.encode(entries))
+    let receipt_id = "mig-${now_s}-${entries_digest[0..8]}"
+    let receipt = MigrateReceipt {
+        schema: 1,
+        receipt_id: receipt_id.clone(),
+        sha256: entries_digest.clone(),
+        source: .Orca,
+        source_label: if group_name.trim().is_empty() { "Orca.dev" } else { "Orca.dev · ${group_name.trim()}" },
+        source_path: support_root.clone(),
+        space_id: space_id.clone(),
+        space_name: space_name.clone(),
+        applied_at_s: now_s,
+        bots_added: overview.members.len(),
+        automations_added: auto_jobs.len(),
+        memory_added: 0,
+        connectors_flagged: connectors_total,
+        skipped: 0,
+        redacted_secrets: redacted_total,
+        bot_ids: [],
+        automation_ids: move auto_ids,
+        memory_notes: [],
+        entries: move entries,
+    }
+
+    if !dry_run {
+        let store = migrate_receipts_load(store_root)
+        store.receipts.push(receipt.clone())
+        while store.receipts.len() > MIGRATE_MAX_RECEIPTS {
+            let _ = try store.receipts.remove(0)
+        }
+        store.revision += 1
+        if !migrate_receipts_save(store_root, store) { return .None }
+    }
+
+    .Some(move receipt)
+}
+
+// Hydrate a verified migrated Space into live Codex FleetBot records (including
+// full SOUL.md roles and persisted SKILL.md bodies).
+fn migrate_space_load_fleet(home: str, space_id: str) -> Option<Vec<FleetBot>> needs { std.sys.Fs } {
+    if !portable_home(home) || !import_part(space_id) || migrate_space_id_reserved(space_id) {
+        return .None
+    }
+    let root = migrate_spaces_root(home)
+    let .Some(space) = migrate_space_read_one(root, space_id) else { return .None }
+    let space_dir = "${root}/${space_id}"
+    let out: Vec<FleetBot> = []
+    for m in space.members {
+        let skills: Vec<FleetSkill> = []
+        if inv_leaf(m.folder) {
+            let sdir = "${space_dir}/skills/${std.text.ascii_lower_str(m.folder)}"
+            if migrate_s_is_dir(sdir) {
+                for fname in migrate_s_list_dir_sorted(sdir) {
+                    if !fname.ends_with(".md") || fname.len() <= 3 { continue }
+                    let slug = fname[0..fname.len() - 3].clone()
+                    if !inv_leaf(slug) { continue }
+                    if migrate_read_text("${sdir}/${fname}", 131072) is .Some(body) && !body.trim().is_empty() {
+                        skills.push(FleetSkill { path: "skills/${slug}/SKILL.md", body: move body, nested: false })
+                    }
+                }
+            }
+        }
+        let paused = m.model.ends_with("· Paused")
+        let soul = if m.role.trim().is_empty() { "Migrated specialist from ${space.name}." } else { m.role.clone() }
+        out.push(FleetBot {
+            id: m.id.clone(),
+            folder: m.folder.clone(),
+            name: m.name.clone(),
+            agent: "codex",
+            avatar: m.avatar.clone(),
+            soul: move soul,
+            skills: move skills,
+            connectors: m.connectors.clone(),
+            paused,
+        })
+    }
+    if out.is_empty() { return .None }
+    .Some(move out)
+}

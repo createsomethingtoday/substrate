@@ -1,0 +1,59 @@
+namespace substrate
+
+// Signed-out conformance only. This process receives an isolated, empty CLI
+// profile. Keep unrelated startup notifications in memory and discard them.
+fn sub_boot_notice(frame: std.json.Value) -> bool {
+    if rpc_has(frame,"id") || rpc_has(frame,"error") { return false }
+    let method = rpc_text(frame,"method")
+    if method == "remoteControl/status/changed" {
+        return rpc_text(rpc_field(frame,"params"),"status") == "disabled"
+    }
+    method == "configWarning" || method == "warning" || method == "account/rateLimits/updated" ||
+        method == "skills/changed" || method == "mcpServer/startupStatus/updated" ||
+        method == "model/availabilityChanged" || method == "thread/status/changed"
+}
+
+fn sub_empty_rpc(cmd: std.sys.Command) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let options = std.sys.SpawnOptions {stdin:.Pipe,stdout:.Capture,stderr:.Null,own_group:true,reset_sigpipe:true}
+    try {
+        let child = std.sys.spawn_io(cmd,options)?
+        defer child.abort()
+        let limit = std.sys.Clock.now() + 15_000_000_000
+        if !send_line(mut child,PLAN_INIT) { std.sys.Stdio.eprintln("Signed-out handshake could not write initialization."); return false }
+        let expected = 1u64
+        let line: Vec<u8> = []
+        let frames = 0u64
+        while expected <= 2 {
+            let now = std.sys.Clock.now()
+            if now >= limit { std.sys.Stdio.eprintln("Signed-out handshake timed out."); return false }
+            let bytes = std.bytes.Bytes.new()
+            if child.read_stdout_within(mut bytes,limit-now)? == 0 { std.sys.Stdio.eprintln("Signed-out handshake reached early EOF."); return false }
+            for byte in bytes.view_of() {
+                if line.len() >= 65536 { std.sys.Stdio.eprintln("Signed-out handshake exceeded the frame size limit."); return false }
+                if byte != 10 { line.push(byte); continue }
+                frames += 1
+                if frames > 64 { std.sys.Stdio.eprintln("Signed-out handshake exceeded the frame count limit."); return false }
+                let raw = std.text.from_utf8(line)?
+                let .Some(row) = plan_frame(raw) else {
+                    std.sys.Stdio.eprintln("Signed-out client returned an unsupported envelope.")
+                    return false
+                }
+                line.clear()
+                if !rpc_has(row,"id") {
+                    if !sub_boot_notice(row) { std.sys.Stdio.eprintln("Signed-out handshake received an unexpected notice."); return false }
+                    continue
+                }
+                if rpc_field(row,"id").as_u64() != .Some(expected) { std.sys.Stdio.eprintln("Signed-out handshake received a mismatched response ID."); return false }
+                if expected == 1 {
+                    if rpc_text(rpc_field(row,"result"),"userAgent").is_empty() { std.sys.Stdio.eprintln("Signed-out handshake received no client identification."); return false }
+                    if !send_line(mut child,CODEX_READY) || !send_line(mut child,PLAN_ACCOUNT) { std.sys.Stdio.eprintln("Signed-out handshake could not request signed-out status."); return false }
+                } else if expected != 2 || codex_plan_state(raw,2) != .Some(.SignedOut) { std.sys.Stdio.eprintln("Signed-out handshake received no signed-out confirmation."); return false }
+                expected += 1
+            }
+        }
+        child.close_stdin()
+        let exit = child.wait_within(3_000_000_000)?
+        if exit != .Some(.Code(0u8)) { std.sys.Stdio.eprintln("Signed-out handshake complete but client did not exit cleanly."); return false }
+        true
+    } catch { _ => { std.sys.Stdio.eprintln("Signed-out handshake transport failed."); false } }
+}

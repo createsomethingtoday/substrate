@@ -1,0 +1,115 @@
+namespace substrate
+
+// Byte ranges refer to the untouched draft. Hard separators live in the gap
+// between rows; a soft wrap has identical end/start offsets on adjacent rows.
+struct DraftRow {start:u64,end:u64}
+
+fn draft_row_space(c:u32) -> bool {
+    c==9 || c==32 || c==0x85 || c==0xa0 || c==0x1680 ||
+        (c>=0x2000 && c<=0x200a) || c==0x202f || c==0x205f || c==0x3000
+}
+
+fn draft_rows(mut v:ui.View<Msg>,text:str,font:ui.Font,room:f32) -> Vec<DraftRow> {
+    let rows:Vec<DraftRow>=[]
+    let start=0u64
+    while start<=text.len() {
+        let end=start
+        while end<text.len() {
+            let c=std.text.decode_char(text,end)
+            if c.c==10 || c.c==13 || c.c==0x2028 || c.c==0x2029 {break}
+            end+=c.len
+        }
+        if start==end {rows.push(DraftRow {start:start,end:end})}
+        else {
+            // Enumerate grapheme edges once. Shaping uses logarithmic prefix
+            // probes per row rather than repeatedly shaping every next glyph.
+            let edges:Vec<u64>=[start]
+            let breaks:Vec<u64>=[]
+            let at=start
+            while at<end {
+                let c=std.text.decode_char(text,at)
+                at=std.text.next_grapheme(text,at)
+                if at>end {at=end}
+                edges.push(at)
+                if draft_row_space(c.c) {breaks.push(at)}
+            }
+            let first=0u64
+            while first+1<edges.len() {
+                let lo=first
+                let hi=edges.len()-1
+                while lo<hi {
+                    let mid=lo+(hi-lo+1)/2
+                    if v.measure_text(text[edges[first]..edges[mid]],font)<=room {lo=mid}
+                    else {hi=mid-1}
+                }
+                let last=std.num.max(first+1,lo)
+                if last+1<edges.len() {
+                    // Prefer the latest whitespace edge that fits. Never trim
+                    // or synthesize spaces, including runs at either margin.
+                    let b=0u64
+                    let upper=breaks.len()
+                    while b<upper {
+                        let mid=b+(upper-b)/2
+                        if breaks[mid]<=edges[last] {b=mid+1} else {upper=mid}
+                    }
+                    if b>0 && breaks[b-1]>edges[first] {
+                        let target=breaks[b-1]
+                        let a=first+1
+                        let z=last
+                        while a<z {
+                            let mid=a+(z-a)/2
+                            if edges[mid]<target {a=mid+1} else {z=mid}
+                        }
+                        last=a
+                    }
+                }
+                rows.push(DraftRow {start:edges[first],end:edges[last]})
+                first=last
+            }
+        }
+        if end==text.len() {break}
+        let c=std.text.decode_char(text,end)
+        start=end+c.len
+        if c.c==13 && start<text.len() {
+            let next=std.text.decode_char(text,start)
+            if next.c==10 {start+=next.len}
+        }
+    }
+    rows
+}
+
+// A shared soft edge belongs to the next row. A separator byte belongs to
+// the preceding row until the next paragraph's actual start is reached.
+fn draft_row_at(rows:Vec<DraftRow>,offset:u64) -> u64 {
+    if rows.is_empty() {return 0}
+    let lo=0u64
+    let hi=rows.len()-1
+    while lo<hi {
+        let mid=lo+(hi-lo+1)/2
+        if rows[mid].start<=offset {lo=mid} else {hi=mid-1}
+    }
+    lo
+}
+
+fn draft_hit(mut v:ui.View<Msg>,text:str,row:DraftRow,font:ui.Font,x:f32) -> u64 {
+    if x<=0.0 || row.start>=row.end {return row.start}
+    let edges:Vec<u64>=[row.start]
+    let at=row.start
+    while at<row.end {
+        at=std.text.next_grapheme(text,at)
+        if at>row.end {at=row.end}
+        edges.push(at)
+    }
+    let lo=0u64
+    let hi=edges.len()-1
+    while lo<hi {
+        let mid=lo+(hi-lo)/2
+        if v.measure_text(text[row.start..edges[mid]],font)<x {lo=mid+1}
+        else {hi=mid}
+    }
+    if lo==0 {return row.start}
+    let left=v.measure_text(text[row.start..edges[lo-1]],font)
+    let right=v.measure_text(text[row.start..edges[lo]],font)
+    if x-left<right-x {edges[lo-1]} else {edges[lo]}
+}
+

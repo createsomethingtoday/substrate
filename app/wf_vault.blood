@@ -1,0 +1,95 @@
+namespace substrate
+
+// Only the five profile-managed reads have local secrets. Template Review uses
+// a separate Hub entitlement. Match the exact namespaces the readers consume.
+fn wf_vault_address(m:SpaceProfile,service:str) -> Option<(str,str)> {
+    if !profile_uuid(m.id) || !wf_allowed(m,service) {return .None}
+    if service=="cloudflare" || service=="composio" {
+        let .Some(account)=vault_slot_account(m.id,service,1) else {return .None}
+        return .Some((vault_service(),account.clone()))
+    }
+    if service!="github" && service!="zendesk" && service!="runlayer" {return .None}
+    .Some(("com.createsomething.substrate.webflow.readonly.v1","${m.id}:${service}"))
+}
+
+fn wf_vault_valid(service:str,token:str) -> bool {
+    if !vault_token_valid(token) {return false}
+    if service=="cloudflare" || service=="composio" {return profile_token_valid(service,token)}
+    (service=="github" || service=="zendesk" || service=="runlayer") &&
+        token.len()>=20 && token.len()<=4096 && wf_hub_header_safe(token)
+}
+
+// An empty observation is a confirmed missing item. None is a denial or error.
+// Only errSecItemNotFound proves absence, including after a requested delete.
+fn wf_vault_observe(service:str,account:str) -> Option<str> needs {FleetKeychain,std.Unsafe} {
+    let name=std.bytes.of_str(service)
+    let owner=std.bytes.of_str(account)
+    let length=0u32
+    let content=std.ffi.MutPtr.null<u8>()
+    let item=std.ffi.MutPtr.null<u8>()
+    provide {FleetKeychain,std.Unsafe} {
+        let status=FleetKeychain.find(.None,name.len().to_u32(),name,owner.len().to_u32(),owner,mut length,mut content,mut item)
+        defer {
+            if !content.is_null() {let _=FleetKeychain.free_content(.None,content)}
+            if !item.is_null() {FleetKeychain.release(item)}
+        }
+        if status == -25300i32 {return .Some("")}
+        if status!=0 || item.is_null() || content.is_null() || length==0 || length>16384 {return .None}
+        let bytes:Vec<u8>=[]
+        for i in 0..length.to_u64() {bytes.push(content.read_at(i))}
+        let token=try {std.text.from_utf8(bytes.slice(0,bytes.len()))?} catch {_=>return .None}
+        if !vault_token_valid(token) {return .None}
+        .Some(token.clone())
+    }
+}
+
+fn wf_vault_get(m:SpaceProfile,service:str) -> Option<str> needs {FleetKeychain,std.Unsafe} {
+    let .Some((name,account))=wf_vault_address(m,service) else {return .None}
+    let .Some(token)=wf_vault_observe(name,account) else {return .None}
+    if token.is_empty() {return .None}
+    .Some(token.clone())
+}
+
+fn wf_vault_status(m:SpaceProfile,service:str) -> str needs {FleetKeychain,std.Unsafe} {
+    let .Some((name,account))=wf_vault_address(m,service) else {return "unavailable"}
+    let .Some(value)=wf_vault_observe(name,account) else {return "unavailable"}
+    if value.is_empty() {"missing"} else if wf_vault_valid(service,value) {"saved"} else {"unavailable"}
+}
+
+// Callers hold the exclusive per-profile lock across the operation. Retain the
+// same native item from expected-token comparison to mutation. macOS provides
+// no CAS against other applications. Never overwrite a different observed value
+// on readback failure, and never replace by deleting then adding.
+fn wf_vault_edit(name:[u8],owner:[u8],expected:str,next:str) -> bool needs {FleetKeychain,std.Unsafe} {
+    let length=0u32
+    let content=std.ffi.MutPtr.null<u8>()
+    let item=std.ffi.MutPtr.null<u8>()
+    provide {FleetKeychain,std.Unsafe} {
+        let status=FleetKeychain.find(.None,name.len().to_u32(),name,owner.len().to_u32(),owner,mut length,mut content,mut item)
+        defer {
+            if !content.is_null() {let _=FleetKeychain.free_content(.None,content)}
+            if !item.is_null() {FleetKeychain.release(item)}
+        }
+        if status!=0 || item.is_null() || content.is_null() || length==0 || length>16384 {return false}
+        let bytes:Vec<u8>=[]
+        for i in 0..length.to_u64() {bytes.push(content.read_at(i))}
+        if !vault_rotation_matches(bytes.slice(0,bytes.len()),output_digest(expected)) {return false}
+        if next.is_empty() {return FleetKeychain.delete(item)==0}
+        FleetKeychain.modify(item,.None,next.len().to_u32(),std.bytes.of_str(next))==0
+    }
+}
+
+fn wf_vault_transition(service:str,observed:Option<str>,expected:str,next:str) -> bool {
+    if expected==next || observed!=.Some(expected.clone()) {return false}
+    if !expected.is_empty() && !vault_token_valid(expected) {return false}
+    next.is_empty() || wf_vault_valid(service,next)
+}
+
+fn wf_vault_change(m:SpaceProfile,service:str,expected:str,next:str) -> bool needs {FleetKeychain,std.Unsafe} {
+    let .Some((name,account))=wf_vault_address(m,service) else {return false}
+    if !wf_vault_transition(service,wf_vault_observe(name,account),expected,next) {return false}
+    if expected.is_empty() {
+        if !vault_native_add(std.bytes.of_str(name),std.bytes.of_str(account),std.bytes.of_str(next)) {return false}
+    } else if !wf_vault_edit(std.bytes.of_str(name),std.bytes.of_str(account),expected,next) {return false}
+    wf_vault_observe(name,account)==.Some(next.clone())
+}

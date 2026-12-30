@@ -1,0 +1,38 @@
+namespace substrate
+
+test "stream motion recording" {
+    provide {ui.WindowHost,std.sys.Host} {
+        if std.sys.Env.var("SUBSTRATE_STREAM_MOVIE") == .Some("1") {
+            let base = ".blood/plan/stream"
+            for path in [".blood",".blood/plan",base.clone()] {
+                std.sys.Fs.make_dir_all(path)?
+                assert std.sys.Fs.lstat(path)?.kind is .Dir
+            }
+            let win = ui.Window.open(910.0,600.0,"Stream review",.Light,.Headless {scale:.Scale1x})
+            defer win.close()
+            assert win.is_open()
+            let regular = std.sys.Fs.resolve("fonts/OpenMono-Regular.ttf")?
+            let bold = std.sys.Fs.resolve("fonts/OpenMono-Bold.ttf")?
+            assert win.font(ui.FACE_USER,regular,0u8)
+            assert win.font(ui.FACE_USER + 1u8,bold,0u8)
+            let scene = ui.Scene.open<Msg>(2048,910.0,600.0)
+            scene.prefer(.Instant)
+            let s = markdown_fixture("")
+            let pixels = Vec.filled<u8>(910u64 * 600 * 4,0u8)
+            for i in 0..150u64 {
+                stream_fixture(mut s,i * 1000 / 30)
+                scene.invalidate()
+                let kind = scene.step_host_with(s,mut win,review_draw)
+                let _ = win.flush_offscreen(scene.slab.v.decl.bytes.view_of(),kind,false)
+                let size = win.pixel_size()
+                assert size.w.to_u64() == 910 && size.h.to_u64() == 600
+                let wrote = {
+                    let dst: [u8] = std.buf.slice_u8_mut(mut pixels.items,0u64,size.byte_len())
+                    win.read_pixels(mut dst)
+                }
+                assert wrote == pixels.len()
+                std.sys.Fs.write_atomic("${base}/frame-${i}.bgra",pixels.view_of())?
+            }
+        }
+    }
+}

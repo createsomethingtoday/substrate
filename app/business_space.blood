@@ -1,0 +1,131 @@
+namespace substrate
+
+// A space is a local roster selection, never an account or an execution grant.
+@derive(std.Json)
+struct SpaceMember {
+    id:str,name:str,pin:str,skills:Vec<str>,connectors:Vec<str>
+}
+
+@derive(std.Json)
+struct BusinessSpace {
+    schema:u64=1,id:str,name:str,members:Vec<SpaceMember>
+}
+
+fn space_valid(space:BusinessSpace) -> bool {
+    if space.schema!=1 || !import_part(space.id) || space.name.trim()!=space.name || space.name.len()>96 ||
+        !harness_shareable(space.name) || space.members.is_empty() || space.members.len()>MAX_SPACES {return false}
+    for c in space.name.chars() {if c<32 || c==127 {return false}}
+    let ids:Vec<str> = []
+    let names:Vec<str> = []
+    for m in space.members {
+        let name=std.text.ascii_lower_str(m.name)
+        if !inv_leaf(m.id) || !inv_leaf(m.name) || !sub_digest(m.pin) || ids.contains(m.id) || names.contains(name) {return false}
+        ids.push(m.id.clone())
+        names.push(move name)
+    }
+    true
+}
+
+fn business_space(fleet:Vec<FleetBot>,id:str,name:str,names:Vec<str>) -> Option<BusinessSpace> {
+    if names.len()>MAX_SPACES || fleet.len()>MAX_SPACES {return .None}
+    let members:Vec<SpaceMember> = []
+    for wanted in names {
+        let found=false
+        for bot in fleet {
+            if bot.name!=wanted {continue}
+            if found || !fleet_role_available(bot) {return .None}
+            found=true
+            let skills:Vec<str> = []
+            for doc in bot.skills {skills.push(doc.path.clone())}
+            members.push(SpaceMember {id:bot.id.clone(),name:bot.name.clone(),pin:output_digest(std.json.encode(bot)),skills,connectors:bot.connectors.clone()})
+        }
+        if !found {return .None}
+    }
+    let space=BusinessSpace {id:id.clone(),name:name.clone(),members}
+    if !space_valid(space) {return .None}
+    .Some(move space)
+}
+
+// Resolve against the current verified roster before offering a handoff.
+// Changes to role, skill text, connector inventory or identity require reassembly.
+fn space_resolve(space:BusinessSpace,fleet:Vec<FleetBot>) -> Option<Vec<FleetBot>> {
+    if !space_valid(space) {return .None}
+    let names:Vec<str> = []
+    for m in space.members {names.push(m.name.clone())}
+    let .Some(fresh)=business_space(fleet,space.id,space.name,names) else {return .None}
+    if std.json.encode(fresh)!=std.json.encode(space) {return .None}
+    let selected:Vec<FleetBot> = []
+    for m in space.members {
+        for bot in fleet {if bot.id==m.id {selected.push(bot.clone())}}
+    }
+    if selected.len()!=space.members.len() {return .None}
+    .Some(move selected)
+}
+
+fn space_read(root:str,id:str) -> Option<BusinessSpace> needs {std.sys.Fs} {
+    if !import_part(id) || !archive_directory(root) || !archive_directory("${root}/${id}") {return .None}
+    try {
+        let raw=sub_artifact("${root}/${id}/space.json",262144)?
+        let space=std.json.decode<BusinessSpace>(raw)?
+        if !space_valid(space) || space.id!=id || raw!="${std.json.encode(space)}\n" {return .None}
+        .Some(move space)
+    } catch {_=>.None}
+}
+
+fn space_create(root:str,space:BusinessSpace) -> bool needs {std.sys.Fs} {
+    if !space_valid(space) || !archive_directory(root) {return false}
+    let raw="${std.json.encode(space)}\n"
+    if raw.len()>262144 {return false}
+    let dir="${root}/${space.id}"
+    try {
+        std.sys.Fs.create_dir_mode(dir,448u32)?
+        std.sys.Fs.write_atomic("${dir}/space.json",std.bytes.of_str(raw))?
+        let .Some(saved)=space_read(root,space.id) else {return false}
+        std.json.encode(saved)==std.json.encode(space)
+    } catch {_=>false}
+}
+
+// Preview only. An explicit name outside the Space must never fall through
+// to a different member merely because the remaining skill keywords match.
+fn space_route(space:BusinessSpace,fleet:Vec<FleetBot>,owner:str,task:str) -> Option<SpaceMember> {
+    if task.len()>4096 || !harness_shareable(task) {return .None}
+    let .Some(bots)=space_resolve(space,fleet) else {return .None}
+    let key=""
+    let words=teammate_words(task)
+    for bot in fleet {
+        let member=false
+        for m in space.members {if m.id==bot.id {member=true}}
+        if member && bot.name==owner {key="fleet/${bot.id}"}
+        if !member && (words.contains(teammate_words(bot.name)) || words.contains(teammate_words("fleet/${bot.id}"))) {return .None}
+    }
+    if key.is_empty() {return .None}
+    let .Some(pick)=teammate_pick(bots,key,task) else {return .None}
+    .Some(space.members[pick.index].clone())
+}
+
+fn space_command(args:[str]) -> u8 needs {std.sys.Fs,std.sys.Stdio} {
+    if args.len()<3 || args.len()>MAX_SPACES+4 {return 2}
+    let .Some(s)=fleet_open(FLEET_ROOT) else {return 2}
+    let root=args[1]
+    let id=args[2]
+    if args[0]=="--create-space" {
+        if args.len()<5 {return 2}
+        let names:Vec<str> = []
+        for i in 4u64..args.len() {names.push(args[i].clone())}
+        let .Some(plan)=business_space(s.fleet,id,args[3],names) else {return 2}
+        if !space_create(root,plan) {std.sys.Stdio.eprintln("Use a private directory and a new Space ID.");return 2}
+    } else if args[0]=="--space-route" {
+        if args.len()!=5 {return 2}
+        let .Some(plan)=space_read(root,id) else {return 2}
+        let .Some(peer)=space_route(plan,s.fleet,args[3],args[4]) else {return 2}
+        std.sys.Stdio.eprintln("Suggested teammate · ${peer.name} · no work sent")
+        return 0
+    } else if args.len()!=3 {return 2}
+    let .Some(space)=space_read(root,id) else {return 2}
+    let .Some(bots)=space_resolve(space,s.fleet) else {std.sys.Stdio.eprintln("Roster changed. Review this Space before use.");return 2}
+    std.sys.Stdio.eprintln("${space.name} · ${bots.len()} bots · local plan only")
+    for bot in bots {std.sys.Stdio.eprintln("${bot.name} · ${bot.skills.len()} skills · ${bot.connectors.len()} connector labels")
+        for label in bot.connectors {std.sys.Stdio.eprintln("  ${label} · ${connector_support(bot,label)}")}
+    }
+    0
+}

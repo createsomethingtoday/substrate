@@ -1,0 +1,101 @@
+namespace substrate
+
+fn parity_row(n:u64, term:str) -> str {
+    "{\"provider_key\":\"demo-agent\",\"source_id\":\"demo-source\",\"provider_session_id\":\"fixture-${n}\",\"ctx_session_id\":\"sid-${n}\",\"ctx_event_id\":\"eid-${n}\",\"snippet\":\"${term}\"}"
+}
+
+fn parity_window(rows:str, count:u64) -> str {
+    "{\"results\":[${rows}],\"result_window\":{\"returned\":${count}}}"
+}
+
+test "CTX parity rejects malformed and missing results even for empty queries" {
+    for raw in ["","{","{}",r#"{"results":[]}"#,r#"{"results":{},"result_window":{"returned":0}}"#,parity_window("",1)] {
+        assert comparison_hits(raw,"absentmarker",0).is_none()
+    }
+    assert comparison_hits(parity_window("",0),"absentmarker",0).is_some()
+    assert comparison_hits(parity_window("",0),"parser",0).is_none()
+    assert comparison_hits(parity_window("{}",1),"parser",0).is_none()
+}
+
+test "CTX parity checks session ownership and preserves both CTX identifiers" {
+    let raw=parity_window(parity_row(1,"parser"),1)
+    let reference=comparison_hits(raw,"parser",0)
+    assert reference.is_some()
+    assert comparison_hits(parity_window(parity_row(2,"ui"),1),"ui",0).is_some()
+    assert comparison_hits(parity_window(parity_row(1,"ui"),1),"ui",0).is_none()
+    for bad in [raw.replace("fixture-1","fixture-2"),raw.replace("demo-agent","other"),raw.replace("demo-source","other"),raw.replace("parser","other"),raw.replace("sid-1",""),raw.replace("eid-1","")] {
+        assert comparison_hits(bad,"parser",0).is_none()
+    }
+    // Opaque IDs are compared against the reference engine after decoding.
+    for changed in [raw.replace("sid-1","sid-9"),raw.replace("eid-1","eid-9")] {
+        let candidate=comparison_hits(changed,"parser",0)
+        assert candidate.is_some() && candidate!=reference
+    }
+}
+
+test "CTX parity requires lantern only in the added session phase" {
+    let empty=parity_window("",0)
+    let added=parity_window(parity_row(5,"lantern"),1)
+    for phase in [0u64,2u64] {
+        assert comparison_hits(empty,"lantern",phase).is_some()
+        assert comparison_hits(added,"lantern",phase).is_none()
+    }
+    assert comparison_hits(added,"lantern",1).is_some()
+    assert comparison_hits(empty,"lantern",1).is_none()
+    assert comparison_hits(parity_window(parity_row(4,"lantern"),1),"lantern",1).is_none()
+}
+
+test "CTX parity rejects duplicate sessions and compares workflow hits in rank order" {
+    let a=parity_row(1,"workflow")
+    let b=parity_row(2,"workflow")
+    let c=parity_row(3,"workflow")
+    let reference=comparison_hits(parity_window("${a},${b},${c}",3),"workflow",0)
+    assert reference.is_some()
+    assert reference==comparison_hits(parity_window("${a},${b},${c}",3),"workflow",0)
+    let swapped=comparison_hits(parity_window("${b},${a},${c}",3),"workflow",0)
+    assert swapped.is_some() && swapped!=reference
+    assert comparison_hits(parity_window("${a},${b},${a}",3),"workflow",0).is_none()
+    assert comparison_hits(parity_window("${a},${b}",2),"workflow",0).is_none()
+    assert comparison_hits(parity_window("${a},${b},${c}",2),"workflow",0).is_none()
+}
+
+test "CTX parity normalizes only the executable in generated command hints with spaces" {
+    let bin="/path with spaces/ctx-blood"
+    assert comparison_hint(bin,"   Inspect\n     '${bin}' show session abc")=="   Inspect\n     ctx show session abc"
+    assert comparison_hint(bin,"Try broader terms\n  '${bin}' search example")=="Try broader terms\n  ctx search example"
+    assert comparison_hint(bin,"1. '${bin}' show example")=="1. '${bin}' show example"
+}
+
+test "CTX parity checks frequency order and keeps tied identities distinct" {
+    let a=parity_row(6,"cobalt")
+    let b=parity_row(8,"cobalt")
+    let c=parity_row(7,"cobalt")
+    assert comparison_hits(parity_window("${a},${b},${c}",3),"cobalt",0).is_some()
+    assert comparison_hits(parity_window("${a},${c},${b}",3),"cobalt",0).is_none()
+    let first=parity_row(9,"compass")
+    let second=parity_row(10,"compass")
+    let reference=comparison_hits(parity_window("${first},${second}",2),"compass",0)
+    assert reference.is_some()
+    let reversed=comparison_hits(parity_window("${second},${first}",2),"compass",0)
+    assert reversed.is_some() && reversed!=reference
+    assert comparison_hits(parity_window("${first},${first}",2),"compass",0).is_none()
+    assert comparison_hits(parity_window("${a},${b},${c}",3),"workflow",0).is_none()
+}
+
+test "CTX parity requires Unicode snippets with the correct session" {
+    let raw=parity_window(parity_row(11,"Visit café 東京 on holiday."),1)
+    for term in ["holiday","café","東京"] {
+        assert comparison_hits(raw,term,0).is_some()
+        assert comparison_hits(raw.replace(term,"other"),term,0).is_none()
+        assert comparison_hits(raw.replace("fixture-11","fixture-1"),term,0).is_none()
+    }
+}
+
+test "CTX parity checks isolation markers against the miss contract" {
+    for marker in ["westmarker","eastmarker"] {
+        let raw=parity_window(parity_row(1,marker),1)
+        assert comparison_hits(raw,marker,3).is_some()
+        assert comparison_hits(raw,"absentmarker",3).is_none()
+        assert comparison_hits(parity_window("",0),marker,3).is_none()
+    }
+}

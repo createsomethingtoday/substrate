@@ -1,0 +1,131 @@
+namespace substrate
+
+fn activation_archive_fixture(role:str,name:str = "Finch",agent:str = "codex") -> Vec<u8> {
+    let .Some(entries) = import_archive(import_example(role)) else { return [] }
+    let files:Vec<ImportFile> = []
+    for i in 1..entries.len() {
+        let f = entries[i]
+        let text = if f.path == IMPORT_BOT { f.text.replace("Finch",name).replace("codex",agent) } else { f.text.clone() }
+        files.push(ImportFile {path:f.path.clone(),text:move text})
+    }
+    import_pack_manifest(files,import_manifest(files,"synthetic-finch","synthetic-v1","bot-finch",name,"Review drafts."))
+}
+
+test "activation binds full flattened role and exclusive canonical record to staged bytes" {
+    provide {std.sys.Host} {
+        let root = sub_scratch()?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let store = "${root}/store"
+        let bytes = activation_archive_fixture("  Review\r\n the\t supplied   draft.  ")
+        let .Some(info) = import_preview(bytes) else { assert false; return }
+        let hash = info.sha256
+        assert activation_candidate(hash,store).is_none()
+        assert import_store(bytes,hash,store)
+        assert activation_load(hash,store).is_none()
+        let .Some(bot) = activation_candidate(hash,store) else { assert false; return }
+        assert bot.key == "imported/${hash}" && bot.name == "Finch"
+        assert bot.role == "Review the supplied draft."
+        let forged = bot.clone()
+        forged.role = "Different role"
+        assert !activation_save(forged,store)
+        let wrong_key = bot.clone()
+        wrong_key.key = "native/finch"
+        assert !activation_save(wrong_key,store)
+        assert activation_save(bot,store)
+        assert !activation_save(bot,store)
+        assert activation_load(hash,store) == .Some(bot.clone())
+        assert std.sys.Fs.list(store)?.len() == 2
+        let path = "${store}/${hash}.activation.json"
+        let canonical = sub_artifact(path)?
+        std.sys.Fs.write(path,std.bytes.of_str("{\"hash\":\"duplicate\",${canonical[1..canonical.len()]}"))?
+        assert activation_load(hash,store).is_none()
+        std.sys.Fs.write(path,std.bytes.of_str("${canonical} "))?
+        assert activation_load(hash,store).is_none()
+        assert !activation_save(bot,store)
+        std.sys.Fs.write(path,std.bytes.of_str(canonical))?
+        assert activation_load(hash,store).is_some()
+        std.sys.Fs.write("${store}/${hash}.package",import_example("Changed role"))?
+        assert activation_load(hash,store).is_none()
+        assert !activation_save(bot,store)
+        assert activation_candidate("../escape",store).is_none()
+    }
+}
+
+test "activation requires SOUL and preserves every supported visible role character" {
+    provide {std.sys.Host} {
+        let root = sub_scratch()?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let role = ""
+        for _ in 0u64..230 { role.push("x") }
+        role.push(" END ROLE")
+        let bytes = import_example(role)
+        let .Some(info) = import_preview(bytes) else { assert false; return }
+        assert import_store(bytes,info.sha256,root)
+        let .Some(bot) = activation_candidate(info.sha256,root) else { assert false; return }
+        assert bot.role == role && bot.role.ends_with(" END ROLE")
+        let .Some(entries) = import_archive(bytes) else { assert false; return }
+        let files:Vec<ImportFile> = []
+        for i in 1..entries.len() {
+            let f = entries[i]
+            if f.path != "SOUL.md" { files.push(ImportFile {path:f.path.clone(),text:f.text.clone()}) }
+        }
+        let missing = import_pack(files)
+        let hash = std.enc.hex_str_in(std.crypto.sha256(missing),.Lower)
+        // A hand-placed incomplete archive is never a usable activation source.
+        std.sys.Fs.write("${root}/${hash}.package",missing)?
+        assert activation_candidate(hash,root).is_none()
+    }
+}
+
+test "activation refuses empty hidden oversized roles and misleading names without truncation" {
+    provide {std.sys.Host} {
+        let root = sub_scratch()?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let long = ""
+        for _ in 0u64..241 { long.push("x") }
+        for role in [""," \r\n\t ","Visible\u{202e}hidden",long] {
+            let bytes = activation_archive_fixture(role)
+            let .Some(info) = import_preview(bytes) else { assert false; return }
+            assert import_store(bytes,info.sha256,root)
+            assert activation_candidate(info.sha256,root).is_none()
+        }
+        for name in ["Finch\u{00ad}","Finch  Review"] {
+            let bytes = activation_archive_fixture("Review the draft.",name)
+            let .Some(info) = import_preview(bytes) else { assert false; return }
+            assert import_store(bytes,info.sha256,root)
+            assert activation_candidate(info.sha256,root).is_none()
+        }
+        let bytes = activation_archive_fixture("Review the draft.","Finch","claude")
+        let .Some(info) = import_preview(bytes) else { assert false; return }
+        assert import_store(bytes,info.sha256,root)
+        assert activation_candidate(info.sha256,root).is_none()
+    }
+}
+
+test "activation refuses linked roots packages and records without repairing existing entries" {
+    provide {std.sys.Host} {
+        let root = sub_scratch()?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let store = "${root}/store"
+        let .Some(info) = import_preview(import_example()) else { assert false; return }
+        let hash = info.sha256
+        assert import_store(import_example(),hash,store)
+        let .Some(bot) = activation_candidate(hash,store) else { assert false; return }
+        std.sys.Fs.symlink(store,"${root}/alias")?
+        assert activation_candidate(hash,"${root}/alias").is_none()
+        assert !activation_save(bot,"${root}/alias")
+        let target = "${root}/untouched"
+        std.sys.Fs.write(target,std.bytes.of_str("untouched"))?
+        std.sys.Fs.symlink(target,"${store}/${hash}.activation.json")?
+        assert !activation_save(bot,store)
+        assert activation_load(hash,store).is_none()
+        assert sub_artifact(target)? == "untouched"
+        let linked = "${root}/linked"
+        std.sys.Fs.create_dir_mode(linked,448u32)?
+        std.sys.Fs.symlink("${store}/${hash}.package","${linked}/${hash}.package")?
+        assert activation_candidate(hash,linked).is_none()
+        assert !activation_save(bot,linked)
+        std.sys.Fs.symlink("${root}/missing","${linked}/${hash}.activation.json")?
+        assert activation_load(hash,linked).is_none()
+    }
+}

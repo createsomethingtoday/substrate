@@ -1,0 +1,75 @@
+namespace substrate
+
+// Here an answer is a local record. The UI cannot grant permissions, send
+// messages, trigger a provider or dispatch a command in the answer.
+const ASK_USAGE: str = "Use /ask Question? for free text, or /ask Question? | First choice | Why it helps | Another choice."
+
+fn valid_item(item: Item) -> bool {
+    if item.body.trim().is_empty() { return false }
+    if !item.question {
+        return item.body.len() <= 512 && item.options.is_empty() && item.reason.is_empty() && item.answer.is_empty()
+    }
+    if !single_line(item.body, 500) || item.answer.len() > 1024 { return false }
+    if item.done && item.answer.trim().is_empty() { return false }
+    if item.options.is_empty() { return item.reason.is_empty() }
+    if item.options.len() < 2 || item.options.len() > 8 || !single_line(item.reason, 500) { return false }
+    let seen: Vec<str> = []
+    for option in item.options {
+        if !single_line(option, 150) || seen.contains(option) { return false }
+        seen.push(option.clone())
+    }
+    true
+}
+
+fn ask(mut d: Desk, owner: str, chat: u64, text: str) -> str {
+    if d.items.len() >= MAX_ITEMS { return "The local item list is full." }
+    let parts = text.split("|")
+    if parts.is_empty() || (parts.len() != 1 && parts.len() < 4) || parts.len() > 10 { return ASK_USAGE }
+    let item = Item { owner: owner.clone(), chat, question: true, body: parts[0].trim().clone() }
+    for i in 1..parts.len() {
+        if i == 2 { item.reason = parts[i].trim().clone() }
+        else { item.options.push(parts[i].trim().clone()) }
+    }
+    if !valid_item(item) { return "Use a short question and distinct labels. ${ASK_USAGE}" }
+    d.items.push(move item)
+    "Saved to Needs you. Open Items to answer in this workspace."
+}
+
+fn waiting_count(d: Desk) -> u64 {
+    let total = 0u64
+    for item in d.items { if item.question && !item.done { total += 1 } }
+    total
+}
+
+fn hold_answer(mut s: State, k: u64, value: str) {
+    if s.review != .Some(k) || k >= s.desk.items.len() { return }
+    if !s.desk.items[k].question || s.desk.items[k].done { return }
+    if value.len() > 1024 { s.notice = "Keep your answer under 1,025 bytes."; return }
+    s.desk.items[k].answer = value.clone()
+    s.dirty = true
+}
+
+fn record_answer(mut s: State, k: u64) {
+    if s.review != .Some(k) || k >= s.desk.items.len() { return }
+    let item = s.desk.items[k]
+    if !item.question || item.done { return }
+    let answer = item.answer.trim().clone()
+    if answer.is_empty() { s.notice = "Choose an option or type an answer first."; return }
+    let .Some(i) = space_index(s.desk, item.owner) else { return }
+    let n = item.chat
+    if i != s.desk.active || n != s.desk.spaces[i].current { return }
+    let chat = s.desk.spaces[i].chats[n]
+    if chat.pending != 0 || active_chat(chat) { s.notice = "Wait for this chat’s command to finish."; return }
+    if chat.lines.len() >= MAX_LINES {
+        s.notice = "The source chat is full. Your draft is still here."
+        return
+    }
+    let id = chat.lines.len() + 1
+    let result = "${item.body}  →  ${answer}"
+    s.desk.spaces[i].chats[n].lines.push(Line { id, author: "Your answer", body: result })
+    s.desk.items[k].answer = move answer
+    s.desk.items[k].done = true
+    s.dirty = true
+    s.page = 0
+    s.review = .None
+}

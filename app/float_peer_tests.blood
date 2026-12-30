@@ -1,0 +1,77 @@
+namespace substrate
+
+test "floating activity returns to the original pipe and declines only the exact pending connector request" {
+    provide {std.sys.Host,ui.WindowHost} {
+        if std.sys.Env.var("SUBSTRATE_TABS_PEER") != .Some("1") {return}
+        let root = sub_scratch()?
+        defer {let _ = try std.sys.Fs.remove_tree(root)}
+        let primary = Vec.new<BotWorker>()
+        defer bot_shutdown(move primary)
+        let held = Vec.new<BotWorker>()
+        defer bot_shutdown(move held)
+        let s = fleet_live_fixture()
+        let cmds = ui.Cmds.new<Msg>()
+        fleet_begin(mut s,mut cmds)
+        bot_test_event(mut s,.Connect)
+        assert bot_target(s)
+        let peer = bot_fixture_command(std.sys.Fs.resolve("substrate-position")?,"fleet-read-decline")
+        assert peer.program == SUB_SANDBOX && peer.args[1].contains("(deny network*)")
+        assert bot_child(mut primary,s.bot,peer,"")
+        assert daily_wait(mut primary[0],mut s,.Checked)
+        bot_test_event(mut s,.StartChat)
+        assert daily_wait(mut primary[0],mut s,.Ready)
+        let session = s.bot.session
+        let pid = primary[0].child.pid()
+        bot_test_send(mut s,"Review the excerpt")
+        assert daily_wait(mut primary[0],mut s,.Sending)
+        assert s.bot.read_request.is_empty() && primary[0].read_id.is_empty()
+        let chat_token = s.service_token
+        on(mut s,.Float(.Show),mut cmds)
+        assert s.floating.open && s.fleet_session && s.bot.session == session && s.service_token == chat_token
+        assert s.bot.stage == .Sending && s.bot.requests == 1 && s.bot.read_choice.is_none()
+        on(mut s,.Tabs(s.service_token,.Home),mut cmds)
+        tab_route(mut primary,mut held,mut s)
+        assert s.floating.open && !s.fleet_session && primary.is_empty() && held.len() == 1 && s.parked.len() == 1
+        let token = s.service_token
+        let active = s.desk.active
+        let deadline = std.sys.Clock.now() + 3_000_000_000
+        while s.parked[0].bot.read_request.is_empty() && std.sys.Clock.now() < deadline {
+            background_step(mut held,mut s,root)
+            assert s.parked[0].bot.stage == .Sending
+            std.sys.Clock.sleep(std.time.millis(8))
+        }
+        let request = s.parked[0].bot.read_request.clone()
+        assert !request.is_empty()
+        for i in 0..4 {
+            background_step(mut held,mut s,root)
+            assert s.floating.open && !s.fleet_session && s.service_token == token && s.desk.active == active
+            assert s.bot.read_request.is_empty() && !s.bot.focus_read && s.bot.read_choice.is_none()
+            assert s.parked[0].bot.read_request == request && s.parked[0].bot.read_choice.is_none()
+            assert s.parked[0].bot.stage == .Sending && !held[0].read_id.is_empty() && !held[0].wire.tool.done
+            std.sys.Clock.sleep(std.time.millis(12))
+        }
+        assert held[0].child.pid() == pid && held[0].wire.requests == 1
+        on(mut s,.Float(.Visit(token,session)),mut cmds)
+        assert !s.fleet_session && s.parked[0].bot.read_choice.is_none()
+        on(mut s,.Float(.Route),mut cmds)
+        tab_route(mut primary,mut held,mut s)
+        assert held.is_empty() && primary.len() == 1 && primary[0].child.pid() == pid
+        assert s.fleet_session && s.bot.session == session && s.bot.read_request == request
+        assert s.floating.review == request && s.bot.read_choice.is_none() && !primary[0].wire.tool.done
+
+        assert token != s.service_token
+        on(mut s,.Float(.Decide(token,session,request.clone(),true)),mut cmds)
+        assert s.bot.read_choice.is_none()
+        on(mut s,.Float(.Decide(s.service_token,session+1,request.clone(),true)),mut cmds)
+        assert s.bot.read_choice.is_none()
+        on(mut s,.Float(.Decide(s.service_token,session,"wrong-request",true)),mut cmds)
+        assert s.bot.read_choice.is_none() && s.bot.read_request == request
+        assert s.bot.requests == 1 && primary[0].wire.requests == 1 && !primary[0].wire.tool.done
+
+        on(mut s,.Float(.Decide(s.service_token,session,request.clone(),false)),mut cmds)
+        assert s.bot.read_choice == .Some(false)
+        assert daily_wait(mut primary[0],mut s,.Completed)
+        assert primary[0].wire.tool.declined && primary[0].wire.tool.done && s.bot.read_request.is_empty()
+        assert primary[0].child.pid() == pid && primary[0].wire.requests == 1 && s.bot.requests == 1
+    }
+}

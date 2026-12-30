@@ -1,0 +1,127 @@
+namespace substrate
+
+// Pure protocol state. The caller owns the already-authorized connection.
+// Nothing here starts a process, authenticates, or authorizes a turn.
+struct DailyModel {
+    id: str
+    label: str
+    default_effort: str
+    efforts: Vec<str>
+    is_default: bool
+}
+struct DailyCatalog {
+    models: Vec<DailyModel> = []
+    session_used: Option<f64> = .None
+    week_used: Option<f64> = .None
+    ready: bool = false
+    failed: bool = false
+    unavailable: bool = false
+    pending: Option<u64> = .None
+    last_id: u64 = 0
+    pages: u64 = 0
+    models_done: bool = false
+    cursor: str = ""
+    cursors: Vec<str> = []
+}
+fn daily_catalog_fail(mut c: DailyCatalog) -> bool {
+    c.failed = true
+    c.ready = false
+    c.pending = .None
+    c.models.clear()
+    c.session_used = .None
+    c.week_used = .None
+    false
+}
+fn daily_catalog_request(mut c: DailyCatalog, id: u64) -> Option<str> {
+    if c.failed || c.ready || c.pending.is_some() || id <= c.last_id { return .None }
+    c.pending = .Some(id)
+    c.last_id = id
+    if c.models_done { return .Some("{\"id\":${id},\"method\":\"account/rateLimits/read\",\"params\":{}}") }
+    let cursor = if c.cursor.is_empty() { "" } else { ",\"cursor\":${std.json.encode(c.cursor)}" }
+    .Some("{\"id\":${id},\"method\":\"model/list\",\"params\":{\"limit\":100,\"includeHidden\":false${cursor}}}")
+}
+fn daily_catalog_text(value: str) -> bool { !value.trim().is_empty() && value.len() <= 4096 && value == value.trim() }
+fn daily_catalog_page(mut c: DailyCatalog, result: std.json.Value) -> bool {
+    let .List { items } = rpc_field(result,"data") else { return false }
+    if items.len() > 100 || c.pages >= 20 { return false }
+    c.pages += 1
+    for ix in 0..items.len() {
+        let row = items[ix]
+        if rpc_has(row,"hidden") && rpc_field(row,"hidden").as_bool().is_none() { return false }
+        if rpc_field(row,"hidden").as_bool() == .Some(true) { continue }
+        let id = if rpc_has(row,"model") { rpc_text(row,"model") } else { rpc_text(row,"id") }
+        let label = if rpc_has(row,"displayName") { rpc_text(row,"displayName") } else { id.clone() }
+        let effort = rpc_text(row,"defaultReasoningEffort")
+        let .Some(is_default) = rpc_field(row,"isDefault").as_bool() else { return false }
+        if !daily_catalog_text(id) || !daily_catalog_text(label) || !daily_catalog_text(effort) { return false }
+        for model in c.models { if model.id == id { return false } }
+        let .List { items: choices } = rpc_field(row,"supportedReasoningEfforts") else { return false }
+        if choices.len() == 0 || choices.len() > 32 { return false }
+        let efforts: Vec<str> = []
+        let found = false
+        for n in 0..choices.len() {
+            let choice = choices[n]
+            let value = rpc_text(choice,"reasoningEffort")
+            if !daily_catalog_text(value) { return false }
+            for previous in efforts { if previous == value { return false } }
+            if value == effort { found = true }
+            efforts.push(value)
+        }
+        if !found { return false }
+        c.models.push(DailyModel { id: id, label: label, default_effort: effort, efforts: efforts, is_default: is_default })
+    }
+    if !rpc_has(result,"nextCursor") { return false }
+    let cursor = rpc_field(result,"nextCursor")
+    if cursor is .Null { c.models_done = true; c.cursor = ""; return true }
+    let .Some(next) = cursor.as_str() else { return false }
+    if !daily_catalog_text(next) || c.pages >= 20 { return false }
+    for previous in c.cursors { if previous == next { return false } }
+    c.cursor = next.clone()
+    c.cursors.push(next)
+    true
+}
+fn daily_catalog_usage(mut c: DailyCatalog, result: std.json.Value) -> bool {
+    let limits = rpc_field(result,"rateLimits")
+    if !(limits is .Object { .. }) { return false }
+    for key in ["primary", "secondary"] {
+        let window = rpc_field(limits,key)
+        if window is .Null { continue }
+        let .Some(used) = rpc_field(window,"usedPercent").as_f64() else { return false }
+        let .Some(duration) = rpc_field(window,"windowDurationMins").as_f64() else { return false }
+        if !(used >= 0.0 && used <= 100.0) || !(duration > 0.0) { return false }
+        // Only identified five-hour and weekly windows can acquire labels.
+        if duration >= 299.0 && duration <= 301.0 {
+            if c.session_used.is_some() { return false }
+            c.session_used = .Some(used)
+        } else if duration >= 10079.0 && duration <= 10081.0 {
+            if c.week_used.is_some() { return false }
+            c.week_used = .Some(used)
+        }
+    }
+    c.ready = true
+    true
+}
+fn daily_catalog_receive(mut c: DailyCatalog, raw: str) -> bool {
+    if c.failed || c.ready || raw.len() > 1048576 { return daily_catalog_fail(mut c) }
+    let .Some(expected) = c.pending else { return daily_catalog_fail(mut c) }
+    let frame = try { std.json.decode<std.json.Value>(raw)? } catch { _ => return daily_catalog_fail(mut c) }
+    if !unique_object_tree(frame) || rpc_has(frame,"method") || rpc_has(frame,"params") ||
+        rpc_field(frame,"id").as_u64() != .Some(expected) {
+        return daily_catalog_fail(mut c)
+    }
+    if rpc_has(frame,"error") {
+        let error = rpc_field(frame,"error")
+        if rpc_has(frame,"result") || rpc_field(error,"code").as_i64().is_none() ||
+            !daily_catalog_text(rpc_text(error,"message")) { return daily_catalog_fail(mut c) }
+        c.pending = .None
+        c.unavailable = true
+        c.ready = true
+        if !c.models_done { c.models.clear() }
+        return true
+    }
+    if !(rpc_field(frame,"result") is .Object { .. }) { return daily_catalog_fail(mut c) }
+    c.pending = .None
+    let ok = if c.models_done { daily_catalog_usage(mut c,rpc_field(frame,"result")) } else { daily_catalog_page(mut c,rpc_field(frame,"result")) }
+    if !ok { return daily_catalog_fail(mut c) }
+    true
+}

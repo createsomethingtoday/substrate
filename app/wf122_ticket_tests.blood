@@ -1,0 +1,22 @@
+namespace substrate
+
+test "wf122 distinguish ticket catalog, policy and method errors without disclosing payloads" {
+    let tool="template_review_get_ticket_thread"
+    for (detail,expected) in [
+        ("Proxy tool is unknown or not visible for this session.","catalog_unavailable"),
+        ("Proxy tool is not enabled for this session.","session_denied"),
+        ("Method not found","method_unavailable")
+    ] {
+        let fault=std.json.decode<std.json.Value>(r#"{"message":"DETAIL Bearer private-data"}"#.replace("DETAIL",detail))?
+        let note=wf_hub_diagnostic(tool,fault)
+        assert note.contains(expected) && !note.contains("private-data")
+    }
+}
+
+test "wf122 restrict ticket reads before forwarding" {
+    let tool="template_review_get_ticket_thread"
+    assert wf_hub_proxy_args(tool,r#"{"version_id":"recBBB","include_internal_notes":false,"limit":1}"#) is .Ok(_)
+    for bad in [r#"{"version_id":"recBBB","include_internal_notes":true}"#,r#"{"version_id":"recBBB","ticket_id":"123"}"#,r#"{"version_id":"recBBB","limit":101}"#,r#"{"version_id":"bad"}"#] {
+        assert wf_hub_proxy_args(tool,bad) is .Err(_)
+    }
+}

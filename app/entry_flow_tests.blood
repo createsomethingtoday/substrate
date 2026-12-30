@@ -1,0 +1,67 @@
+namespace substrate
+
+test "chat entry keeps automatic tools from review through the first message" {
+    provide {ui.WindowHost,std.sys.Host} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for mode in ["mac"] {
+            let s = fleet_picker_fixture()
+            s.ctx_default = true
+            s.autonomous = true
+            let cmds = ui.Cmds.new<Msg>()
+            on(mut s,.Fleet(.Tab(4)),mut cmds)
+            let review = ui.Scene.open<Msg>(4096,940.0,620.0)
+            review.prefer(.Instant)
+            frame(mut review,s)
+            let access = ui.key("fleet").child("reader").child("page-0-4-0").child("access")
+            assert review.rect_of(access).is_none()
+            assert !s.fleet_session && s.bot.at.is_none()
+            let hint = native_label(review,ui.key("fleet").child("reader").child("page-0-4-0").child("hint"))
+            assert hint.contains("automatically") && hint.contains("images")
+            assert capture(s,"plan/entry-${mode}-review",940,620)
+            assert capture(s,"plan/automated-picker-${mode}-small",640,480)
+            assert capture(s,"plan/automated-picker-${mode}-large",1280,900)
+            on(mut s,.Fleet(.Continue),mut cmds)
+            assert capture(s,"plan/entry-${mode}-account",940,620)
+            bot_test_event(mut s,.Connect)
+            s.bot.stage = .Checked
+            s.bot.account_checked = true
+            assert capture(s,"plan/entry-${mode}-confirmed",940,620)
+            let check = ui.Scene.open<Msg>(4096,940.0,620.0)
+            check.prefer(.Instant)
+            frame(mut check,s)
+            let panel = bot_page().child("confirmation")
+            assert check.rect_of(panel.child("preview")).is_none()
+            assert click(mut check,mut s,panel.child("instructions"))
+            let .Some(c) = s.bot.fleet_context else {assert false;return}
+            assert native_label(check,panel.child("preview")) == c.instructions
+            assert click(mut check,mut s,panel.child("instructions"))
+            assert s.bot.stage == .Checked && !s.bot.open_requested
+            bot_test_event(mut s,.StartChat)
+            assert s.bot.stage == .Starting
+            s.bot.stage = .Ready
+            s.bot.opened = true
+            assert capture(s,"plan/entry-${mode}-ready",940,620)
+            let scene = ui.Scene.open<Msg>(4096,940.0,620.0)
+            scene.prefer(.Instant)
+            frame(mut scene,s)
+            let message = native_label(scene,bot_page().child("bot-lines-${s.bot.session}-0").child("context"))
+            if mode=="text" {assert message.contains("no tools")}
+            else {
+                assert message.contains("CTX") && !message.contains("no tools")
+                if mode=="ctx" {assert message.contains("Mac control is off")}
+                else {assert message.contains("declined automatically")}
+            }
+            assert s.bot.requests==0
+        }
+    }
+}
+
+test "timeout draft is identified and removed without retaining its recovery label" {
+    let s = fleet_picker_fixture()
+    s.fleet_tab = 4
+    s.memory.draft = "Draft preserved after a timed out turn"
+    s.memory.timeout_draft = true
+    let key = s.desk.spaces[s.desk.active].entry.key.clone()
+    memory_action(mut s,key,.DropDraft)
+    assert s.memory.draft.is_empty() && !s.memory.timeout_draft
+}

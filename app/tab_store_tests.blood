@@ -1,0 +1,68 @@
+namespace substrate
+
+test "conversation tabs validate archive references uniqueness and capacity" {
+    let shelf = TabShelf {}
+    for i in 0..4 {shelf.refs.push(TabRef {key:"fleet/kata",id:output_digest("chat-${i}")})}
+    assert tab_shelf_valid(shelf)
+    shelf.refs.push(TabRef {key:"fleet/bobbin",id:output_digest("extra")})
+    assert !tab_shelf_valid(shelf)
+    let _ = shelf.refs.pop()?
+    shelf.refs[1].id = output_digest("chat-0")
+    assert !tab_shelf_valid(shelf)
+    shelf.refs[1].key = "fleet/bobbin"
+    assert tab_shelf_valid(shelf)
+    shelf.refs[1].key = "fleet/../other"
+    assert !tab_shelf_valid(shelf)
+    shelf.refs[1].key = "fleet/bobbin"
+    shelf.refs[1].id = "draft"
+    assert !tab_shelf_valid(shelf)
+}
+
+test "conversation tabs preserve order and reject stale writes after closing all tabs" {
+    provide {std.sys.Host} {
+        let root = sub_scratch()?
+        defer {let _ = try std.sys.Fs.remove_tree(root)}
+        let data = "${root}/chats"
+        let .Some(shelf) = tab_shelf_load(data) else {assert false; return}
+        assert shelf.refs.is_empty() && shelf.revision == 0
+        shelf.refs.push(TabRef {key:"fleet/kata",id:output_digest("first")})
+        shelf.refs.push(TabRef {key:"fleet/bobbin",id:output_digest("second")})
+        assert tab_shelf_save(data,mut shelf)
+        assert (std.sys.Fs.lstat(data)?.mode & 63u16) == 0
+        let .Some(saved) = tab_shelf_load(data) else {assert false; return}
+        assert saved.refs.len() == 2 && saved.revision == 1
+        assert saved.refs[0].id == output_digest("first") && saved.refs[1].key == "fleet/bobbin"
+        shelf.refs = []
+        assert tab_shelf_save(data,mut shelf)
+        assert !tab_shelf_save(data,mut saved)
+        assert saved.revision == 1
+        let .Some(empty) = tab_shelf_load(data) else {assert false; return}
+        assert empty.refs.is_empty() && empty.revision == 2
+    }
+}
+
+test "conversation tabs refuse redirected storage corrupt files and occupied locks" {
+    provide {std.sys.Host} {
+        let root = sub_scratch()?
+        defer {let _ = try std.sys.Fs.remove_tree(root)}
+        let data = "${root}/chats"
+        let shelf = TabShelf {}
+        assert tab_shelf_save(data,mut shelf)
+        let alias = "${root}/alias"
+        std.sys.Fs.symlink(data,alias)?
+        assert tab_shelf_load(alias).is_none()
+        assert !tab_shelf_save(alias,mut shelf)
+        let path = "${data}/${TAB_SHELF_LEAF}"
+        std.sys.Fs.create_dir_mode("${path}.lock",448u32)?
+        assert !tab_shelf_save(data,mut shelf)
+        std.sys.Fs.remove_tree("${path}.lock")?
+        std.sys.write_text(path,"{}")?
+        assert tab_shelf_load(data).is_none()
+        assert !tab_shelf_save(data,mut shelf)
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.symlink("${root}/missing",path)?
+        assert tab_shelf_load(data).is_none()
+        assert !tab_shelf_save(data,mut shelf)
+        assert !std.sys.Fs.exists("${root}/missing")?
+    }
+}

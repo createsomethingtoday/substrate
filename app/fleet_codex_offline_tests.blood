@@ -1,0 +1,52 @@
+namespace substrate
+
+// Opt-in installed-client conformance. Empty home, no auth link, denied network,
+// no account/read, turn/start or credential access. No real roster is involved.
+test "fleet installed Codex accepts dynamic tool on a signed out ephemeral thread" {
+    provide {std.sys.Host} {
+        if std.sys.Env.var("SUBSTRATE_FLEET_SCHEMA_QA") != .Some("1") {return}
+        let .Some(home) = sub_user_home() else {assert false;return}
+        let .Some(cli) = sub_cli_path(home) else {assert false;return}
+        let root = sub_scratch()?
+        defer {let _ = try std.sys.Fs.remove_tree(root)}
+        assert sub_prepare(root)
+        let cmd = bot_server_command(cli,root,home,false)
+        assert cmd.args[1].contains("(deny network*)") && !cmd.args[1].contains("auth.json")
+        let child = std.sys.spawn_io(cmd,std.sys.SpawnOptions {stdin:.Pipe,stdout:.Capture,stderr:.Null,own_group:true,reset_sigpipe:true})?
+        defer child.abort()
+        let ctx = FleetContext {provider:"linear",detail:true,key:"fleet/fixture",name:"Fixture",instructions:"Synthetic fixture",checksum:output_digest("Synthetic fixture"),channels:"Synthetic issue description: SUBSTRATE_BLOOD_OK"}
+        let b = BotChat {fleet_context:.Some(ctx),key:"fleet/fixture",name:"Fixture",account_checked:true,route:.Codex,stage:.Starting}
+        let w = ChatWire {phase:.Checked}
+        let .Some(opening) = fleet_launch_open(mut w,b) else {assert false;return}
+        assert opening.contains("fleet_reviewed_linear_issue_description") && !opening.contains("SUBSTRATE_BLOOD_OK")
+        assert send_line(mut child,FLEET_TOOL_INIT)
+        let limit = std.sys.Clock.now()+15000000000
+        let buffer:Vec<u8> = []
+        let sent = false
+        while std.sys.Clock.now() < limit {
+            let bytes = std.bytes.Bytes.new()
+            let n = child.read_stdout_within(mut bytes,3000000000)?
+            assert n > 0
+            for byte in bytes.view_of() {
+                if byte != 10 {assert buffer.len() < 262144;buffer.push(byte);continue}
+                let row = std.json.decode<std.json.Value>(std.text.from_utf8(buffer)?)?
+                buffer.clear()
+                if !rpc_has(row,"id") {continue}
+                assert !rpc_has(row,"error")
+                if !sent {
+                    assert rpc_field(row,"id").as_u64() == .Some(1)
+                    assert send_line(mut child,CODEX_READY) && send_line(mut child,opening)
+                    sent = true
+                } else {
+                    assert rpc_field(row,"id").as_u64() == .Some(3)
+                    let thread = rpc_field(rpc_field(row,"result"),"thread")
+                    assert rpc_field(thread,"ephemeral").as_bool() == .Some(true)
+                    assert !rpc_text(thread,"id").is_empty()
+                    up_print("Installed Codex accepted ephemeral tool registration offline. Zero turns.")?
+                    return
+                }
+            }
+        }
+        assert false
+    }
+}

@@ -1,0 +1,357 @@
+namespace substrate
+
+// Toolbar controls rest without a fill. A tint marks attached work or a failed save.
+fn composer_ghost_style(mut v: ui.View<Msg>, active_tint: bool = false, alert_tint: bool = false, centered: bool = false) -> ui.StyleId {
+    let fill = if alert_tint {rgb(OB_DESTRUCTIVE_BG)} else if active_tint {rgb(OB_PROGRESS_BG)} else {ui.Color.clear()}
+    let ink = if alert_tint {OB_DESTRUCTIVE_FG} else if active_tint {OB_PROGRESS_FG} else {0x3f4552}
+    v.style(ui.Style {
+        bg:.Some(fill),color:.Some(rgb(ink)),hover_bg:.Some(rgb(WASH)),pressed_bg:.Some(rgb(ACTIVE)),
+        pressed_color:.Some(rgb(INK)),radius:7.0,
+        font:if centered {ui.Font.aligned(12.5,CHROME_MEDIUM,.Center)} else {ui.Font.sized(12.5,if active_tint || alert_tint {CHROME_SEMIBOLD} else {CHROME_MEDIUM})},
+        pad:ui.Insets.xy(if centered {2.0} else {8.0},5.0)
+    })
+}
+
+const COMPOSER_FIELD_PAD:f32 = 8.0
+fn composer_reading_font() -> ui.Font {ui.Font.sized(CHAT_TEXT,ui.FACE_REGULAR)}
+fn composer_card_pad(small:bool) -> f32 {if small {10.0} else {12.0}}
+
+fn composer_send_width(sample:bool,small:bool) -> f32 {
+    if sample {98.0} else if small {54.0} else {58.0}
+}
+
+// Keep this a direct button so existing focus and automation ids stay stable.
+fn composer_send(mut v: ui.View<Msg>, key: str, label: str, enabled: bool, move msg: Msg, small: bool = false) {
+    let hovered = enabled && v.is_hovered(bot_page().child("bot-input").child("buttons").child(key))
+    let ready = v.spring("send-ready",if enabled {1.0} else {0.0},motion.SETTLE)
+    let hover = v.spring("send-hover",if hovered {1.0} else {0.0},motion.SWIFT)
+    // Switch contrast pairs immediately. Only blend between dark fills under white text.
+    let fill = if enabled {motion_mix(0x303030,0x18181b,ready*(1.0-hover))} else {rgb(0xececec)}
+    let style = v.style(ui.Style {
+        bg:.Some(fill),color:.Some(rgb(if enabled { 0xfafafa } else { 0x8c8c8c })),
+        pressed_bg:.Some(rgb(if enabled { 0x404040 } else { 0xececec })),radius:15.0,
+        font:ui.Font.aligned(12.5,CHROME_SEMIBOLD,.Center),pad:ui.Insets.xy(0.0,6.0)
+    })
+    v.button_box(key,label,.Fixed(composer_send_width(label == "Send sample",small)),.Fixed(30.0),style,move msg)
+}
+
+
+fn ob_effort_pretty(eff: str) -> str {
+    if eff == "low" { "Low" }
+    else if eff == "medium" { "Medium" }
+    else if eff == "high" { "High" }
+    else if eff == "xhigh" { "Extra high" }
+    else if eff.is_empty() { "Default" }
+    else { eff.clone() }
+}
+
+fn ob_model_picker_tray(s: State, mut v: ui.View<Msg>, at: Visit, stamp: u64, small: bool) {
+    let b = s.bot
+    if !b.model_picker_open || b.leaving || b.route != .Codex { return }
+    let card = ob_card_style(mut v, OB_CARD_SURFACE, 10.0)
+    let section = medium_style(mut v, 11.5, MUTED)
+    let active_model = b.config.model.clone()
+    let active_effort = b.config.effort.clone()
+    let efforts = effort_supported_for_bot(b)
+    if efforts.is_empty() && !b.catalog.models.is_empty() {
+        let picked_m: Option<DailyModel> = .None
+        for m in b.catalog.models {
+            if (!active_model.is_empty() && m.id == active_model) || (active_model.is_empty() && m.is_default) {
+                picked_m = .Some(m.clone())
+                break
+            }
+        }
+        if picked_m.is_none() { picked_m = .Some(b.catalog.models[0].clone()) }
+        if picked_m is .Some(pm) {
+            for e in pm.efforts { efforts.push(e.clone()) }
+        }
+    }
+    v.col("model-picker-tray", ui.Box { w: .Fill, style: card, pad: ui.Insets.xy(11.0, 9.0), gap: 8.0 }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+            v.text("title", "Model & reasoning for next turn", label_style(mut v, 12.5, INK, true))
+            v.space()
+            v.button_styled("close-mp", "Done", composer_ghost_style(mut v), .Bot(at, stamp, .ModelPicker(.Close)))
+        }
+        v.row("models-row", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+            v.row("m-lbl-box", ui.Box { w: .Fixed(68.0), align: .Center }) { mut v =>
+                v.text("m-lbl", "Model", section)
+            }
+            let is_def_sel = active_model.is_empty()
+            if b.catalog.models.is_empty() {
+                let st = v.style(ui.Style { bg: .Some(rgb(OB_PROGRESS_BG)), border_w: 1.0, border: .Some(rgb(OB_PROGRESS_BORDER)), color: .Some(rgb(OB_PROGRESS_FG)), font: font(12.0, true), radius: 7.0, pad: ui.Insets.xy(9.0, 4.5) })
+                v.button_styled("m-default", "Codex default", st, .Bot(at, stamp, .ModelPicker(.PickModel(""))))
+            } else {
+                let cap = std.num.min(b.catalog.models.len(), if small { 3u64 } else { 5u64 })
+                for mi in 0..cap {
+                    let m = b.catalog.models[mi]
+                    let on = active_model == m.id || (is_def_sel && m.is_default)
+                    let st = if on {
+                        v.style(ui.Style { bg: .Some(rgb(OB_PROGRESS_BG)), border_w: 1.0, border: .Some(rgb(OB_PROGRESS_BORDER)), color: .Some(rgb(OB_PROGRESS_FG)), font: font(12.0, true), radius: 7.0, pad: ui.Insets.xy(9.5, 4.5) })
+                    } else {
+                        v.style(ui.Style { bg: .Some(rgb(PAPER)), hover_bg: .Some(rgb(WASH)), border_w: 1.0, border: .Some(rgb(LINE)), color: .Some(rgb(BODY)), font: font(12.0, false), radius: 7.0, pad: ui.Insets.xy(9.5, 4.5) })
+                    }
+                    let lbl = if m.is_default { "${m.label} · Default" } else { m.label.clone() }
+                    v.button_styled("m-${mi}", lbl, st, .Bot(at, stamp, .ModelPicker(.PickModel(m.id.clone()))))
+                }
+            }
+        }
+        if !efforts.is_empty() {
+            v.row("effort-row", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                v.row("e-lbl-box", ui.Box { w: .Fixed(68.0), align: .Center }) { mut v =>
+                    v.text("e-lbl", "Reasoning", section)
+                }
+                for ei in 0..efforts.len() {
+                    let eff = efforts[ei]
+                    let on = active_effort == eff || (active_effort.is_empty() && eff == "medium")
+                    let st = if on {
+                        v.style(ui.Style { bg: .Some(rgb(OB_PROGRESS_BG)), border_w: 1.0, border: .Some(rgb(OB_PROGRESS_BORDER)), color: .Some(rgb(OB_PROGRESS_FG)), font: font(12.0, true), radius: 7.0, pad: ui.Insets.xy(9.5, 4.0) })
+                    } else {
+                        v.style(ui.Style { bg: .Some(rgb(PAPER)), hover_bg: .Some(rgb(WASH)), border_w: 1.0, border: .Some(rgb(LINE)), color: .Some(rgb(BODY)), font: font(12.0, false), radius: 7.0, pad: ui.Insets.xy(9.5, 4.0) })
+                    }
+                    v.button_styled("e-${eff}", ob_effort_pretty(eff), st, .Bot(at, stamp, .ModelPicker(.PickEffort(eff.clone()))))
+                }
+                v.space()
+                if !small {
+                    v.text("e-hint", "⇧ ↑/↓ anytime", label_style(mut v, 11.0, MUTED, false))
+                }
+            }
+        }
+    }
+}
+
+fn bot_composer(s: State, mut v: ui.View<Msg>, small: bool, terminal: bool, width:f32) {
+    let b = s.bot
+    let at = current(s.desk)
+    let stamp = s.service_token
+    let active = bot_busy(b)
+    let status = if b.recovering_stream && b.stage==.Sending {bot_status(b)} else if terminal_visible(b) && b.stage==.Sending {if tool_pending(b) {"Using Terminal…"} else {"Replying…"}} else if b.stage == .Sending {bot_activity_status(b,b.think,s.observed_at)} else {bot_status(b)}
+    if small && s.fleet_session && status=="Connected to Codex" {status="Ready"}
+    let local_toggle = status_available(s)
+    if local_toggle {v.key(.Char(105u32),ui.Mods {cmd:true},.Bot(at,stamp,.Status))}
+    let quiet = v.style(ui.Style {font:font(if small {12.5} else {13.0},false),color:.Some(rgb(MUTED))})
+    let attention = label_style(mut v,13.0,ALERT,true)
+    let secondary = action_style(mut v,PAPER,MUTED,13.0,false)
+    let over_field = v.is_hovered(bot_field())
+    let emphasis = v.spring("composer-edge",if !b.draft.is_empty() || over_field {1.0} else {0.0},motion.SWIFT)
+    // Share the live glyph clock. No independent timer or layout shift.
+    let accent=if !s.instant_ink && b.stage==.Sending && !s.ink.batches.is_empty() && (b.expression==.Pulse || b.expression==.Glide) {
+        (1.0-ink_progress(s.ink,0))*(if b.expression==.Pulse {0.46f32} else {0.22f32})
+    } else {0.0f32}
+    let panel = v.style(ui.Style {bg:.Some(rgb(PAPER)),radius:14.0,border_w:1.0,border:.Some(if accent > 0.0 { motion_mix(0xe2e4e8,OB_PROGRESS_FG,accent) } else { motion_mix(0xe2e4e8,0xcbd0d8,emphasis) }),
+        shadow_dy:1.5,shadow_blur:4.0+3.0*emphasis,shadow_alpha:0.05+0.03*emphasis})
+    let field = v.style(ui.Style {bg:.Some(rgb(PAPER)),color:.Some(rgb(if b.draft.is_empty() {0x7c828d} else {INK})),font:composer_reading_font(),pad:ui.Insets.xy(COMPOSER_FIELD_PAD,5.0),radius:8.0,border_w:1.0,border:.Some(rgb(PAPER)),pressed_border:.Some(rgb(LINK)),caret_ink:.Some(rgb(LINK))})
+    v.col("bot-input",ui.Box {w:.Fill,style:panel,pad:ui.Insets.xy(composer_card_pad(small),if small { 8.0 } else { 12.0 }),gap:if small { 6.0 } else { 9.0 }}) { mut v =>
+        if compact_visible(s) && (b.usage_open || usage_percent(b.usage) >= 80 || b.lines.len() >= FLEET_ARCHIVE_LINES-4) {
+            v.row("budget",ui.Box {align:.Center,gap:8.0}) {mut v =>
+                let turns = b.lines.len()/2
+                v.text("left","${turns} / ${FLEET_ARCHIVE_LINES/2} turns · ${if b.usage.window == 0 || b.usage.used == 0 {"Context unknown"} else {"${usage_percent(b.usage)}% context"}}",quiet)
+                v.space()
+                v.button_styled("compact","Compact chat",composer_ghost_style(mut v),.Compact(stamp,s.compact.epoch,.Open))
+            }
+        }
+        if local_toggle && b.status_open {local_status_detail(mut v,b)}
+        else if b.usage_open && usage_available(b) {usage_detail(mut v,b,small,width,s.instant_ink)}
+        let has_attach = !b.attachment.data.is_empty()
+        let attach_settle = if s.instant_ink {if has_attach {1.0f32} else {0.0f32}} else {std.num.clamp(v.spring("attach-settle",if has_attach {1.0} else {0.0},motion.SETTLE),0.0,1.0)}
+        thread_chip(s,mut v,b,at,stamp,attach_settle)
+        upload_composer_strip(s,mut v,at,stamp,active)
+        team_picks_strip(s,mut v,at,stamp,small)
+        team_picker_tray(s,mut v,at,stamp,small,width)
+        if !terminal && !active { ob_model_picker_tray(s, mut v, at, stamp, small) }
+        if !terminal && !active && !b.team_open && b.team_picks.is_empty() {mention_strip(s,mut v,width)}
+        if !terminal && (!active || ob_queue_eligible(b)) {ob_mention_popover(s,mut v,at,stamp,width)}
+        if !terminal && (!active || ob_queue_eligible(b)) {ob_slash_skill_strip(s,mut v,at,stamp,width)}
+        if !terminal && !active {suggestion_composer_strip(s,mut v,at,stamp,small,width)}
+        ob_queue_composer_strip(s,mut v,at,stamp,width)
+        if b.oversized {
+            v.text_box("limit","That edit exceeded 4,096 bytes. Shorten the text before sending.",.Fill,.Hug,attention)
+        }
+        if return_current(b) {graph_return_note(s,mut v,width)}
+        if (!terminal || !b.draft.is_empty()) && !(quick_chat(b) && active) {
+            let hint = if terminal { "Unsent message" } else if quick_chat(b) {"Ask Codex one question"} else { "Message ${b.name}" }
+            // View.describe appends a second value span, which clamps the caret to
+            // the hint length. Keep the field value authoritative and shortcuts on Send.
+            let editor=composer_field(s)
+            let reading_font=composer_reading_font()
+            let room=std.num.max(40.0f32,width-(if small {42.0f32} else {46.0f32}))
+            let rows=draft_rows(mut v,b.draft,reading_font,room)
+            let wrapped=rows.len()>1
+            let step=CHAT_LEADING
+            let count=std.num.min(rows.len(),if b.team_open || b.picker.open {2u64} else if v.height()<=480.0 {5u64} else {6u64})
+            let height=if wrapped {step*count.to_f32()+14.0} else {CHAT_LEADING+14.0}
+            let caret=draft_native_offset(b.draft,editor.selection.caret)
+            let line=draft_row_at(rows,caret)
+            let top=if line+1>count {line+1-count} else {0u64}
+            if s.viewport.session==b.session && s.viewport.revision==b.revision && s.viewport.room==room && s.viewport.top is .Some(manual) {
+                top=std.num.min(rows.len()-count,manual)
+            }
+            if wrapped {
+                let range=if rows.len()>count {" · Lines ${top+1}–${top+count} of ${rows.len()}"} else {""}
+                v.text("hint","Return for a new line · ⌘↵ to send${range}",v.style(ui.Style {font:font(if small {12.0} else {13.0},false),color:.Some(rgb(MUTED)),pad:ui.Insets {left:8.0,bottom:2.0}}))
+            }
+            v.stack("editor",ui.Box {w:.Fill,h:.Fixed(height)}) {mut v =>
+                v.text_field("draft",hint,editor,ui.FieldSpec {style:field,h:.Fixed(height)},{move change => Msg.Bot(at,stamp,.FieldEdit(move change))})
+                let motion:Option<DraftMotion> = if wrapped {draft_route(mut v,s,rows,reading_font,room,top,count,step,editor.selection,caret,line)} else {.None}
+                v.on_input({move e =>
+                    if motion is .Some(op) {return ui.Reply.Send(Msg.Bot(at,stamp,.Layout(op.clone())))}
+                    if e.kind is .Focus {return ui.Reply.Send(Msg.Bot(at,stamp,.Layout(.Focus(true))))}
+                    if e.kind is .Blur {return ui.Reply.Send(Msg.Bot(at,stamp,.Layout(.Focus(false))))}
+                    if e.kind is .Key {key,..} {
+                        if !active && !terminal && !b.picker.open && !b.team_open && s.branch.mode == .Closed && b.route == .Codex && !bot_starting(b) {
+                            if (key is .Up || key is .Down) && ((e.mods.cmd && e.mods.opt && !e.mods.ctrl) || (!wrapped && e.mods.shift && !e.mods.cmd && !e.mods.opt && !e.mods.ctrl)) {
+                                return ui.Reply.Send(Msg.Bot(at,stamp,.EffortStep(if key is .Up {1} else {-1})))
+                            }
+                        }
+                        let op=ui.edit_key(key,e.mods)
+                        if op is .Move {..} || op is .SelectAll {return ui.Reply.Send(Msg.Bot(at,stamp,.MoveDraft(op)))}
+                    }
+                    if e.kind is .Text {text} && (text.contains("\n") || text.contains("\r")) {return ui.Reply.Send(Msg.Bot(at,stamp,.InsertText(text.clone())))}
+                    ui.Reply.Pass
+                })
+                v.on_key(.Char(118u32),ui.Mods {cmd:true},.Bot(at,stamp,.PasteText))
+                if !active && !terminal && !b.picker.open && !b.team_open && s.branch.mode == .Closed {
+                    let mention_matches = ob_mention_matches_for_state(s)
+                    let slash_matches = ob_slash_matches_for_state(s)
+                    if !mention_matches.is_empty() {
+                        let m_idx = mention_matches[b.trigger_cursor % mention_matches.len()]
+                        v.on_key(.Up,ui.Mods {},.Bot(at,stamp,.Mention(.Step(-1))))
+                        v.on_key(.Down,ui.Mods {},.Bot(at,stamp,.Mention(.Step(1))))
+                        v.on_key(.Tab,ui.Mods {},.Bot(at,stamp,.Mention(.Apply(m_idx))))
+                        v.on_key(.Escape,ui.Mods {},.Bot(at,stamp,.Mention(.Dismiss)))
+                    } else if !slash_matches.is_empty() {
+                        let s_idx = slash_matches[b.trigger_cursor % slash_matches.len()]
+                        v.on_key(.Up,ui.Mods {},.Bot(at,stamp,.SlashSkill(.Step(-1))))
+                        v.on_key(.Down,ui.Mods {},.Bot(at,stamp,.SlashSkill(.Step(1))))
+                        v.on_key(.Tab,ui.Mods {},.Bot(at,stamp,.SlashSkill(.Apply(s_idx))))
+                        v.on_key(.Escape,ui.Mods {},.Bot(at,stamp,.SlashSkill(.Dismiss)))
+                    } else if suggest_visible(s,b,terminal) && suggest_current(b).is_some() {
+                        v.on_key(.Tab,ui.Mods {},.Bot(at,stamp,.Suggest(.Accept)))
+                    }
+                    v.on_key(.Enter,ui.Mods {},.Bot(at,stamp,.InsertText("\n")))
+                    v.on_key(.Enter,ui.Mods {shift:true},.Bot(at,stamp,.InsertText("\n")))
+                    v.on_key(.Enter,ui.Mods {cmd:true},.Bot(at,stamp,.Submit(b.revision)))
+                } else if active && !terminal && ob_queue_can_park(b) && b.stage != .Stopping {
+                    let mention_matches = ob_mention_matches_for_state(s)
+                    let slash_matches = ob_slash_matches_for_state(s)
+                    if !mention_matches.is_empty() {
+                        let m_idx = mention_matches[b.trigger_cursor % mention_matches.len()]
+                        v.on_key(.Up,ui.Mods {},.Bot(at,stamp,.Mention(.Step(-1))))
+                        v.on_key(.Down,ui.Mods {},.Bot(at,stamp,.Mention(.Step(1))))
+                        v.on_key(.Tab,ui.Mods {},.Bot(at,stamp,.Mention(.Apply(m_idx))))
+                        v.on_key(.Escape,ui.Mods {},.Bot(at,stamp,.Mention(.Dismiss)))
+                    } else if !slash_matches.is_empty() {
+                        let s_idx = slash_matches[b.trigger_cursor % slash_matches.len()]
+                        v.on_key(.Up,ui.Mods {},.Bot(at,stamp,.SlashSkill(.Step(-1))))
+                        v.on_key(.Down,ui.Mods {},.Bot(at,stamp,.SlashSkill(.Step(1))))
+                        v.on_key(.Tab,ui.Mods {},.Bot(at,stamp,.SlashSkill(.Apply(s_idx))))
+                        v.on_key(.Escape,ui.Mods {},.Bot(at,stamp,.SlashSkill(.Dismiss)))
+                    }
+                    v.on_key(.Enter,ui.Mods {},.Bot(at,stamp,.InsertText("\n")))
+                    v.on_key(.Enter,ui.Mods {shift:true},.Bot(at,stamp,.InsertText("\n")))
+                    v.on_key(.Enter,ui.Mods {cmd:true},.Bot(at,stamp,.Queue(.Park(b.revision))))
+                }
+                if wrapped {draft_lines(mut v,s,rows,reading_font,top,count,step,editor.selection,caret,line)}
+            }
+        }
+        v.row("buttons",ui.Box {align:.Center,gap:5.0}) { mut v =>
+            if !terminal && !active && picker_eligible(s) && !b.picker.open && s.branch.mode == .Closed && b.attachment.data.is_empty() {
+                let op=Msg.Bot(at,stamp,.PickContext(b.picker_epoch,.Open))
+                v.key(.Char(107u32),ui.Mods {cmd:true},op.clone())
+                // Exact integer size, so hiding this control cannot move Send by a float step.
+                let narrow = small || width<740.0
+                v.button_box("context",if narrow {"+ Chats"} else {"+ Context"},.Fixed(if narrow {66.0} else {78.0}),.Fixed(26.0),composer_ghost_style(mut v,false,false,true),move op)
+            }
+            if !terminal && !active && b.route == .Codex && !b.sample_check && !b.picker.open && s.branch.mode == .Closed && b.pending_images.len() < UPLOAD_MAX_IMAGES {
+                let img_op = Msg.Bot(at,stamp,.PickImage)
+                let img_label = if b.pending_images.is_empty() {"+ Image"} else {"Image · ${b.pending_images.len()}"}
+                v.button_styled("upload-image",img_label,composer_ghost_style(mut v,!b.pending_images.is_empty()),move img_op)
+                v.describe(0u8,"Attach PNG, JPEG, WebP, or HEIC images (up to 4) to send with this message")
+            }
+            if !terminal && !active && s.fleet_session && !quick_chat(b) && !b.picker.open && s.branch.mode == .Closed && (!s.saved_prompts.is_empty() || s.prompts_save_failed) {
+                v.button_styled("prompts",if s.prompts_save_failed {"Prompts !"} else {"Prompts"},composer_ghost_style(mut v,false,s.prompts_save_failed),branch_msg(s,.OpenPrompts))
+                v.describe(0u8,if s.prompts_save_failed {"Reusable prompts failed to save. Open to retry."} else {"Insert a saved reusable prompt without sending"})
+            }
+            if !terminal && !active && team_picker_eligible(s) && !b.picker.open && s.branch.mode == .Closed {
+                let lit=b.team_open || !b.team_picks.is_empty()
+                let team_label=if b.team_picks.is_empty() {"+ Team"} else {"Team · ${b.team_picks.len()}"}
+                v.button_styled("team",team_label,composer_ghost_style(mut v,lit),.Bot(at,stamp,.Team(.ToggleOpen)))
+                v.describe(0u8,"Select up to 6 teammates (parallel waves of 3) to consult before ${b.name} replies")
+            }
+            let has_attach_tools = !terminal && !active && !b.picker.open && s.branch.mode == .Closed && ((picker_eligible(s) && b.attachment.data.is_empty()) || (b.route == .Codex && !b.sample_check && b.pending_images.len() < UPLOAD_MAX_IMAGES) || team_picker_eligible(s))
+            if has_attach_tools {
+                v.rect("status-sep",ui.Box {w:.Fixed(1.0),h:.Fixed(13.0),style:surface(mut v,LINE,0.0)})
+                v.decorative()
+            }
+            let preview = s.fleet_session && usage_available(b) && !terminal && !active && !b.usage_open && !b.status_open && v.is_hovered(usage_button())
+            let shown_status = if !active && !terminal && !b.effort_feedback.is_empty() {b.effort_feedback.clone()} else {status.clone()}
+            // A compact footer shortens the idle connection text. The status toggle stays.
+            let idle_codex = small && !active && !terminal && !b.status_open && b.effort_feedback.is_empty() && shown_status == "Connected to Codex"
+            if local_toggle {local_status_button(mut v,b,if preview {usage_context(b.usage)} else if idle_codex {"Codex"} else {shown_status.clone()},small,at,stamp)}
+            else if inline_recovery(s) {v.text("status",if b.draft.is_empty() {"Kept in this window"} else {"Draft kept in this window"},quiet)}
+            else {v.text("status",shown_status,if b.stage == .Failed { attention } else { quiet })}
+            v.space()
+            if !terminal && b.route == .Codex && b.opened && !b.sample_check && (!small || (s.fleet_session && width >= 640.0)) && s.daily_enabled {
+                let fine = v.style(ui.Style {font:font(12.0,false),color:.Some(rgb(MUTED))})
+                if !active && b.stage == .Completed && b.think_total_ms > 0 {
+                    let thought = think_done_label(b.think_total_ms)
+                    if !thought.is_empty() {v.text("thought",thought,fine)}
+                }
+                let choice = daily_selection(b.config)
+                let shown = fit(mut v,choice,if small {138.0} else if width >= 900.0 {230.0} else {183.0},12.5,false)
+                if width >= 900.0 && bot_can_send(b) {
+                    v.text("send-hint","⌘↵ to send",fine)
+                } else if width >= 900.0 && active && ob_queue_can_park(b) && b.stage != .Stopping {
+                    v.text("queue-hint","⌘↵ to queue",fine)
+                }
+                let can_pick_model = !active && !bot_starting(b) && (!b.catalog.models.is_empty() || effort_supported_for_bot(b).len() > 1)
+                let mp_open = b.model_picker_open && can_pick_model
+                let model_pill = v.style(ui.Style {
+                    bg:.Some(rgb(if mp_open { OB_PROGRESS_BG } else { OB_CARD_SURFACE })),
+                    hover_bg:.Some(rgb(if can_pick_model { WASH } else { OB_CARD_SURFACE })),
+                    pressed_bg:.Some(rgb(if can_pick_model { ACTIVE } else { OB_CARD_SURFACE })),
+                    border_w:1.0,border:.Some(rgb(if mp_open { OB_PROGRESS_BORDER } else { LINE })),
+                    color:.Some(rgb(if mp_open { OB_PROGRESS_FG } else { BODY })),font:ui.Font.sized(12.0,CHROME_MEDIUM),
+                    radius:7.0,pad:ui.Insets.xy(8.5,4.0)
+                })
+                if can_pick_model {
+                    v.button_styled("model","${shown} ▾",model_pill,.Bot(at,stamp,.ModelPicker(.Toggle)))
+                    v.describe(0u8,"${choice} · Click to pick model and reasoning effort, or press Shift Up/Down")
+                } else {
+                    v.button_styled("model",shown,model_pill,.Locked)
+                    v.describe(ui.DISABLED,choice)
+                }
+            }
+            if usage_available(b) {usage_meter(mut v,b,at,stamp,s.instant_ink)}
+            if active || b.stage == .Connecting || bot_starting(b) {
+                if ob_queue_can_park(b) && b.stage != .Stopping {
+                    let queue_style = v.style(ui.Style {bg:.Some(rgb(OB_PROGRESS_BG)),color:.Some(rgb(OB_PROGRESS_FG)),hover_bg:.Some(rgb(0xdce8ff)),
+                        pressed_bg:.Some(rgb(0xc7dafc)),radius:15.0,font:ui.Font.aligned(12.5,CHROME_SEMIBOLD,.Center)})
+                    v.button_box("queue","Queue",.Fixed(64.0),.Fixed(30.0),queue_style,.Bot(at,stamp,.Queue(.Park(b.revision))))
+                    v.describe(0u8,"Queue this follow-up message to send when the current reply finishes (Command Return)")
+                }
+                if b.stage != .Stopping {
+                    let label = if b.stage == .Connecting || bot_starting(b) { "Cancel" } else { "Stop" }
+                    let stop = v.style(ui.Style {bg:.Some(rgb(WASH)),color:.Some(rgb(INK)),hover_bg:.Some(rgb(ACTIVE)),
+                        pressed_bg:.Some(rgb(LINE)),radius:15.0,font:ui.Font.aligned(12.5,CHROME_SEMIBOLD,.Center)})
+                    v.button_box("stop",label,.Fixed(composer_send_width(b.route == .Preview,small)),.Fixed(30.0),stop,.Bot(at,stamp,.Stop))
+                    v.describe(0u8,"Stop this request (Escape)")
+                } else {v.spacer("stopping",.Fixed(composer_send_width(b.route == .Preview,small)),.Fixed(30.0))}
+            } else if !terminal {
+                let available = bot_can_send(b)
+                let label = if b.route == .Preview { "Send sample" } else { "Send" }
+                composer_send(mut v,"send",label,available,.Bot(at,stamp,.Submit(b.revision)),small)
+                if !available { v.describe(ui.DISABLED,if b.picker.open {"Finish reviewing context first"} else if b.missing_thread {"Reattach or remove the missing thread"} else {"Type a message to send"}) }
+                else if b.route == .Codex { v.describe(0u8,"Send this text to Codex using your ChatGPT subscription. Return for a new line. Command Return to send") }
+                else { v.describe(0u8,"Send this message. Return for a new line. Command Return to send") }
+            } else if inline_recovery(s) && tab_navigable(s) && s.parked.len()<4 {
+                v.button_styled("back","Browse bots",secondary,.Tabs(stamp,.Home))
+                v.describe(0u8,"Keep this conversation open and browse bots")
+            } else if tab_uncertain(b) && tab_navigable(s) && s.parked.len()<4 {
+                v.button_styled("back","Keep open in Inbox",secondary,.Inbox(stamp,.Show))
+                v.describe(0u8,"Keep this chat and draft open in Inbox without resending")
+            } else if tab_uncertain(b) {
+                v.text("held",if s.parked.len()>=4 {"Switch tabs · Inbox full"} else {"Chat held · Check status"},quiet)
+            } else { v.button_styled("back",if quick_chat(b) {"End quick ask"} else {"Back to desk"},secondary,.Bot(at,stamp,.Leave)) }
+        }
+    }
+}

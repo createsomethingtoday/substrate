@@ -1,0 +1,32 @@
+namespace substrate
+
+test "saved search keeps the first matching question or reply per chat in archive order" {
+    let a = archive_example()
+    a.key = "fleet/kata"
+    a.revision = 42
+    a.chats[0].lines[0].body = "AnSwEr this?"
+    a.chats.push(FleetRecordChat {id:output_digest("other"),lines:[
+        Line {id:1,body:"Where?"},Line {id:2,parent:1,author:"Kata",body:"Unanswered."}
+    ]})
+    let hits:Vec<SavedHit> = []
+    saved_lookup(mut hits,3,a,"answer")
+    assert hits.len() == 2
+    assert hits[0].index == 3 && hits[0].key == a.key && hits[0].revision == 42
+    assert hits[0].id == a.chats[0].id && hits[0].line == 0 && hits[0].excerpt == "AnSwEr this?"
+    assert hits[1].id == a.chats[1].id && hits[1].line == 1 && hits[1].excerpt == "Unanswered."
+}
+
+test "saved search bounds a deep UTF-8 excerpt and preserves the complete match" {
+    let a = archive_example()
+    let pad = std.text.repeat("🌱",100)
+    let word = std.text.repeat("X",120)
+    a.chats[0].lines[1].body = "${pad}${word}${pad}"
+    let hits:Vec<SavedHit> = []
+    saved_lookup(mut hits,0,a,"")
+    saved_lookup(mut hits,0,a,std.text.repeat("x",121))
+    saved_lookup(mut hits,0,a,"kata")
+    assert hits.is_empty()
+    saved_lookup(mut hits,0,a,std.text.repeat("x",120))
+    assert hits.len() == 1 && hits[0].line == 1
+    assert hits[0].excerpt.len() <= 220 && hits[0].excerpt.contains("🌱${word}🌱")
+}

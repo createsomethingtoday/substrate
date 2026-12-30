@@ -1,0 +1,104 @@
+namespace substrate
+
+fn wf_provider_name(service:str)->str {
+    match service {
+        "zendesk"=>"Zendesk"
+        "runlayer"=>"Runlayer"
+        "cloudflare"=>"Cloudflare"
+        "github"=>"GitHub"
+        "composio"=>"Composio"
+        "templates"=>"Template Review"
+        _=>""
+    }
+}
+fn wf_capability(service:str)->str {
+    match service {
+        "zendesk"=>"Status of a ticket you specify"
+        "runlayer"=>"Tool count on the first page"
+        "cloudflare"=>"Cloudflare account names"
+        "github"=>"Webflow organization membership"
+        "composio"=>"Connected toolkit names"
+        "templates"=>"Health and version hold checks"
+        _=>""
+    }
+}
+
+fn wf_revoke_confirm(m:SpaceProfile,service:str)->bool needs {ConnectorPrompt,std.Unsafe} {
+    let keys=[ConnectorPrompt.title().read(),ConnectorPrompt.message().read(),ConnectorPrompt.accept().read(),ConnectorPrompt.dismiss().read()]
+    let title=prompt_string("Remove ${wf_provider_name(service)} access for ${m.name}?")
+    let msg=prompt_string("Remove this profile’s credential from this Mac. The provider token remains active until revoked with the provider.")
+    let cancel=prompt_string("Cancel")
+    let remove=prompt_string("Remove from Mac")
+    defer {for ref in [title,msg,cancel,remove] {if ref!=0 {ConnectorPrompt.drop_ref(ref)}}}
+    for ref in [title,msg,cancel,remove] {if ref==0 {return false}}
+    let values=[title,msg,cancel,remove]
+    let opts=ConnectorPrompt.dictionary_create(0,keys,values,4,0,0)
+    if opts==0 {return false}
+    defer ConnectorPrompt.drop_ref(opts)
+    let err=0i32
+    let note=ConnectorPrompt.create(0,60.0,1u64,mut err,opts)
+    if note==0 {return false}
+    defer ConnectorPrompt.drop_ref(note)
+    let flags=3u64
+    if err!=0 || ConnectorPrompt.receive(note,61.0,mut flags)!=0 {let _=ConnectorPrompt.cancel(note);return false}
+    (flags & 3u64)==1u64
+}
+
+fn wf_manage_target(home:str,owner:str,service:str)->Option<SpaceProfile> needs {std.sys.Fs} {
+    if !bundle_home_valid(home) || !profile_uuid(owner) {return .None}
+    let root=wf_folder(home)
+    if (try {std.sys.Fs.resolve(root)?!=root} catch {_=>true}) {return .None}
+    let .Some(copy)=wf_read(root) else {return .None}
+    let .Some(view)=wf_profiles(copy) else {return .None}
+    for m in view.members {
+        if m.id==owner && wf_vault_address(m,service).is_some() {return .Some(m.clone())}
+    }
+    .None
+}
+
+fn wf_manage_allowed(op:str,saved:bool)->bool {
+    op=="status" || (if saved {op=="check" || op=="replace" || op=="remove"} else {op=="add"})
+}
+
+fn wf_manage(home:str,owner:str,service:str,op:str)->(bool,str)
+    needs {std.sys.Fs,std.sys.Process,std.sys.Clock,FleetKeychain,ConnectorPrompt,std.Unsafe} {
+    let .Some(m)=wf_manage_target(home,owner,service) else {return (false,"No matching profile grant route.")}
+    if !wf_manage_allowed(op,true) && !wf_manage_allowed(op,false) {return (false,"Unknown grant action.")}
+    let root=wf_folder(home)
+    let lock="${root}/grant-${owner}-${service}.lock"
+    try {std.sys.Fs.create_dir_mode(lock,448u32)?} catch {_=>return (false,"Grant busy or folder unavailable. Check again.")}
+    defer {let _=try std.sys.Fs.remove_tree(lock)}
+    let .Some((name,account))=wf_vault_address(m,service) else {return (false,"Invalid scope.")}
+    let .Some(old)=wf_vault_observe(name,account) else {return (false,"Keychain unavailable. Check access on this Mac.")}
+    let saved= !old.is_empty()
+    if !wf_manage_allowed(op,saved) {return (false,if saved {"Already saved. Use Replace."} else {"No saved credential. Use Add."})}
+    if op=="status" {return (true,if saved {"Saved on this Mac. Live access unchecked."} else {"No credential saved on this Mac."})}
+    let token=""
+    if op=="remove" {
+        if !wf_revoke_confirm(m,service) {return (false,"Cancelled. No change.")}
+    } else {
+        if op=="check" {token=old.clone()}
+        else {
+            let verb=if saved {"replace"} else {"save"}
+            let .Some(input)=private_prompt("Substrate · ${wf_provider_name(service)} for ${m.name}",
+                "Use a Webflow read-only token. Verify access and ${verb} this profile’s credential in Keychain. Scope: ${wf_capability(service)}.",if saved {"Verify and Replace"} else {"Verify and Save"},false) else {return (false,"Cancelled. No change.")}
+            token=input.password.clone()
+        }
+        if !wf_vault_valid(service,token) || !wf_verify_candidate(m,service,token) {return (false,"Verification failed. No change.")}
+    }
+    let .Some(current)=wf_manage_target(home,owner,service) else {return (false,"Profile unavailable. No change.")}
+    if std.json.encode(current)!=std.json.encode(m) {return (false,"Assignment changed. Reopen this profile.")}
+    if op=="check" {
+        if wf_vault_get(m,service)!=.Some(old.clone()) {return (false,"Credential changed. Check again.")}
+        return (true,"Read access verified for this profile.")
+    }
+    if !wf_vault_change(m,service,old,token) {return (false,"Change unconfirmed. Check status before retrying.")}
+    (true,if op=="remove" {"Removed from this Mac."} else {"Read verified and saved in Keychain."})
+}
+
+fn wf_manage_cli(home:str,owner:str,service:str,op:str,panel:bool)->u8
+    needs {std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Stdio,FleetKeychain,ConnectorPrompt,std.Unsafe} {
+    let (ok,note)=wf_manage(home,owner,service,op)
+    try {up_print(note)?} catch {_=>return 2}
+    if ok || panel {0u8} else {1u8}
+}

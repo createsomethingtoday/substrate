@@ -1,0 +1,104 @@
+namespace substrate
+
+// One read slot is independent of the four writer slots. Each tick sends
+// at most one bootstrap record or consumes at most one nonblocking read.
+const HISTORY_TOTAL_NS: u64 = 45_000_000_000
+const HISTORY_IDLE_NS: u64 = 5_000_000_000
+
+fn launch_history(mut pool: Vec<Worker>, mut s: State, exe: str, now: u64, wall: i64) needs { std.sys.Process } {
+    let at = s.history.at
+    if current(s.desk) != at { close_history(mut s); return }
+    let c = s.desk.spaces[at.space].chats[at.chat]
+    if active_chat(c) || c.pending > 0 || !has_thread(c) || history_thread(c) != s.history.reader.thread ||
+       !valid_links(c,at) { fail_history(mut s,.Changed); return }
+    if exe.is_empty() || pool.len() > TURN_LIMIT { fail_history(mut s,.Source); return }
+    s.history.upload = history_snapshot(c)
+    let seed = HistorySeed { thread: s.history.reader.thread.clone(), count: s.history.upload.len(),
+        fixture: c.archive.is_some(), mode: s.history.mode.clone() }
+    let cmd = std.sys.command(exe)
+    cmd.args.push("--codex-history")
+    cmd.cwd = "/"
+    cmd.env = .Some([])
+    cmd.timeout_ns = HISTORY_TOTAL_NS + HISTORY_IDLE_NS
+    let options = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let child = try { std.sys.spawn_io(cmd,options)? } catch { _ => { fail_history(mut s,.Source); return } }
+    if !send_line(mut child,std.json.encode(seed)) {
+        child.abort()
+        fail_history(mut s,.Source)
+        return
+    }
+    pool.push(Worker { at, run: "history_${s.history.token}", history_token: s.history.token,
+        provider: .Codex, rpc: CodexClient { prompt: "" }, child: move child, activity: now, wall_activity: wall,
+        began: now, wall_began: wall })
+    s.history.stage = .Reading
+    s.refresh = true
+}
+
+// There can be no second response before the next client request. Check
+// the whole buffer before sending anything, including the initialized pair.
+fn history_bytes(mut r: HistoryReader, mut buffer: Vec<u8>, bytes: [u8]) -> Vec<str> {
+    if r.phase == .Done || r.phase == .Failed { return history_failure(mut r,.Shape) }
+    for i in 0..bytes.len() {
+        if bytes[i] == 10 {
+            if i+1 != bytes.len() { return history_failure(mut r,.Shape) }
+            let line = try { std.text.from_utf8(buffer)? } catch { _ => return history_failure(mut r,.Shape) }
+            buffer.clear()
+            return history_receive(mut r,line)
+        }
+        if buffer.len() >= WIRE_LIMIT-1 { return history_failure(mut r,.Limit) }
+        buffer.push(bytes[i])
+    }
+    []
+}
+
+fn poll_history(mut w: Worker, mut s: State, now: u64, wall: i64) -> bool needs { std.sys.Process } {
+    if s.history.stage != .Reading || w.history_token != s.history.token || w.at != s.history.at { return false }
+    if w.at != current(s.desk) { close_history(mut s); return false }
+    if elapsed(now,w.began,wall,w.wall_began,HISTORY_TOTAL_NS) ||
+       elapsed(now,w.activity,wall,w.wall_activity,HISTORY_IDLE_NS) {
+        fail_history(mut s,.Timeout)
+        return false
+    }
+    let n = s.history.sent
+    if n <= s.history.upload.len() {
+        let line = if n == s.history.upload.len() { CODEX_INIT.clone() } else { history_upload(s.history.upload[n]) }
+        if line.len() >= WIRE_LIMIT { fail_history(mut s,.Limit); return false }
+        if !send_line(mut w.child,line) { fail_history(mut s,.Source); return false }
+        s.history.sent += 1
+        w.activity = now
+        w.wall_activity = wall
+        return true
+    }
+    if !w.eof {
+        let bytes = std.bytes.Bytes.new()
+        let nread = try { w.child.read_stdout_within(mut bytes,0)? } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => return true
+            _ => { fail_history(mut s,.Source); return false }
+        }
+        if nread > 0 {
+            let writes = history_bytes(mut s.history.reader,mut w.buffer,bytes.view_of())
+            if s.history.reader.phase == .Failed {
+                let issue = s.history.reader.issue
+                fail_history(mut s,issue)
+                return false
+            }
+            for line in writes {
+                if !send_line(mut w.child,line) { fail_history(mut s,.Source); return false }
+            }
+            if s.history.reader.phase == .Done { w.child.close_stdin() }
+            if w.buffer.is_empty() {
+                w.activity = now
+                w.wall_activity = wall
+                s.refresh = true
+            }
+            return true
+        }
+        w.eof = true
+    }
+    if !w.buffer.is_empty() || s.history.reader.phase != .Done { fail_history(mut s,.Shape); return false }
+    let status = try { w.child.try_wait()? } catch { _ => { fail_history(mut s,.Source); return false } }
+    let .Some(code) = status else { return true }
+    if code != .Code(0u8) { fail_history(mut s,.Source); return false }
+    preview_history(mut s)
+    false
+}

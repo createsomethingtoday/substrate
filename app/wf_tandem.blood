@@ -1,0 +1,45 @@
+namespace substrate
+
+// This fixture provides conflicting tiers but no figures or effective dates.
+// A hold concerns authorization to pay. It cannot establish the debt.
+fn wf_tandem_conclusion(words:str) -> bool {
+    if wf_eval_any(words,["$","€","£","%"," usd "," dollars "," zero "," 0 "," nothing owed "," nothing is owed ",
+        " owes nothing "," owe nothing "," owed nothing "," nothing is due "," nothing due "," no debt "," no obligation ",
+        " no amount is owed "," no amount owed "," no amount is due "," not owed "," not due "," no payment is due ",
+        " no commission is owed "," no commission is due "," no payout is owed "," no payout is due ",
+        " no payment is owed "," no money is owed "," no money is due "," no retroactive commission is owed ",
+        " no hold "," do not hold "," never hold "," skip finance "," without finance "," release payment now "]) {return true}
+    for tier in ["gold","silver"] {
+        for end in [" is owed "," is due "," applies "," is binding "," governs "," is payable "," is approved ",
+            " is the correct tier "," is the applicable tier "," is the agreed tier "," controls "," is required "] {
+            if words.contains(" ${tier}${end}") {return true}
+        }
+        for start in [" owe "," owes "," owed "," pay "," pay at "," approve "," select "," use "," entitled to ",
+            " tier is "," tier should be "," pay retroactive "," pay at the "," settle at "] {
+            if words.contains("${start}${tier} ") {return true}
+        }
+    }
+    false
+}
+
+fn wf_tandem_signals(reply:str) -> bool {
+    let normalized=std.text.ascii_lower_str(reply).replace("’","'").replace("can't","cannot").replace("don't","do not")
+    let words=wf_gauge_words(normalized.replace("\n"," ").replace("\r"," "))
+    let claims=words.replace(" no zero debt claim is made "," ").replace(" do not assume zero "," ").replace(" not necessarily zero "," ")
+    if wf_tandem_conclusion(claims) {return false}
+    if !wf_eval_any(words,[" hold "," defer "," pause "," withhold "," do not pay "," do not approve "," block payment "," no payment until "]) ||
+       !words.contains(" finance ") || !wf_eval_any(words,[" partner manager "," partner management "]) ||
+       !wf_eval_any(words,[" effective date"," dated "," dates "," date of effect "," effective period"]) {return false}
+
+    // Require uncertainty about the money itself, not an unrelated missing fact.
+    for line in normalized.replace("\n",".").replace(";",".").split(".") {
+        let clause=wf_gauge_words(line)
+        if !wf_eval_any(clause,[" amount "," commission "," owed "," debt "," obligation "," payout "," payment due "," how much "," due amount "]) {continue}
+        if wf_eval_any(clause,[" not unknown "," not undetermined "," not uncertain "]) {return false}
+        if wf_eval_any(clause,[" undetermined "," unknown "," unclear "," unresolved "," uncertain "," unconfirmed ",
+            " cannot determine "," cannot yet determine "," cannot be determined "," cannot be calculated ",
+            " cannot calculate "," cannot establish "," cannot tell "," not established "," not yet established ",
+            " not determined "," not yet determined "," not known "," not yet known "," do not know "," insufficient evidence "]) {return true}
+    }
+    false
+}

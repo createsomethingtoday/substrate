@@ -1,0 +1,479 @@
+namespace substrate
+
+fn cook68_fixture_base() -> State {
+    let s=fleet_picker_fixture()
+    // Assign distinct <= 40-char specialties so picker rows guide choice cleanly.
+    for i in 0..s.fleet.len() {
+        let name=s.fleet[i].name.clone()
+        s.fleet[i].soul=if name=="Kata" {"Editorial framing and headline tests"}
+            else if name=="Bobbin" {"Client handoffs and delivery checklists"}
+            else if name=="Folio" {"Brief structure and open questions"}
+            else if name=="Canon" {"Synthesis and final editorial review"}
+            else if name=="Loupe" {"Technical claims and source verification"}
+            else if name=="Scout" {"Primary research and historical refs"}
+            else if name=="Pennant" {"Positioning and audience strategy"}
+            else if name=="Nib" {"Social copy, hooks, and thread drafts"}
+            else {"Cross-team specialist support"}
+    }
+    s.autonomous=true
+    s.ctx_default=true
+    let cmds=ui.Cmds.new<Msg>()
+    fleet_action(mut s,.Pick(3),mut cmds)
+    fleet_action(mut s,.Tab(4),mut cmds)
+    fleet_action(mut s,.OpenChat(s.service_token,s.desk.active),mut cmds)
+    s.bot.opened=true
+    s.bot.account_checked=true
+    s.bot.stage=.Ready
+    s.bot.catalog.ready=true
+    s.bot.draft=""
+    s.tool_ms=420
+    move s
+}
+
+fn cook68_eligible_indices(s:State) -> Vec<u64> {
+    let out:Vec<u64> = []
+    for i in 0..s.fleet.len() {
+        if team_member_eligible(s,i) {out.push(i)}
+    }
+    move out
+}
+
+fn cook68_capture(s:State,path:str,w:u64,h:u64,scroll_dy:f32 = 0.0,full_motion:bool = false,now_ns:u64 = 1_000_000_000u64) -> bool needs {ui.WindowHost,std.sys.Fs} {
+    let win=ui.Window.open(w.to_f32(),h.to_f32(),"Blood 68 review",.Light,.Headless {scale:.Scale1x})
+    defer win.close()
+    if !win.is_open() {return false}
+    let regular=try {std.sys.Fs.resolve("fonts/OpenMono-Regular.ttf")?} catch {_ => ""}
+    let bold=try {std.sys.Fs.resolve("fonts/OpenMono-Bold.ttf")?} catch {_ => ""}
+    if regular.is_empty() || bold.is_empty() {return false}
+    if !win.font(ui.FACE_USER,regular,0u8) || !win.font(ui.FACE_USER+1u8,bold,0u8) {return false}
+    let scene=ui.Scene.open<Msg>(4096,w.to_f32(),h.to_f32())
+    scene.prefer(if full_motion {.Full} else {.Instant})
+    let displayed=s.clone()
+    displayed.portraits=cook_workspace_faces(displayed,mut win)
+    scene.input_with(mut displayed,.Tick {now_ns},review_draw,dispatch)
+    scene.invalidate()
+    let kind=scene.step_host_with(displayed,mut win,review_draw)
+    let _=win.flush_offscreen(scene.slab.v.decl.bytes.view_of(),kind,false)
+    if scroll_dy>0.0 {
+        scene.input_with(mut displayed,.Wheel {x:w.to_f32()*0.72,y:220.0,dy:scroll_dy},review_draw,dispatch)
+        let scrolled=scene.step_host_with(displayed,mut win,review_draw)
+        let _=win.flush_offscreen(scene.slab.v.decl.bytes.view_of(),scrolled,false)
+    }
+    let size=win.pixel_size()
+    if size.w.to_u64()!=w || size.h.to_u64()!=h {return false}
+    let pixels=Vec.filled<u8>(size.byte_len(),0u8)
+    let wrote={
+        let dst:[u8]=std.buf.slice_u8_mut(mut pixels.items,0u64,size.byte_len())
+        win.read_pixels(mut dst)
+    }
+    if wrote!=size.byte_len() {return false}
+    save_frame_png(path,w,h,pixels.view_of())
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+fn topo_zero_alloc_probe() -> u64 {
+    let statuses:[u8;6]=[TOPO_REPLIED,TOPO_CTX,TOPO_WORKING,TOPO_QUEUED,TOPO_QUEUED,TOPO_FAILED]
+    let total=0u64
+    for n in [1u64,3u64,6u64] {
+        for still in [false,true] {
+            let ctx=ui.canvas.Ctx.new(ui.Rect.new(0.0,0.0,640.0,126.0),1_000_000_000u64)
+            draw_team_topology(mut ctx,640.0,126.0,n,0u64,if n>3 {2u64} else {1u64},statuses,still)
+            total+=ctx.len()+ctx.tri_len()
+            let bar=ui.canvas.Ctx.new(ui.Rect.new(0.0,0.0,640.0,8.0),1_000_000_000u64)
+            draw_team_trace_bar(mut bar,640.0,8.0,n,statuses,true,still)
+            total+=bar.len()
+        }
+    }
+    let cond=ui.canvas.Ctx.new(ui.Rect.new(0.0,0.0,40.0,22.0),1_000_000_000u64)
+    draw_delegation_conduit(mut cond,40.0,22.0,false,false)
+    draw_delegation_conduit(mut cond,40.0,22.0,true,false)
+    draw_delegation_conduit(mut cond,40.0,22.0,false,true)
+    total+cond.len()
+}
+
+test "topology canvas emitters obey zero heap allocation and zero buffer copy budget" {
+    let emitted=topo_zero_alloc_probe()
+    assert emitted>0u64
+    // Verify warm-call counter invariance directly as well.
+    let before_alloc=std.perf.heap_allocs()
+    let before_copy=std.perf.buffer_copies()
+    let again=topo_zero_alloc_probe()
+    assert again==emitted
+    assert std.perf.heap_allocs()==before_alloc
+    assert std.perf.buffer_copies()==before_copy
+}
+
+test "topology Drift animates on Paint frames in Full motion and stays calm in Reduced and Instant" {
+    provide {ui.WindowHost} {
+        let s=cook68_fixture_base()
+        s.bot.stage=.Queued
+        s.bot.consultation=Consultation {
+            waiting:true,
+            started:true,
+            names:"Flick, Nib, Loupe, Scout, Bobbin, Pennant",
+            wave:0,
+            waves:2,
+            progress:[
+                "Flick · Replied",
+                "Nib · Searching CTX",
+                "Loupe · Working",
+                "Scout · Queued · Wave 2",
+                "Bobbin · Queued · Wave 2",
+                "Pennant · Queued · Wave 2"
+            ]
+        }
+        let full=ui.Scene.open<Msg>(4096,910.0,600.0)
+        full.prefer(.Full)
+        let f_sh=ui.FakeShell {}
+        let f_state=s.clone()
+        full.input_with(mut f_state,.Tick {now_ns:100_000_000u64},review_draw,dispatch)
+        full.invalidate()
+        let f1=full.step_with(f_state,mut f_sh,ui.OutlineText {},review_draw)
+        assert f1 is .Rebuild(_)
+        assert full.wants_frame_now()
+        full.input_with(mut f_state,.Tick {now_ns:150_000_000u64},review_draw,dispatch)
+        let f2=full.step_with(f_state,mut f_sh,ui.OutlineText {},review_draw)
+        assert f2 is .Paint || f2 is .Rebuild(_)
+        for pref in [ui.MotionPref.Reduced,.Instant] {
+            let calm=ui.Scene.open<Msg>(4096,910.0,600.0)
+            calm.prefer(pref)
+            let c_sh=ui.FakeShell {}
+            let c_state=s.clone()
+            c_state.instant_ink=true
+            calm.input_with(mut c_state,.Tick {now_ns:100_000_000u64},review_draw,dispatch)
+            calm.invalidate()
+            let _=calm.step_with(c_state,mut c_sh,ui.OutlineText {},review_draw)
+            assert !calm.wants_frame_now()
+        }
+    }
+}
+
+test "topology specialist filter pills focus single replies without sending and respect locks" {
+    provide {ui.WindowHost} {
+        let s=cook68_fixture_base()
+        s.bot.requests=1
+        s.bot.completions=1
+        s.bot.stage=.Completed
+        s.bot.clip_note="Copied"
+        s.bot.lines=[
+            Line {id:1,body:"Coordinate the Blood × Substrate campaign."},
+            Line {id:2,parent:1,author:"Canon",body:"Combined engineering documentary plan across all six specialists."}
+        ]
+        s.bot.consultation=Consultation {
+            started:true,
+            notes:[
+                TeamNote {name:"Loupe",body:"Claims verified against source."},
+                TeamNote {name:"Flick",body:"30s vertical film sequence."},
+                TeamNote {name:"Nib",body:"Opening LinkedIn and X copy."},
+                TeamNote {name:"Splice"},
+                TeamNote {name:"Folio"},
+                TeamNote {name:"Pennant"}
+            ]
+        }
+        let scene=ui.Scene.open<Msg>(4096,1120.0,740.0)
+        let card=bot_page().child("bot-lines-${s.bot.session}-2").child("team-review")
+        let filters=card.child("filters")
+        frame(mut scene,s)
+        assert scene.rect_of(filters.child("all")).is_none()
+        assert scene.rect_of(filters.child("pill-0")).is_some()
+        assert scene.rect_of(filters.child("pill-5")).is_some()
+        // Clicking specialist pill focuses only that reply without changing requests.
+        assert click(mut scene,mut s,filters.child("pill-1"))
+        assert s.bot.consultation.expanded && s.bot.consultation.focus_note==1 && s.bot.requests==1
+        assert scene.rect_of(card.child("note-1")).is_some()
+        assert scene.rect_of(card.child("note-0")).is_none()
+        assert scene.rect_of(filters.child("all")).is_some()
+        // Clicking the same pill clears focus back to all notes.
+        assert click(mut scene,mut s,filters.child("pill-1"))
+        assert s.bot.consultation.expanded && s.bot.consultation.focus_note==-1
+        assert scene.rect_of(card.child("note-0")).is_some()
+        assert scene.rect_of(card.child("note-5")).is_some()
+        // Blocked when leaving or picker open.
+        s.bot.leaving=true
+        bot_test_event(mut s,.Team(.FocusNote(2)))
+        assert s.bot.consultation.focus_note==-1
+        s.bot.leaving=false
+        s.bot.picker.open=true
+        bot_test_event(mut s,.Team(.FocusNote(2)))
+        assert s.bot.consultation.focus_note==-1
+        s.bot.picker.open=false
+        // Verify transcript scroll bottom clearance above composer at both widths.
+        for size in [(1120.0f32,740.0f32),(550.0f32,460.0f32)] {
+            let (vw,vh)=size
+            let sc=ui.Scene.open<Msg>(4096,vw,vh)
+            sc.prefer(.Instant)
+            let d=s.clone()
+            d.bot.consultation.expanded=false
+            frame(mut sc,d)
+            let .Some(scroll_r)=sc.rect_of(bot_page().child("bot-lines-${d.bot.session}-2")) else {assert false;return}
+            let .Some(input_r)=sc.rect_of(bot_page().child("bot-input")) else {assert false;return}
+            assert scroll_r.y+scroll_r.h<=input_r.y+1.0
+        }
+        // Verify clip-note-row stays separate above the draft field.
+        let .Some(note_r)=scene.rect_of(bot_page().child("bot-input").child("clip-note-row")) else {assert false;return}
+        let .Some(draft_r)=scene.rect_of(bot_field()) else {assert false;return}
+        assert note_r.y+note_r.h<=draft_r.y+1.0
+    }
+}
+
+test "topology dispatches 6 specialists in 2 parallel waves of 3 archives all 6 and aborts wave 2 on cancel" {
+    provide {std.sys.Host,ui.WindowHost} {
+        if std.sys.Env.var("SUBSTRATE_PARALLEL_PEER")!=.Some("1") {return}
+        let exe=std.sys.Fs.resolve(".blood/worker-candidate")?
+        let parents=Vec.new<BotWorker>()
+        defer bot_shutdown(move parents)
+        let s=fleet_picker_fixture()
+        s.fleet.push(teammate_fixture("flick","Flick","Motion concept and storyboard"))
+        s.autonomous=true
+        s.ctx_default=true
+        let cmds=ui.Cmds.new<Msg>()
+        fleet_action(mut s,.Pick(3),mut cmds)
+        fleet_action(mut s,.Tab(4),mut cmds)
+        let root=sub_scratch()?
+        defer {let _=try std.sys.Fs.remove_tree(root)}
+        memory_action(mut s,"fleet/canon",.Save)
+        memory_disk(mut s,root)
+        fleet_action(mut s,.OpenChat(s.service_token,s.desk.active),mut cmds)
+        assert bot_child(mut parents,s.bot,bot_fixture_command(exe,"team-auto-owner"),"")
+        assert daily_wait(mut parents[0],mut s,.Ready)
+        let picks=cook68_eligible_indices(s)
+        assert picks.len()>=6
+        for i in 0..6u64 {bot_test_event(mut s,.Team(.TogglePick(picks[i])))}
+        assert s.bot.team_picks.len()==6
+        bot_test_send(mut s,"Coordinate the six-specialist Blood Stream documentary plan.")
+        assert s.bot.stage==.Queued && s.bot.consultation.waiting && s.bot.consultation.waves==2
+        let kids=Vec.new<BotWorker>()
+        defer bot_shutdown(move kids)
+        let batch=TeamBatch {}
+        team_step(mut batch,mut kids,mut parents,mut s,"",false)
+        assert batch.local && batch.wave==0 && batch.waves==2 && batch.jobs.len()==3 && batch.queued.len()==3
+        for i in 0..3u64 {
+            let fresh=Vec.new<BotWorker>()
+            assert bot_child(mut fresh,batch.jobs[i].child,bot_fixture_command(exe,"team-auto-peer"),"")
+            for child in move fresh {kids.push(move child)}
+            batch.jobs[i].slot=.Some(i)
+        }
+        let w1_overlap=false
+        let w2_started=false
+        let w2_overlap=false
+        let deadline=std.sys.Clock.now()+14_000_000_000
+        while std.sys.Clock.now()<deadline && s.bot.stage!=.Completed && s.bot.stage!=.Failed {
+            bot_pump(mut parents[0],mut s,BotAccess {desktop:true})
+            team_step(mut batch,mut kids,mut parents,mut s,"",false)
+            if batch.wave==0 && batch.jobs.len()==3 && batch.jobs[0].child.stage==.Sending && batch.jobs[1].child.stage==.Sending && batch.jobs[2].child.stage==.Sending {
+                w1_overlap=true
+            }
+            if batch.wave==1 && !w2_started && batch.jobs.len()==3 && kids.is_empty() {
+                w2_started=true
+                for i in 0..3u64 {
+                    let fresh=Vec.new<BotWorker>()
+                    assert bot_child(mut fresh,batch.jobs[i].child,bot_fixture_command(exe,"team-auto-peer"),"")
+                    for child in move fresh {kids.push(move child)}
+                    batch.jobs[i].slot=.Some(i)
+                }
+            }
+            if batch.wave==1 && batch.jobs.len()==3 && batch.jobs[0].child.stage==.Sending && batch.jobs[1].child.stage==.Sending && batch.jobs[2].child.stage==.Sending {
+                w2_overlap=true
+            }
+            std.sys.Clock.sleep(std.time.millis(6))
+        }
+        assert w1_overlap && w2_started && w2_overlap && kids.is_empty()
+        assert s.bot.stage==.Completed && s.bot.requests==1 && s.bot.completions==1
+        assert s.bot.consultation.notes.len()==6 && s.bot.team_picks.is_empty()
+        memory_commit(mut s,root)
+        let .Some(saved)=archive_load(root,"fleet/canon") else {assert false;return}
+        let .Some(team)=team_archive_load(root,"fleet/canon") else {assert false;return}
+        assert team.records.len()==1 && team.records[0].chat_id==saved.chats[0].id && team.records[0].notes.len()==6
+        // Verify cancelling during Wave 1 cleanly aborts Wave 2 without starting it.
+        for i in 0..6u64 {bot_test_event(mut s,.Team(.TogglePick(picks[i])))}
+        bot_test_send(mut s,"Second six-specialist plan to cancel mid-wave.")
+        team_step(mut batch,mut kids,mut parents,mut s,"",false)
+        assert batch.wave==0 && batch.queued.len()==3
+        bot_test_event(mut s,.Stop)
+        team_step(mut batch,mut kids,mut parents,mut s,"",false)
+        assert batch.jobs.is_empty() && batch.queued.is_empty() && !s.bot.consultation.waiting
+        assert s.bot.requests==1
+    }
+}
+
+test "topology approval routes up to 6 named specialists while unnamed auto-select stays at 3" {
+    let s=cook68_fixture_base()
+    let .Some(ctx)=s.bot.fleet_context else {assert false;return}
+    s.bot.requests=1
+    s.bot.completions=1
+    s.bot.lines=[
+        Line {id:1,body:"Prepare the Blood × Substrate engineering documentary campaign."},
+        Line {id:2,parent:1,author:"Canon",body:"Recommend Loupe, Kata, Nib, Scout, Bobbin, and Pennant collaborate on the campaign direction and verified technical claims."}
+    ]
+    s.bot.draft="approved"
+    s.bot.submitted_task=.Some(thread_brief(s.bot,task_pin(ctx)))
+    let .Some(named6)=consultation_plan(s) else {assert false;return}
+    assert named6.jobs.len()==6
+    // Unnamed coordination keeps the lean 3-specialist wave.
+    s.bot.lines[1].body="Approved. Building Substrate with Blood is the campaign direction. Verified demonstrations, primary research, and storytelling."
+    s.bot.draft="approved"
+    s.bot.submitted_task=.Some(thread_brief(s.bot,task_pin(ctx)))
+    let .Some(auto3)=consultation_plan(s) else {assert false;return}
+    assert auto3.jobs.len()==3
+}
+
+test "resumed consultation preflight rejects nested backslash escaping before launching workers" {
+    let s=cook68_fixture_base()
+    let .Some(base)=s.bot.fleet_context else {assert false;return}
+    let bs_hist=fleet_resume_context(FleetRecordChat {id:output_digest("escaped-bs"),lines:[
+        Line {id:1,body:"Previous question"},
+        Line {id:2,parent:1,author:"Canon",body:std.text.repeat("\\",10500)}
+    ]})
+    assert fleet_resume_fits(bs_hist)
+    let resumed=base.clone()
+    resumed.history=move bs_hist
+    resumed.checksum=output_digest(resumed.instructions)
+    s.bot.fleet_context=.Some(move resumed)
+    s.bot.requests=0
+    s.bot.completions=0
+    let eligible=cook68_eligible_indices(s)
+    for i in 0..3u64 {bot_test_event(mut s,.Team(.TogglePick(eligible[i])))}
+    s.bot.draft="Review these path separators: ${std.text.repeat("\\",3500)}"
+    assert s.bot.draft.len()<=MAX_INPUT
+    let .Some(ctx)=s.bot.fleet_context else {assert false;return}
+    s.bot.submitted_task=.Some(thread_brief(s.bot,task_pin(ctx)))
+    assert consultation_plan(s).is_none()
+    // Moderate non-overflowing resumed history still plans cleanly.
+    let small_hist=fleet_resume_context(FleetRecordChat {id:output_digest("ok-hist"),lines:[
+        Line {id:1,body:"Previous question"},
+        Line {id:2,parent:1,author:"Canon",body:"Short earlier answer."}
+    ]})
+    let ok_ctx=base.clone()
+    ok_ctx.history=move small_hist
+    ok_ctx.checksum=output_digest(ok_ctx.instructions)
+    s.bot.fleet_context=.Some(move ok_ctx)
+    s.bot.draft="Coordinate the short resumed request."
+    let .Some(ok_ref)=s.bot.fleet_context else {assert false;return}
+    s.bot.submitted_task=.Some(thread_brief(s.bot,task_pin(ok_ref)))
+    assert consultation_plan(s).is_some()
+}
+
+test "cook blood68 captures stills and 30fps GPU Drift motion" {
+    provide {ui.WindowHost,std.sys.Host} {
+        if std.sys.Env.var("SUBSTRATE_COOK_BLOOD68")!=.Some("1") {return}
+        let round=std.sys.Env.var("SUBSTRATE_COOK_ROUND") ?? "r01"
+        let out_dir="cook/stills/blood68/${round}"
+        std.sys.Fs.make_dir_all(out_dir)?
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        // S01 & S02: live 6-specialist 2-wave dispatch topology with all 6 ARTWORK dark portraits.
+        let live=cook68_fixture_base()
+        live.bot.stage=.Queued
+        live.bot.requests=1
+        live.bot.completions=1
+        live.bot.lines=[Line {id:1,body:"Coordinate all six specialists for the Blood × Substrate pilot."}]
+        live.bot.consultation=Consultation {
+            waiting:true,
+            started:true,
+            names:"Loupe, Nib, Kata, Scout, Bobbin, Pennant",
+            wave:0,
+            waves:2,
+            progress:[
+                "Loupe · Replied",
+                "Nib · Searching CTX",
+                "Kata · Working",
+                "Scout · Queued · Wave 2",
+                "Bobbin · Queued · Wave 2",
+                "Pennant · Queued · Wave 2"
+            ]
+        }
+        assert cook68_capture(live,"${out_dir}/S01.png",1120,740,0.0,true,420_000_000u64)
+        assert cook68_capture(live,"${out_dir}/S02.png",550,460,0.0,true,420_000_000u64)
+        // S03: settled Canon chat showing full heading, table, summary, filter pills, and clear footer.
+        let settled=cook68_fixture_base()
+        settled.bot.stage=.Completed
+        settled.bot.requests=1
+        settled.bot.completions=1
+        settled.bot.clip_note=""
+        settled.bot.lines=[
+            Line {id:1,body:"Work with the team on the Blood × Substrate documentary series."},
+            Line {id:2,parent:1,author:"Canon",body:"## Blood × Substrate\n\nHow a programming language becomes a product, grounded in verified Substrate source.\n\n| Ep | Title | Status |\n| --- | --- | --- |\n| 01 | **Why Blood?** | Drafted |\n| 02 | **Inside Blood** | Verify |\n| 03 | **One Instruction** | Storyboard |\n\nFive specialists verified; Pennant returned no reply in this fixture."}
+        ]
+        settled.bot.consultation=Consultation {
+            started:true,
+            notes:[
+                TeamNote {name:"Loupe",body:"Verified Blood 0.0.19 zero-alloc GPU canvas primitives and `blood bench` harnesses; disclosure checklist stays open."},
+                TeamNote {name:"Nib",body:"Editorial lead: *What if we stopped evaluating languages by what they replace, and started evaluating them by what they make possible?*"},
+                TeamNote {name:"Kata",body:"Framed episode titles and test criteria around one authentic instruction per post."},
+                TeamNote {name:"Scout",body:"Wave 2 research brief synthesized historical CTX refs and mapped open primary-source citations."},
+                TeamNote {name:"Bobbin",body:"Client handoff checklist isolated local build artifacts from external channels."},
+                TeamNote {name:"Pennant"}
+            ]
+        }
+        assert cook68_capture(settled,"${out_dir}/S03.png",1120,740,0.0,true,900_000_000u64)
+        // S04: scroll to show full expanded Loupe contribution cleanly above the composer.
+        let focused=settled.clone()
+        focused.bot.consultation.expanded=true
+        focused.bot.consultation.focus_note=0
+        assert cook68_capture(focused,"${out_dir}/S04.png",1120,740,220.0,true,900_000_000u64)
+        // S04b: + Team tray with 6/6 selected, all 6 rows visible, pale blue toggles, single black Send.
+        let tray=cook68_fixture_base()
+        let eligible=cook68_eligible_indices(tray)
+        assert eligible.len()>=6
+        for i in 0..6u64 {bot_test_event(mut tray,.Team(.TogglePick(eligible[i])))}
+        tray.bot.team_open=true
+        tray.bot.draft="Coordinate the six-specialist documentary pilot."
+        assert cook68_capture(tray,"${out_dir}/S04b.png",1120,740,0.0,false,1_000_000_000u64)
+        // M01: 36-frame 30fps GPU Drift motion capture with staggered Wave 1 -> hold -> Wave 2 transition.
+        let win=ui.Window.open(910.0,600.0,"Blood 68 motion",.Light,.Headless {scale:.Scale1x})
+        defer win.close()
+        assert win.is_open()
+        assert win.font(ui.FACE_USER,std.sys.Fs.resolve("fonts/OpenMono-Regular.ttf")?,0u8)
+        assert win.font(ui.FACE_USER+1u8,std.sys.Fs.resolve("fonts/OpenMono-Bold.ttf")?,0u8)
+        let scene=ui.Scene.open<Msg>(4096,910.0,600.0)
+        scene.prefer(.Full)
+        let m=live.clone()
+        m.portraits=cook_workspace_faces(m,mut win)
+        let pixels=Vec.filled<u8>(910u64*600*4,0u8)
+        for i in 0..36u64 {
+            let now_ns=(i+1)*1_000_000_000/30
+            m.tool_ms=(i+1)*33
+            if i==12 {
+                m.bot.consultation.progress=[
+                    "Loupe · Replied",
+                    "Nib · Replied",
+                    "Kata · Working",
+                    "Scout · Queued · Wave 2",
+                    "Bobbin · Queued · Wave 2",
+                    "Pennant · Queued · Wave 2"
+                ]
+                scene.invalidate()
+            } else if i==16 {
+                m.bot.consultation.progress=[
+                    "Loupe · Replied",
+                    "Nib · Replied",
+                    "Kata · Replied",
+                    "Scout · Queued · Wave 2",
+                    "Bobbin · Queued · Wave 2",
+                    "Pennant · Queued · Wave 2"
+                ]
+                scene.invalidate()
+            } else if i==20 {
+                m.bot.consultation.wave=1
+                m.bot.consultation.progress=[
+                    "Loupe · Replied",
+                    "Nib · Replied",
+                    "Kata · Replied",
+                    "Scout · Working",
+                    "Bobbin · Searching CTX",
+                    "Pennant · Working"
+                ]
+                scene.invalidate()
+            }
+            scene.input_with(mut m,.Tick {now_ns},review_draw,dispatch)
+            let kind=scene.step_host_with(m,mut win,review_draw)
+            let _=win.flush_offscreen(scene.slab.v.decl.bytes.view_of(),kind,false)
+            let wrote={
+                let dst:[u8]=std.buf.slice_u8_mut(mut pixels.items,0u64,910u64*600*4)
+                win.read_pixels(mut dst)
+            }
+            assert wrote==pixels.len()
+            let prefix=if i<10 {"00"} else {"0"}
+            std.sys.Fs.write_atomic(".blood/plan/blood68-m01-${prefix}${i}.bgra",pixels.view_of())?
+        }
+    }
+}

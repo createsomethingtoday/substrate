@@ -1,0 +1,96 @@
+namespace substrate
+
+test "saved diagnostics fit short windows without losing either attempt or the sample-only disclosure" {
+    provide { std.sys.Host } {
+        let .Some(saved) = sub_saved() else { assert false; return }
+        let s = State {desk:new_desk(),saved_probe:saved}
+        new_chat(mut s.desk)
+        draft(mut s.desk,"Local text that must stay here")
+        let before = std.json.encode(s.desk)
+        let scene = ui.Scene.open<Msg>(1024,550.0,460.0)
+        scene.prefer(.Instant)
+        let panel = ui.key("root").child("workspace").child("page").child("providers")
+        let detail = panel.child("detail")
+        let codex = panel.child("choices").child("codex")
+        let claude = panel.child("choices").child("claude")
+        let first = detail.child("first").child("progress")
+        let second = detail.child("second").child("progress")
+        frame(mut scene,s)
+        let widths: [f32;6] = [550.0,680.0,790.0,880.0,1000.0,1120.0]
+        for w in widths {
+            event(mut scene,mut s,.Resize {width:w,height:460.0})
+            assert click(mut scene,mut s,provider_button())
+            assert scene.focused() == codex && s.probe == .TurnError
+            for id in [first,second,detail.child("status"),detail.child("description"),panel.child("explain")] {
+                assert inside_output(scene,panel,id)
+            }
+            assert native_label(scene,detail.child("status")) == "No reply confirmed"
+            assert native_label(scene,first) == "Thread opened. No turn confirmed."
+            assert native_label(scene,second) == "Turn started. One warning, then an error."
+            assert native_label(scene,detail.child("description")).contains("wasn’t recorded")
+            assert native_label(scene,panel.child("explain")).contains("Live chat is off")
+            assert native_label(scene,panel.child("explain")).contains("Bots use samples")
+            event(mut scene,mut s,.Key {key:.Tab})
+            assert scene.focused() == claude
+            event(mut scene,mut s,.Key {key:.Enter})
+            assert s.service == .Some(.Claude) && s.probe == .Idle && scene.focused() == claude
+            assert scene.rect_of(first).is_none() && scene.rect_of(second).is_none()
+            assert native_label(scene,detail.child("status")) == "Not connected"
+            assert click(mut scene,mut s,codex)
+            assert s.probe == .TurnError && scene.focused() == codex
+            event(mut scene,mut s,.Key {key:.Escape})
+            assert scene.focused() == provider_button() && s.service.is_none()
+            assert !s.dirty && live_count(s.desk) == 0 && std.json.encode(s.desk) == before
+        }
+    }
+}
+
+test "single attempt and unavailable evidence never display two saved results" {
+    for probe in [ProbeStatus.ThreadOnly,.EvidenceMissing] {
+        let state = State {desk:new_desk(),saved_probe:probe}
+        new_chat(mut state.desk)
+        let scene = ui.Scene.open<Msg>(1024,550.0,460.0)
+        scene.prefer(.Instant)
+        frame(mut scene,state)
+        assert click(mut scene,mut state,provider_button())
+        let panel = ui.key("root").child("workspace").child("page").child("providers")
+        let detail = panel.child("detail")
+        assert native_label(scene,detail.child("status")) == probe_title(probe)
+        assert !scene.rect_of(detail.child("second")).is_some()
+        assert inside_output(scene,panel,detail.child("description"))
+        assert inside_output(scene,panel,panel.child("explain"))
+        assert native_label(scene,panel.child("explain")).contains("Live chat is off")
+        assert !state.dirty && live_count(state.desk) == 0
+    }
+}
+
+test "hidden provider press reads saved diagnostics without starting work or changing a draft" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let .Some(probe) = sub_saved() else { assert false; return }
+        let state = State {desk:new_desk(),saved_probe:probe}
+        new_chat(mut state.desk)
+        draft(mut state.desk,"Never send this sample")
+        let before = std.json.encode(state.desk)
+        let runner = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
+        defer runner.close()
+        runner.set_idle_wait_ms(0)
+        assert runner.next(mut state,shell,draw,on)
+        assert host_press(mut runner,provider_button())
+        assert runner.next(mut state,shell,draw,on) && state.probe == .TurnError
+        let choices = ui.key("root").child("workspace").child("page").child("providers").child("choices")
+        assert host_press(mut runner,choices.child("claude"))
+        assert runner.next(mut state,shell,draw,on) && state.probe == .Idle
+        assert host_press(mut runner,choices.child("codex"))
+        assert runner.next(mut state,shell,draw,on) && state.probe == .TurnError
+        assert post(mut runner,ui.engine.EV_KEY,0,27,53)
+        assert runner.next(mut state,shell,draw,on) && state.service.is_none()
+        assert std.json.encode(state.desk) == before && live_count(state.desk) == 0 && !state.dirty
+    }
+}
+
+test "a missing evidence card can be inspected safely without touching either reservation" {
+    provide { ui.WindowHost, std.sys.Host } {
+        assert render_status(.EvidenceMissing,"synthetic-missing") == 0u8
+        assert saved_diagnostics().is_some()
+    }
+}

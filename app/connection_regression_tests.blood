@@ -1,0 +1,134 @@
+namespace substrate
+
+// These cases also compile on the sealed chat source. All worker handles
+// belong to the local synthetic peer. No account-capable launcher is used.
+fn connect_regression_state() -> State {
+    let s = bot_test_state()
+    let at = current(s.desk)
+    let cmds = ui.Cmds.new<Msg>()
+    let stamp = s.service_token
+    on(mut s,.Service(at,stamp,.Open),mut cmds)
+    bot_test_event(mut s,.Connect)
+    move s
+}
+
+test "connect baseline holds the bot role when the sign-in check succeeds" {
+    provide { std.sys.Host } {
+        let s = connect_regression_state()
+        let pool = Vec.new<BotWorker>()
+        defer bot_shutdown(move pool)
+        let exe = std.sys.Fs.resolve("substrate")?
+        assert bot_child(mut pool,s.bot,bot_fixture_command(exe,"sample"),"")
+        let deadline = std.sys.Clock.now() + 4_000_000_000
+        while !s.bot.account_checked && s.bot.stage != .Failed && std.sys.Clock.now() < deadline {
+            bot_poll(mut pool[0],mut s.bot,BotAccess {})
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        assert s.bot.account_checked
+        assert pool[0].wire.phase != .Opening && !s.bot.opened && s.bot.requests == 0
+        assert pool[0].wire.thread.is_empty() && !bot_can_send(s.bot)
+    }
+}
+
+test "connect baseline account errors identify workspace discovery without echoing details" {
+    provide { std.sys.Host } {
+        let s = connect_regression_state()
+        let pool = Vec.new<BotWorker>()
+        defer bot_shutdown(move pool)
+        let exe = std.sys.Fs.resolve("substrate")?
+        assert bot_child(mut pool,s.bot,bot_fixture_command(exe,"sample"),"")
+        pool[0].wire.phase = .Account
+        let line = r#"{"id":2,"error":{"code":-32603,"message":"workspace routing discovery timed out"}}"#
+        bot_consume(mut pool[0],mut s.bot,std.bytes.of_str("${line}\n"))
+        assert s.bot.stage == .Failed && s.bot.requests == 0 && !s.bot.account_checked
+        assert bot_issue(s.bot).contains("workspace") || bot_issue(s.bot).contains("Workspace")
+        assert bot_issue(s.bot).contains("timed out")
+    }
+}
+
+test "connect baseline rejects a stale text entry during the account check" {
+    let s = connect_regression_state()
+    let before = std.json.encode(s.desk)
+    bot_test_send(mut s,"This belongs to another field")
+    assert s.bot.stage == .Connecting && s.bot.requests == 0
+    assert s.bot.draft.is_empty() && s.bot.revision == 0 && std.json.encode(s.desk) == before
+}
+
+test "connect baseline account check timeouts are distinct from slow replies" {
+    let s = connect_regression_state()
+    bot_failed(mut s.bot,.Deadline)
+    assert !bot_issue(s.bot).contains("reply") && bot_issue(s.bot).contains("timed out")
+    assert !s.bot.uncertain && s.bot.requests == 0
+}
+
+test "connect baseline the sign-in panel discloses that no chat opens on check" {
+    let s = bot_view_fixture("chooser")
+    let scene = ui.Scene.open<Msg>(1024,550.0,460.0)
+    frame(mut scene,s)
+    let page = bot_page().child("providers").child("detail")
+    assert native_label(scene,page.child("actions").child("connect")) == "Check sign-in"
+    assert native_label(scene,page.child("description")).contains("without opening a chat")
+    assert s.bot.at.is_none() && s.bot.requests == 0
+}
+
+test "connect baseline returning to a tab before the next poll still cancels stale dispatch" {
+    provide { std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let s = bot_test_state()
+        let pool = Vec.new<BotWorker>()
+        defer bot_shutdown(move pool)
+        bot_test_attach(mut s)
+        assert bot_wait(mut pool,mut s,exe,"sample",.Ready)
+        let at = current(s.desk)
+        let token = s.service_token
+        bot_test_send(mut s,"keep this note")
+        assert s.bot.stage == .Queued && s.bot.requests == 0
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s,.Select(0),mut cmds)
+        assert !bot_visible(s)
+        bot_test_event(mut s,.Return)
+        assert bot_visible(s) && current(s.desk) == at && s.service_token != token
+        bot_step(mut pool,mut s,exe,BotAccess {})
+        assert s.bot.stage == .Ready && s.bot.requests == 0 && s.bot.draft == "keep this note"
+        assert pool[0].wire.requests == 0 && s.bot.lines.is_empty()
+    }
+}
+
+test "connect baseline an invalid account response never tells a user to sign in" {
+    provide { std.sys.Host } {
+        let s = connect_regression_state()
+        let pool = Vec.new<BotWorker>()
+        defer bot_shutdown(move pool)
+        let exe = std.sys.Fs.resolve("substrate")?
+        assert bot_child(mut pool,s.bot,bot_fixture_command(exe,"sample"),"")
+        pool[0].wire.phase = .Account
+        let line = r#"{"id":2,"result":{"account":{"type":"chatgpt"},"requiresOpenaiAuth":true}}"#
+        bot_consume(mut pool[0],mut s.bot,std.bytes.of_str("${line}\n"))
+        assert s.bot.stage == .Failed && s.bot.issue == .BadReply
+        assert !bot_issue(s.bot).contains("Sign in") && !s.bot.account_checked
+    }
+}
+
+test "connect baseline returning to a tab cannot launch a stale sign-in check" {
+    provide { std.sys.Host } {
+        let s = connect_regression_state()
+        let at = current(s.desk)
+        let origin = s.bot.session
+        assert s.bot.stage == .Connecting && origin == s.service_token
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s,.Select(0),mut cmds)
+        assert !bot_visible(s)
+        bot_test_event(mut s,.Return)
+        assert bot_visible(s) && current(s.desk) == at && origin != s.service_token
+        let pool = Vec.new<BotWorker>()
+        defer bot_shutdown(move pool)
+        // No desktop capability or account path, even on the old package.
+        // The stale click has to be rejected before checking the launcher.
+        bot_step(mut pool,mut s,"",BotAccess {desktop:false,scenario:"verify"})
+        assert pool.is_empty() && !s.bot.account_checked && s.bot.requests == 0
+        assert s.bot.stage == .Failed && bot_issue(s.bot).contains("before it started")
+        let after = s.service_token
+        on(mut s,.Bot(at,origin,.Connect),mut cmds)
+        assert s.bot.stage == .Failed && s.service_token == after
+    }
+}

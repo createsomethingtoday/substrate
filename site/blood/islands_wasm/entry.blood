@@ -1,0 +1,7 @@
+/// Single-entry freestanding zero-import wasm32-unknown-unknown island bundle.
+namespace substrate_islands_wasm
+
+@export("bw_call")
+pub fn bw_call(op: u32, h: u64, arg: u32, input: [u8], mut out: [u8]) -> u64 {
+    web.abi.serve(substrate_islands.islands, op, h, arg, input, mut out)
+}

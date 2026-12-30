@@ -1,0 +1,36 @@
+namespace substrate
+
+// Manual, one-shot connector verification. Input is a private descriptor.
+// No tokens, workspace identifiers or channel names go to stdout or disk.
+fn verify_splice_slack() -> u8 needs {std.sys.Fs,std.sys.Clock,std.sys.Process,std.sys.Stdio} {
+    let .Some(s) = fleet_open(FLEET_ROOT) else {return 2}
+    let matches = 0u64
+    let index = 0u64
+    for i in 0..s.fleet.len() {
+        if s.fleet[i].name == "Splice" {matches += 1;index = i}
+    }
+    if matches != 1 || !fleet_slack_eligible(s.fleet[index]) {return 2}
+    let pool = Vec.new<SlackProbe>()
+    defer {for p in move pool {slack_close(move p)}}
+    try {
+        let input = std.bytes.Bytes.new()
+        while input.len() < 514 {
+            if std.sys.Stdio.read_in_max(mut input,514-input.len())? == 0 {break}
+        }
+        let token = input.to_str()?.trim().clone()
+        if input.len() >= 514 || !fleet_slack_token_valid(token) {return 2}
+        for listing in [false,true] {
+            if !slack_pipe(mut pool,s.fleet[index],token,fleet_slack_command(listing),listing) {return 3}
+            loop {
+                if slack_poll(mut pool[0]) is .Some(result) {
+                    slack_close(pool.swap_remove(0)?)
+                    if result.is_empty() {return 4}
+                    std.sys.Stdio.eprintln(if listing {"Splice public membership response verified."} else {"Slack identity response verified for supplied token."})
+                    break
+                }
+                std.sys.Clock.sleep(std.time.millis(12))
+            }
+        }
+        0u8
+    } catch {_ => 5u8}
+}

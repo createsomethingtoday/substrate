@@ -1,0 +1,80 @@
+namespace substrate
+
+test "fleet read tools explicitly load without deferred tool discovery" {
+    for provider in ["slack","linear","notion"] {
+        for detail in [false,true] {
+            let .List {items} = std.json.decode<std.json.Value>(fleet_tool_spec(provider,detail))? else {assert false;return}
+            assert items.len() == 1 && rpc_field(items[0],"deferLoading").as_bool() == .Some(false)
+        }
+    }
+}
+
+fn fleet_wait_request(mut w:BotWorker,mut s:State) -> bool needs {std.sys.Process,std.sys.Clock} {
+    let until = std.sys.Clock.now()+3000000000
+    while std.sys.Clock.now() < until {
+        bot_pump(mut w,mut s,BotAccess {desktop:true})
+        if s.bot.stage == .Failed {return false}
+        if !s.bot.read_request.is_empty() {
+            return !w.read_id.is_empty() && !w.wire.tool.done && s.bot.read_choice.is_none()
+        }
+        std.sys.Clock.sleep(std.time.millis(8))
+    }
+    false
+}
+
+fn fleet_test_allow(mut w:BotWorker,mut s:State) -> bool needs {std.sys.Process,std.sys.Clock} {
+    if !fleet_wait_request(mut w,mut s) {return false}
+    let key = s.bot.read_request.clone()
+    bot_test_event(mut s,.ReadDecision(key,true))
+    s.bot.read_choice == .Some(true)
+}
+
+test "fleet read decision waits for the user defaults focus to decline and never sends the denied excerpt" {
+    provide {std.sys.Host,ui.WindowHost} {
+        let s = fleet_live_fixture()
+        let cmds = ui.Cmds.new<Msg>()
+        fleet_begin(mut s,mut cmds)
+        bot_test_event(mut s,.Connect)
+        assert bot_target(s)
+        let pool = Vec.new<BotWorker>()
+        defer bot_shutdown(move pool)
+        let peer = bot_fixture_command(std.sys.Fs.resolve("substrate")?,"fleet-read-decline")
+        assert peer.program == SUB_SANDBOX && peer.args[1].contains("(deny network*)")
+        assert bot_child(mut pool,s.bot,peer,"")
+        assert daily_wait(mut pool[0],mut s,.Checked)
+        bot_test_event(mut s,.StartChat)
+        assert daily_wait(mut pool[0],mut s,.Ready)
+        bot_test_send(mut s,"Review the excerpt")
+        assert fleet_wait_request(mut pool[0],mut s)
+        let request = s.bot.read_request.clone()
+        bot_test_event(mut s,.ReadDecision("other",true))
+        assert s.bot.read_choice.is_none()
+        let stale = s.clone()
+        stale.memory.channels = "Different text"
+        bot_test_event(mut stale,.ReadDecision(request.clone(),true))
+        assert stale.bot.read_choice.is_none()
+        for i in 0..4 {
+            bot_pump(mut pool[0],mut s,BotAccess {desktop:true})
+            std.sys.Clock.sleep(std.time.millis(12))
+        }
+        assert !pool[0].read_id.is_empty() && !pool[0].wire.tool.done && s.bot.stage == .Sending
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        assert capture(s,"plan/cook-read-request",550,460)
+        assert capture(s,"plan/cook-read-request",1120,740)
+        let runner = ui.app.Runner.open_headless<ui.app.Main,Msg>(.Scale1x)
+        defer runner.close()
+        runner.set_idle_wait_ms(0)
+        assert runner.next(mut s,shell,draw,on)
+        assert runner.send(mut s,ui.app.MAIN,.Pulse,on) && runner.next(mut s,shell,draw,on)
+        let deny = bot_page().child("read-actions").child("deny")
+        assert history_host_focused(mut runner,deny)
+        assert host_press(mut runner,deny) && runner.next(mut s,shell,draw,on)
+        assert s.bot.read_choice == .Some(false)
+        bot_test_event(mut s,.ReadDecision(request.clone(),true))
+        assert s.bot.read_choice == .Some(false)
+        assert daily_wait(mut pool[0],mut s,.Completed)
+        assert pool[0].wire.tool.declined && pool[0].wire.tool.done && s.bot.read_request.is_empty()
+        bot_test_event(mut s,.ReadDecision(request,true))
+        assert s.bot.read_choice.is_none()
+    }
+}

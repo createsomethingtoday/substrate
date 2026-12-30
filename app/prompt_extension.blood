@@ -1,0 +1,82 @@
+namespace substrate
+
+// Treat the two-line module as data only. No compiler or shell at runtime.
+fn reusable_prompt(code:str) -> str {
+    let parts = code.split("\"")
+    if parts.len()!=3 || parts[0]!="namespace shortcut\nconst PROMPT:str = " || parts[2]!="\n" {return ""}
+    let p = parts[1].clone()
+    if !single_line(p,100) || p.contains("\\") || p.contains("$") || !harness_shareable(p) {return ""}
+    move p
+}
+
+fn prompt_load(root:str) -> str needs {std.sys.Fs} {
+    if !archive_directory(root) {return ""}
+    try {
+        let p = std.sys.Fs.read_regular_bounded_nofollow("${root}/prompt-shortcut",512)?.to_str()?
+        if single_line(p,100) && harness_shareable(p) {p.clone()} else {""}
+    } catch {_ => ""}
+}
+
+fn prompt_save(mut s:State,root:str) needs {std.sys.Fs} {
+    let .Some(next) = s.studio.pending_prompt.clone() else {return}
+    s.studio.pending_prompt = .None
+    let ok = try {
+        if !archive_directory(root) {false} else {
+            std.sys.Fs.write_atomic("${root}/prompt-shortcut",std.bytes.of_str(next))?
+            std.sys.Fs.read_regular_bounded_nofollow("${root}/prompt-shortcut",512)?.to_str()?==next
+        }
+    } catch {_ => false}
+    if ok {
+        s.studio.undo_prompt = if s.studio.undoing {Option.None} else {.Some(s.studio.prompt.clone())}
+        s.studio.prompt = next.clone()
+        s.bot.prompt_offer = ""
+        s.bot.studio_note = ""
+    } else {s.bot.studio_note = "Couldn’t save the prompt."}
+    s.studio.undoing = false
+    s.refresh = true
+}
+
+fn prompt_action(mut s:State,op:str,mut cmds:ui.Cmds<Msg>) {
+    if !s.autonomous || !tab_switchable(s) || !bot_target(s) || bot_busy(s.bot) ||
+        quick_chat(s.bot) || s.studio.pending_prompt.is_some() {return}
+    if op=="insert" && !s.studio.prompt.is_empty() && s.bot.draft.is_empty() && !s.bot.oversized {
+        s.bot.draft = s.studio.prompt.clone()
+        s.bot.revision += 1
+        cmds.focus(bot_field())
+    } else if op=="install" && !s.bot.prompt_offer.is_empty() && s.bot.studio_turn==s.bot.requests && s.bot.stage==.Completed {
+        s.studio.pending_prompt = .Some(s.bot.prompt_offer.clone())
+    } else if op=="dismiss" {s.bot.prompt_offer = ""}
+    else if op=="remove" {s.studio.pending_prompt = .Some("")}
+    else if op=="undo" && s.studio.undo_prompt.is_some() {
+        s.studio.pending_prompt = s.studio.undo_prompt.clone()
+        s.studio.undoing = true
+    } else {return}
+    s.refresh = true
+}
+
+fn prompt_view(s:State,mut v:ui.View<Msg>) {
+    if quick_chat(s.bot) {return}
+    let offer = !s.bot.prompt_offer.is_empty()
+    let saved = !s.studio.prompt.is_empty()
+    if !offer && !saved && s.studio.undo_prompt.is_none() {return}
+    let at = current(s.desk)
+    let stamp = s.service_token
+    let primary = action_style(mut v,0xeaf1ff,LINK,13.0,true)
+    let quiet = action_style(mut v,CHROME,MUTED,12.5,false)
+    if offer || saved {
+        let text = if offer {s.bot.prompt_offer.clone()} else {s.studio.prompt.clone()}
+        v.text_box("prompt-preview",text,.Fill,.Hug,label_style(mut v,13.0,INK,false))
+    }
+    v.row("prompt-tools",ui.Box {gap:6.0,align:.Center}) {mut v =>
+        if offer {
+            v.button_styled("install",if saved {"Replace for all bots"} else {"Add for all bots"},primary,.Bot(at,stamp,.PromptEdit("install")))
+            v.button_styled("dismiss","Dismiss",quiet,.Bot(at,stamp,.PromptEdit("dismiss")))
+        } else {
+            if saved {
+                if s.bot.draft.is_empty() && !s.bot.oversized {v.button_styled("insert","Insert prompt",primary,.Bot(at,stamp,.PromptEdit("insert")))}
+                v.button_styled("remove","Remove",quiet,.Bot(at,stamp,.PromptEdit("remove")))
+            }
+            if s.studio.undo_prompt.is_some() {v.button_styled("undo","Undo",quiet,.Bot(at,stamp,.PromptEdit("undo")))}
+        }
+    }
+}

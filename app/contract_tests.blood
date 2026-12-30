@@ -1,0 +1,44 @@
+namespace substrate
+
+test "Orca groups replies under loaded posts" {
+    let rows = reading_order(ROOM)
+    assert rows.len() == 4
+    assert rows[0].id == 1 && rows[1].id == 3
+    assert rows[2].id == 2 && rows[3].id == 4
+}
+
+test "self-root and siblings preserve received order" {
+    let lines = [
+        Line { id: 6, parent: 6, body: "post" },
+        Line { id: 9, parent: 6, body: "first" },
+        Line { id: 7, parent: 6, body: "next" },
+    ]
+    let rows = reading_order(lines)
+    assert rows.len() == 3
+    assert rows[0].id == 6 && rows[1].id == 9 && rows[2].id == 7
+}
+
+test "folding preserves the active member and room navigation" {
+    let d = new_desk()
+    assert d.expanded.is_empty()
+    toggle_group(mut d, "local/studio")
+    open_space(mut d, "local/mira")
+    toggle_group(mut d, "local/studio")
+    assert d.expanded.is_empty() && d.spaces[d.active].entry.key == "local/mira"
+    open_space(mut d, "local/studio")
+    assert d.spaces[d.active].entry.key == "local/studio"
+}
+
+test "earlier page groups lead by root sequence with fallback" {
+    let lines = [
+        Line { id: 10, body: "new post" },
+        Line { id: 11, parent: 8, body: "fallback" },
+        Line { id: 12, parent: 5, root_sequence: 5, body: "late" },
+        Line { id: 13, parent: 2, root_sequence: 2, body: "early" },
+        Line { id: 14, parent: 5, body: "sibling" },
+    ]
+    let rows = reading_order(lines)
+    assert rows.len() == 5
+    assert rows[0].id == 13 && rows[1].id == 12 && rows[2].id == 14
+    assert rows[3].id == 11 && rows[4].id == 10
+}

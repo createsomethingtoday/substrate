@@ -1,0 +1,106 @@
+namespace substrate
+
+fn conversation_sample() -> State {
+    let s = inbox_fixture()
+    let cmds = ui.Cmds.new<Msg>()
+    let id = s.parked[1].bot.session
+    s.parked[1].bot.requests = 1
+    s.parked[1].bot.stage = .Completed
+    s.parked[1].bot.uncertain = false
+    s.parked[2].memory.failed = false
+    s.parked[3].bot.read_request = ""
+    s.parked[3].bot.uncertain = true
+    on(mut s,.Tabs(s.service_token,.Switch(id)),mut cmds)
+    let u = usage_fixture()
+    s.bot.usage = u.bot.usage
+    s.bot.catalog = u.bot.catalog.clone()
+    s.bot.lines[0].body = "What should we review before sharing?"
+    s.bot.lines[1].body = "Start with the **team brief**, then check the details before sharing.\n\n- **Canon** reviews the visual direction and final presentation.\n- **Loupe** checks the build and flags anything that needs a fix.\n- **Linear** keeps decisions with each task."
+    s.bot.draft = "Show me the handoff."
+    record_reply_time(mut s.bot,0,8000000000)
+    move s
+}
+
+test "conversation cook views" {
+    provide {ui.WindowHost,std.sys.Host} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let s = conversation_sample()
+        assert s.fleet_session && s.parked.len() == 3 && bot_visible(s)
+        assert capture(s,"plan/cook-workspace-chat",910,600)
+        assert capture(s,"plan/cook-workspace-chat",1120,740)
+        assert capture(s,"plan/cook-workspace-chat",550,460)
+        s.bot.draft = ""
+        s.bot.started = true
+        stream_fixture(mut s,1640)
+        assert capture(s,"plan/cook-workspace-stream",910,600)
+        let side = fleet_picker_fixture()
+        assert capture(side,"plan/cook-workspace-side",910,600)
+    }
+}
+
+test "conversation cook preview" {
+    provide {ui.WindowHost,std.sys.Host} {
+        if std.sys.Env.var("SUBSTRATE_CONVERSATION_PREVIEW") != .Some("1") {return}
+        let base = ".blood/plan/conversation"
+        std.sys.Fs.make_dir_all(base)?
+        assert std.sys.Fs.lstat(base)?.kind is .Dir
+        let win = ui.Window.open(910.0,600.0,"Conversation",.Light,.Headless {scale:.Scale1x})
+        defer win.close()
+        assert win.is_open()
+        assert win.font(ui.FACE_USER,std.sys.Fs.resolve("fonts/OpenMono-Regular.ttf")?,0u8)
+        assert win.font(ui.FACE_USER+1u8,std.sys.Fs.resolve("fonts/OpenMono-Bold.ttf")?,0u8)
+        let scene = ui.Scene.open<Msg>(4096,910.0,600.0)
+        scene.prefer(.Full)
+        let s = conversation_sample()
+        s.portraits = cook_workspace_faces(s,mut win)
+        let main_id = s.bot.session
+        let other = s.parked[1].bot.session
+        let cmds = ui.Cmds.new<Msg>()
+        let pixels = Vec.filled<u8>(910u64*600*4,0u8)
+        for i in 0..180u64 {
+            scene.input_with(mut s,.Tick {now_ns:(i+1)*1000000000/30},review_draw,dispatch)
+            if i == 4 {motion_hover(mut scene,mut s,bot_page().child("bot-input").child("buttons").child("send"))}
+            if i == 5 || i == 10 {on(mut s,.Rail(s.service_token,.Toggle),mut cmds)}
+            if i == 14 {on(mut s,.Tabs(s.service_token,.Switch(other)),mut cmds)}
+            if i == 26 {on(mut s,.Tabs(s.service_token,.Switch(main_id)),mut cmds)}
+            if i == 35 {on(mut s,.Tabs(s.service_token,.Home),mut cmds);assert !s.fleet_session}
+            if i == 42 || i == 50 {on(mut s,.Fleet(.Sidebar),mut cmds)}
+            if i == 60 {
+                on(mut s,.Tabs(s.service_token,.Switch(main_id)),mut cmds)
+                assert s.bot.session == main_id && s.bot.draft == "Show me the handoff."
+                s.bot.draft = ""
+                s.bot.started = true
+            }
+            if i >= 60 {stream_fixture(mut s,(i-60)*1000/30)}
+            scene.invalidate()
+            let kind = scene.step_host_with(s,mut win,review_draw)
+            let _ = win.flush_offscreen(scene.slab.v.decl.bytes.view_of(),kind,false)
+            let wrote = {
+                let dst:[u8] = std.buf.slice_u8_mut(mut pixels.items,0u64,910u64*600*4)
+                win.read_pixels(mut dst)
+            }
+            assert wrote == pixels.len()
+            std.sys.Fs.write_atomic("${base}/f${i}.bgra",pixels.view_of())?
+        }
+    }
+}
+
+test "conversation cook send and stop preserve meter and composer geometry" {
+    for size in [(550.0f32,460.0f32),(910.0f32,600.0f32)] {
+        let (w,h) = size
+        let s = conversation_sample()
+        let scene = ui.Scene.open<Msg>(4096,w,h)
+        scene.prefer(.Instant)
+        frame(mut scene,s)
+        let input = bot_page().child("bot-input")
+        let .Some(send) = scene.rect_of(input.child("buttons").child("send")) else {assert false;return}
+        let field = scene.rect_of(bot_field())
+        let meter = scene.rect_of(usage_button())
+        s.bot.draft = ""
+        s.bot.stage = .Sending
+        scene.invalidate()
+        frame(mut scene,s)
+        assert scene.rect_of(input.child("buttons").child("stop")) == .Some(send)
+        assert scene.rect_of(bot_field()) == field && scene.rect_of(usage_button()) == meter
+    }
+}

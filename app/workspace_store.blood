@@ -1,0 +1,79 @@
+namespace substrate
+
+// Drafts are local text only. Archive identities resolve against the current
+// roster on use. No thread handles, connector grants or pending actions.
+@derive(Eq,std.Json)
+struct WorkspaceItem {
+    key:str
+    id:str = ""
+    draft:str = ""
+    interrupted:bool = false
+    missing_thread:bool = false
+}
+
+@derive(Eq,std.Json)
+struct WorkspaceFile {
+    revision:u64 = 0
+    sidebar:bool = true
+    owner:str = ""
+    selected:str = ""
+    items:Vec<WorkspaceItem> = []
+}
+
+const WORKSPACE_LEAF:str = "workspace-v1.json"
+// Five 4 KiB drafts, including worst-case JSON escaping and key metadata.
+const WORKSPACE_BYTES:u64 = 131072
+
+fn workspace_valid(file:WorkspaceFile) -> bool {
+    if file.items.len() > 5 || (!file.owner.is_empty() && !archive_key(file.owner)) {return false}
+    if !file.selected.is_empty() && (file.owner.is_empty() || !sub_digest(file.selected)) {return false}
+    for item in file.items {
+        if !archive_key(item.key) || item.draft.len() > MAX_INPUT ||
+            (!item.id.is_empty() && !sub_digest(item.id)) {return false}
+    }
+    true
+}
+
+fn workspace_load(root:str) -> Option<WorkspaceFile> needs {std.sys.Fs} {
+    try {
+        if !std.sys.Fs.exists(root)? {
+            let linked = try {let _ = std.sys.Fs.lstat(root)?; true} catch {_ => false}
+            if linked {return .None}
+            return .Some(WorkspaceFile {})
+        }
+        if !archive_directory(root) {return .None}
+        let present = false
+        for entry in std.sys.Fs.list(root)? {if entry.name == WORKSPACE_LEAF {present = true}}
+        if !present {return .Some(WorkspaceFile {})}
+        let raw = sub_artifact("${root}/${WORKSPACE_LEAF}",WORKSPACE_BYTES)?
+        let file = std.json.decode<WorkspaceFile>(raw)?
+        if file.revision == 0 || !workspace_valid(file) {return .None}
+        let canonical="${std.json.encode(file)}\n"
+        // Older v1 files predate the marker. Require the exact old serialization.
+        if raw!=canonical {
+            for item in file.items {if item.missing_thread {return .None}}
+            if raw!=canonical.replace(",\"missing_thread\":false","") {return .None}
+        }
+        .Some(move file)
+    } catch {_ => .None}
+}
+
+fn workspace_save(root:str,mut file:WorkspaceFile) -> bool needs {std.sys.Fs} {
+    if !workspace_valid(file) || file.revision == 18446744073709551615u64 {return false}
+    let next = file.clone()
+    next.revision += 1
+    let raw = "${std.json.encode(next)}\n"
+    if raw.len() > WORKSPACE_BYTES {return false}
+    try {
+        if !std.sys.Fs.exists(root)? {std.sys.Fs.create_dir_mode(root,448u32)?}
+        if !archive_directory(root) {return false}
+        let lock = "${root}/${WORKSPACE_LEAF}.lock"
+        std.sys.Fs.create_dir_mode(lock,448u32)?
+        defer {let _ = try std.sys.Fs.remove_tree(lock)}
+        let .Some(current) = workspace_load(root) else {return false}
+        if current.revision != file.revision {return false}
+        std.sys.Fs.write_atomic("${root}/${WORKSPACE_LEAF}",std.bytes.of_str(raw))?
+        file.revision = next.revision
+        true
+    } catch {_ => false}
+}

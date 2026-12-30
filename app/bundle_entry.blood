@@ -1,0 +1,121 @@
+namespace substrate
+
+// LaunchServices starts applications with an unrelated working directory.
+// The bundle may be renamed or moved.
+extern service BundleDirectory {
+    fn change(@ptr path:[u8]) -> i32 = "chdir"
+}
+
+@derive(Copy, Eq) enum BundleStart { Cli, Workspace, Check, Invalid }
+
+fn bundle_home_valid(home:str) -> bool {
+    home.starts_with("/Users/") && inv_leaf(home[7..])
+}
+
+// Keep account and connector path restrictions separate from workspace routing.
+fn portable_home(home:str) -> bool {
+    if !home.starts_with("/") || home.ends_with("/") || home.contains("//") {return false}
+    for part in home.split("/") {if part=="." || part==".." {return false}}
+    true
+}
+
+fn bundle_start(exe:str,home:str,args:[str]) -> BundleStart {
+    if args.len()==1 && args[0]=="--check-bundle" {
+        return if portable_home(home) {.Check} else {.Invalid}
+    }
+    if exe!="SubstrateBlood" && !exe.ends_with("/SubstrateBlood") {return .Cli}
+    let check=args.len()==1 && args[0]=="--check-create-something"
+    if !args.is_empty() && !check && !(args.len()==1 && args[0]=="--workspace") {return .Cli}
+    if !portable_home(home) || !exe.starts_with("/") || !exe.ends_with(".app/Contents/MacOS/SubstrateBlood") {return .Invalid}
+    if check {.Check} else {.Workspace}
+}
+
+// Resolve one component at a time. Never follow a redirected app or store directory.
+fn portable_root(home:str) -> Option<str> needs {std.sys.Fs} {
+    if !portable_home(home) {return .None}
+    try {
+        if std.sys.Fs.resolve(home)?!=home || !(std.sys.Fs.lstat(home)?.kind is .Dir) {return .None}
+        let root=home.clone()
+        for leaf in ["Library","Application Support","Substrate Blood"] {
+            root="${root}/${leaf}"
+            if !std.sys.Fs.exists(root)? {std.sys.Fs.create_dir_mode(root,448u32)?}
+            if !(std.sys.Fs.lstat(root)?.kind is .Dir) || std.sys.Fs.resolve(root)?!=root {return .None}
+        }
+        let store="${root}/${STORE_DIR}"
+        if !archive_directory(root) || !prepare_store(store) || !archive_directory(store) || std.sys.Fs.resolve(store)?!=store {return .None}
+        .Some(move root)
+    } catch {_ => .None}
+}
+
+fn bundle_enter(home:str) -> bool needs {BundleDirectory,std.Unsafe,std.sys.Fs} {
+    let .Some(root)=portable_root(home) else {return false}
+    bundle_chdir(root)
+}
+
+fn bundle_chdir(root:str) -> bool needs {BundleDirectory,std.Unsafe} {
+    if !root.starts_with("/") {return false}
+    let bytes = Vec.new<u8>()
+    for byte in std.bytes.of_str(root) {bytes.push(byte)}
+    bytes.push(0u8)
+    provide {BundleDirectory} {BundleDirectory.change(bytes) == 0}
+}
+
+// Standard app resources are sealed separately from the executable.
+// The CLI retains its original sibling fonts directory.
+fn desktop_assets(exe:str) -> str needs {std.sys.Fs} {
+    try {
+        let bin = std.path.parent(std.sys.Fs.resolve(exe)?)?
+        if exe.ends_with("/Contents/MacOS/SubstrateBlood") {
+            let contents = std.path.parent(bin)?
+            return "${contents}/Resources"
+        }
+        bin.clone()
+    } catch {_ => ""}
+}
+
+fn bundle_assets_check(exe:str,s:State) -> bool needs {ui.WindowHost,std.sys.Fs} {
+    let base = desktop_assets(exe)
+    if base.is_empty() || s.fleet.is_empty() {return false}
+    let win = ui.Window.open(550.0,460.0,"Substrate Blood",.Light,.Headless {scale:.Scale1x})
+    defer win.close()
+    if !win.is_open() || !desktop_fonts(mut win,"${base}/fonts") {return false}
+    if starter_portraits(s,mut win,base).len()!=4 {return false}
+    for b in s.fleet {if !fleet_role_available(b) || fleet_instructions(b,.None).is_empty() {return false}}
+    true
+}
+
+fn portable_preview(mut s:State,exe:str) -> bool needs {std.sys.Fs,ui.WindowHost,std.sys.Env} {
+    let w=1120u64
+    let h=740u64
+    s.art_base=desktop_assets(exe)
+    s.instant_ink=true
+    let fonts="${s.art_base}/fonts"
+    let win=ui.Window.open(w.to_f32(),h.to_f32(),"Substrate Blood",.Light,.Headless {scale:.Scale1x})
+    defer win.close()
+    if !win.is_open() || !desktop_fonts(mut win,fonts) {return false}
+    s.portraits=starter_portraits(s,mut win,s.art_base)
+    let scene=ui.Scene.open<Msg>(4096,w.to_f32(),h.to_f32())
+    scene.prefer(.Instant)
+    let shown=scene.step_host_with(s,mut win,review_draw)
+    let _=win.flush_offscreen(scene.slab.v.decl.bytes.view_of(),shown,false)
+    let .Some(path)=std.sys.Env.var("SUBSTRATE_PREFLIGHT_OUT") else {return true}
+    let .Some(out)=trial_directory(path) else {return false}
+    let size=win.pixel_size()
+    if size.w.to_u64()!=w || size.h.to_u64()!=h {return false}
+    let pixels=Vec.filled<u8>(w*h*4,0u8)
+    let wrote={let dst:[u8]=std.buf.slice_u8_mut(mut pixels.items,0u64,w*h*4);win.read_pixels(mut dst)}
+    if wrote!=w*h*4 || !save_frame_png("${out}/startup.png",w,h,pixels.view_of()) {return false}
+    true
+}
+
+// A short commit marker closes the window between the final process check and exchange.
+fn update_exchange_pending(exe:str,home:str)->bool needs {std.sys.Fs} {
+    if exe!="${home}/Applications/Substrate Blood.app/Contents/MacOS/SubstrateBlood" {return false}
+    try {std.sys.Fs.exists("${home}/Applications/.substrate-updates/operation/exchanging")?} catch {_=>true}
+}
+
+fn portable_spaces(mut s:State,home:str) needs {std.sys.Fs} {
+    s.space_home=home.clone()
+    space_catalog(mut s,home)
+    s.spaces[0].name="My workspace"
+}

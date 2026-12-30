@@ -1,0 +1,91 @@
+namespace substrate
+
+const CTX_PROBE_RESULT:str = "Synthetic verification: SUBSTRATE_BLOOD_OK"
+const CTX_PROBE_PROMPT:str = "Call ctx_search exactly once with input exactly \"Substrate Blood\" (without quotes). This is a synthetic verification. Reply only with the uppercase verification marker from the tool result. No other actions."
+
+// Pipe-only after launch. This driver cannot run a local search or access the Mac.
+fn ctx_probe_exchange(mut s:State,mut worker:BotWorker,budget:BotBudget) -> bool
+    needs {std.sys.Process,std.sys.Clock} {
+    let opened = false
+    let sent = false
+    let granted = false
+    while bot_left(budget)>18_000_000_000 {
+        bot_pump(mut worker,mut s,BotAccess {desktop:true})
+        if !bot_target(s) || s.bot.stage==.Failed || s.bot.stage==.Cancelled {return false}
+        if s.bot.stage==.Checked {
+            if opened || !s.bot.account_checked || s.bot.requests!=0 {return false}
+            opened = true
+            fleet_probe_action(mut s,.StartChat)
+            if s.bot.stage!=.Starting {return false}
+        }
+        if s.bot.stage==.Ready {
+            if sent || !opened || !s.bot.opened || s.bot.requests!=0 || worker.wire.tool.channels!=CTX_MARK {return false}
+            sent = true
+            fleet_probe_action(mut s,.Draft(CTX_PROBE_PROMPT))
+            let revision = s.bot.revision
+            fleet_probe_action(mut s,.Submit(revision))
+            if s.bot.stage!=.Queued {return false}
+        }
+        if !s.bot.read_request.is_empty() && s.bot.read_choice.is_none() {
+            if granted || !sent || s.bot.requests!=1 || !host_decision_matches(worker,s.bot) ||
+                worker.wire.tool.channels!=CTX_MARK || s.bot.host_kind!="ctx_search" ||
+                s.bot.host_input!="Substrate Blood" || !s.bot.host_output.is_empty() {return false}
+            granted = true
+            s.bot.host_output = CTX_PROBE_RESULT
+            worker.wire.tool.output = CTX_PROBE_RESULT
+            s.bot.read_request = fleet_read_key(worker)
+            let key = s.bot.read_request.clone()
+            fleet_probe_action(mut s,.ReadDecision(key,true))
+        }
+        if s.bot.stage==.Completed {
+            let w = worker.wire
+            if !granted || !s.bot.acknowledged || !s.bot.started || s.bot.uncertain ||
+                s.bot.issue!=.None || s.bot.retry_cause!=.None || s.bot.requests!=1 || s.bot.completions!=1 ||
+                s.bot.lines.len()!=2 || s.bot.lines[0].body!=CTX_PROBE_PROMPT || s.bot.lines[1].body!=FLEET_LIVE_TEXT ||
+                s.bot.lines[1].author!="Probe" || w.phase!=.Complete || w.requests!=1 || !w.tool.done ||
+                w.tool.request_ids.len()!=1 || w.tool.item_ids.len()!=1 || w.tool.declined ||
+                w.tool.channels!=CTX_MARK || !fleet_tool_settled(w) {return false}
+            return bot_drain(mut worker,mut s.bot,budget)
+        }
+        std.sys.Clock.sleep(std.time.millis(12))
+    }
+    false
+}
+
+// A fixture command always takes the offline branch, even if launch fails.
+fn verify_ctx_tool(peer:Option<std.sys.Command>) -> u8 needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock,std.sys.Stdio} {
+    let budget = bot_begin()
+    let s = fleet_live_fixture()
+    s.fleet[0].soul = "Synthetic diagnostic. Use the requested CTX tool once and return only its verification marker."
+    s.fleet[0].connectors = []
+    s.memory = FleetMemory {}
+    s.ctx_default = true
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s,.Fleet(.Continue),mut cmds)
+    fleet_probe_action(mut s,.Connect)
+    let .Some(c) = s.bot.fleet_context else {return 2}
+    if !bot_target(s) || s.bot.stage!=.Connecting || !s.memory.host || !s.memory.ctx_only ||
+        c.provider!="host" || c.channels!=CTX_MARK || c.instructions.contains(FLEET_LIVE_TEXT) ||
+        !s.bot.lines.is_empty() || s.memory.saving || !s.memory.resume.is_empty() {return 2}
+    let pool = Vec.new<BotWorker>()
+    defer bot_shutdown(move pool)
+    if peer is .Some(cmd) {
+        if cmd.program!=SUB_SANDBOX || !cmd.args[1].contains("(deny network*)") || !bot_child(mut pool,s.bot,cmd,"") {return 2}
+    } else if bot_launch(mut pool,s.bot,"",BotAccess {desktop:true})!=.None {return 2}
+    let ok = pool.len()==1 && ctx_probe_exchange(mut s,mut pool[0],budget)
+    if !bot_reap(mut pool) || !pool.is_empty() {return 4}
+    if !ok {
+        std.sys.Stdio.eprintln("Unconfirmed · ${std.json.encode(s.bot.issue)} · ${s.bot.requests} submissions · ${s.bot.completions} replies. No retry.")
+        return 3
+    }
+    std.sys.Stdio.eprintln("Verified one ctx_search invocation, synthetic result, exact reply and cleanup.")
+    0u8
+}
+
+test "CTX probe exchanges one synthetic result with a network denied peer" {
+    provide {std.sys.Host} {
+        if std.sys.Env.var("SUBSTRATE_HOST_PEER")!=.Some("1") {return}
+        let cmd = bot_fixture_command(std.sys.Fs.resolve(".blood/host-candidate")?,"ctx-probe")
+        assert verify_ctx_tool(.Some(cmd))==0
+    }
+}

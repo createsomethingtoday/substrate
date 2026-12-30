@@ -1,0 +1,130 @@
+namespace substrate
+
+// Track a session, never a changing tab index. Project only bounded status
+// labels, with no draft, command, URL, connector output or screen contents.
+fn follow_exists(s:State,id:u64) -> bool {
+    if s.fleet_session && s.bot.session==id && s.bot.opened {return true}
+    for t in s.parked {if t.bot.session==id && t.bot.opened {return true}}
+    false
+}
+
+fn follow_operation(b:BotChat,auto:bool) -> str {
+    if b.stage==.Failed {return if b.uncertain {"Delivery unconfirmed"} else {"Request failed"}}
+    if b.stage==.Cancelled {return "Stopped"}
+    if b.stage==.Stopping {return "Stopping…"}
+    if b.stage==.Completed {return "Reply ready"}
+    if b.stage==.Queued {return "Queued"}
+    if b.stage!=.Sending {return "Ready"}
+    if b.generating {return "Creating image"}
+    if !b.read_request.is_empty() {
+        if !auto && !b.auto_working && b.read_choice.is_none() {return "Needs review"}
+        if !b.host_output.is_empty() {return "Checking result"}
+        if b.host_kind=="ask_teammate" && b.beat.ctx_searching {return "Searching CTX"}
+        return match b.host_kind {
+            "mac_command" => "Running command"
+            "browser_open" => "Opening browser"
+            "mac_screen" => "Capturing screen"
+            "mac_pointer" => "Using pointer"
+            "ctx_search" => "Searching CTX"
+            "turbopuffer_search" => "Searching Turbopuffer"
+            "ask_teammate" => "Consulting teammate"
+            _ => "Using connector"
+        }
+    }
+    if b.deltas>0 {return "Writing reply"}
+    if b.acknowledged {"Working"} else {"Waiting for provider"}
+}
+
+fn follow_time(b:BotChat,now:u64) -> str {
+    if b.stage==.Completed && !b.lines.is_empty() {return reply_elapsed(b,b.lines[b.lines.len()-1].id)}
+    if b.stage!=.Sending || b.dispatch_ns==0 || now<b.dispatch_ns {return ""}
+    let seconds=(now-b.dispatch_ns)/1000000000
+    if seconds<60 {"${seconds}s elapsed"} else {"${seconds/60}m ${seconds%60}s elapsed"}
+}
+
+fn follow_status(b:BotChat,s:State,failed:bool) -> str {
+    let time=follow_time(b,s.observed_at)
+    let state=follow_operation(b,s.autonomous)
+    "${state}|${time}|${failed}|${b.requests}|${b.beat.turn}|${b.beat.shared}"
+}
+
+// Use the existing provider pulse and repaint only the floating window.
+fn follow_changed(mut s:State) -> bool {
+    let id=s.floating.followed
+    if !s.floating.open || id==0 || float_review(s) {return false}
+    let label=""
+    if s.fleet_session && s.bot.session==id && s.bot.opened {label=follow_status(s.bot,s,s.memory.failed)}
+    else {for t in s.parked {if t.bot.session==id && t.bot.opened {label=follow_status(t.bot,s,t.memory.failed);break}}}
+    if label.is_empty() {
+        s.floating.followed=0
+        s.floating.notice="The followed chat closed."
+        return true
+    }
+    if label==s.floating.last_label {return false}
+    s.floating.last_label=label
+    true
+}
+
+fn follow_card(s:State,mut v:ui.View<Msg>,b:BotChat,failed:bool) {
+    let state=follow_operation(b,s.autonomous)
+    let time=follow_time(b,s.observed_at)
+    let review=state=="Needs review"
+    let alert=review || failed || b.stage==.Failed
+    let tint=if alert {ALERT} else if b.stage==.Completed {0x11654c} else {LINK}
+    let note=label_style(mut v,12.5,MUTED,false)
+    v.col("card",ui.Box {w:.Fill,gap:10.0,pad:ui.Insets.xy(13.0,14.0),style:surface(mut v,CHROME,12.0)}) {mut v =>
+        v.row("identity",ui.Box {gap:8.0,align:.Center}) {mut v =>
+            if b.at is .Some(at) && saved_owner(s,at.space,b.key) && !quick_chat(b) {rail_bot_avatar(mut v,s.desk.spaces[at.space].entry,28.0)}
+            else {chat_badge(mut v,28.0)}
+            v.text("name",fit(mut v,session_label(s,b),172.0,15.0,true),label_style(mut v,15.0,INK,true))
+            v.space()
+            if b.requests>0 {v.text("turn","Turn ${b.requests}",note)}
+        }
+        v.row("state",ui.Box {gap:8.0,align:.Center}) {mut v =>
+            let target=if alert {9.0f32} else if b.stage==.Sending {18.0f32} else {6.0f32}
+            let extent=if s.instant_ink {target} else {v.spring("signal",target,motion.SWIFT)}
+            v.rect("mark",ui.Box {w:.Fixed(extent),h:.Fixed(6.0),style:surface(mut v,tint,3.0)})
+            v.text("operation",state,label_style(mut v,15.0,tint,true))
+        }
+        let result=if failed {"Not saved"} else if b.beat.turn==b.requests && !b.beat.name.is_empty() {
+            if b.beat.shared {"Tool result shared"} else {"Tool result withheld"}
+        } else {""}
+        let caption=if time.is_empty() {result.clone()} else if result.is_empty() {time.clone()} else {"${time} · ${result}"}
+        if !caption.is_empty() {v.text_box("detail",caption,.Fill,.Hug,note)}
+    }
+    let working=0u64
+    let attention=0u64
+    let replies=0u64
+    for t in s.parked {
+        if t.bot.session==b.session {continue}
+        let group=inbox_group(t)
+        if group==.Attention {attention+=1}
+        else if group==.Working {working+=1}
+        else if group==.Unread {replies+=1}
+    }
+    if s.fleet_session && s.bot.session!=b.session {
+        if s.memory.failed || s.bot.stage==.Failed || follow_operation(s.bot,s.autonomous)=="Needs review" {attention+=1}
+        else if s.bot.stage==.Sending {working+=1}
+    }
+    if working+attention+replies>0 {
+        v.row("others",ui.Box {align:.Center,gap:8.0,pad:ui.Insets.xy(4.0,2.0)}) {mut v =>
+            v.text("label","Other chats",note)
+            v.space()
+            if attention>0 {v.text("review","${attention} to review",label_style(mut v,12.0,ALERT,true))}
+            if working>0 {v.text("busy","${working} working",label_style(mut v,12.0,LINK,true))}
+            if replies>0 {v.text("new","${replies} new",label_style(mut v,12.0,0x11654c,true))}
+        }
+    }
+    v.space()
+    v.row("actions",ui.Box {gap:8.0}) {mut v =>
+        v.button_box("hide","Hide",.Fixed(76.0),.Fixed(34.0),action_style(mut v,CHROME,MUTED,13.0,true),.Float(.Hide))
+        v.button_box("open",if review {"Review request"} else if alert {"Open at issue"} else {"Open chat"},.Fill,.Fixed(34.0),bot_primary(mut v),.Float(.Visit(s.service_token,b.session)))
+    }
+}
+
+fn follow_view(s:State,mut v:ui.View<Msg>) {
+    let id=s.floating.followed
+    if s.fleet_session && s.bot.session==id && s.bot.opened {follow_card(s,mut v,s.bot,s.memory.failed);return}
+    for t in s.parked {if t.bot.session==id && t.bot.opened {follow_card(s,mut v,t.bot,t.memory.failed);return}}
+    v.text("closed","Chat closed",label_style(mut v,13.0,MUTED,false))
+}

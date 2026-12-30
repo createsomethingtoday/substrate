@@ -1,0 +1,30 @@
+namespace substrate
+
+test "native team host uses direct dynamic calls without a second executable" {
+    for creative in [true,false] {
+        let cmd=bot_server_command("/fixture/codex","/private/tmp/example","/Users/example",true,creative)
+        assert cmd.args[1].contains("(deny process-exec)") && !cmd.args[1].contains("code-mode-host")
+        for key in ["code_mode_host","code_mode","code_mode_only"] {
+            assert cmd.args.contains("features.${key}=false")
+        }
+        assert cmd.args.contains("features.shell_tool=false")
+    }
+}
+
+test "native team host gives one batch contract only to team owners" {
+    assert host_spec(false,true).contains("one call per turn")
+    assert !host_spec(false,false).contains("ask_teammate") && !host_spec(true,true).contains("ask_teammate")
+}
+
+test "native team host recovers padded CRLF separators before launching any children" {
+    let s=fleet_picker_fixture()
+    s.bot.key="fleet/canon"
+    s.bot.read_request="pending"
+    s.bot.host_input="Scout: review copy\r\n  ---  \r\nLoupe: verify claims"
+    let .Some(plan)=team_plan(s) else {assert false;return}
+    assert plan.jobs.len()==2 && plan.jobs[0].brief=="Scout: review copy" && plan.jobs[1].brief=="Loupe: verify claims"
+    for raw in ["Scout: review copy\n --- \n","Scout: review copy\n---\n---\nLoupe: verify claims","Scout: copy --- Loupe: verify"] {
+        s.bot.host_input=raw.clone()
+        assert team_plan(s).is_none()
+    }
+}

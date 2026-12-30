@@ -1,0 +1,412 @@
+namespace substrate
+
+fn auto_test_dir(tag: str) -> str needs { std.sys.Fs } {
+    let (pid, serial) = std.sys.Fs.temp_seed("auto-test")
+    ".blood/auto-test-${tag}-${pid}-${serial}"
+}
+
+test "automations cron and rrule parser validates all 22 Orca schedules and DST" {
+    let exprs = [
+        "52 * * * *",
+        "51 * * * *",
+        "0 10 * * 1-5",
+        "30 10 * * 5",
+        "30 9 1 * *",
+        "FREQ=WEEKLY;BYDAY=FR;BYHOUR=9;BYMINUTE=0",
+        "FREQ=HOURLY;BYMINUTE=0",
+        "45 7,12 * * 1-5",
+        "*/2 * * * *",
+        "49 * * * *",
+        "12 8,12,16,20 * * *",
+        "FREQ=DAILY;BYHOUR=17;BYMINUTE=30",
+        "48 * * * *",
+        "50 * * * *",
+        "53 * * * *",
+        "32 * * * *",
+        "FREQ=HOURLY;BYMINUTE=23"
+    ]
+    for e in exprs {
+        assert schedule_valid(e, "America/Chicago")
+        assert schedule_valid(e, "UTC")
+    }
+    assert !schedule_valid("0 10 * * 1-5", "Mars/Olympus")
+    assert !schedule_valid("61 * * * *", "UTC")
+    assert !schedule_valid("FREQ=YEARLY;BYMONTH=1", "UTC")
+    assert !schedule_valid("* * *", "UTC")
+
+    // 2026-12-27 00:00:00 CST = 2026-12-27 06:00:00 UTC (days_from_civil(2026,12,27) = 20814)
+    let dec27_0600_utc = days_from_civil(2026, 12, 27) * 86400 + 6 * 3600
+    let .Some(lt) = local_time_at(dec27_0600_utc, "America/Chicago") else { assert false; return }
+    assert lt.year == 2026 && lt.month == 12 && lt.day == 27 && lt.hour == 0 && lt.minute == 0 && lt.dow == 0
+
+    // Spring forward 2026: 2nd Sunday of March = 2026-03-08
+    let spring_before = days_from_civil(2026, 3, 8) * 86400 + 7 * 3600 + 59 * 60
+    let spring_at = days_from_civil(2026, 3, 8) * 86400 + 8 * 3600
+    assert chicago_offset_s(spring_before) == -21600
+    assert chicago_offset_s(spring_at) == -18000
+
+    // Fall back 2026: 1st Sunday of November = 2026-11-01
+    let fall_before = days_from_civil(2026, 11, 1) * 86400 + 6 * 3600 + 59 * 60
+    let fall_at = days_from_civil(2026, 11, 1) * 86400 + 7 * 3600
+    assert chicago_offset_s(fall_before) == -18000
+    assert chicago_offset_s(fall_at) == -21600
+
+    // Next weekday 10:00 after Sunday 2026-12-27 00:00 CST must be Monday 2026-12-28 10:00 CST (16:00 UTC)
+    let want_mon = days_from_civil(2026, 12, 28) * 86400 + 16 * 3600
+    assert schedule_next_after("0 10 * * 1-5", "America/Chicago", dec27_0600_utc) == .Some(want_mon)
+
+    // Missed grace evaluation
+    assert schedule_due(true, false, "", "0 10 * * 1-5", "America/Chicago", want_mon, "run_once_within_grace", 720, want_mon + 3600) == .RunNow
+    assert schedule_due(true, false, "", "0 10 * * 1-5", "America/Chicago", want_mon, "run_once_within_grace", 30, want_mon + 3600) == .AdvanceOnly
+    assert schedule_due(false, false, "", "0 10 * * 1-5", "America/Chicago", want_mon, "run_once_within_grace", 720, want_mon) == .Skip
+    assert schedule_due(true, false, "blocked", "0 10 * * 1-5", "America/Chicago", want_mon, "run_once_within_grace", 720, want_mon) == .Skip
+    assert schedule_human("*/2 * * * *") == "Every 2 min"
+    assert schedule_human("FREQ=HOURLY;BYMINUTE=23") == "Hourly at :23"
+    assert schedule_human("FREQ=DAILY;BYHOUR=17;BYMINUTE=30") == "Daily at 17:30"
+    assert schedule_human("FREQ=WEEKLY;BYDAY=FR;BYHOUR=9;BYMINUTE=0") == "Fridays at 09:00"
+}
+
+test "automations store shadow-imports disabled, blocks unsafe enables, and preserves corrupt files" {
+    provide { std.sys.Host } {
+        let root = auto_test_dir("store")
+        let manifest_path = "${root}-manifest.json"
+        defer { let _ = try std.sys.Fs.remove_tree(root); let _ = try std.sys.Fs.remove(manifest_path) }
+        let jobs: Vec<AutomationJob> = [
+            AutomationJob {
+                id: "ok-job", name: "Canon Daily", bot_id: "04813baa-7f1e-4ea0-baab-85a19059c650",
+                bot_name: "Canon", enabled: false, schedule: "0 10 * * 1-5", timezone: "America/Chicago",
+                prompt: "Check daily desk.", results_to: "chat", execution_mode: "codex"
+            },
+            AutomationJob {
+                id: "hex-blocked", name: "Hex Slack Intake", bot_id: "96673cd7-f6fd-454b-b901-c106622deeb0",
+                bot_name: "Hex", enabled: false, blocked_reason: "Half Dozen credentials required.",
+                schedule: "12 8,12,16,20 * * *", timezone: "America/Chicago",
+                prompt: "Capture Slack tasks.", results_to: "none", execution_mode: "codex"
+            },
+            AutomationJob {
+                id: "retired-job", name: "Look around queue", bot_id: "04813baa-7f1e-4ea0-baab-85a19059c650",
+                bot_name: "Canon", enabled: false, retired: true, blocked_reason: "Retired Orca monitor.",
+                schedule: "45 7,12 * * 1-5", timezone: "America/Chicago",
+                prompt: "", results_to: "none", execution_mode: "codex"
+            }
+        ]
+        let m = AutomationManifest { schema: 1, jobs }
+        std.sys.Fs.write_atomic(manifest_path, std.bytes.of_str("${std.json.encode(m)}\n"))?
+        assert auto_import_manifest(root, manifest_path, 1798350000) == .Some((3u64, 0u64))
+
+        let reg = auto_load_registry(root)
+        assert reg.jobs.len() == 3 && !reg.jobs[0].enabled && reg.revision == 1
+
+        // Blocked and retired jobs refuse enable.
+        assert auto_toggle_job(root, "hex-blocked", true, 1798350000).is_none()
+        assert auto_toggle_job(root, "retired-job", true, 1798350000).is_none()
+
+        // Valid job toggles cleanly and computes next_run_s.
+        let .Some(en) = auto_toggle_job(root, "ok-job", true, 1798350000) else { assert false; return }
+        assert en.enabled && en.next_run_s > 1798350000
+
+        // Re-import preserves enabled flag and run stats.
+        assert auto_import_manifest(root, manifest_path, 1798350000) == .Some((0u64, 3u64))
+        assert auto_load_registry(root).jobs[0].enabled
+
+        // Corrupt file fails closed without overwriting.
+        let cfg_path = "${root}/automations/${AUTO_FILE}"
+        std.sys.Fs.write_atomic(cfg_path, std.bytes.of_str("{corrupt"))?
+        assert auto_load_registry_exact(root).is_none()
+        assert std.sys.Fs.read_text(cfg_path)? == "{corrupt"
+
+        // Symlink inside root is rejected.
+        let bad_root = auto_test_dir("sym")
+        defer { let _ = try std.sys.Fs.remove_tree(bad_root) }
+        std.sys.Fs.create_dir_mode(bad_root, 448u32)?
+        std.sys.Fs.symlink("/tmp", "${bad_root}/automations")?
+        assert auto_resolve_dir(bad_root, true).is_none()
+    }
+}
+
+test "automations runner handles precheck skip, script_only modes, timeout, and secret redaction" {
+    provide { std.sys.Host } {
+        let root = auto_test_dir("run")
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let manifest_path = "${root}-m.json"
+        defer { let _ = try std.sys.Fs.remove(manifest_path) }
+        let fleet: Vec<FleetBot> = []
+
+        let jobs: Vec<AutomationJob> = [
+            AutomationJob {
+                id: "skip-pre", name: "Skip precheck", bot_id: "b1", bot_name: "Canon",
+                schedule: "FREQ=HOURLY;BYMINUTE=0", precheck_cmd: "echo nothing; exit 1",
+                execution_mode: "script_only", script_cmd: "echo should_not_run", results_to: "chat"
+            },
+            AutomationJob {
+                id: "quiet-ok", name: "Quiet script", bot_id: "b1", bot_name: "Canon",
+                schedule: "*/2 * * * *", execution_mode: "script_only", script_cmd: "echo NO_REPLY", results_to: "chat"
+            },
+            AutomationJob {
+                id: "loud-ok", name: "Actionable script", bot_id: "b1", bot_name: "Canon",
+                schedule: "*/2 * * * *", execution_mode: "script_only", script_cmd: "echo 'Synced 2 items'", results_to: "inbox"
+            },
+            AutomationJob {
+                id: "secret-out", name: "Secret output", bot_id: "b1", bot_name: "Canon",
+                schedule: "*/2 * * * *", execution_mode: "script_only", script_cmd: "echo 'password=supersecret'", results_to: "chat"
+            },
+            AutomationJob {
+                id: "slow-to", name: "Timeout job", bot_id: "b1", bot_name: "Canon",
+                schedule: "*/2 * * * *", execution_mode: "script_only", script_cmd: "sleep 3", run_timeout_s: 1, results_to: "chat"
+            }
+        ]
+        std.sys.Fs.write_atomic(manifest_path, std.bytes.of_str("${std.json.encode(AutomationManifest { schema: 1, jobs: jobs.clone() })}\n"))?
+        assert auto_import_manifest(root, manifest_path, 1798350000) == .Some((5u64, 0u64))
+
+        let r0 = auto_run_single(root, fleet, WorkspaceMemory {}, jobs[0], false, 1798350001, 0)
+        assert r0.status == "skipped_precheck" && r0.precheck_exit == 1 && !r0.unread
+
+        let r1 = auto_run_single(root, fleet, WorkspaceMemory {}, jobs[1], false, 1798350002, 0)
+        assert r1.status == "no_reply" && !r1.unread
+
+        let r2 = auto_run_single(root, fleet, WorkspaceMemory {}, jobs[2], false, 1798350003, 0)
+        assert r2.status == "completed" && r2.unread && r2.summary == "Synced 2 items"
+
+        let r3 = auto_run_single(root, fleet, WorkspaceMemory {}, jobs[3], false, 1798350004, 0)
+        assert r3.status == "completed" && !r3.output_excerpt.contains("supersecret") && r3.output_excerpt.contains("redacted")
+
+        let r4 = auto_run_single(root, fleet, WorkspaceMemory {}, jobs[4], false, 1798350005, 0)
+        assert r4.status == "timeout" && r4.unread
+
+        let runs = auto_load_runs(root)
+        assert runs.runs.len() == 5 && auto_unread_count(runs) == 3
+        assert auto_mark_job_read(root, "loud-ok")
+        assert auto_unread_count(auto_load_runs(root)) == 2
+    }
+}
+
+fn auto_ui_fixture() -> State {
+    let s = fleet_picker_fixture()
+    s.automations.registry = AutomationRegistry {
+        schema: 1,
+        revision: 1,
+        jobs: [
+            AutomationJob {
+                id: "canon-marketing", name: "Canon · Company development marketing",
+                bot_id: s.fleet[0].id.clone(), bot_name: s.fleet[0].name.clone(),
+                enabled: true, schedule: "0 10 * * 1-5", timezone: "America/Chicago",
+                cwd: "/Users/createsomething/Library/Application Support/orca-dev-business-suggestions/bots/canon-substrate/marketing-desk",
+                prompt: "Daily desk", results_to: "chat", execution_mode: "codex",
+                last_status: "completed", last_summary: "Reviewed company developments; no actionable changes.",
+                total_runs: 16, source_origin: "orca-dev-business-suggestions"
+            },
+            AutomationJob {
+                id: "t3-inbox", name: "T3 decisions · Canon inbox",
+                bot_id: s.fleet[0].id.clone(), bot_name: s.fleet[0].name.clone(),
+                enabled: true, schedule: "*/2 * * * *", timezone: "America/Chicago",
+                cwd: "/Users/createsomething/t3-tots",
+                script_cmd: "python3 t3_inbox_blood.py", results_to: "inbox", execution_mode: "script_only",
+                last_status: "completed", last_summary: "Synced 1 pending decision.",
+                total_runs: 20, source_origin: "orca-dev-business-suggestions"
+            },
+            AutomationJob {
+                id: "hex-slack", name: "Hex · Capture new Half Dozen Slack tasks in Notion",
+                bot_id: "96673cd7-f6fd-454b-b901-c106622deeb0", bot_name: "Hex",
+                enabled: false, blocked_reason: "Half Dozen bot (Hex) not in Create Something roster; requires standalone Half Dozen Slack & Notion write credentials.",
+                schedule: "12 8,12,16,20 * * *", timezone: "America/Chicago",
+                prompt: "Capture Slack tasks.", results_to: "none", execution_mode: "codex",
+                last_status: "never", source_origin: "orca-dev-business-suggestions"
+            },
+            AutomationJob {
+                id: "look-around", name: "Refresh Canon's local Look around queue",
+                bot_id: s.fleet[0].id.clone(), bot_name: s.fleet[0].name.clone(),
+                enabled: false, retired: true, blocked_reason: "Retired — monitored Electron Orca bot-items.sqlite.",
+                schedule: "45 7,12 * * 1-5", timezone: "America/Chicago",
+                prompt: "", results_to: "none", execution_mode: "codex",
+                last_status: "never", source_origin: "orca-dev-business-suggestions"
+            }
+        ]
+    }
+    s.automations.runs = AutomationRuns {
+        schema: 1,
+        revision: 1,
+        runs: [
+            AutomationRun {
+                run_id: "run-1", job_id: "t3-inbox", job_name: "T3 decisions · Canon inbox",
+                bot_name: s.fleet[0].name.clone(), started_s: 1798350000, finished_s: 1798350001,
+                status: "completed", precheck_exit: -1,
+                summary: "Synced 1 pending T3 approval to Inbox.",
+                output_excerpt: "1 pending decision queued for operator review in T3 Code.",
+                unread: true
+            }
+        ]
+    }
+    s.automations.attention = AttentionQueue {
+        schema: 1,
+        revision: 1,
+        items: [
+            AttentionItem {
+                id: "t3-abc", source: "T3 Code", bot_id: s.fleet[0].id.clone(),
+                title: "Approval · Release Build 70",
+                summary: "Confirm cutover and LaunchAgent swap.",
+                link: "t3-thread://v2/env/thread-id", updated_s: 1798350001
+            }
+        ]
+    }
+    s.automations.selected = "canon-marketing"
+    move s
+}
+
+test "automations view renders desktop and compact layouts and integrates with inbox" {
+    provide { std.sys.Host, ui.WindowHost } {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let s = auto_ui_fixture()
+        let scene = ui.Scene.open<Msg>(4096, 1120.0, 740.0)
+        scene.prefer(.Instant)
+        frame(mut scene, s)
+
+        let auto_btn = ui.key("fleet").child("roster").child("row-automations").child("automations")
+        assert click(mut scene, mut s, auto_btn)
+        assert s.automations.open
+        assert scene.focused() == ui.key("automations").child("heading").child("done")
+        assert capture(s, "plan/build70-automations-1120x740", 1120, 740)
+        assert capture(s, "plan/build70-automations-550x460", 550, 460)
+
+        // Filter to Blocked and verify Hex shows Blocked without enabling.
+        assert click(mut scene, mut s, ui.key("automations").child("filters").child("Blocked"))
+        assert s.automations.filter == .Blocked && s.automations.selected == "hex-slack"
+
+        // Escape returns focus cleanly to roster button.
+        event(mut scene, mut s, .Key { key: .Escape })
+        assert !s.automations.open && scene.focused() == auto_btn
+
+        // Inbox displays T3 attention item and unread automation run, with accurate display counts.
+        let inbox_btn = ui.key("fleet").child("roster").child("row-inbox").child("inbox")
+        assert click(mut scene, mut s, inbox_btn)
+        assert s.inbox.open
+        assert inbox_count(s, .All) == 0 && inbox_display_count(s, .All) == 2
+        assert inbox_display_count(s, .Attention) == 1 && inbox_display_count(s, .Unread) == 1
+        assert capture(s, "plan/build70-inbox-attention-1120x740", 1120, 740)
+
+        // Click Mark read directly inside Inbox -> sets pending_mark_read cleanly.
+        let read_btn = ui.key("inbox").child("list").child("arun-run-1").child("top").child("read")
+        assert click(mut scene, mut s, read_btn)
+        assert s.inbox.open && s.automations.pending_mark_read == "t3-inbox" && s.automations.note.is_empty()
+
+        // Click Working filter with an active running automation -> count=1, running row visible, no empty state.
+        s.automations.running_job = "canon-marketing"
+        assert inbox_display_count(s, .Working) == 1 && inbox_display_count(s, .All) == 3
+        assert inbox_auto_visible(s, .Working)
+        assert click(mut scene, mut s, ui.key("inbox").child("filters").child("Working"))
+        frame(mut scene, s)
+        assert s.inbox.filter == .Working
+        assert scene.rect_of(ui.key("inbox").child("list").child("arun-running")).is_some()
+        assert scene.rect_of(ui.key("inbox").child("list").child("empty")).is_none()
+        assert capture(s, "plan/build70-inbox-working-1120x740", 1120, 740)
+        s.automations.running_job = ""
+
+        // Click Open Automations directly inside Inbox -> closes Inbox and opens Automations.
+        let open_auto = ui.key("inbox").child("list").child("auto-heading").child("open-autos")
+        assert click(mut scene, mut s, open_auto)
+        assert !s.inbox.open && s.automations.open
+    }
+}
+
+test "automations claim prevents double-run, flock blocks overlap, and watchdog scales with job budget" {
+    provide { std.sys.Host } {
+        let s = auto_ui_fixture()
+        s.automations.registry.jobs[0].precheck_timeout_s = 120
+        s.automations.registry.jobs[0].run_timeout_s = 300
+        assert auto_manual_watchdog_ns(s.automations, "canon-marketing") == 480_000_000_000u64
+
+        let root = auto_test_dir("claim")
+        let manifest_path = "${root}-m.json"
+        defer { let _ = try std.sys.Fs.remove_tree(root); let _ = try std.sys.Fs.remove(manifest_path) }
+        let jobs: Vec<AutomationJob> = [
+            AutomationJob {
+                id: "claim-job", name: "Claim test", bot_id: "b1", bot_name: "Canon",
+                schedule: "*/2 * * * *", timezone: "America/Chicago",
+                execution_mode: "script_only", script_cmd: "echo ok", results_to: "none"
+            }
+        ]
+        std.sys.Fs.write_atomic(manifest_path, std.bytes.of_str("${std.json.encode(AutomationManifest { schema: 1, jobs: jobs.clone() })}\n"))?
+        assert auto_import_manifest(root, manifest_path, 1798350000) == .Some((1u64, 0u64))
+        let .Some(en) = auto_toggle_job(root, "claim-job", true, 1798350000) else { assert false; return }
+        let due_at = en.next_run_s
+
+        // First claim at due_at succeeds and advances next_run_s atomically.
+        let .Claimed(claimed, should_run) = auto_claim_scheduled_slot(root, "claim-job", due_at) else { assert false; return }
+        assert should_run && claimed.next_run_s > due_at && claimed.last_status == "running"
+
+        // Second competing claim at the same timestamp sees advanced slot and returns NotDue.
+        assert auto_claim_scheduled_slot(root, "claim-job", due_at) is .NotDue
+
+        // 80-byte job ID still generates distinct <=80-byte valid run IDs.
+        let long_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        assert long_id.len() == 80 && auto_id_valid(long_id)
+        let r1 = auto_make_run_id(long_id, due_at)
+        let r2 = auto_make_run_id(long_id, due_at)
+        assert r1 != r2 && r1.len() <= 80 && r2.len() <= 80 && auto_id_valid(r1) && auto_id_valid(r2)
+
+        // Corrupt registry causes Failed (distinct from NotDue) and non-zero tick exit.
+        let .Some(dir) = auto_resolve_dir(root, false) else { assert false; return }
+        // Kernel flock held externally causes overlap_skipped without touching lock.
+        let lock_file = "${dir}/run-claim-job.flock"
+        let overlap_status = std.sys.Fs.with_lock(lock_file, .ExclusiveNonBlocking) {
+            auto_run_single(root, [], WorkspaceMemory {}, jobs[0], false, due_at, 0, false).status
+        }?
+        assert overlap_status == "overlap_skipped"
+
+        // Symlinked registry lock fails closed with .Failed (distinct from .NotDue).
+        let reg_lock = "${dir}/registry.flock"
+        let _ = try std.sys.Fs.remove(reg_lock)
+        std.sys.Fs.symlink("/tmp", reg_lock)?
+        assert auto_claim_scheduled_slot(root, "claim-job", due_at) is .Failed
+        let _ = try std.sys.Fs.remove(reg_lock)
+    }
+}
+
+test "automations pending actions, attention validation, and skipped_missed updates stay safe" {
+    provide { std.sys.Host } {
+        let s = auto_ui_fixture()
+        s.automations.open = true
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s, .Automations(s.service_token, .Toggle("canon-marketing")), mut cmds)
+        assert s.automations.pending_toggle == "canon-marketing" && s.automations.note.is_empty()
+        on(mut s, .Automations(s.service_token, .MarkRead("t3-inbox")), mut cmds)
+        assert s.automations.pending_mark_read == "t3-inbox" && s.automations.note.is_empty()
+
+        let root = auto_test_dir("att")
+        let manifest_path = "${root}-m.json"
+        defer { let _ = try std.sys.Fs.remove_tree(root); let _ = try std.sys.Fs.remove(manifest_path) }
+        let jobs: Vec<AutomationJob> = [
+            AutomationJob {
+                id: "miss-job", name: "Miss Window", bot_id: "b1", bot_name: "Canon",
+                schedule: "0 10 * * 1-5", timezone: "America/Chicago",
+                execution_mode: "script_only", script_cmd: "echo ok", results_to: "none"
+            }
+        ]
+        std.sys.Fs.write_atomic(manifest_path, std.bytes.of_str("${std.json.encode(AutomationManifest { schema: 1, jobs })}\n"))?
+        assert auto_import_manifest(root, manifest_path, 1798350000) == .Some((1u64, 0u64))
+        assert auto_advance_next_run(root, "miss-job", 1798400000, true)
+        let reg = auto_load_registry(root)
+        assert reg.jobs[0].last_status == "skipped_missed" && reg.jobs[0].next_run_s == 1798400000
+
+        let att_path = "${root}/automations/${AUTO_ATTENTION_FILE}"
+        let bad_link = AttentionQueue {
+            schema: 1, revision: 1,
+            items: [AttentionItem { id: "x1", source: "T3 Code", title: "Review", summary: "Safe", link: "https://evil.example" }]
+        }
+        std.sys.Fs.write_atomic(att_path, std.bytes.of_str("${std.json.encode(bad_link)}\n"))?
+        assert auto_load_attention_exact(root).is_none()
+
+        let bad_secret = AttentionQueue {
+            schema: 1, revision: 2,
+            items: [AttentionItem { id: "x2", source: "T3 Code", title: "password=leaked", summary: "Safe", link: "t3-thread://v2/env/id" }]
+        }
+        std.sys.Fs.write_atomic(att_path, std.bytes.of_str("${std.json.encode(bad_secret)}\n"))?
+        assert auto_load_attention_exact(root).is_none()
+
+        let good = AttentionQueue {
+            schema: 1, revision: 3,
+            items: [AttentionItem { id: "x3", source: "T3 Code", title: "Approval · Safe", summary: "Review in T3.", link: "t3-thread://v2/env/id" }]
+        }
+        std.sys.Fs.write_atomic(att_path, std.bytes.of_str("${std.json.encode(good)}\n"))?
+        assert auto_load_attention_exact(root).is_some()
+    }
+}

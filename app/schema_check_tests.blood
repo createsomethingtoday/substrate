@@ -1,0 +1,18 @@
+namespace substrate
+
+test "offline schema subset requires arguments while accepting arbitrary JSON arguments" {
+    let schema = std.json.decode<std.json.Value>(r#"{"type":"object","required":["arguments"],"properties":{"arguments":{}} ,"additionalProperties":false}"#)?
+    for raw in [r#"{"arguments":{"project":"sample"}}"#,r#"{"arguments":[1,"two"]}"#,r#"{"arguments":null}"#,r#"{"arguments":true}"#] {
+        assert schema_accept(schema,std.json.decode<std.json.Value>(raw)?,schema)
+    }
+    assert !schema_accept(schema,std.json.decode<std.json.Value>("{}")?,schema)
+    assert !schema_accept(schema,std.json.decode<std.json.Value>(r#"{"arguments":{},"extra":1}"#)?,schema)
+}
+
+test "offline schema subset resolves local references and rejects unsupported assertions" {
+    let schema = std.json.decode<std.json.Value>(r##"{"$ref":"#/definitions/Text","definitions":{"Text":{"type":"string"}}}"##)?
+    assert schema_accept(schema,std.json.decode<std.json.Value>("\"synthetic\"")?,schema)
+    assert !schema_accept(schema,std.json.decode<std.json.Value>("42")?,schema)
+    let unsupported = std.json.decode<std.json.Value>(r#"{"type":"string","minLength":3}"#)?
+    assert !schema_accept(unsupported,std.json.decode<std.json.Value>("\"long\"")?,unsupported)
+}

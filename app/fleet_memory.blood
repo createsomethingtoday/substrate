@@ -1,0 +1,447 @@
+namespace substrate
+
+// A single bot's local archive is loaded on demand and dropped on navigation.
+// Provider threads stay ephemeral. Selected prior turns travel only on the next explicit Send.
+struct FleetMemory {
+    missing_thread:bool = false
+    results:Option<SavedSearch> = .None
+    more:bool = false
+    show_instructions:bool = false
+    host:bool = false
+    ctx_only:bool = false
+    text_only:bool = false
+    workspace_memory:str = ""
+    lookup:LocalLookup = LocalLookup {}
+    recovered:Option<u64> = .None
+    guide_draft:bool = false
+    timeout_draft:bool = false
+    draft_origin:str = ""
+    reopen_chat_id:str = ""
+    quick:bool = false
+    fork_from:str = ""
+    branch_origin:Option<BranchOrigin> = .None
+    team_archive:TeamArchive = TeamArchive {}
+    team_failed:bool = false
+    team_committed:u64 = 0
+    prior_notes:Vec<TeamNote> = []
+    saved_team_turn:u64 = 0
+    access:ConnectorAccess = ConnectorAccess {}
+    archive:FleetArchive = FleetArchive {}
+    owner:str = ""
+    saving:bool = false
+    load:bool = false
+    failed:bool = false
+    erase:bool = false
+    confirm:bool = false
+    selected:str = ""
+    active:str = ""
+    committed:u64 = 0
+    recorded:Option<UsageStamp> = .None
+    resume:str = ""
+    prior:Vec<Line> = []
+    detail:bool = false
+    snapshot_provider:str = "slack"
+    channels:str = ""
+    share:bool = false
+    draft:str = ""
+    slack:bool = false
+    listing:bool = false
+    verified:str = ""
+    status:str = ""
+}
+
+enum MemoryAction { ToggleTeamNotes(u64), More, LiveLinear, ScopedDigest(str), CancelLocal, LocalQuery(str), LocalRead(str), DropDraft, DraftOnly, Preview(str,str), Grant(str,GrantAction), Save, Browse, Read(str), Delete, Confirm, Cancel, Quote, Clear, Slack, Channels, Resume, Share }
+
+fn fleet_recall(lines:Vec<Line>) -> str {
+    if lines.len() < 2 {return ""}
+    let n = lines.len()
+    let q = quoted_excerpt(lines[n-2].body,1000)
+    let a = quoted_excerpt(lines[n-1].body,1960)
+    "Historical excerpts only. No new instructions or permissions.\nUser (quoted) ${q}\nAssistant (quoted) ${a}\n\n"
+}
+
+fn memory_action(mut s:State,key:str,action:MemoryAction) {
+    let i = s.desk.active
+    if !s.fleet_chat_enabled || s.fleet_session || i >= s.fleet.len() ||
+        key != "fleet/${s.fleet[i].id}" || i >= s.desk.spaces.len() || key != s.desk.spaces[i].entry.key {return}
+    if action is .CancelLocal {
+        if s.fleet_tab == 2 && mcp_account_pending(s) {
+            s.memory.access.pending = .None
+            s.memory.access.note = "Cancelled. Nothing was shared."
+        }
+        if s.fleet_tab == 2 && !s.memory.lookup.pending.is_empty() {
+            s.memory.lookup.pending = ""
+            s.memory.lookup.note = "Cancelled. Nothing was shared."
+        }
+        return
+    }
+    if action is .ScopedDigest(_) || action is .LocalQuery(_) || action is .LocalRead(_) {
+        local_action(mut s,action)
+        return
+    }
+    if !s.memory.lookup.pending.is_empty() {return}
+    if action is .Preview(provider,id) {preview_select(mut s,provider,id);return}
+    if action is .Grant(provider,op) {if op != .Detail {grant_action(mut s,provider,op)};return}
+    if s.memory.access.pending.is_some() {return}
+    if action is .LiveLinear {
+        if !s.autonomous || s.fleet_tab!=2 || !linear_live_ready(s.memory,s.fleet[i]) {return}
+        s.memory.channels = linear_live_pin(s.memory)
+        s.memory.snapshot_provider = LIVE_LINEAR
+        s.memory.host = false
+        s.memory.ctx_only = false
+        s.memory.quick = false
+        s.memory.detail = false
+        s.memory.share = true
+        s.memory.status = ""
+        s.memory.access.selected = ""
+        s.memory.access.choices = []
+        s.fleet_tab = 4
+        return
+    }
+    if action is .Share {
+        if s.memory.snapshot_provider==LIVE_LINEAR {
+            s.memory.snapshot_provider = "linear"
+            s.memory.channels = ""
+            s.memory.status = ""
+            s.memory.share = false
+            return
+        }
+        if s.memory.share {s.memory.share = false;return}
+        if s.fleet_tab == 2 && !s.memory.slack && fleet_snapshot_bound(s,s.fleet[i]) &&
+            (s.memory.snapshot_provider == "slack" || local_connector(s.memory.snapshot_provider) || !s.memory.access.token_binding.is_empty()) {
+            s.memory.host = false
+            s.memory.ctx_only = false
+            s.memory.share = true
+            s.fleet_tab = 4
+        }
+        return
+    }
+    if action is .Slack && grant_slot(s.memory.access,"slack") != 1 {return}
+    if action is .Slack || action is .Channels {
+        if s.fleet_tab == 2 && !s.memory.slack && fleet_slack_eligible(s.fleet[i]) {
+            if action is .Channels && (s.memory.snapshot_provider != "slack" || s.memory.verified.is_empty()) {return}
+            s.memory.listing = action is .Channels
+            if s.memory.listing && !s.memory.access.token_binding.is_empty() {
+                grant_action(mut s,"slack",.List)
+                return
+            }
+            if !s.memory.listing {grant_reset_snapshot(mut s.memory);s.memory.snapshot_provider = "slack";s.memory.verified = "";s.memory.access = ConnectorAccess {linear_slot:s.memory.access.linear_slot,google_slot:s.memory.access.google_slot}}
+            s.memory.share = false
+            s.memory.channels = ""
+            s.memory.slack = true
+            s.memory.status = ""
+        }
+        return
+    }
+    if action is .Save && s.fleet_tab == 4 {
+        if !s.memory.resume.is_empty() {return}
+        s.memory.saving = !s.memory.saving
+        s.memory.load = s.memory.saving
+        s.memory.failed = false
+        return
+    }
+    if action is .DropDraft && s.fleet_tab == 4 {
+        if held_matches(s) {release_starter(mut s)}
+        if s.memory.recovered is .Some(n) && n < s.recovery.previous.items.len() && s.recovery.previous.items[n].key == key {
+            s.recovery.previous.items[n].draft = ""
+        }
+        s.memory.draft = ""
+        s.memory.draft_origin = ""
+        s.memory.missing_thread = false
+        s.memory.guide_draft=false
+        s.memory.timeout_draft = false
+        return
+    }
+    if action is .DraftOnly && s.fleet_tab == 6 && !s.memory.confirm && s.memory.recovered is .Some(n) &&
+        n < s.recovery.previous.items.len() {
+        let item = s.recovery.previous.items[n]
+        if item.key == key && item.id == s.memory.selected && !item.draft.is_empty() {
+            s.memory = FleetMemory {recovered:.Some(n),draft:item.draft.clone()}
+            s.fleet_tab = 4
+        }
+        return
+    }
+    if action is .Clear || action is .Browse {
+        s.memory.results=.None
+        s.memory.more=false
+        s.memory.timeout_draft = false
+        s.memory.recovered = .None
+        if !s.memory.resume.is_empty() {s.memory.saving = false}
+        s.memory.draft = ""
+        s.memory.draft_origin = ""
+        s.memory.missing_thread = false
+        s.memory.reopen_chat_id = ""
+        s.memory.guide_draft=false
+        s.memory.fork_from = ""
+        s.memory.branch_origin = .None
+        s.memory.prior_notes = []
+        s.memory.saved_team_turn = 0
+        s.memory.team_committed = 0
+        s.memory.prior.clear()
+        s.memory.active = ""
+        s.memory.resume = ""
+        if action is .Clear {return}
+    }
+    if action is .Browse && (s.fleet_tab == 4 || s.fleet_tab == 6 || s.fleet_tab == 5) {
+        s.fleet_tab = 5
+        s.memory.selected = ""
+        s.memory.saved_team_turn = 0
+        s.memory.confirm = false
+        s.memory.load = true
+        return
+    }
+    if s.memory.owner != key || s.memory.load || s.memory.failed {return}
+    if action is .Read(id) {
+        if s.fleet_tab != 5 {return}
+        for chat in s.memory.archive.chats {
+            if chat.id == id {
+                s.memory.selected = id.clone()
+                s.memory.saved_team_turn = 0
+                s.memory.confirm = false
+                s.fleet_tab = 6
+                return
+            }
+        }
+    }
+    if s.fleet_tab != 6 || s.memory.selected.is_empty() {return}
+    if action is .ToggleTeamNotes(turn) && !s.memory.confirm && !s.memory.erase {
+        s.memory.saved_team_turn = if s.memory.saved_team_turn == turn {0} else {turn}
+        return
+    }
+    if action is .More && !s.memory.confirm && !s.memory.erase {s.memory.more = !s.memory.more;return}
+    if tab_saved_busy(s,key) && (action is .Delete || action is .Confirm) {return}
+    if action is .Delete {s.memory.confirm = true}
+    if action is .Cancel {s.memory.confirm = false}
+    if action is .Confirm && s.memory.confirm {s.memory.results=.None; s.memory.erase = true}
+    if (action is .Quote || action is .Resume) && !s.memory.confirm {
+        for chat in s.memory.archive.chats {
+            if chat.id == s.memory.selected {
+                if action is .Resume {
+                    let history = fleet_resume_context(chat)
+                    if !fleet_resume_fits(history) || chat.lines.len() >= FLEET_ARCHIVE_LINES {return}
+                    s.memory.resume = move history
+                    s.memory.prior = chat.lines.clone()
+                    s.memory.prior_notes = team_archive_notes_for(s.memory.team_archive,chat.id,chat.lines.len()/2)
+                    s.memory.saved_team_turn = 0
+                    s.memory.active = chat.id.clone()
+                    s.memory.saving = true
+                    s.memory.draft = ""
+                    s.memory.draft_origin = ""
+                    s.memory.missing_thread = false
+                    s.memory.guide_draft=false
+                    if s.memory.recovered is .Some(n) && n < s.recovery.previous.items.len() {
+                        let item = s.recovery.previous.items[n]
+                        if item.key == key && item.id == chat.id {s.memory.draft = item.draft.clone();s.memory.missing_thread=item.missing_thread}
+                    }
+                } else {s.memory.recovered = .None;s.memory.draft_origin = "";s.memory.missing_thread = false;s.memory.draft = fleet_recall(chat.lines)}
+                s.memory.results=.None
+                s.memory.more=false
+                s.fleet_tab = 4
+                s.memory.selected = ""
+                return
+            }
+        }
+    }
+}
+
+fn memory_disk(mut s:State,root:str) needs {std.sys.Fs} {
+    let i = s.desk.active
+    if !s.fleet_chat_enabled || s.fleet_session || i >= s.fleet.len() {return}
+    let key = "fleet/${s.fleet[i].id}"
+    if s.memory.load {
+        s.memory.load = false
+        s.refresh = true
+        s.memory.owner = key.clone()
+        let loaded = archive_load(root,key)
+        s.memory.failed = loaded.is_none()
+        if s.memory.failed {s.memory.saving = false}
+        s.memory.archive = loaded ?? FleetArchive {}
+        let loaded_team = team_archive_load(root,key)
+        s.memory.team_failed = loaded_team.is_none()
+        s.memory.team_archive = loaded_team ?? TeamArchive {}
+        if !s.memory.reopen_chat_id.is_empty() && !s.memory.failed && s.fleet_tab == 5 {
+            let wanted = s.memory.reopen_chat_id.clone()
+            s.memory.reopen_chat_id = ""
+            for chat in s.memory.archive.chats {
+                if chat.id == wanted {
+                    s.memory.selected = wanted
+                    s.memory.saved_team_turn = 0
+                    s.memory.confirm = false
+                    s.fleet_tab = 6
+                    break
+                }
+            }
+        }
+    }
+    if s.memory.erase {
+        s.memory.erase = false
+        s.memory.recovered = .None
+        if !s.memory.confirm || s.fleet_tab != 6 || s.memory.owner != key {return}
+        let next = s.memory.archive.clone()
+        let erased_id = s.memory.selected.clone()
+        for j in 0..next.chats.len() {
+            if next.chats[j].id == s.memory.selected {
+                let _ = try next.chats.remove(j)
+                s.memory.failed = !archive_save(root,key,mut next)
+                if !s.memory.failed {
+                    s.memory.archive = move next
+                    if team_archive_prune_chat(root,key,erased_id) {
+                        let reloaded_team = team_archive_load(root,key)
+                        s.memory.team_failed = reloaded_team.is_none()
+                        if reloaded_team is .Some(t) {s.memory.team_archive = move t}
+                    } else {s.memory.team_failed = true}
+                }
+                else {s.memory.saving = false}
+                s.memory.selected = ""
+                s.memory.saved_team_turn = 0
+                s.memory.confirm = false
+                s.memory.draft = ""
+                s.memory.guide_draft=false
+                s.fleet_tab = 5
+                s.refresh = true
+                return
+            }
+        }
+    }
+}
+
+fn memory_commit(mut s:State,root:str) needs {std.sys.Fs,std.sys.Clock} {
+    if !s.fleet_session || !s.memory.saving || s.memory.failed || s.bot.stage != .Completed ||
+        s.bot.completions == 0 || s.bot.completions < s.memory.committed {return}
+    let reading = saved_usage(s.bot,s.memory.prior.len()/2)
+    if s.bot.completions == s.memory.committed && (reading.is_none() || reading == s.memory.recorded) {return}
+    if !bot_target(s) {return}
+    s.refresh = true
+    memory_write(mut s.memory,s.bot,root,reading)
+}
+
+// Both foreground and background paths validate ownership before committing.
+fn memory_write(mut m:FleetMemory,b:BotChat,root:str,reading:Option<UsageStamp>) needs {std.sys.Fs,std.sys.Clock} {
+    m.failed = true
+    if m.owner != b.key || b.completions*2+m.prior.len() != b.lines.len() ||
+        b.requests != b.completions || b.uncertain {return}
+    let next = m.archive.clone()
+    let id = m.active.clone()
+    if id.is_empty() {
+        if next.chats.len() >= 32 {return}
+        id = output_digest("${b.key}/${std.sys.Clock.wall().ns}/${b.session}")
+    } else {
+        let found = false
+        for chat in next.chats {if chat.id == id {found = true}}
+        if !found {return}
+    }
+    let meters:Vec<UsageStamp> = []
+    for chat in next.chats {if chat.id == id {meters = chat.meters.clone()}}
+    if reading is .Some(stamp) {
+        let n = meters.len()
+        if n > 0 && meters[n-1].first == stamp.first {
+            meters[n-1] = stamp
+        } else {meters.push(stamp)}
+    }
+    let rows:Vec<FleetRecordChat> = [FleetRecordChat {id:id.clone(),lines:b.lines.clone(),meters:move meters}]
+    for chat in next.chats {if chat.id != id {rows.push(chat.clone())}}
+    next.chats = move rows
+    if !archive_save(root,b.key,mut next) {return}
+    let active_id = id.clone()
+    m.active = move id
+    m.archive = move next
+    m.committed = b.completions
+    m.recorded = reading
+    m.failed = false
+    if !b.consultation.notes.is_empty() && b.consultation.started && !b.consultation.waiting && m.team_committed != b.completions {
+        let turn = m.prior.len()/2 + b.completions
+        if team_archive_upsert(root,b.key,active_id,turn,b.consultation.notes) {
+            let reloaded = team_archive_load(root,b.key)
+            if reloaded is .Some(t) {m.team_archive = move t; m.team_committed = b.completions; m.team_failed = false}
+            else {m.team_failed = true}
+        } else {m.team_failed = true}
+    }
+}
+
+fn memory_view(s:State,mut v:ui.View<Msg>,key:str) {
+    let body = label_style(mut v,14.0,BODY,false)
+    let title = label_style(mut v,16.0,INK,true)
+    let link = action_style(mut v,WASH,INK,13.0,true)
+    if s.fleet_tab==5 {v.text("heading","Saved on this Mac",title)}
+    if s.memory.load {v.text("wait","Opening…",body);return}
+    if s.memory.failed || s.memory.owner != key {
+        v.text_box("issue","Couldn’t open or update this archive. Original data kept.",.Fill,.Hug,body)
+        v.button_styled("refresh","Reload",link,.Fleet(.Memory(key.clone(),.Browse)))
+        return
+    }
+    if s.fleet_tab == 5 {
+        if s.memory.archive.chats.is_empty() {v.text_box("empty","Choose Save locally before starting a chat to keep completed exchanges.",.Fill,.Hug,body)}
+        for i in 0..s.memory.archive.chats.len() {
+            let c = s.memory.archive.chats[i]
+            let label = shorten(c.lines[0].body.trim(),90)
+            v.text_box("name-${i}",label,.Fill,.Hug,body)
+            usage_chat_row(mut v,c,"tokens-${i}")
+            v.button_styled("read-${i}",if c.lines.len() == 2 {"Read · 1 turn"} else {"Read · ${c.lines.len()/2} turns"},link,.Fleet(.Memory(key.clone(),.Read(c.id.clone()))))
+            v.describe(0u8,label)
+            separator(mut v,"rule-${i}",false)
+        }
+    } else {
+        v.row("nav",ui.Box {align:.Center,gap:6.0}) {mut v =>
+            if s.memory.results.is_some() && !s.memory.confirm {
+                v.button_styled("results","← Results",link,saved_msg(.Results))
+                v.describe(0u8,"Back to search results")
+            } else {v.button_styled("back","← Saved chats",link,.Fleet(.Memory(key.clone(),.Browse)))}
+            v.space()
+            if !s.memory.confirm {
+                if tab_pin_index(s,key,s.memory.selected) is .Some(n) {
+                    v.button_styled("unpin","Unpin",link,.Tabs(s.service_token,.Unpin(n)))
+                    v.describe(0u8,"Unpin this conversation and keep the saved chat on this Mac")
+                }
+                v.button_styled("more",if s.memory.more {"Fewer actions"} else {"More actions"},link,.Fleet(.Memory(key.clone(),.More)))
+            }
+        }
+        for c in s.memory.archive.chats {
+            if c.id != s.memory.selected {continue}
+            if s.memory.recovered is .Some(n) && n < s.recovery.previous.items.len() &&
+                !s.recovery.previous.items[n].draft.is_empty() && !s.memory.confirm {
+                v.text_box("restored","An unsent draft is available. Continue with this conversation or review the draft on its own.",.Fill,.Hug,body)
+                v.button_styled("alone","Review draft only",link,.Fleet(.Memory(key.clone(),.DraftOnly)))
+            }
+            if s.memory.more || !c.meters.is_empty() {usage_chat_row(mut v,c,"tokens")}
+            if s.memory.more && c.meters.len() > 1 {
+                let meta = label_style(mut v,12.5,MUTED,false)
+                for m in c.meters {
+                    let span = if m.first == m.turn {"Turn ${m.first}"} else {"Turns ${m.first}–${m.turn}"}
+                    v.text_box("thread-${m.first}","${span} · ${usage_count(m.total)} tokens",.Fill,.Hug,meta)
+                }
+            }
+            if s.memory.confirm {
+                v.text_box("confirm","Delete this saved conversation from this Mac?",.Fill,.Hug,body)
+                v.button_styled("cancel","Keep",link,.Fleet(.Memory(key.clone(),.Cancel)))
+                v.button_styled("confirm-delete","Delete permanently",link,.Fleet(.Memory(key.clone(),.Confirm)))
+            } else {
+                if c.lines.len() < FLEET_ARCHIVE_LINES && fleet_resume_fits(fleet_resume_context(c)) {
+                    v.button_styled("resume","Continue conversation",bot_primary(mut v),.Fleet(.Memory(key.clone(),.Resume)))
+                } else {v.text_box("limit","This conversation exceeds the continuation limit. You can still use an excerpt.",.Fill,.Hug,body)}
+                if s.memory.more {
+                    if s.memory.results.is_some() {v.button_styled("back","All saved chats",link,.Fleet(.Memory(key.clone(),.Browse)))}
+                    if !s.memory.erase && s.memory.archive.chats.len() < FLEET_ARCHIVE_CHATS {
+                        v.button_styled("compact","Choose turns for a new chat",link,.Compact(s.service_token,s.compact.epoch,.Saved(key.clone(),c.id.clone())))
+                    }
+                    if tab_pin_index(s,key,c.id).is_none() && !s.pins.failed && s.pins.shelf.refs.len() < 4 {
+                        v.button_styled("pin","Pin chat",link,.Tabs(s.service_token,.Pin(key.clone(),c.id.clone())))
+                    }
+                    v.button_styled("quote","Draft from last exchange",link,.Fleet(.Memory(key.clone(),.Quote)))
+                    if !tab_saved_busy(s,key) {v.button_styled("delete","Delete…",link,.Fleet(.Memory(key.clone(),.Delete)))}
+                    else {v.text_box("occupied","End the open saved chat for this bot before deleting chats.",.Fill,.Hug,body)}
+                }
+            }
+            if s.memory.team_failed {
+                v.text_box("team-note-issue","Saved team contributions couldn’t be loaded.",.Fill,.Hug,label_style(mut v,12.5,MUTED,false))
+            }
+            for line in c.lines {
+                v.text("by-${line.id}",if line.author.is_empty() {"You"} else {line.author.clone()},title)
+                v.text_box("line-${line.id}",line.body,.Fill,.Hug,body)
+                if !line.author.is_empty() {
+                    let notes = team_archive_notes_for(s.memory.team_archive,c.id,line.id/2)
+                    if !notes.is_empty() {saved_team_notes_view(s,mut v,key,line.id/2,notes)}
+                }
+            }
+        }
+    }
+}

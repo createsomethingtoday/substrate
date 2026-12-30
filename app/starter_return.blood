@@ -1,0 +1,50 @@
+namespace substrate
+
+// The last explicit guide handoff lives only in this window. It survives
+// disposable setup state, but is never automatically restored or submitted.
+fn hold_starter(mut s:State) {
+    let i=s.desk.active
+    s.onboarding.held_revision+=1
+    s.onboarding.held=starter_value(s)
+    s.onboarding.held_owner=s.desk.spaces[i].entry.key.clone()
+    s.onboarding.held_folder=s.fleet[i].folder.clone()
+    s.memory.draft=s.onboarding.held.clone()
+    s.memory.guide_draft=true
+}
+
+fn held_owner_active(s:State) -> bool {
+    let i=s.desk.active
+    !s.onboarding.held.is_empty() && guide_canon(s)==.Some(i) &&
+        s.onboarding.held_owner==s.desk.spaces[i].entry.key && s.onboarding.held_folder==s.fleet[i].folder
+}
+
+fn held_matches(s:State) -> bool {
+    s.memory.guide_draft && held_owner_active(s) && s.memory.draft==s.onboarding.held
+}
+
+fn release_starter(mut s:State) {
+    s.onboarding.held=""
+    s.onboarding.held_owner=""
+    s.onboarding.held_folder=""
+    s.onboarding.held_revision+=1
+}
+
+fn starter_available(s:State) -> bool {
+    s.fleet_chat_enabled && !s.local && s.fleet_tab==4 && !s.fleet_session && !s.onboarding.open &&
+        !s.inbox.open && !s.totals.open && !s.custom.open && !s.saved.open && !s.compact.open && !s.aside.shown &&
+        s.bot.at.is_none() && s.bot.draft.is_empty() && quick_clean(s) && s.memory.selected.is_empty() &&
+        s.memory.fork_from.is_empty() && !s.memory.host && !s.memory.text_only && !s.memory.ctx_only &&
+        !restore_full(s) && s.parked.len()<4 && held_owner_active(s)
+}
+
+fn return_starter(mut s:State,rev:u64,restore:bool,mut cmds:ui.Cmds<Msg>) {
+    if rev!=s.onboarding.held_revision || !starter_available(s) {return}
+    if restore {
+        s.memory.draft=s.onboarding.held.clone()
+        s.memory.draft_origin=""
+        s.memory.missing_thread=false
+        s.memory.guide_draft=true
+        s.onboarding.held_revision+=1
+    } else {release_starter(mut s)}
+    cmds.focus(ui.key("fleet").child("reader").child("chat-actions").child("continue"))
+}

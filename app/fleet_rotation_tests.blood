@@ -1,0 +1,113 @@
+namespace substrate
+
+test "fleet rotation reviews a verified replacement before committing to the same slot" {
+    provide {std.sys.Host,ui.WindowHost,ConnectorPrompt,FleetKeychain,std.Unsafe,std.os.Libc} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let candidate = "lin_api_synthetic_fixture_123456"
+        let old = "lin_api_old_fixture_0123456789"
+        let expected = "01234567-89ab-4cde-8f01-23456789abcd"
+        let key = "fleet/kata"
+        let cmd = diagnostic_command(std.sys.Fs.resolve("substrate")?,"linear")
+        cmd.args[3] = "--profile-fixture"
+        assert cmd.args[1].contains("(deny network*)")
+        for choice in ["discard","expire","apply","switch","failed"] {
+            let s = access_fixture()
+            s.fleet[0].connectors = ["Linear (2)"]
+            grant_select_slot(mut s,"linear",2)
+            s.memory.verified = "Previous synthetic account"
+            s.memory.access.token_binding = output_digest(old)
+            s.memory.share = true
+            s.memory.channels = "Discard this snapshot"
+            let scene = ui.Scene.open<Msg>(4096,1120.0,740.0)
+            scene.prefer(.Instant)
+            let card = ui.key("fleet").child("reader").child("page-0-2-0").child("linear")
+            frame(mut scene,s)
+            assert click(mut scene,mut s,card.child("reconnect"))
+            assert s.memory.access.pending == .Some(.Reconnect) && s.memory.access.pending_slot == 2
+            assert s.memory.channels.is_empty() && !s.memory.share && s.memory.verified.is_empty()
+            let pool = Vec.new<SlackProbe>()
+            defer {for p in move pool {slack_close(move p)}}
+            assert !rotation_begin(mut pool,s,"changed",candidate,cmd).is_empty() && pool.is_empty()
+            assert !rotation_begin(mut pool,s,old,old,cmd).is_empty() && pool.is_empty()
+            assert !rotation_begin(mut pool,s,old,"bad",cmd).is_empty() && pool.is_empty()
+            let value = if choice == "failed" {"lin_api_synthetic_invalid_123456"} else {candidate.clone()}
+            assert rotation_begin(mut pool,s,old,value,cmd).is_empty()
+            let until = std.sys.Clock.now()+3000000000
+            while s.memory.access.pending == .Some(.Reconnect) && std.sys.Clock.now() < until {
+                grant_step(mut pool,mut s)
+                std.sys.Clock.sleep(std.time.millis(8))
+            }
+            if choice == "failed" {
+                assert pool.is_empty() && s.memory.access.note.contains("unchanged")
+                assert s.memory.verified.is_empty()
+                continue
+            }
+            assert s.memory.access.pending == .Some(.Review) && s.memory.access.candidate_id == expected
+            assert s.memory.access.previous_id == "Previous synthetic account"
+            assert s.memory.access.token_binding.is_empty() && s.memory.verified.is_empty()
+            let id = s.rotation_generation
+            memory_action(mut s,key,.Grant("linear",.Apply(id+1)))
+            memory_action(mut s,key,.Grant("notion",.Apply(id)))
+            assert s.memory.access.pending == .Some(.Review)
+            scene.invalidate()
+            frame(mut scene,s)
+            if choice == "apply" {
+                assert capture(s,"plan/rotation",1120,740)
+                assert capture(s,"plan/rotation",550,460)
+                assert click(mut scene,mut s,card.child("decision").child("apply"))
+                let now = std.sys.Clock.now()
+                assert rotation_ready(s,pool[0],now)
+                assert !rotation_ready(s,pool[0],pool[0].start+60000000000)
+                s.memory.access.linear_slot = 1
+                assert !rotation_ready(s,pool[0],now)
+                s.memory.access.linear_slot = 2
+                // Simulate both native return values without calling Keychain.
+                rotation_finish(mut s,expected,output_digest(value),false)
+                assert s.memory.verified.is_empty()
+                rotation_finish(mut s,expected,output_digest(value),true)
+                assert grant_token_matches(s.memory,"linear",candidate) && !grant_token_matches(s.memory,"linear",old)
+                continue
+            }
+            if choice == "discard" {
+                assert click(mut scene,mut s,card.child("decision").child("keep"))
+                assert scene.focused() == card.child("reconnect")
+            }
+            if choice == "expire" {pool[0].start = std.sys.Clock.now()+1000000000}
+            if choice == "switch" {s.fleet_tab = 4}
+            grant_step(mut pool,mut s)
+            assert pool.is_empty() && s.memory.access.pending.is_none() && s.memory.access.candidate_id.is_empty()
+            assert s.memory.access.token_binding.is_empty() && s.memory.verified.is_empty()
+        }
+    }
+}
+
+test "fleet rotation all account types require a new review and block imported commands" {
+    let s = access_fixture()
+    for key in ["slack","linear","notion","google","stripe","runway","resend","composio","cloudflare"] {
+        s.fleet[0].connectors = [if ext_provider(key) {"MCP · ${key}"} else if key == "google" {"Google"} else {grant_name(key)}]
+        memory_action(mut s,"fleet/kata",.Grant(key.clone(),.Reconnect))
+        assert grant_valid(s,key,"kata")
+        memory_action(mut s,"fleet/kata",.Grant(key.clone(),.Apply(s.rotation_generation)))
+        assert s.memory.access.pending == .Some(.Reconnect)
+        memory_action(mut s,"fleet/kata",.Grant(key.clone(),.Discard(s.rotation_generation)))
+        assert s.memory.access.pending.is_none()
+    }
+    memory_action(mut s,"fleet/kata",.Grant("role-context",.Reconnect))
+    assert s.memory.access.pending.is_none()
+}
+
+// A non-null FFI pointer for a nullable Keychain argument compiles to a trap.
+// Check the linked executable itself, independently of the fixture save result.
+test "fleet rotation links every Keychain operation in the desktop executable" {
+    provide {std.sys.Host} {
+        if std.sys.Env.var("SUBSTRATE_ROTATION_QA") != .Some("1") {return}
+        let path = if std.sys.Env.var("SUBSTRATE_MCP_INSTALLED_QA") == .Some("1") {mcp_test_worker()?} else {std.sys.Fs.resolve("substrate-reconnect")?}
+        let cmd = std.sys.command("/usr/bin/nm")
+        cmd.args = ["-u",path.clone()]
+        cmd.stdout = .Capture
+        let out = std.sys.Process.run(cmd)?
+        for op in ["AddGenericPassword","FindGenericPassword","ItemModifyAttributesAndData","ItemDelete","ItemFreeContent"] {
+            assert out.stdout.contains("_SecKeychain${op}\n")
+        }
+    }
+}

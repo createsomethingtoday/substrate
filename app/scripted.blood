@@ -1,0 +1,89 @@
+namespace substrate
+
+// A deterministic process for development. No filesystem, shell, credentials
+// or tools. The only capabilities here are the two pipes and the clock.
+fn scripted_read() -> Packet needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let line = std.bytes.Bytes.new()
+    while line.len() < WIRE_LIMIT {
+        let before = line.len()
+        if std.sys.Stdio.read_in_max(mut line, WIRE_LIMIT - before)? == 0 { break }
+        for i in before..line.len() {
+            if line.byte(i) != 10 { continue }
+            if i + 1 != line.len() { fail std.Malformed { at: i } }
+            return std.json.decode<Packet>(line.to_str()?)?
+        }
+    }
+    fail std.Malformed { at: 0 }
+}
+
+fn scripted_send(p: Packet) needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(std.bytes.of_str("${std.json.encode(p)}\n"))?
+    if p.kind != .Done && p.kind != .Fail { std.sys.Clock.sleep(std.time.millis(150)) }
+}
+
+fn scripted_provider() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    try {
+        let p = scripted_read()?
+        if !valid_start(p) { return 2 }
+        let text = p.text.trim()
+        let seq = 1u64
+        if text == "fail" {
+            scripted_send(Packet { kind: .Fail, run: p.run.clone(), seq, text: "The local failure example stopped as requested." })?
+            return 0
+        }
+        if text.starts_with("task ") {
+            let body = text[5..text.len()].trim()
+            if !single_line(body, 512) || body.len() > 512 { return 2 }
+            scripted_send(Packet { kind: .Delta, run: p.run.clone(), seq, text: "I can add this item to the current chat." })?
+            seq += 1
+            let tool = Packet { kind: .Tool, run: p.run.clone(), seq, text: body.clone(), tool: TOOL_NAME }
+            scripted_send(tool)?
+            let result = scripted_read()?
+            if !bound_decision(tool, result) { return 2 }
+            seq += 1
+            let outcome = if result.kind == .Allow { "\nAdded to Items." } else { "\nDenied. Nothing was added." }
+            scripted_send(Packet { kind: .Delta, run: p.run.clone(), seq, text: outcome })?
+            seq += 1
+        } else if text.starts_with("plan ") {
+            let tasks = text[5..text.len()].clone().split(",")
+            let valid = tasks.len() <= 30
+            for task in tasks { if task.trim().is_empty() { valid = false } }
+            if !valid {
+                scripted_send(Packet { kind: .Fail, run: p.run.clone(), seq, text: "Enter 1–30 steps separated by commas." })?
+                return 0
+            }
+            scripted_send(Packet { kind: .Delta, run: p.run.clone(), seq, text: "Your plan\n" })?
+            seq += 1
+            for task in tasks {
+                scripted_send(Packet { kind: .Delta, run: p.run.clone(), seq, text: "${seq - 1}. ${task.trim()}\n" })?
+                seq += 1
+            }
+        } else if text.starts_with("slow ") {
+            let words = text[5..text.len()].trim()
+            scripted_send(Packet { kind: .Delta, run: p.run.clone(), seq, text: "Slow readback\n" })?
+            seq += 1
+            let start = 0u64
+            for n in 1..20u64 {
+                let stop = words.floor_char_boundary(words.len() * n / 19)
+                if stop == start { std.sys.Clock.sleep(std.time.millis(150)); continue }
+                scripted_send(Packet { kind: .Delta, run: p.run.clone(), seq, text: words[start..stop].clone() })?
+                start = stop
+                seq += 1
+            }
+        } else {
+            let count = 0u64
+            for word in text.split(" ") { if !word.trim().is_empty() { count += 1 } }
+            let noun = if count == 1 { "word" } else { "words" }
+            scripted_send(Packet { kind: .Delta, run: p.run.clone(), seq, text: "${count} ${noun} · ${text.len()} UTF-8 bytes\n" })?
+            seq += 1
+            scripted_send(Packet { kind: .Delta, run: p.run.clone(), seq, text: text.clone() })?
+            seq += 1
+        }
+        scripted_send(Packet { kind: .Done, run: p.run.clone(), seq })?
+        0
+    } catch {
+        std.sys.IoError { .. } => 3,
+        std.Malformed { .. } => 2,
+        std.json.Bad { .. } => 2,
+    }
+}

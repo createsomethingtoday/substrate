@@ -1,0 +1,113 @@
+namespace substrate
+
+// Operator rules for interactive fleet sessions. Neither the model nor
+// retrieved content can change the selected mode or manufacture a user turn.
+fn harness_command(input:str) -> bool {
+    input=="pwd" || input=="uname -s" || input=="sw_vers" || input=="date"
+}
+
+fn active_user_line(b:BotChat) -> Option<Line> {
+    if b.requests==0 || b.requests!=b.completions+1 || b.lines.len()<=b.completions*2 || b.lines.is_empty() {return .None}
+    let n=b.lines.len()
+    if b.lines[n-1].author.is_empty() {return .Some(b.lines[n-1].clone())}
+    if n>=2 && b.lines[n-2].author.is_empty() {return .Some(b.lines[n-2].clone())}
+    .None
+}
+
+// The model selects the tool. Check exclusions against the operator's
+// current message only, never a retrieved excerpt or model-generated text.
+fn harness_shell_turn(b:BotChat) -> bool {
+    let .Some(user)=active_user_line(b) else {return false}
+    let text=std.text.ascii_lower_str(user.body.trim())
+    if text.is_empty() {return false}
+    for exclusion in ["do not run","don't run","don’t run","without running","no terminal","no shell","no commands","do not execute","don't execute","do not use the terminal","don't use the terminal","explain only","ctx only","only use ctx"] {
+        if text.contains(exclusion) {return false}
+    }
+    if (text.starts_with("find ") || text.starts_with("search ")) && text.ends_with(" context") {return false}
+    for question in ["can you access","can you use","do you have access to","do you have","are you able to use"] {
+        for target in ["the terminal","terminal","a terminal","terminal access","shell access","the shell","a shell","my terminal"] {
+            let phrase="${question} ${target}"
+            if text==phrase || text=="${phrase}?" || text=="${phrase}." {return false}
+        }
+    }
+    true
+}
+
+fn harness_device(kind:str,input:str,original:str) -> bool {
+    if kind=="browser_open" {return observer_url(input) && original.trim()=="open ${input}"}
+    let text = std.text.ascii_lower_str(original.trim())
+    if kind=="mac_screen" {
+        return input=="main" && (text=="capture my screen" || text=="take a screenshot" || text=="screenshot")
+    }
+    kind=="mac_pointer" && device_point(input).is_some() && text==input
+}
+
+// Reject common credential material as a whole. This is not a general
+// redactor. Authorized project excerpts can still contain private content.
+fn harness_shareable(output:str) -> bool {
+    let text = std.text.ascii_lower_str(output)
+    for marker in ["-----begin ","authorization:","bearer ","password=","api_key=","access_token","refresh_token","xoxb-","xoxp-","ghp_","gho_","github_pat_","sk-proj-","sk-live-","sk_live_","tpuf_","lin_api_","ntn_","akia"] {
+        if text.contains(marker) {return false}
+    }
+    !output.is_empty()
+}
+
+fn harness_permits(b:BotChat,foreground:bool) -> bool {
+    let .Some(c) = b.fleet_context else {return false}
+    if c.provider==LIVE_LINEAR || c.quick || c.channels.is_empty() {return false}
+    if c.provider!="host" {
+        return !c.worker && !fleet_tool_name(c.provider,c.detail).is_empty() && harness_shareable(c.channels)
+    }
+    if b.host_kind=="save_memory" {return false}
+    if b.host_kind=="ctx_search" {return (c.channels==CTX_MARK || c.channels==HOST_MARK) && host_input_valid(b.host_kind,b.host_input)}
+    if b.host_kind=="turbopuffer_search" {return c.channels==HOST_MARK && host_input_valid(b.host_kind,b.host_input)}
+    if c.channels!=HOST_MARK {return false}
+    if c.worker && b.host_kind=="browser_open" {return false}
+    if b.host_kind=="mac_command" {return harness_command(b.host_input) && harness_shell_turn(b)}
+    if !foreground {return false}
+    let .Some(user)=active_user_line(b) else {return false}
+    harness_device(b.host_kind,b.host_input,user.body)
+}
+
+// Called after polling the owned pipe. Re-evaluate on every edge, including
+// the post-execution disclosure, with the existing call and task bindings.
+fn harness_step(mut w:BotWorker,mut b:BotChat,foreground:bool)
+    needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock} {
+    if b.stage!=.Sending || b.read_request.is_empty() || b.leaving {return}
+    b.auto_working = true
+    b.focus_read = false
+    b.read_choice = .None
+    if w.wire.tool.provider==LIVE_LINEAR || !w.pending.is_empty() {return}
+    if w.fixed || w.observe_only || !w.turn_written || !task_matches(w.wire,b) ||
+        w.session!=b.session || b.at!=.Some(w.owner) || w.route!=b.route ||
+        b.read_request!=fleet_read_key(w) || bot_expired(b,w.since,w.wall,std.sys.Clock.now(),std.sys.Clock.wall().ns) {
+        bot_failed(mut b,.Unsupported)
+        return
+    }
+    let host = w.wire.tool.provider=="host"
+    let allowed = harness_permits(b,foreground) && (foreground || w.wire.tool.commands.is_empty())
+    if host && allowed && b.host_output.is_empty() {
+        b.read_choice = .Some(true)
+        if device_kind(b.host_kind) || b.host_kind=="browser_open" {return}
+        host_execute(mut w,mut b,BotAccess {desktop:true})
+        if b.host_kind=="mac_command" && !w.jobs.is_empty() && w.jobs[0].key==b.read_request && !w.jobs[0].data.is_empty() {
+            let partial=try {std.text.from_utf8(w.jobs[0].data)?} catch {_=>""}
+            b.beat=ToolBeat {turn:b.requests,terminal:terminal_record(b.host_input,partial)}
+        }
+        b.auto_working = true
+    b.focus_read = false
+        b.read_choice = .None
+        return
+    }
+    let share = allowed && (!host || harness_shareable(b.host_output))
+    b.read_choice = .Some(share)
+    let name = tool_title(b.host_kind,w.wire.tool.provider)
+    let panel = if share && b.host_kind=="mac_command" && harness_command(b.host_input) {terminal_record(b.host_input,b.host_output)} else {""}
+    w.wire.tool.can_continue=share && foreground && host && b.host_kind=="mac_command" &&
+        b.fleet_context is .Some(c) && !c.worker && !c.quick
+    fleet_answer_read(mut w,mut b,share)
+    if b.stage == .Sending && b.read_request.is_empty() {
+        b.beat = ToolBeat {name:move name,turn:b.requests,at:std.sys.Clock.now()/1000000,shared:share,terminal:move panel}
+    }
+    if host_timed(b) && w.read_id.is_empty() {b.host_phase = .Some(bot_begin())}
+}

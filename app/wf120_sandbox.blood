@@ -1,0 +1,116 @@
+namespace substrate
+
+// Request exhaustion is collector evidence, not proof of a defect in the site.
+fn wf120_budget_hit(data:std.json.Value)->bool {
+    let .Some(cap)=rpc_field(rpc_field(data,"controls"),"max_network_requests").as_u64() else {return true}
+    let .Some(count)=rpc_field(rpc_field(rpc_field(data,"evidence"),"network_summary"),"request_count").as_u64() else {return true}
+    cap==0 || count>=cap
+}
+
+fn wf120_mobile_target(data:std.json.Value)->std.json.Value {
+    let .List {items:pages}=rpc_field(rpc_field(rpc_field(data,"evidence"),"rendered"),"pages") else {return .Null}
+    if pages.len()!=1 {return .Null}
+    let .List {items:views}=rpc_field(pages[0],"viewports") else {return .Null}
+    let .List {items:expected}=rpc_field(rpc_field(data,"controls"),"viewports") else {return .Null}
+    if views.len()!=expected.len() {return .Null}
+    let mobile_index=-1i64
+    for i in 0..views.len() {
+        let .Some(errors)=rpc_field(views[i],"console_error_count").as_u64() else {return .Null}
+        if errors>0 {
+            if rpc_text(views[i],"name")!="mobile" || rpc_text(expected[i],"name")!="mobile" || mobile_index>=0 {return .Null}
+            if rpc_field(views[i],"width")!=rpc_field(expected[i],"width") || rpc_field(views[i],"height")!=rpc_field(expected[i],"height") {return .Null}
+            mobile_index=i.to_i64()
+        }
+    }
+    if mobile_index<0 {return .Null}
+    expected[mobile_index.to_u64()].clone()
+}
+
+fn wf120_diagnostic_eligible(args:std.json.Value,data:std.json.Value)->bool {
+    let url=rpc_text(args,"published_url")
+    if !wf_preview_url_valid(url) || rpc_text(data,"source_url")!=url || !wf_page_shape_complete(data,url) || rpc_text(data,"run_id").is_empty() {return false}
+    let controls=rpc_field(data,"controls")
+    let .Some(cap)=rpc_field(controls,"max_network_requests").as_u64() else {return false}
+    let .Some(count)=rpc_field(rpc_field(rpc_field(data,"evidence"),"network_summary"),"request_count").as_u64() else {return false}
+    if cap<25 || cap>1000 || count<cap {return false}
+    if rpc_has(args,"max_network_requests") && rpc_field(args,"max_network_requests")!=rpc_field(controls,"max_network_requests") {return false}
+    let mobile=wf120_mobile_target(data)
+    if mobile is .Null {return false}
+    for key in ["width","height"] {
+        let .Some(n)=rpc_field(mobile,key).as_u64() else {return false}
+        if n<240 || n>3840 {return false}
+    }
+    if rpc_has(args,"viewports") {
+        let .List {items}=rpc_field(args,"viewports") else {return false}
+        let found=false
+        for i in 0..items.len() {if items[i]==mobile {found=true}}
+        if !found {return false}
+    }
+    true
+}
+
+fn wf120_mobile_args(args:std.json.Value,data:std.json.Value)->str {
+    let fields=Vec.new<str>()
+    let .Object {keys,values}=args else {return "{}"}
+    for i in 0..keys.len() {
+        let k=keys[i]
+        if k!="published_url" && k!="max_pages" && k!="viewports" && k!="include_screenshots" && k!="max_network_requests" {
+            fields.push("${std.json.encode(k)}:${values[i].encode()}")
+        }
+    }
+    fields.push("\"published_url\":${std.json.encode(rpc_text(data,"source_url"))},\"max_pages\":1,\"include_screenshots\":false,\"max_network_requests\":${rpc_field(rpc_field(data,"controls"),"max_network_requests").encode()},\"viewports\":[${wf120_mobile_target(data).encode()}]")
+    "{${std.text.join(fields,",")}}"
+}
+
+fn wf120_mobile_clean(original:std.json.Value,diagnostic:std.json.Value)->bool {
+    let url=rpc_text(original,"source_url")
+    if rpc_text(diagnostic,"run_id").is_empty() || rpc_text(diagnostic,"run_id")==rpc_text(original,"run_id") {return false}
+    if !wf_page_shape_complete(diagnostic,url) || wf120_budget_hit(diagnostic) {return false}
+    if rpc_field(rpc_field(original,"controls"),"max_network_requests")!=rpc_field(rpc_field(diagnostic,"controls"),"max_network_requests") {return false}
+    let .List {items:expected}=rpc_field(rpc_field(diagnostic,"controls"),"viewports") else {return false}
+    if expected.len()!=1 || expected[0]!=wf120_mobile_target(original) {return false}
+    let .List {items:pages}=rpc_field(rpc_field(rpc_field(diagnostic,"evidence"),"rendered"),"pages") else {return false}
+    let .List {items:views}=rpc_field(pages[0],"viewports") else {return false}
+    views.len()==1 && rpc_field(views[0],"console_error_count").as_u64()==.Some(0u64) && rpc_field(views[0],"width")==rpc_field(expected[0],"width") && rpc_field(views[0],"height")==rpc_field(expected[0],"height")
+}
+
+fn wf120_sandbox_call(sess:WfHubSession,name:str,raw:str,allow_diagnostic:bool)->Result<str,str>
+    needs {std.sys.Fs,std.sys.Process,std.sys.Clock} {
+    let result=match wf_hub_call_proxy(sess,name,raw) {.Ok(r)=>r,.Err(e)=>return .Err(e)}
+    let doc=try {std.json.decode<std.json.Value>(result)?} catch {_=>return .Err("Invalid sandbox response.")}
+    let payload=rpc_field(doc,"structuredContent")
+    let data=rpc_field(payload,"data")
+    if rpc_field(payload,"ok").as_bool()!=.Some(true) || !(data is .Object {..}) {return .Ok(result)}
+    let args=try {std.json.decode<std.json.Value>(raw)?} catch {_=>return .Err("Invalid sandbox arguments.")}
+    let complete=wf_page_shape_complete(data,rpc_text(args,"published_url")) && !wf120_budget_hit(data)
+    let extra=""
+    let note="Original evidence preserved. Request budget was not exhausted; console counts remain observations requiring diagnosis. Rendering, URL matching, and cleanup must also be complete."
+    if wf120_budget_hit(data) {
+        note="Original request budget exhausted or budget evidence unavailable. Console counts are unresolved observations, not confirmed site defects. Coverage remains incomplete unless the separate isolated mobile diagnostic is clean and complete."
+        if allow_diagnostic && wf120_diagnostic_eligible(args,data) {
+            let outcome="unavailable"
+            let diagnostic=""
+            match wf_hub_call_proxy(sess,name,wf120_mobile_args(args,data)) {
+                .Err(e)=>{diagnostic="\"error\":${std.json.encode(e)}"}
+                .Ok(r)=>{
+                    let d=try {std.json.decode<std.json.Value>(r)?} catch {_=>std.json.Value.Null}
+                    let p=rpc_field(d,"structuredContent")
+                    let isolated=rpc_field(p,"data")
+                    complete=rpc_field(p,"ok").as_bool()==.Some(true) && wf120_mobile_clean(data,isolated)
+                    outcome=if complete {"clean_isolated"} else {"inconclusive"}
+                    if complete {note="Original request budget exhausted and original console observations are preserved. Errors were not reproduced in a fresh same-URL, same-size, same-cap isolated mobile run with complete below-cap evidence. This comparison does not establish the original cause or a site defect."}
+                    diagnostic="\"isolated_run\":${isolated.encode()}"
+                }
+            }
+            extra=",\"mobile_diagnostic\":{\"outcome\":${std.json.encode(outcome)},${diagnostic}}"
+        }
+    }
+    let fields=Vec.new<str>()
+    let .Object {keys,values}=data else {return .Ok(result)}
+    for i in 0..keys.len() {
+        if keys[i]!="budget_coverage_complete" && keys[i]!="mobile_diagnostic" && keys[i]!="evidence_interpretation" {fields.push("${std.json.encode(keys[i])}:${values[i].encode()}")}
+    }
+    let enriched="{${std.text.join(fields,",")},\"budget_coverage_complete\":${complete},\"evidence_interpretation\":${std.json.encode(note)}${extra}}"
+    let body="{\"ok\":true,\"data\":${enriched}}"
+    .Ok("{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(body)}}],\"structuredContent\":${body}}")
+}

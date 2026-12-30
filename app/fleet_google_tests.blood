@@ -1,0 +1,81 @@
+namespace substrate
+
+fn fleet_google_fixture() -> str {
+    r#"{"files":[{"id":"file-fixture_1","name":"Plan\nclean\tUI","trashed":false,"description":"PRIVATE","webViewLink":"https://private.invalid"},{"id":"file-fixture_2","name":"Review","trashed":false}],"nextPageToken":"PRIVATE"}"#
+}
+
+test "fleet google requires exact saved assignment active safe bot and explicit access token" {
+    let bot = fleet_slack_fixture()
+    for label in ["Google","Google (2)","Google (12)"] {
+        bot.connectors = [label.clone()]
+        assert profile_eligible(bot,"google") && !profile_eligible(bot,"linear")
+    }
+    for label in ["google","Google Drive","Google injected","Google (0)","Google (02)","Google (1000000)","MCP · Google"] {
+        bot.connectors = [label.clone()]
+        assert !profile_eligible(bot,"google")
+    }
+    bot.connectors = ["Google"]
+    bot.paused = true
+    assert !profile_eligible(bot,"google")
+    bot.paused = false
+    bot.id = "../unsafe"
+    assert !profile_eligible(bot,"google")
+    let token = "ya29.synthetic_fixture-123456.abc"
+    assert profile_token_valid("google",token)
+    assert profile_header("google",token) == "header = \"Authorization: Bearer ${token}\"\n"
+    for bad in ["","ya29.short","1//synthetic_refresh_fixture_123456","ntn_synthetic_fixture_123456",
+        "${token}\nurl=evil","${token}\r","${token}\"","${token}\\","${token} ","${token}é","${token}/","${token}="] {
+        assert !profile_token_valid("google",bad) && profile_header("google",bad).is_empty()
+    }
+    assert !profile_token_valid("google",std.text.repeat(token,100))
+}
+
+test "fleet google commands use fixed field limited read endpoints and isolated transport" {
+    for listing in [false,true] {
+        let cmd = if listing {titles_command("google")} else {profile_command("google")}
+        assert cmd.program == "/usr/bin/curl" && cmd.cwd == "/" && cmd.timeout_ns == FLEET_SLACK_LIMIT
+        assert cmd.env == .Some(["HOME=/var/empty","PATH=/usr/bin:/bin","LC_ALL=C"])
+        assert cmd.args[0] == "-q" && cmd.args[1] == "--config" && cmd.args[2] == "-"
+        assert cmd.args.contains("GET") && !cmd.args.contains("POST")
+        assert cmd.args.contains(if listing {"131072"} else {"16384"})
+        assert cmd.args.contains("--proxy") && cmd.args.contains("--noproxy") && cmd.args.contains("=https")
+        assert cmd.args.contains("--max-redirs") && cmd.args.contains("\n%{http_code}")
+        assert !cmd.args.contains("--location") && !cmd.args.contains("--retry")
+        assert cmd.args[cmd.args.len()-1] == if listing {"https://www.googleapis.com/drive/v3/files?pageSize=10&q=trashed%3Dfalse&fields=files(id,name,trashed)"}
+            else {"https://www.googleapis.com/drive/v3/about?fields=user(permissionId)"}
+    }
+}
+
+test "fleet google identity retains only Drive permission ID and fails closed offline" {
+    let body = r#"{"user":{"permissionId":"12345678901234567890","emailAddress":"private@example.invalid","displayName":"PRIVATE"}}"#
+    assert profile_response("google","${body}\n200") == .Some("12345678901234567890")
+    for suffix in ["","\n201","\n301","\n401","\n200\n"] {assert profile_response("google","${body}${suffix}").is_none()}
+    for bad in ["{}","[]","null","not json",std.text.repeat("x",16385),
+        body.replace("12345678901234567890",""),body.replace("12345678901234567890","private@example.invalid"),
+        body.replace("permissionId","id"),body.replace("\"user\":","\"error\":{},\"user\":"),
+        body.replace("\"user\":","\"errors\":[],\"user\":"),
+        body.replace("\"permissionId\":","\"permissionId\":\"other\",\"permissionId\":")] {
+        assert profile_response("google","${bad}\n200").is_none()
+    }
+}
+
+test "fleet google lists only sanitized nontrashed names from one bounded page offline" {
+    let body = fleet_google_fixture()
+    assert titles_response("google","${body}\n200") == .Some("Plan clean UI\nReview")
+    for suffix in ["","\n201","\n301","\n401","\n200\n"] {assert titles_response("google","${body}${suffix}").is_none()}
+    for bad in ["{}","[]","null","not json",std.text.repeat("x",131073),r#"{"files":[]}"#,
+        body.replace("false","true"),body.replace("false","\"false\""),body.replace("trashed","unknown"),
+        body.replace("file-fixture_2","file-fixture_1"),body.replace("file-fixture_1","../unsafe"),
+        body.replace("Plan\\nclean\\tUI",""),body.replace("Plan\\nclean\\tUI","unsafe\\u001b[31m"),
+        body.replace("Plan\\nclean\\tUI","unsafe\\u202e"),body.replace("Plan\\nclean\\tUI",std.text.repeat("x",2000)),
+        body.replace("\"name\":\"Review\"","\"name\":\"Review\",\"name\":\"Other\""),
+        body.replace("\"files\":","\"error\":{},\"files\":"),body.replace("\"files\":","\"errors\":[],\"files\":")] {
+        assert titles_response("google","${bad}\n200").is_none()
+    }
+    let row = r#"{"id":"file-fixture_1","name":"Title","trashed":false}"#
+    let rows = row.clone()
+    for i in 0..10 {rows.push(",${row}")}
+    assert titles_response("google","{\"files\":[${rows}]}\n200").is_none()
+    assert !detail_id_valid("google","file-fixture_1")
+    assert detail_command("google","file-fixture_1").args == ["-q","--config","-","--version"]
+}

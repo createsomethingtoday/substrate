@@ -1,0 +1,2360 @@
+namespace substrate
+
+// Native Blood v0.0.19 macOS Metal UI for Migration Studio (Orca.dev & OpenBot -> Substrate).
+// Zero-trust, read-only source inspection, dry-run review with split inspector,
+// verifiable SHA-256 receipts, two-step rollback confirmation, and custom path / archive intake.
+
+fn migrate_cobalt_btn(mut v: ui.View<Msg>, size: f32 = 12.5) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(rgb(OB_PROGRESS_FG)),
+        hover_bg: .Some(rgb(0x1e40af)),
+        pressed_bg: .Some(rgb(0x1e3a8a)),
+        color: .Some(rgb(PAPER)),
+        font: ui.Font.sized(size, CHROME_SEMIBOLD),
+        radius: 7.0,
+        pad: ui.Insets.xy(12.0, 6.0)
+    })
+}
+
+fn migrate_outline_btn(mut v: ui.View<Msg>, size: f32 = 12.0) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(rgb(PAPER)),
+        hover_bg: .Some(rgb(WASH)),
+        pressed_bg: .Some(rgb(ACTIVE)),
+        border_w: 1.0,
+        border: .Some(rgb(OB_NEUTRAL_BORDER)),
+        color: .Some(rgb(INK)),
+        font: ui.Font.sized(size, CHROME_SEMIBOLD),
+        radius: 7.0,
+        pad: ui.Insets.xy(10.0, 5.0)
+    })
+}
+
+fn migrate_disabled_btn(mut v: ui.View<Msg>, size: f32 = 12.5) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(rgb(CHROME)),
+        border_w: 1.0,
+        border: .Some(rgb(LINE)),
+        color: .Some(rgb(MUTED)),
+        font: ui.Font.sized(size, CHROME_MEDIUM),
+        radius: 7.0,
+        pad: ui.Insets.xy(12.0, 6.0)
+    })
+}
+
+fn migrate_destructive_outline_btn(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(rgb(PAPER)),
+        hover_bg: .Some(rgb(OB_DESTRUCTIVE_BG)),
+        pressed_bg: .Some(rgb(OB_DESTRUCTIVE_BORDER)),
+        border_w: 1.0,
+        border: .Some(rgb(OB_DESTRUCTIVE_BORDER)),
+        color: .Some(rgb(OB_DESTRUCTIVE_FG)),
+        font: ui.Font.sized(12.0, CHROME_SEMIBOLD),
+        radius: 7.0,
+        pad: ui.Insets.xy(10.0, 5.0)
+    })
+}
+
+fn migrate_destructive_confirm_btn(mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(rgb(OB_DESTRUCTIVE_FG)),
+        hover_bg: .Some(rgb(0x7f1d1d)),
+        pressed_bg: .Some(rgb(0x6b1717)),
+        color: .Some(rgb(PAPER)),
+        font: ui.Font.sized(12.0, CHROME_SEMIBOLD),
+        radius: 7.0,
+        pad: ui.Insets.xy(11.0, 5.0)
+    })
+}
+
+// Level-2 tinted pill style reserved strictly for Review filter chips.
+fn migrate_filter_chip_style(mut v: ui.View<Msg>, active: bool, compact: bool) -> ui.StyleId {
+    let pt = if compact { 11.0 } else { 12.0 }
+    let pad = if compact { ui.Insets.xy(6.0, 3.5) } else { ui.Insets.xy(8.5, 4.5) }
+    if active {
+        v.style(ui.Style {
+            bg: .Some(rgb(OB_PROGRESS_BG)),
+            hover_bg: .Some(rgb(0xdce8ff)),
+            pressed_bg: .Some(rgb(OB_PROGRESS_BORDER)),
+            border_w: 1.0,
+            border: .Some(rgb(OB_PROGRESS_BORDER)),
+            color: .Some(rgb(OB_PROGRESS_FG)),
+            font: ui.Font.sized(pt, CHROME_SEMIBOLD),
+            radius: 7.0,
+            pad
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(rgb(PAPER)),
+            hover_bg: .Some(rgb(CHROME)),
+            pressed_bg: .Some(rgb(WASH)),
+            border_w: 1.0,
+            border: .Some(rgb(PAPER)),
+            color: .Some(rgb(MUTED)),
+            font: ui.Font.sized(pt, CHROME_MEDIUM),
+            radius: 7.0,
+            pad
+        })
+    }
+}
+
+// Level-1 underlined navigation tab resting flush over the header hairline.
+fn migrate_nav_tab(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    active: bool,
+    muted_disabled: bool,
+    compact: bool,
+    desc: str,
+    move msg: Msg
+) {
+    let pt = if compact { 12.0 } else { 12.5 }
+    let face = if active { CHROME_SEMIBOLD } else { CHROME_MEDIUM }
+    let f = ui.Font.sized(pt, face)
+    let ink_w = v.measure_text(label, f)
+    let pad_x = if compact { 4.0 } else { 6.0 }
+    let fg = if active { INK } else if muted_disabled { 0x9ca3af } else { MUTED }
+    let style = v.style(ui.Style {
+        bg: .Some(rgb(PAPER)),
+        hover_bg: .Some(rgb(if muted_disabled { PAPER } else { CHROME })),
+        pressed_bg: .Some(rgb(if muted_disabled { PAPER } else { WASH })),
+        color: .Some(rgb(fg)),
+        font: f,
+        radius: 5.0,
+        pad: ui.Insets { left: pad_x, right: pad_x, top: 3.0, bottom: 6.0 }
+    })
+    v.col("wrap-${key}", ui.Box { w: .Hug, align: .Center, gap: 0.0 }) { mut v =>
+        v.button_styled(key, label, style, move msg)
+        v.describe(if active { ui.SELECTED } else if muted_disabled { ui.DISABLED } else { ui.SELECTABLE }, desc)
+        v.rect("bar", ui.Box {
+            w: .Fixed(ink_w + pad_x * 2.0),
+            h: .Fixed(2.0),
+            style: surface(mut v, if active { OB_PROGRESS_FG } else { PAPER }, 1.0)
+        })
+        v.decorative()
+    }
+}
+
+fn migrate_mono_style(mut v: ui.View<Msg>, pt: f32, color: u32) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(rgb(color)), font: md_font(.Code, pt, false) })
+}
+
+fn migrate_plural(n: u64, singular: str, plural: str) -> str {
+    if n == 1 { singular.clone() } else { plural.clone() }
+}
+
+fn migrate_kind_symbol(kind: MigrateItemKind) -> str {
+    match kind {
+        .Bot => "person.crop.circle"
+        .Automation => "clock"
+        .Memory => "bookmark"
+        .Connector => "link"
+        .Group => "bookmark"
+    }
+}
+
+fn migrate_short_sha(sha: str) -> str {
+    let trimmed = sha.trim()
+    if trimmed.is_empty() { return "pending" }
+    if trimmed.len() <= 12 { return trimmed.clone() }
+    let end = trimmed.floor_char_boundary(12)
+    trimmed[0..end].clone()
+}
+
+fn migrate_middle_truncate(s: str, max_chars: u64) -> str {
+    let n = s.len()
+    if n <= max_chars || max_chars < 12u64 { return s.clone() }
+    let head_budget = std.num.max(4u64, (max_chars * 35u64) / 100u64)
+    let head_end = s.floor_char_boundary(head_budget)
+    let head_slice = s[0..head_end].clone()
+    let head_slash: Option<u64> = try { .Some(head_slice.rfind("/")?) } catch { _ => .None }
+    if head_slash is .Some(pos) && pos >= 4u64 {
+        head_end = s.floor_char_boundary(pos + 1u64)
+    }
+    let tail_budget = if max_chars > head_end + 1u64 {
+        max_chars - head_end - 1u64
+    } else {
+        (max_chars * 60u64) / 100u64
+    }
+    let raw_tail_start = if n > tail_budget { n - tail_budget } else { 0u64 }
+    let tail_start = s.floor_char_boundary(raw_tail_start)
+    if tail_start <= head_end {
+        return s.clone()
+    }
+    let probe_end = s.floor_char_boundary(std.num.min(n, tail_start + 8u64))
+    if probe_end > tail_start {
+        let probe = s[tail_start..probe_end].clone()
+        let tail_slash: Option<u64> = try { .Some(probe.find("/")?) } catch { _ => .None }
+        if tail_slash is .Some(off) && tail_start + off < n {
+            tail_start = s.floor_char_boundary(tail_start + off)
+        }
+    }
+    if tail_start <= head_end { return s.clone() }
+    "${s[0..head_end]}…${s[tail_start..n]}"
+}
+
+fn migrate_format_timestamp(utc_s: i64) -> str {
+    if utc_s <= 0 { return "" }
+    let .Some(lt) = local_time_at(utc_s, "America/Chicago") else { return "" }
+    let months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    let m_idx = if lt.month >= 1 && lt.month <= 12 { (lt.month - 1).to_u64() } else { 0u64 }
+    let month_name = months[m_idx]
+    let ampm = if lt.hour >= 12 { "PM" } else { "AM" }
+    let h12 = if lt.hour % 12 == 0 { 12i64 } else { lt.hour % 12 }
+    let min_str = if lt.minute < 10 { "0${lt.minute}" } else { "${lt.minute}" }
+    "${month_name} ${lt.day}, ${lt.year} at ${h12}:${min_str} ${ampm}"
+}
+
+fn migrate_filter_count(items: Vec<MigrateItem>, filter: MigrateFilter) -> u64 {
+    let n = 0u64
+    for item in items {
+        if migrate_filter_matches(item, filter) { n += 1 }
+    }
+    n
+}
+
+fn migrate_active_index(items: Vec<MigrateItem>, filter: MigrateFilter, cursor: u64) -> Option<u64> {
+    if cursor < items.len() && migrate_filter_matches(items[cursor], filter) {
+        return .Some(cursor)
+    }
+    for i in 0..items.len() {
+        if migrate_filter_matches(items[i], filter) { return .Some(i) }
+    }
+    .None
+}
+
+fn migrate_reconnect_count(items: Vec<MigrateItem>) -> u64 {
+    let n = 0u64
+    for item in items {
+        if item.reconnect_required { n += 1 }
+    }
+    n
+}
+
+fn migrate_item_badge(item: MigrateItem, policy: MigrateCollisionPolicy) -> (str, u32, u32, u32) {
+    if item.reconnect_required {
+        return ("Reconnect", OB_WARNING_FG, OB_WARNING_BG, OB_WARNING_BORDER)
+    }
+    match item.conflict {
+        .New => ("New", OB_SUCCESS_FG, OB_SUCCESS_BG, OB_SUCCESS_BORDER)
+        .Exists => ("Already exists", 0x4b5563, CHROME, LINE)
+        .Collision => {
+            if policy == .Rename {
+                ("Copy", OB_PROGRESS_FG, OB_PROGRESS_BG, OB_PROGRESS_BORDER)
+            } else {
+                ("Collision", OB_WARNING_FG, OB_WARNING_BG, OB_WARNING_BORDER)
+            }
+        }
+    }
+}
+
+fn migrate_badge_pill(mut v: ui.View<Msg>, key: str, label: str, fg: u32, bg: u32, border: u32) {
+    let pill_style = v.style(ui.Style {
+        bg: .Some(rgb(bg)),
+        border_w: 1.0,
+        border: .Some(rgb(border)),
+        radius: 6.0
+    })
+    v.row(key, ui.Box { w: .Hug, align: .Center, style: pill_style, pad: ui.Insets.xy(7.0, 2.5) }) { mut v =>
+        v.text("b", label, medium_style(mut v, 11.0, fg))
+    }
+}
+
+fn migrate_conflict_explanation(item: MigrateItem, policy: MigrateCollisionPolicy) -> str {
+    if item.reconnect_required {
+        return "Connector metadata transfers without credentials. Add fresh credentials inside Substrate Connectors before running tools."
+    }
+    if item.conflict == .Exists {
+        if item.kind == .Memory {
+            return "Identical rule already in Workspace Memory (skipped)."
+        }
+        return "Identical item already exists in Substrate (skipped)."
+    }
+    if item.conflict == .Collision {
+        if policy == .Rename {
+            let target = if item.target_name.is_empty() { "${item.name}-imported" } else { item.target_name.clone() }
+            return "Name matches an existing Substrate profile. Under Import as copy, this imports as ${target} so both stay side by side."
+        }
+        return "Name matches an existing Substrate profile. Skipped under Skip existing. Switch to Import as copy to keep both profiles."
+    }
+    match item.kind {
+        .Bot => "New local bot. Role and skill metadata transfer into Substrate without modifying the source workspace."
+        .Automation => "New scheduled automation. Verify schedule and assigned bot before turning it on."
+        .Memory => "New workspace rule saved locally in Workspace Memory."
+        .Connector => "New local connector entry recorded without embedded secrets."
+        .Group => "New team group note imported locally."
+    }
+}
+
+fn migrate_footer_summary(bots: u64, copy_count: u64, autos: u64, mem: u64, conns: u64) -> str {
+    let parts: Vec<str> = []
+    if bots > 0 {
+        if copy_count > 0 {
+            parts.push("${bots} ${migrate_plural(bots, "bot", "bots")} (${copy_count} ${migrate_plural(copy_count, "copy", "copies")})")
+        } else {
+            parts.push("${bots} ${migrate_plural(bots, "bot", "bots")}")
+        }
+    }
+    if autos > 0 { parts.push("${autos} ${migrate_plural(autos, "automation", "automations")} (paused)") }
+    if mem > 0 { parts.push("${mem} ${migrate_plural(mem, "rule", "rules")}") }
+    if conns > 0 { parts.push("${conns} reconnect") }
+    if parts.is_empty() { return "No items selected" }
+    std.text.join(parts, " · ")
+}
+
+fn migrate_security_banner_text(plan: MigratePlan, compact: bool) -> str {
+    let is_openbot = plan.source == .OpenBot || plan.source == .OpenBotBundle
+    let conns = migrate_reconnect_count(plan.items)
+    let parts: Vec<str> = []
+    if plan.redacted_secrets > 0 {
+        parts.push("${plan.redacted_secrets} ${migrate_plural(plan.redacted_secrets, "secret", "secrets")} excluded")
+    }
+    if conns > 0 {
+        if compact {
+            if plan.oauth_reconnects == 0 {
+                parts.push("${conns} ${migrate_plural(conns, "connector needs", "connectors need")} credentials")
+            } else {
+                parts.push("${conns} ${migrate_plural(conns, "connector needs", "connectors need")} reconnect")
+            }
+        } else if plan.oauth_reconnects == 0 {
+            parts.push("${conns} ${migrate_plural(conns, "connector requires", "connectors require")} fresh credentials in Substrate")
+        } else {
+            parts.push("${conns} ${migrate_plural(conns, "connector requires", "connectors require")} reconnect in Substrate")
+        }
+    }
+    if compact {
+        parts.push(if is_openbot { "Routines paused" } else { "Automations paused" })
+    } else {
+        parts.push(if is_openbot { "Routines import as paused automations" } else { "Automations import paused" })
+    }
+    std.text.join(parts, " · ")
+}
+
+fn migrate_meta_chunk(mut v: ui.View<Msg>, key: str, count: u64, unit: str) {
+    v.row(key, ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+        v.text("n", "${count}", migrate_mono_style(mut v, 12.0, INK))
+        v.text("u", unit, medium_style(mut v, 12.0, BODY))
+    }
+}
+
+fn migrate_meta_dot(mut v: ui.View<Msg>, key: str) {
+    v.text(key, "·", label_style(mut v, 12.0, MUTED, false))
+}
+
+fn migrate_source_card(
+    mut v: ui.View<Msg>,
+    key: str,
+    sum: MigrateSourceSummary,
+    is_orca: bool,
+    stamp: u64,
+    card_w: f32,
+    compact: bool
+) {
+    let title_style = label_style(mut v, 15.0, INK, true)
+    let meta_style = label_style(mut v, 12.0, MUTED, false)
+    let mono_path = migrate_mono_style(mut v, 11.5, MUTED)
+    let card_style = ob_card_style(mut v, OB_CARD_SURFACE, 10.0)
+    let icon_badge = v.style(ui.Style {
+        bg: .Some(rgb(PAPER)),
+        border_w: 1.0,
+        border: .Some(rgb(LINE)),
+        radius: 8.0
+    })
+    let src_name = if is_orca { "Orca.dev" } else { "OpenBot" }
+    let default_path = if is_orca { "~/Library/Application Support/orca" } else { "~/Library/Application Support/OpenBot" }
+    let shown_path = if sum.root_path.is_empty() { default_path } else { sum.root_path.clone() }
+    let path_fit = fit(mut v, shown_path, std.num.max(140.0, card_w - 36.0), 11.5, false)
+    let primary_btn = if sum.detected { migrate_cobalt_btn(mut v, 12.5) } else { migrate_outline_btn(mut v, 12.5) }
+    let btn_label = if is_orca { "Review Orca plan" } else { "Review OpenBot plan" }
+    let src_kind = if is_orca { MigrateSourceKind.Orca } else { MigrateSourceKind.OpenBot }
+
+    v.col(key, ui.Box { w: .Fill, pad: ui.Insets.xy(13.0, 9.0), gap: if compact { 5.5 } else { 6.0 }, style: card_style }) { mut v =>
+        v.row("top", ui.Box { w: .Fill, align: .Center, gap: 9.0 }) { mut v =>
+            v.col("icon-box", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center, style: icon_badge }) { mut v =>
+                v.decorative()
+                v.system_symbol("sym", if is_orca { "square.stack.3d.up" } else { "cpu" }, 18.0, 13.5, 2, .Color(rgb(if sum.detected { INK } else { MUTED })))
+            }
+            v.text("name", src_name, title_style)
+            v.space()
+            if sum.detected {
+                ob_status_pill(mut v, "status", "Detected", OB_SUCCESS_FG, OB_SUCCESS_BG)
+            } else {
+                ob_status_pill(mut v, "status", "Not found", MUTED, CHROME)
+            }
+        }
+        v.text("path", path_fit, mono_path)
+        v.col("meta-table", ui.Box { w: .Fill, gap: 3.0, pad: ui.Insets.xy(0.0, 2.0) }) { mut v =>
+            v.row("row-a", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                if is_orca {
+                    migrate_meta_chunk(mut v, "m-bots", sum.bots, migrate_plural(sum.bots, "bot", "bots"))
+                    migrate_meta_dot(mut v, "d1")
+                    migrate_meta_chunk(mut v, "m-auto", sum.automations, migrate_plural(sum.automations, "automation", "automations"))
+                    migrate_meta_dot(mut v, "d2")
+                    migrate_meta_chunk(mut v, "m-skills", sum.skills, migrate_plural(sum.skills, "skill", "skills"))
+                } else {
+                    migrate_meta_chunk(mut v, "m-agents", sum.bots, migrate_plural(sum.bots, "agent", "agents"))
+                    migrate_meta_dot(mut v, "d1")
+                    migrate_meta_chunk(mut v, "m-routines", sum.automations, migrate_plural(sum.automations, "routine", "routines"))
+                    migrate_meta_dot(mut v, "d2")
+                    migrate_meta_chunk(mut v, "m-skills", sum.skills, migrate_plural(sum.skills, "skill", "skills"))
+                }
+            }
+            v.row("row-b", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                if is_orca {
+                    migrate_meta_chunk(mut v, "m-conn", sum.connectors, migrate_plural(sum.connectors, "connector", "connectors"))
+                    migrate_meta_dot(mut v, "d3")
+                    migrate_meta_chunk(mut v, "m-rules", sum.memory_rules, migrate_plural(sum.memory_rules, "rule", "rules"))
+                } else {
+                    migrate_meta_chunk(mut v, "m-mcp", sum.connectors, migrate_plural(sum.connectors, "MCP server", "MCP servers"))
+                    migrate_meta_dot(mut v, "d3")
+                    migrate_meta_chunk(mut v, "m-rules", sum.memory_rules, migrate_plural(sum.memory_rules, "rule", "rules"))
+                }
+            }
+        }
+        if sum.redacted_secrets > 0 {
+            v.row("redacted", ui.Box { w: .Fill, align: .Center, gap: 5.0 }) { mut v =>
+                v.system_symbol("lock", "lock.fill", 14.0, 11.0, 2, .Color(rgb(OB_WARNING_FG)))
+                v.decorative()
+                v.text_box("msg", "${sum.redacted_secrets} credential ${migrate_plural(sum.redacted_secrets, "field", "fields")} detected · excluded from import", .Fill, .Hug, medium_style(mut v, 11.5, OB_WARNING_FG))
+            }
+        }
+        if !sum.note.is_empty() {
+            v.text_box("note", sum.note, .Fill, .Hug, meta_style)
+        }
+        v.row("cta", ui.Box { w: .Fill, align: .Center, pad: ui.Insets { top: 2.0 } }) { mut v =>
+            v.button_styled("pick", btn_label, primary_btn, .Migrate(stamp, .PickSource(src_kind)))
+            v.describe(0u8, "Inspect ${src_name} migration plan without modifying source files")
+        }
+    }
+}
+
+fn migrate_boundary_row(mut v: ui.View<Msg>, key: str, sym: str, sym_color: u32, title: str, detail: str) {
+    v.row(key, ui.Box { w: .Fill, align: .Start, gap: 7.0 }) { mut v =>
+        v.col("sym-wrap", ui.Box { w: .Fixed(16.0), h: .Fixed(18.0), align: .Center, justify: .Center }) { mut v =>
+            v.system_symbol("s", sym, 15.0, 13.0, 2, .Color(rgb(sym_color)))
+            v.decorative()
+        }
+        v.col("copy", ui.Box { w: .Fill, gap: 0.5 }) { mut v =>
+            v.text("t", title, label_style(mut v, 12.0, INK, true))
+            v.text_box("d", detail, .Fill, .Hug, label_style(mut v, 11.5, MUTED, false))
+        }
+    }
+}
+
+fn migrate_extra_orca_profiles_strip(
+    mut v: ui.View<Msg>,
+    profiles: Vec<MigrateSourceSummary>,
+    stamp: u64,
+    content_w: f32,
+    compact: bool
+) {
+    let outline = migrate_outline_btn(mut v, if compact { 11.5 } else { 12.0 })
+    let mono_path = migrate_mono_style(mut v, 11.0, MUTED)
+    let icon_badge = v.style(ui.Style {
+        bg: .Some(rgb(CHROME)),
+        border_w: 1.0,
+        border: .Some(rgb(LINE)),
+        radius: 6.0
+    })
+    let count_lbl = "${profiles.len()} ${migrate_plural(profiles.len(), "profile", "profiles")}"
+
+    v.col("extra-orca-profiles", ui.Box { w: .Fill, pad: ui.Insets.xy(11.0, 6.5), gap: 4.5, style: ob_card_style(mut v, OB_CARD_SURFACE, 10.0) }) { mut v =>
+        v.row("head", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+            v.text("title", "Additional Orca profiles detected", label_style(mut v, 12.5, INK, true))
+            v.space()
+            v.text("cnt", count_lbl, label_style(mut v, 11.5, MUTED, false))
+        }
+        for pi in 0u64..profiles.len() {
+            let p = profiles[pi]
+            let prof_label = if p.label.trim().is_empty() { "Orca profile" } else { p.label.trim().clone() }
+            let shown_path = if p.root_path.is_empty() { "~/Library/Application Support/orca" } else { p.root_path.clone() }
+            let bots_u = migrate_plural(p.bots, "bot", "bots")
+            let autos_u = migrate_plural(p.automations, "automation", "automations")
+            let groups_u = migrate_plural(p.groups, "group", "groups")
+            let badge_txt = if p.detected { "Detected" } else { "Not found" }
+            let badge_fg = if p.detected { OB_SUCCESS_FG } else { MUTED }
+            let badge_bg = if p.detected { OB_SUCCESS_BG } else { CHROME }
+
+            if compact {
+                v.col("profile-${pi}", ui.Box { w: .Fill, pad: ui.Insets.xy(10.0, 7.5), gap: 5.0, style: ob_card_style(mut v, PAPER, 8.0) }) { mut v =>
+                    v.row("top", ui.Box { w: .Fill, align: .Center, gap: 7.0 }) { mut v =>
+                        v.col("icon", ui.Box { w: .Fixed(22.0), h: .Fixed(22.0), align: .Center, justify: .Center, style: icon_badge }) { mut v =>
+                            v.decorative()
+                            v.system_symbol("sym", "square.stack.3d.up", 14.0, 11.0, 2, .Color(rgb(INK)))
+                        }
+                        v.text("name", fit(mut v, prof_label, std.num.max(120.0, content_w - 160.0), 12.5, true), label_style(mut v, 12.5, INK, true))
+                        v.space()
+                        ob_status_pill(mut v, "status", badge_txt, badge_fg, badge_bg)
+                    }
+                    v.text("path", fit(mut v, shown_path, std.num.max(140.0, content_w - 48.0), 11.0, false), mono_path)
+                    v.row("foot", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                        let meta_line = "${p.bots} ${bots_u} · ${p.automations} ${autos_u} · ${p.groups} ${groups_u}"
+                        v.text("counts", meta_line, medium_style(mut v, 11.5, BODY))
+                        v.space()
+                        v.button_styled("pick", "Review profile plan", outline, .Migrate(stamp, .PickOrcaProfile(p.root_path.clone())))
+                        v.describe(0u8, "Inspect ${prof_label} without modifying source files")
+                    }
+                }
+            } else {
+                v.row("profile-${pi}", ui.Box { w: .Fill, align: .Center, gap: 10.0, pad: ui.Insets.xy(9.0, 5.0), style: ob_card_style(mut v, PAPER, 8.0) }) { mut v =>
+                    v.col("icon", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center, style: icon_badge }) { mut v =>
+                        v.decorative()
+                        v.system_symbol("sym", "square.stack.3d.up", 15.0, 12.0, 2, .Color(rgb(INK)))
+                    }
+                    v.col("info", ui.Box { w: .Fill, gap: 1.5 }) { mut v =>
+                        v.row("head", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                            v.text("name", fit(mut v, prof_label, std.num.max(140.0, content_w - 520.0), 13.0, true), label_style(mut v, 13.0, INK, true))
+                            migrate_meta_dot(mut v, "d0")
+                            migrate_meta_chunk(mut v, "m-bots", p.bots, bots_u)
+                            migrate_meta_dot(mut v, "d1")
+                            migrate_meta_chunk(mut v, "m-auto", p.automations, autos_u)
+                            migrate_meta_dot(mut v, "d2")
+                            migrate_meta_chunk(mut v, "m-grp", p.groups, groups_u)
+                        }
+                        v.text("path", fit(mut v, shown_path, std.num.max(180.0, content_w - 310.0), 11.0, false), mono_path)
+                    }
+                    ob_status_pill(mut v, "status", badge_txt, badge_fg, badge_bg)
+                    v.button_styled("pick", "Review profile plan", outline, .Migrate(stamp, .PickOrcaProfile(p.root_path.clone())))
+                    v.describe(0u8, "Inspect ${prof_label} without modifying source files")
+                }
+            }
+        }
+    }
+}
+
+fn migrate_discover_stage(s: State, mut v: ui.View<Msg>, stamp: u64, content_w: f32, compact: bool) {
+    let m = s.migration
+    let meta = label_style(mut v, 12.5, MUTED, false)
+    let trust_box = v.style(ui.Style {
+        bg: .Some(rgb(OB_SUCCESS_BG)),
+        border_w: 1.0,
+        border: .Some(rgb(OB_SUCCESS_BORDER)),
+        radius: 8.0
+    })
+    let trust_ink = medium_style(mut v, 12.0, OB_SUCCESS_FG)
+    let outline = migrate_outline_btn(mut v, 12.0)
+
+    v.scroll("discover-scroll", ui.Box { w: .Fill, h: .Fill, gap: 7.0 }) { mut v =>
+        v.text_box("subtitle", "Bring bots, skills, workspace rules, and routines from Orca.dev or OpenBot into Substrate without modifying your source apps.", .Fill, .Hug, meta)
+        v.row("trust-strip", ui.Box { w: .Fill, align: .Center, gap: 8.0, pad: ui.Insets.xy(10.0, 5.5), style: trust_box }) { mut v =>
+            v.system_symbol("shield", "lock.shield", 16.0, 13.5, 2, .Color(rgb(OB_SUCCESS_FG)))
+            v.decorative()
+            v.text_box("copy", "Read-only source scan · Credentials & OAuth tokens never copied · Automations import paused · One-click rollback", .Fill, .Hug, trust_ink)
+        }
+        if compact {
+            v.col("sources", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+                migrate_source_card(mut v, "orca-card", m.orca_summary, true, stamp, content_w, true)
+                migrate_source_card(mut v, "openbot-card", m.openbot_summary, false, stamp, content_w, true)
+            }
+        } else {
+            let half_w = (content_w - 12.0) * 0.5
+            v.row("sources", ui.Box { w: .Fill, gap: 12.0 }) { mut v =>
+                migrate_source_card(mut v, "orca-card", m.orca_summary, true, stamp, half_w, false)
+                migrate_source_card(mut v, "openbot-card", m.openbot_summary, false, stamp, half_w, false)
+            }
+        }
+        if !m.extra_orca_profiles.is_empty() {
+            migrate_extra_orca_profiles_strip(mut v, m.extra_orca_profiles, stamp, content_w, compact)
+        }
+        if compact {
+            v.col("quick-bar", ui.Box { w: .Fill, gap: 7.0, pad: ui.Insets.xy(11.0, 6.5), style: ob_card_style(mut v, PAPER, 9.0) }) { mut v =>
+                v.text_box("prompt", "Have an .orca bot archive, OpenBot JSON export, or custom folder?", .Fill, .Hug, meta)
+                v.row("actions", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                    v.button_styled("custom-path", "Choose custom path or archive", outline, .Migrate(stamp, .Stage(.CustomPath)))
+                }
+            }
+        } else {
+            v.row("quick-bar", ui.Box { w: .Fill, align: .Center, gap: 10.0, pad: ui.Insets.xy(11.0, 6.5), style: ob_card_style(mut v, PAPER, 9.0) }) { mut v =>
+                v.text("prompt", "Have an .orca bot archive, OpenBot JSON export, or custom folder?", meta)
+                v.space()
+                v.button_styled("custom-path", "Choose custom path or archive", outline, .Migrate(stamp, .Stage(.CustomPath)))
+            }
+        }
+
+        v.col("boundary-card", ui.Box { w: .Fill, pad: ui.Insets.xy(12.0, 8.5), gap: 6.0, style: ob_card_style(mut v, OB_CARD_SURFACE, 10.0) }) { mut v =>
+            v.text("head", "What transfers & what stays private", label_style(mut v, 13.0, INK, true))
+            if compact {
+                v.col("cols", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+                    v.col("transfers", ui.Box { w: .Fill, gap: 4.5, pad: ui.Insets.xy(10.0, 7.0), style: ob_card_style(mut v, PAPER, 8.0) }) { mut v =>
+                        v.text("th", "Transfers into Substrate", label_style(mut v, 12.0, OB_SUCCESS_FG, true))
+                        migrate_boundary_row(mut v, "t1", "checkmark.circle.fill", OB_SUCCESS_FG, "Bot personas & skills", "Roles, instructions, and local skill packs map directly.")
+                        migrate_boundary_row(mut v, "t2", "checkmark.circle.fill", OB_SUCCESS_FG, "Paused automations & schedules", "Schedules normalize and stay paused until enabled.")
+                        migrate_boundary_row(mut v, "t3", "checkmark.circle.fill", OB_SUCCESS_FG, "Workspace rules", "Saved locally in Workspace Memory with full rollback.")
+                    }
+                    v.col("private", ui.Box { w: .Fill, gap: 4.5, pad: ui.Insets.xy(10.0, 7.0), style: ob_card_style(mut v, PAPER, 8.0) }) { mut v =>
+                        v.text("ph", "Stays out of Substrate", label_style(mut v, 12.0, OB_WARNING_FG, true))
+                        migrate_boundary_row(mut v, "p1", "minus.circle.fill", OB_WARNING_FG, "OAuth tokens & API keys", "Excluded from import; sign in fresh inside Substrate Connectors.")
+                        migrate_boundary_row(mut v, "p2", "minus.circle.fill", OB_WARNING_FG, "MCP env & header secrets", "Server commands transfer without bearer or env secrets.")
+                        migrate_boundary_row(mut v, "p3", "minus.circle.fill", OB_WARNING_FG, "Source app files & databases", "Orca.dev and OpenBot directories are never written.")
+                    }
+                }
+            } else {
+                v.row("cols", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+                    v.col("transfers", ui.Box { w: .Fill, gap: 4.5, pad: ui.Insets.xy(10.0, 7.0), style: ob_card_style(mut v, PAPER, 8.0) }) { mut v =>
+                        v.text("th", "Transfers into Substrate", label_style(mut v, 12.0, OB_SUCCESS_FG, true))
+                        migrate_boundary_row(mut v, "t1", "checkmark.circle.fill", OB_SUCCESS_FG, "Bot personas & skills", "Roles, instructions, and local skill packs map directly.")
+                        migrate_boundary_row(mut v, "t2", "checkmark.circle.fill", OB_SUCCESS_FG, "Paused automations & schedules", "Schedules normalize and stay paused until enabled.")
+                        migrate_boundary_row(mut v, "t3", "checkmark.circle.fill", OB_SUCCESS_FG, "Workspace rules", "Saved locally in Workspace Memory with full rollback.")
+                    }
+                    v.col("private", ui.Box { w: .Fill, gap: 4.5, pad: ui.Insets.xy(10.0, 7.0), style: ob_card_style(mut v, PAPER, 8.0) }) { mut v =>
+                        v.text("ph", "Stays out of Substrate", label_style(mut v, 12.0, OB_WARNING_FG, true))
+                        migrate_boundary_row(mut v, "p1", "minus.circle.fill", OB_WARNING_FG, "OAuth tokens & API keys", "Excluded from import; sign in fresh inside Substrate Connectors.")
+                        migrate_boundary_row(mut v, "p2", "minus.circle.fill", OB_WARNING_FG, "MCP env & header secrets", "Server commands transfer without bearer or env secrets.")
+                        migrate_boundary_row(mut v, "p3", "minus.circle.fill", OB_WARNING_FG, "Source app files & databases", "Orca.dev and OpenBot directories are never written.")
+                    }
+                }
+            }
+        }
+    }
+
+    separator(mut v, "discover-footer-rule", false)
+    v.row("discover-footer", ui.Box { w: .Fill, align: .Center }) { mut v =>
+        v.text("left", "Read-only scan · Source apps untouched", label_style(mut v, 11.5, MUTED, false))
+        v.space()
+        if !compact {
+            v.text("right", "0 source writes · Reversible local receipts", label_style(mut v, 11.5, MUTED, false))
+        }
+    }
+}
+
+fn migrate_item_row(
+    mut v: ui.View<Msg>,
+    item: MigrateItem,
+    idx: u64,
+    active: bool,
+    policy: MigrateCollisionPolicy,
+    stamp: u64,
+    row_w: f32,
+    compact: bool
+) {
+    let (badge, fg, bg, border) = migrate_item_badge(item, policy)
+    let is_skipped = !item.selected || item.conflict == .Exists || (item.conflict == .Collision && policy == .Skip)
+    let show_active = !compact && active
+    let row_bg = if show_active { OB_PROGRESS_BG } else if is_skipped { OB_CARD_SURFACE } else { PAPER }
+    let row_bd = if show_active { OB_PROGRESS_BORDER } else { OB_CARD_BORDER_LIT }
+    let row_h = 44.0
+    let row_frame = v.style(ui.Style {
+        bg: .Some(rgb(row_bg)),
+        border_w: 1.0,
+        border: .Some(rgb(row_bd)),
+        radius: 8.0
+    })
+    let check_hit = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()),
+        hover_bg: .Some(rgb(WASH)),
+        pressed_bg: .Some(rgb(ACTIVE)),
+        color: .Some(ui.Color.clear()),
+        font: font(1.0, false),
+        radius: 6.0,
+        pad: ui.Insets.zero()
+    })
+    let row_hit = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()),
+        hover_bg: .Some(rgb(if show_active { OB_PROGRESS_BG } else { CHROME })),
+        pressed_bg: .Some(rgb(ACTIVE)),
+        color: .Some(ui.Color.clear()),
+        font: font(1.0, false),
+        radius: 7.0,
+        pad: ui.Insets.zero()
+    })
+    let renamed = item.conflict == .Collision && policy == .Rename && !item.target_name.is_empty() && item.target_name != item.name
+    let raw_title = if renamed { "${item.name} → ${item.target_name}" } else { item.name.clone() }
+    let raw_sub = if item.subtitle.is_empty() {
+        if item.paused_default { "${migrate_kind_label(item.kind)} · Paused" } else { migrate_kind_label(item.kind) }
+    } else if item.paused_default && !item.subtitle.contains("Paused") && !item.subtitle.contains("paused") {
+        "${item.subtitle} · Paused"
+    } else {
+        item.subtitle.clone()
+    }
+    let badge_w = v.measure_text(badge, ui.Font.sized(11.0, CHROME_MEDIUM)) + 16.0
+    let text_avail = std.num.max(96.0, row_w - (if compact { 104.0 } else { 94.0 }) - badge_w)
+    let title_pt = if compact { 12.5 } else { 13.0 }
+    let sub_pt = if compact { 11.0 } else { 11.5 }
+    let title_fit = fit(mut v, raw_title, text_avail, title_pt, true)
+    let sub_fit = fit(mut v, raw_sub, text_avail, sub_pt, false)
+    let title_color = if is_skipped && !show_active { 0x4b5563 } else { INK }
+    let sub_color = if is_skipped && !show_active { 0x6b7280 } else { MUTED }
+    let kind_color = if is_skipped && !show_active { 0x6b7280 } else if show_active { OB_PROGRESS_FG } else { BODY }
+    let title_style = label_style(mut v, title_pt, title_color, true)
+    let sub_style = label_style(mut v, sub_pt, sub_color, false)
+    let kind_sym = migrate_kind_symbol(item.kind)
+
+    v.row("item-${idx}", ui.Box { w: .Fill, h: .Fixed(row_h), align: .Center, gap: 4.0, pad: ui.Insets { left: if compact { 6.0 } else { 4.0 }, right: 8.0 }, style: row_frame }) { mut v =>
+        if !compact {
+            if show_active {
+                v.rect("accent", ui.Box { w: .Fixed(3.0), h: .Fixed(26.0), style: surface(mut v, OB_PROGRESS_FG, 2.0) })
+                v.decorative()
+            } else {
+                v.spacer("accent-pad", .Fixed(3.0), .Fixed(1.0))
+            }
+        }
+        v.stack("check-wrap", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center }) { mut v =>
+            v.button_box("toggle", if item.selected { "Deselect ${item.name}" } else { "Select ${item.name}" }, .Fill, .Fill, check_hit, .Migrate(stamp, .ToggleItem(idx)))
+            v.describe(if item.selected { ui.SELECTED } else { ui.SELECTABLE }, "${item.name}, ${badge}")
+            v.system_symbol("box", if item.selected { "checkmark.square.fill" } else { "square" }, 18.0, 15.0, 2, .Color(rgb(if item.selected && !is_skipped { OB_PROGRESS_FG } else if item.selected { MUTED } else { 0x8c939e })))
+            v.decorative()
+        }
+        v.stack("pick", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.button_box("select", item.name, .Fill, .Fill, row_hit, .Migrate(stamp, .SelectItem(idx)))
+            v.describe(if active { ui.SELECTED } else { ui.SELECTABLE }, "Inspect ${item.name}, ${badge}")
+            v.row("inner", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 7.0, pad: ui.Insets.xy(3.0, 0.0) }) { mut v =>
+                v.decorative()
+                v.col("kind-box", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), align: .Center, justify: .Center }) { mut v =>
+                    v.system_symbol("kind", kind_sym, 18.0, 14.0, 2, .Color(rgb(kind_color)))
+                }
+                v.col("text", ui.Box { w: .Fill, justify: .Center, gap: 1.5 }) { mut v =>
+                    v.text("name", title_fit, title_style)
+                    v.text("sub", sub_fit, sub_style)
+                }
+                migrate_badge_pill(mut v, "pill", badge, fg, bg, border)
+                if compact {
+                    v.col("chev-box", ui.Box { w: .Fixed(12.0), h: .Fixed(18.0), align: .Center, justify: .Center }) { mut v =>
+                        v.system_symbol("chev", "chevron.right", 12.0, 10.5, 2, .Color(rgb(MUTED)))
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn migrate_inspector_pane(mut v: ui.View<Msg>, item: MigrateItem, idx: u64, policy: MigrateCollisionPolicy) {
+    let (badge, fg, bg, border) = migrate_item_badge(item, policy)
+    let title = label_style(mut v, 15.5, INK, true)
+    let section = label_style(mut v, 12.5, INK, true)
+    let body = label_style(mut v, 12.0, BODY, false)
+    let meta = label_style(mut v, 11.5, MUTED, false)
+    let mono_ink = migrate_mono_style(mut v, 11.5, INK)
+    let inner_card = ob_card_style(mut v, PAPER, 8.0)
+    let warn_card = v.style(ui.Style {
+        bg: .Some(rgb(OB_WARNING_BG)),
+        border_w: 1.0,
+        border: .Some(rgb(OB_WARNING_BORDER)),
+        radius: 8.0
+    })
+    let code_strip = v.style(ui.Style {
+        bg: .Some(rgb(0xf3f4f6)),
+        border_w: 1.0,
+        border: .Some(rgb(LINE)),
+        radius: 6.0
+    })
+    let cron_pill = v.style(ui.Style {
+        bg: .Some(rgb(0xf3f4f6)),
+        border_w: 1.0,
+        border: .Some(rgb(LINE)),
+        radius: 5.0
+    })
+    let prompt_well = v.style(ui.Style {
+        bg: .Some(rgb(OB_CARD_SURFACE)),
+        border_w: 1.0,
+        border: .Some(rgb(LINE)),
+        radius: 6.0
+    })
+    let secret_chip = v.style(ui.Style {
+        bg: .Some(rgb(PAPER)),
+        border_w: 1.0,
+        border: .Some(rgb(OB_WARNING_BORDER)),
+        radius: 5.0
+    })
+    let target_pill = v.style(ui.Style {
+        bg: .Some(rgb(OB_PROGRESS_BG)),
+        border_w: 1.0,
+        border: .Some(rgb(OB_PROGRESS_BORDER)),
+        radius: 6.0
+    })
+    let kind_pill = v.style(ui.Style { bg: .Some(rgb(CHROME)), border_w: 1.0, border: .Some(rgb(LINE)), radius: 6.0 })
+
+    v.scroll("inspector-${idx}", ui.Box { w: .Fill, h: .Fill, gap: 8.0, pad: ui.Insets.xy(14.0, 11.0), style: ob_card_style(mut v, OB_CARD_SURFACE, 10.0) }) { mut v =>
+        v.row("badges", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+            v.row("kind-pill", ui.Box { w: .Hug, align: .Center, gap: 4.5, style: kind_pill, pad: ui.Insets.xy(7.0, 2.5) }) { mut v =>
+                v.system_symbol("sym", migrate_kind_symbol(item.kind), 13.0, 11.0, 2, .Color(rgb(BODY)))
+                v.decorative()
+                v.text("k", migrate_kind_label(item.kind), medium_style(mut v, 11.0, BODY))
+            }
+            v.row("src-pill", ui.Box { w: .Hug, align: .Center, style: kind_pill, pad: ui.Insets.xy(7.0, 2.5) }) { mut v =>
+                v.text("s", migrate_source_name(item.source), medium_style(mut v, 11.0, MUTED))
+            }
+            v.space()
+            migrate_badge_pill(mut v, "status", badge, fg, bg, border)
+        }
+
+        v.col("heading", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+            v.text_box("name", item.name, .Fill, .Hug, title)
+            let show_target = !item.target_name.is_empty() && item.target_name != item.name
+            if show_target {
+                v.row("target-pill", ui.Box { w: .Hug, align: .Center, style: target_pill, pad: ui.Insets.xy(8.0, 3.0) }) { mut v =>
+                    v.text("t", "Target name: ${item.target_name}", migrate_mono_style(mut v, 11.5, OB_PROGRESS_FG))
+                }
+            }
+        }
+
+        if item.kind == .Automation {
+            if !item.schedule.is_empty() {
+                v.col("schedule-card", ui.Box { w: .Fill, pad: ui.Insets.xy(11.0, 8.5), gap: 4.5, style: inner_card }) { mut v =>
+                    v.text("sched-head", "Schedule", section)
+                    v.text_box("sched-human", ob_schedule_sentence(item.schedule), .Fill, .Hug, label_style(mut v, 13.0, INK, true))
+                    v.row("sched-meta", ui.Box { w: .Fill, align: .Center, gap: 7.0 }) { mut v =>
+                        v.row("cron-pill", ui.Box { w: .Hug, align: .Center, pad: ui.Insets.xy(7.0, 2.5), style: cron_pill }) { mut v =>
+                            v.text("sched-raw", item.schedule, migrate_mono_style(mut v, 11.0, INK))
+                        }
+                        if !item.timezone.is_empty() {
+                            v.text("sched-tz", item.timezone, meta)
+                        }
+                        if !item.bot_ref.is_empty() {
+                            v.space()
+                            v.text("bot-ref", "Assigned bot: ${item.bot_ref}", meta)
+                        }
+                    }
+                    if item.paused_default {
+                        v.text("paused-note", "Imports paused by default. Enable after review.", medium_style(mut v, 11.5, OB_WARNING_FG))
+                    }
+                }
+            }
+            let instr_text = if !item.prompt.is_empty() { item.prompt.clone() } else { item.role_excerpt.clone() }
+            if !instr_text.is_empty() {
+                v.col("role-instr-card", ui.Box { w: .Fill, pad: ui.Insets.xy(11.0, 8.5), gap: 6.0, style: inner_card }) { mut v =>
+                    v.text("ri-head", "Standing instruction", section)
+                    v.col("prompt-well", ui.Box { w: .Fill, pad: ui.Insets.xy(9.0, 7.0), style: prompt_well }) { mut v =>
+                        v.text_box("prompt-body", instr_text, .Fill, .Hug, body)
+                    }
+                }
+            }
+        } else {
+            v.col("action-card", ui.Box { w: .Fill, pad: ui.Insets.xy(11.0, 8.0), gap: 3.5, style: inner_card }) { mut v =>
+                v.text("head", "Import behavior", section)
+                v.text_box("explain", migrate_conflict_explanation(item, policy), .Fill, .Hug, body)
+            }
+
+            if item.kind == .Bot {
+                let has_bot_body = !item.role_excerpt.is_empty() || !item.agent_hint.is_empty() || item.skills_count > 0 || item.memory_count > 0
+                if has_bot_body {
+                    v.col("role-card", ui.Box { w: .Fill, pad: ui.Insets.xy(11.0, 8.0), gap: 5.0, style: inner_card }) { mut v =>
+                        v.text("role-head", "Role", section)
+                        if !item.role_excerpt.is_empty() {
+                            v.text_box("role-body", item.role_excerpt, .Fill, .Hug, body)
+                        }
+                        if !item.agent_hint.is_empty() || item.skills_count > 0 || item.memory_count > 0 {
+                            separator(mut v, "role-rule", false)
+                            v.row("role-foot", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                                if !item.agent_hint.is_empty() {
+                                    v.text("agent", "Runtime hint: ${item.agent_hint}", meta)
+                                }
+                                v.space()
+                                let counts: Vec<str> = []
+                                if item.skills_count > 0 {
+                                    counts.push("${item.skills_count} ${migrate_plural(item.skills_count, "skill", "skills")}")
+                                }
+                                if item.memory_count > 0 {
+                                    counts.push("${item.memory_count} ${migrate_plural(item.memory_count, "memory note", "memory notes")}")
+                                }
+                                if !counts.is_empty() {
+                                    v.text("counts", std.text.join(counts, " · "), medium_style(mut v, 11.5, BODY))
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if item.kind == .Connector {
+                if !item.transport.is_empty() || !item.endpoint.is_empty() || !item.detail.is_empty() {
+                    v.col("endpoint-card", ui.Box { w: .Fill, pad: ui.Insets.xy(11.0, 8.0), gap: 5.0, style: inner_card }) { mut v =>
+                        v.text("conn-head", "Endpoint", section)
+                        if !item.transport.is_empty() || !item.endpoint.is_empty() {
+                            let ep = if item.transport.is_empty() {
+                                item.endpoint.clone()
+                            } else if item.endpoint.is_empty() {
+                                item.transport.clone()
+                            } else {
+                                "${item.transport} · ${item.endpoint}"
+                            }
+                            v.row("code-strip", ui.Box { w: .Fill, pad: ui.Insets.xy(8.0, 5.0), style: code_strip }) { mut v =>
+                                v.text_box("conn-val", ep, .Fill, .Hug, mono_ink)
+                            }
+                        }
+                        if !item.detail.is_empty() {
+                            v.text_box("detail-body", item.detail, .Fill, .Hug, body)
+                        }
+                    }
+                }
+            } else if !item.detail.is_empty() {
+                v.col("rule-card", ui.Box { w: .Fill, pad: ui.Insets.xy(11.0, 8.0), gap: 4.0, style: inner_card }) { mut v =>
+                    v.text("rule-head", "Workspace rule", section)
+                    v.text_box("detail-body", item.detail, .Fill, .Hug, body)
+                }
+            }
+        }
+
+        if !item.redacted_fields.is_empty() {
+            v.col("redacted-card", ui.Box { w: .Fill, pad: ui.Insets.xy(11.0, 8.0), gap: 5.0, style: warn_card }) { mut v =>
+                v.row("rh", ui.Box { align: .Center, gap: 5.0 }) { mut v =>
+                    v.system_symbol("lock", "lock.fill", 13.5, 11.0, 2, .Color(rgb(OB_WARNING_FG)))
+                    v.decorative()
+                    v.text("t", "Secrets excluded", label_style(mut v, 12.5, OB_WARNING_FG, true))
+                }
+                v.row("chips", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                    for f_idx in 0..item.redacted_fields.len() {
+                        v.row("chip-${f_idx}", ui.Box { w: .Hug, align: .Center, style: secret_chip, pad: ui.Insets.xy(7.0, 2.5) }) { mut v =>
+                            v.text("lbl", item.redacted_fields[f_idx], migrate_mono_style(mut v, 11.0, OB_WARNING_FG))
+                        }
+                    }
+                }
+            }
+        }
+
+        if !item.warnings.is_empty() {
+            v.col("warn-card", ui.Box { w: .Fill, pad: ui.Insets.xy(11.0, 7.0), gap: 3.0, style: inner_card }) { mut v =>
+                v.text("wh", "Notes", section)
+                for w_idx in 0..item.warnings.len() {
+                    v.text_box("w-${w_idx}", item.warnings[w_idx], .Fill, .Hug, meta)
+                }
+            }
+        }
+
+        if !item.origin_path.is_empty() {
+            v.col("origin", ui.Box { w: .Fill, gap: 2.0, pad: ui.Insets { top: 1.0 } }) { mut v =>
+                v.text("oh", "Origin", label_style(mut v, 11.5, MUTED, true))
+                let origin_style = migrate_mono_style(mut v, 10.5, MUTED)
+                v.text("op", migrate_middle_truncate(item.origin_path, 58u64), origin_style)
+            }
+        }
+    }
+}
+
+fn migrate_selection_flags(items: Vec<MigrateItem>, filter: MigrateFilter) -> (bool, bool) {
+    let actionable_total = 0u64
+    let actionable_selected = 0u64
+    let any_selected = false
+    for item in items {
+        if !migrate_filter_matches(item, filter) { continue }
+        if item.selected { any_selected = true }
+        if item.conflict != .Exists {
+            actionable_total += 1
+            if item.selected { actionable_selected += 1 }
+        }
+    }
+    let all_actionable_selected = actionable_total == 0 || actionable_selected == actionable_total
+    (all_actionable_selected, any_selected)
+}
+
+fn migrate_group_pill_style(mut v: ui.View<Msg>, active: bool, compact: bool) -> ui.StyleId {
+    let pt = if compact { 11.0 } else { 11.5 }
+    let pad = if compact { ui.Insets.xy(6.0, 3.0) } else { ui.Insets.xy(7.5, 3.5) }
+    if active {
+        v.style(ui.Style {
+            bg: .Some(rgb(OB_PROGRESS_BG)),
+            hover_bg: .Some(rgb(0xdce8ff)),
+            pressed_bg: .Some(rgb(OB_PROGRESS_BORDER)),
+            border_w: 1.0,
+            border: .Some(rgb(OB_PROGRESS_BORDER)),
+            color: .Some(rgb(OB_PROGRESS_FG)),
+            font: ui.Font.sized(pt, CHROME_SEMIBOLD),
+            radius: 6.0,
+            pad
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(rgb(PAPER)),
+            hover_bg: .Some(rgb(CHROME)),
+            pressed_bg: .Some(rgb(WASH)),
+            border_w: 1.0,
+            border: .Some(rgb(LINE)),
+            color: .Some(rgb(BODY)),
+            font: ui.Font.sized(pt, CHROME_MEDIUM),
+            radius: 6.0,
+            pad
+        })
+    }
+}
+
+fn migrate_dest_group_strip(
+    mut v: ui.View<Msg>,
+    m: MigrationState,
+    stamp: u64,
+    width: f32,
+    compact: bool
+) {
+    let total_groups = m.available_groups.len()
+    let has_groups = total_groups > 0u64
+    let all_active = m.selected_group.trim().is_empty()
+    let visible_groups: Vec<str> = []
+    let vis_limit = std.num.min(3u64, total_groups)
+    for gi in 0u64..vis_limit {
+        visible_groups.push(m.available_groups[gi].clone())
+    }
+    let selected_idx: Option<u64> = .None
+    if !all_active {
+        for gi in 0u64..total_groups {
+            if m.available_groups[gi] == m.selected_group {
+                selected_idx = .Some(gi)
+                break
+            }
+        }
+        if selected_idx is .Some(si) && si >= 3u64 && visible_groups.len() == 3u64 {
+            visible_groups[2] = m.available_groups[si].clone()
+        }
+    }
+    let overflow_count = if total_groups > 3u64 { total_groups - 3u64 } else { 0u64 }
+    let next_group = if overflow_count > 0u64 {
+        let next_idx = if selected_idx is .Some(si) {
+            (si + 1u64) % total_groups
+        } else {
+            3u64
+        }
+        m.available_groups[next_idx].clone()
+    } else {
+        ""
+    }
+    let seg_pt = if compact { 11.0 } else { 11.5 }
+    let seg_pad = if compact { ui.Insets.xy(6.5, 3.0) } else { ui.Insets.xy(8.0, 3.0) }
+    let seg_on = v.style(ui.Style {
+        bg: .Some(rgb(PAPER)),
+        border_w: 1.0,
+        border: .Some(rgb(OB_NEUTRAL_BORDER)),
+        color: .Some(rgb(INK)),
+        font: ui.Font.sized(seg_pt, CHROME_SEMIBOLD),
+        radius: 6.0,
+        pad: seg_pad
+    })
+    let seg_off = v.style(ui.Style {
+        bg: .Some(rgb(CHROME)),
+        hover_bg: .Some(rgb(WASH)),
+        pressed_bg: .Some(rgb(ACTIVE)),
+        color: .Some(rgb(MUTED)),
+        font: ui.Font.sized(seg_pt, CHROME_MEDIUM),
+        radius: 6.0,
+        pad: seg_pad
+    })
+    let seg_wrap = v.style(ui.Style { bg: .Some(rgb(CHROME)), border_w: 1.0, border: .Some(rgb(LINE)), radius: 7.0 })
+    let space_field = v.style(ui.Style {
+        bg: .Some(rgb(PAPER)),
+        border_w: 1.0,
+        border: .Some(rgb(OB_NEUTRAL_BORDER)),
+        color: .Some(rgb(INK)),
+        font: ui.Font.sized(if compact { 11.5 } else { 12.0 }, CHROME_REGULAR),
+        radius: 6.0,
+        pad: ui.Insets.xy(8.0, 4.5),
+        caret_ink: .Some(rgb(OB_PROGRESS_FG))
+    })
+    let wide_row = width >= 880.0
+
+    if wide_row {
+        v.row("dest-group-strip", ui.Box { w: .Fill, align: .Center, gap: 8.0, pad: ui.Insets.xy(10.0, 5.5), style: ob_card_style(mut v, OB_CARD_SURFACE, 8.0) }) { mut v =>
+            if has_groups {
+                v.row("group-picker", ui.Box { w: .Hug, align: .Center, gap: 4.5 }) { mut v =>
+                    v.text("grp-lbl", "Group:", label_style(mut v, 11.5, MUTED, false))
+                    v.button_styled("grp-all", "All", migrate_group_pill_style(mut v, all_active, false), .Migrate(stamp, .PickGroup("")))
+                    v.describe(if all_active { ui.SELECTED } else { ui.SELECTABLE }, "Include bots from all groups")
+                    for gi in 0u64..visible_groups.len() {
+                        let g = visible_groups[gi]
+                        let chosen = m.selected_group == g
+                        let glbl = fit(mut v, g, 118.0, 11.5, chosen)
+                        v.button_styled("grp-${gi}", glbl, migrate_group_pill_style(mut v, chosen, false), .Migrate(stamp, .PickGroup(g.clone())))
+                        v.describe(if chosen { ui.SELECTED } else { ui.SELECTABLE }, "Filter migration plan to group ${g}")
+                    }
+                    if overflow_count > 0u64 {
+                        v.button_styled("grp-more", "+${overflow_count} more", migrate_group_pill_style(mut v, false, false), .Migrate(stamp, .PickGroup(next_group.clone())))
+                        v.describe(ui.SELECTABLE, "Cycle through ${overflow_count} additional groups")
+                    }
+                }
+                v.space()
+            }
+            v.row("dest-picker", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                v.text("dest-lbl", "Destination:", label_style(mut v, 11.5, MUTED, false))
+                v.row("dest-seg", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: 2.0, pad: ui.Insets.xy(2.0, 2.0), style: seg_wrap }) { mut v =>
+                    v.button_styled("dest-ws", "My workspace", if !m.target_new_space { seg_on } else { seg_off }, .Migrate(stamp, .SetTargetSpace(false)))
+                    v.describe(if !m.target_new_space { ui.SELECTED } else { ui.SELECTABLE }, "Import into My workspace")
+                    v.button_styled("dest-space", "New Space", if m.target_new_space { seg_on } else { seg_off }, .Migrate(stamp, .SetTargetSpace(true)))
+                    v.describe(if m.target_new_space { ui.SELECTED } else { ui.SELECTABLE }, "Create a dedicated Space for this import")
+                }
+                if m.target_new_space {
+                    v.field("space-name", "Space name", m.target_space_name, ui.FieldSpec { w: .Fixed(150.0), h: .Fixed(28.0), style: space_field }, { move val => Msg.Migrate(stamp, .TargetSpaceName(move val)) })
+                }
+            }
+        }
+    } else {
+        v.col("dest-group-strip", ui.Box { w: .Fill, gap: 5.0, pad: ui.Insets.xy(8.0, 5.5), style: ob_card_style(mut v, OB_CARD_SURFACE, 8.0) }) { mut v =>
+            if has_groups {
+                v.row("group-picker", ui.Box { w: .Fill, align: .Center, gap: 4.0 }) { mut v =>
+                    v.text("grp-lbl", "Group:", label_style(mut v, 11.0, MUTED, false))
+                    v.button_styled("grp-all", "All", migrate_group_pill_style(mut v, all_active, true), .Migrate(stamp, .PickGroup("")))
+                    v.describe(if all_active { ui.SELECTED } else { ui.SELECTABLE }, "Include bots from all groups")
+                    for gi in 0u64..visible_groups.len() {
+                        let g = visible_groups[gi]
+                        let chosen = m.selected_group == g
+                        let glbl = fit(mut v, g, 96.0, 11.0, chosen)
+                        v.button_styled("grp-${gi}", glbl, migrate_group_pill_style(mut v, chosen, true), .Migrate(stamp, .PickGroup(g.clone())))
+                        v.describe(if chosen { ui.SELECTED } else { ui.SELECTABLE }, "Filter migration plan to group ${g}")
+                    }
+                    if overflow_count > 0u64 {
+                        v.button_styled("grp-more", "+${overflow_count} more", migrate_group_pill_style(mut v, false, true), .Migrate(stamp, .PickGroup(next_group.clone())))
+                        v.describe(ui.SELECTABLE, "Cycle through ${overflow_count} additional groups")
+                    }
+                }
+            }
+            v.row("dest-picker", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                v.text("dest-lbl", "Destination:", label_style(mut v, 11.0, MUTED, false))
+                v.row("dest-seg", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: 2.0, pad: ui.Insets.xy(2.0, 2.0), style: seg_wrap }) { mut v =>
+                    v.button_styled("dest-ws", "My workspace", if !m.target_new_space { seg_on } else { seg_off }, .Migrate(stamp, .SetTargetSpace(false)))
+                    v.describe(if !m.target_new_space { ui.SELECTED } else { ui.SELECTABLE }, "Import into My workspace")
+                    v.button_styled("dest-space", "New Space", if m.target_new_space { seg_on } else { seg_off }, .Migrate(stamp, .SetTargetSpace(true)))
+                    v.describe(if m.target_new_space { ui.SELECTED } else { ui.SELECTABLE }, "Create a dedicated Space for this import")
+                }
+                if m.target_new_space {
+                    v.field("space-name", "Space name", m.target_space_name, ui.FieldSpec { w: .Fixed(150.0), h: .Fixed(28.0), style: space_field }, { move val => Msg.Migrate(stamp, .TargetSpaceName(move val)) })
+                }
+            }
+        }
+    }
+}
+
+fn migrate_review_controls(
+    mut v: ui.View<Msg>,
+    m: MigrationState,
+    stamp: u64,
+    width: f32,
+    compact: bool
+) {
+    let items = m.plan.items
+    let (all_selected, any_selected) = migrate_selection_flags(items, m.filter)
+    let policy_pt = if compact { 11.0 } else { 11.5 }
+    let policy_pad = if compact { ui.Insets.xy(6.5, 3.5) } else { ui.Insets.xy(7.5, 4.0) }
+    let policy_on = v.style(ui.Style {
+        bg: .Some(rgb(PAPER)),
+        border_w: 1.0,
+        border: .Some(rgb(OB_NEUTRAL_BORDER)),
+        color: .Some(rgb(INK)),
+        font: ui.Font.sized(policy_pt, CHROME_SEMIBOLD),
+        radius: 6.0,
+        pad: policy_pad
+    })
+    let policy_off = v.style(ui.Style {
+        bg: .Some(rgb(CHROME)),
+        hover_bg: .Some(rgb(WASH)),
+        pressed_bg: .Some(rgb(ACTIVE)),
+        color: .Some(rgb(MUTED)),
+        font: ui.Font.sized(policy_pt, CHROME_MEDIUM),
+        radius: 6.0,
+        pad: policy_pad
+    })
+    let seg_wrap = v.style(ui.Style { bg: .Some(rgb(CHROME)), border_w: 1.0, border: .Some(rgb(LINE)), radius: 7.0 })
+    let helper_pt = if compact { 11.0 } else { 11.5 }
+    let helper_pad = if compact { ui.Insets.xy(4.5, 3.0) } else { ui.Insets.xy(5.0, 3.5) }
+    let helper_btn = v.style(ui.Style {
+        bg: .Some(rgb(PAPER)),
+        hover_bg: .Some(rgb(CHROME)),
+        pressed_bg: .Some(rgb(WASH)),
+        color: .Some(rgb(LINK)),
+        font: ui.Font.sized(helper_pt, CHROME_MEDIUM),
+        radius: 6.0,
+        pad: helper_pad
+    })
+    let helper_btn_dim = v.style(ui.Style {
+        bg: .Some(rgb(PAPER)),
+        hover_bg: .Some(rgb(PAPER)),
+        pressed_bg: .Some(rgb(PAPER)),
+        color: .Some(rgb(0x9ca3af)),
+        font: ui.Font.sized(helper_pt, CHROME_MEDIUM),
+        radius: 6.0,
+        pad: helper_pad
+    })
+    let single_row = width >= 940.0
+
+    if single_row {
+        v.row("review-controls", ui.Box { w: .Fill, align: .Center, gap: 5.0 }) { mut v =>
+            v.row("filters", ui.Box { w: .Hug, align: .Center, gap: 3.5 }) { mut v =>
+                for f in [MigrateFilter.All, MigrateFilter.Bots, MigrateFilter.Automations, MigrateFilter.Memory, MigrateFilter.Connectors] {
+                    let label = match f {
+                        .All => "All"
+                        .Bots => "Bots"
+                        .Automations => "Automations"
+                        .Memory => "Memory"
+                        .Connectors => "Connectors"
+                    }
+                    let cnt = migrate_filter_count(items, f)
+                    let chosen = f == m.filter
+                    if (f == .Memory || f == .Connectors) && cnt == 0u64 && !chosen { continue }
+                    v.button_styled("f-${label}", "${label} ${cnt}", migrate_filter_chip_style(mut v, chosen, false), .Migrate(stamp, .Filter(f)))
+                    v.describe(if chosen { ui.SELECTED } else { ui.SELECTABLE }, "${label}, ${cnt} items")
+                }
+            }
+            v.space()
+            v.text("dup-lbl", "Name conflicts:", label_style(mut v, 11.5, MUTED, false))
+            v.row("policy", ui.Box { w: .Hug, align: .Center, gap: 2.0, pad: ui.Insets.xy(2.0, 2.0), style: seg_wrap }) { mut v =>
+                v.button_styled("skip", "Skip existing", if m.policy == .Skip { policy_on } else { policy_off }, .Migrate(stamp, .SetPolicy(.Skip)))
+                v.button_styled("rename", "Import as copy", if m.policy == .Rename { policy_on } else { policy_off }, .Migrate(stamp, .SetPolicy(.Rename)))
+            }
+            v.rect("ctrl-div", ui.Box { w: .Fixed(1.0), h: .Fixed(14.0), style: surface(mut v, LINE, 0.0) })
+            v.decorative()
+            if all_selected {
+                v.button_styled("sel-all", "Select all", helper_btn_dim, .Locked)
+                v.describe(ui.DISABLED, "All actionable items are already selected")
+            } else {
+                v.button_styled("sel-all", "Select all", helper_btn, .Migrate(stamp, .SelectAll))
+            }
+            if !any_selected {
+                v.button_styled("sel-clear", "Select none", helper_btn_dim, .Locked)
+                v.describe(ui.DISABLED, "No items are selected")
+            } else {
+                v.button_styled("sel-clear", "Select none", helper_btn, .Migrate(stamp, .ClearSelection))
+            }
+        }
+    } else {
+        v.col("review-controls", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+            v.row("filters", ui.Box { w: .Fill, align: .Center, gap: 4.0 }) { mut v =>
+                for f in [MigrateFilter.All, MigrateFilter.Bots, MigrateFilter.Automations, MigrateFilter.Memory, MigrateFilter.Connectors] {
+                    let label = match f {
+                        .All => "All"
+                        .Bots => "Bots"
+                        .Automations => "Automations"
+                        .Memory => "Memory"
+                        .Connectors => "Connectors"
+                    }
+                    let cnt = migrate_filter_count(items, f)
+                    let chosen = f == m.filter
+                    if (f == .Memory || f == .Connectors) && cnt == 0u64 && !chosen { continue }
+                    v.button_styled("f-${label}", "${label} ${cnt}", migrate_filter_chip_style(mut v, chosen, compact), .Migrate(stamp, .Filter(f)))
+                    v.describe(if chosen { ui.SELECTED } else { ui.SELECTABLE }, "${label}, ${cnt} items")
+                }
+            }
+            v.row("policy-row", ui.Box { w: .Fill, align: .Center, gap: 5.0 }) { mut v =>
+                v.text("dup-lbl", "Conflicts:", label_style(mut v, 11.0, MUTED, false))
+                v.row("policy", ui.Box { w: .Hug, align: .Center, gap: 2.0, pad: ui.Insets.xy(2.0, 2.0), style: seg_wrap }) { mut v =>
+                    v.button_styled("skip", "Skip existing", if m.policy == .Skip { policy_on } else { policy_off }, .Migrate(stamp, .SetPolicy(.Skip)))
+                    v.button_styled("rename", "Import as copy", if m.policy == .Rename { policy_on } else { policy_off }, .Migrate(stamp, .SetPolicy(.Rename)))
+                }
+                v.space()
+                if all_selected {
+                    v.button_styled("sel-all", "Select all", helper_btn_dim, .Locked)
+                    v.describe(ui.DISABLED, "All actionable items are already selected")
+                } else {
+                    v.button_styled("sel-all", "Select all", helper_btn, .Migrate(stamp, .SelectAll))
+                }
+                if !any_selected {
+                    v.button_styled("sel-clear", "Select none", helper_btn_dim, .Locked)
+                    v.describe(ui.DISABLED, "No items are selected")
+                } else {
+                    v.button_styled("sel-clear", "Select none", helper_btn, .Migrate(stamp, .ClearSelection))
+                }
+            }
+        }
+    }
+}
+
+fn migrate_review_stage(s: State, mut v: ui.View<Msg>, stamp: u64, width: f32, content_w: f32, compact: bool) {
+    let m = s.migration
+    let plan = m.plan
+    let wide_split = width >= 760.0
+    let meta = label_style(mut v, 12.0, MUTED, false)
+    let outline = migrate_outline_btn(mut v, 12.0)
+    let (sel_bots, sel_autos, sel_mem, sel_conns, _) = migrate_selected_counts(plan.items, m.policy)
+    let copy_count = 0u64
+    let total_skipped = 0u64
+    for item in plan.items {
+        if !item.selected || item.conflict == .Exists || (item.conflict == .Collision && m.policy == .Skip) {
+            total_skipped += 1
+        } else if item.kind == .Bot && item.conflict == .Collision && m.policy == .Rename {
+            copy_count += 1
+        }
+    }
+    let actionable = sel_bots + sel_autos + sel_mem + sel_conns
+    let total_reconnects = migrate_reconnect_count(plan.items)
+
+    let active_opt = migrate_active_index(plan.items, m.filter, m.cursor)
+    let active_idx = if active_opt is .Some(i) { i } else { 0u64 }
+
+    if !wide_split && m.compact_inspect && active_opt is .Some(sel_i) {
+        let back_btn = v.style(ui.Style {
+            bg: .Some(rgb(PAPER)),
+            hover_bg: .Some(rgb(CHROME)),
+            pressed_bg: .Some(rgb(WASH)),
+            color: .Some(rgb(LINK)),
+            font: ui.Font.sized(12.0, CHROME_SEMIBOLD),
+            radius: 6.0,
+            pad: ui.Insets.xy(6.0, 4.0)
+        })
+        v.row("compact-detail-bar", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+            v.button_styled("back-list", "‹ Back to list", back_btn, .Migrate(stamp, .InspectCompact(false)))
+            v.space()
+            let cur_item = plan.items[sel_i]
+            v.button_styled("toggle-cur", if cur_item.selected { "Included" } else { "Excluded" }, outline, .Migrate(stamp, .ToggleItem(sel_i)))
+        }
+        migrate_inspector_pane(mut v, plan.items[sel_i], sel_i, m.policy)
+    } else {
+        migrate_dest_group_strip(mut v, m, stamp, width, compact)
+        migrate_review_controls(mut v, m, stamp, width, compact)
+
+        if plan.redacted_secrets > 0 || total_reconnects > 0 {
+            let warn_bar = v.style(ui.Style {
+                bg: .Some(rgb(OB_WARNING_BG)),
+                border_w: 1.0,
+                border: .Some(rgb(OB_WARNING_BORDER)),
+                radius: 8.0
+            })
+            let sec_text = migrate_security_banner_text(plan, compact)
+            v.row("security-strip", ui.Box { w: .Fill, align: .Center, gap: 7.0, pad: if compact { ui.Insets.xy(9.0, 4.5) } else { ui.Insets.xy(10.0, 6.0) }, style: warn_bar }) { mut v =>
+                v.system_symbol("sym", "exclamationmark.shield", 15.0, 12.5, 2, .Color(rgb(OB_WARNING_FG)))
+                v.decorative()
+                v.text_box("copy", sec_text, .Fill, .Hug, medium_style(mut v, if compact { 11.0 } else { 11.5 }, OB_WARNING_FG))
+            }
+        }
+
+        if plan.items.is_empty() {
+            v.col("review-empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 8.0, pad: ui.Insets.xy(16.0, 20.0) }) { mut v =>
+                v.system_symbol("sym", "tray", 26.0, 22.0, 1, .Color(rgb(MUTED)))
+                v.decorative()
+                v.text("head", "No items found for ${migrate_source_name(m.active_source)}", label_style(mut v, 15.0, INK, true))
+                v.text_box("hint", "You can rescan default app directories or point Substrate at a custom folder, .orca archive, or OpenBot JSON export.", .Fill, .Hug, meta)
+                v.row("empty-actions", ui.Box { w: .Hug, gap: 8.0, pad: ui.Insets { top: 4.0 } }) { mut v =>
+                    v.button_styled("custom", "Choose custom path", migrate_cobalt_btn(mut v, 12.0), .Migrate(stamp, .Stage(.CustomPath)))
+                    v.button_styled("back", "Back to sources", outline, .Migrate(stamp, .Stage(.Discover)))
+                }
+            }
+        } else if wide_split {
+            let list_w = (content_w - 14.0) * 0.56
+            let visible_count = migrate_filter_count(plan.items, m.filter)
+            let has_wide_scroll = visible_count > 8u64
+            let wide_row_w = if has_wide_scroll { list_w - 8.0 } else { list_w }
+            v.row("review-split", ui.Box { w: .Fill, h: .Fill, gap: 14.0 }) { mut v =>
+                v.row("wide-list-wrap", ui.Box { w: .Fixed(list_w), h: .Fill, gap: 4.5 }) { mut v =>
+                    v.scroll("review-list", ui.Box { w: .Fill, h: .Fill, gap: 3.5 }) { mut v =>
+                        let shown = 0u64
+                        for i in 0..plan.items.len() {
+                            let item = plan.items[i]
+                            if !migrate_filter_matches(item, m.filter) { continue }
+                            shown += 1
+                            migrate_item_row(mut v, item, i, active_opt.is_some() && i == active_idx, m.policy, stamp, wide_row_w, false)
+                        }
+                        if shown == 0 {
+                            v.text("no-match", "No items match this filter.", meta)
+                        }
+                    }
+                    if has_wide_scroll {
+                        v.col("scroll-track", ui.Box { w: .Fixed(3.5), h: .Fill, pad: ui.Insets.xy(0.0, 2.0), style: surface(mut v, 0xf1f5f9, 2.0) }) { mut v =>
+                            v.decorative()
+                            v.rect("scroll-thumb", ui.Box { w: .Fixed(3.5), h: .Fill, style: surface(mut v, 0xcbd5e1, 2.0) })
+                            v.spacer("scroll-rest", .Fixed(3.5), .Fill)
+                        }
+                    }
+                }
+                if active_opt is .Some(sel_i) {
+                    migrate_inspector_pane(mut v, plan.items[sel_i], sel_i, m.policy)
+                } else {
+                    v.col("no-inspect", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                        v.text("empty", "Select an item to inspect its details.", meta)
+                    }
+                }
+            }
+        } else {
+            let visible_count = migrate_filter_count(plan.items, m.filter)
+            let has_scroll = visible_count > 4
+            let compact_row_w = if has_scroll { content_w - 9.0 } else { content_w }
+            v.row("compact-list-wrap", ui.Box { w: .Fill, h: .Fill, gap: 5.0 }) { mut v =>
+                v.scroll("review-list", ui.Box { w: .Fill, h: .Fill, gap: 4.0 }) { mut v =>
+                    let shown = 0u64
+                    for i in 0..plan.items.len() {
+                        let item = plan.items[i]
+                        if !migrate_filter_matches(item, m.filter) { continue }
+                        shown += 1
+                        migrate_item_row(mut v, item, i, active_opt.is_some() && i == active_idx, m.policy, stamp, compact_row_w, true)
+                    }
+                    if shown == 0 {
+                        v.text("no-match", "No items match this filter.", meta)
+                    }
+                }
+                if has_scroll {
+                    v.col("scroll-track", ui.Box { w: .Fixed(3.5), h: .Fill, pad: ui.Insets.xy(0.0, 2.0), style: surface(mut v, 0xf1f5f9, 2.0) }) { mut v =>
+                        v.decorative()
+                        v.rect("scroll-thumb", ui.Box { w: .Fixed(3.5), h: .Fill, style: surface(mut v, 0xcbd5e1, 2.0) })
+                        v.spacer("scroll-rest", .Fixed(3.5), .Fill)
+                    }
+                }
+            }
+            if visible_count > 4 {
+                let shown_n = std.num.min(4u64, visible_count)
+                v.row("scroll-hint", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                    v.text("txt", "Showing ${shown_n} of ${visible_count} items · Scroll for more · Click any row for details", label_style(mut v, 10.5, MUTED, false))
+                }
+            } else if visible_count > 0 {
+                v.row("scroll-hint", ui.Box { w: .Fill, align: .Center }) { mut v =>
+                    v.text("txt", "Showing ${visible_count} ${migrate_plural(visible_count, "item", "items")} · Click any row for details", label_style(mut v, 10.5, MUTED, false))
+                }
+            }
+        }
+    }
+
+    separator(mut v, "footer-rule", false)
+    let summary_line = migrate_footer_summary(sel_bots, copy_count, sel_autos, sel_mem, sel_conns)
+    let space_label = m.target_space_name.trim().clone()
+    let safety_line = if m.target_new_space {
+        let dest_prefix = if space_label.is_empty() {
+            "Destination: New Space"
+        } else {
+            "Destination: New Space (${space_label})"
+        }
+        if total_skipped > 0 {
+            "${dest_prefix} · 0 source writes · ${total_skipped} skipped · Reversible"
+        } else {
+            "${dest_prefix} · 0 source writes · Reversible"
+        }
+    } else if total_skipped > 0 {
+        "0 source writes · ${total_skipped} skipped · Reversible"
+    } else {
+        "0 source writes · Reversible"
+    }
+    let can_apply = actionable > 0 && !m.pending_apply
+    let apply_label = if m.pending_apply {
+        "Migrating…"
+    } else if m.target_new_space {
+        if space_label.is_empty() { "Create Space" } else { "Create ${space_label} Space" }
+    } else {
+        "Migrate ${actionable} ${migrate_plural(actionable, "item", "items")}"
+    }
+    let apply_style = if can_apply { migrate_cobalt_btn(mut v, 12.5) } else { migrate_disabled_btn(mut v, 12.5) }
+
+    if width < 660.0 {
+        v.col("review-footer", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+            v.col("sum", ui.Box { w: .Fill, gap: 1.5 }) { mut v =>
+                v.text("counts", summary_line, label_style(mut v, 11.0, BODY, true))
+                v.text("safe", fit(mut v, safety_line, std.num.max(180.0, content_w - 4.0), 10.5, false), label_style(mut v, 10.5, MUTED, false))
+            }
+            v.row("btns", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                v.button_styled("back", "Back", outline, .Migrate(stamp, .Stage(.Discover)))
+                v.space()
+                if can_apply {
+                    v.button_styled("apply", apply_label, apply_style, .Migrate(stamp, .Apply))
+                } else {
+                    v.button_styled("apply", apply_label, apply_style, .Locked)
+                    v.describe(ui.DISABLED, "Select at least one actionable item to migrate")
+                }
+            }
+        }
+    } else {
+        v.row("review-footer", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+            v.col("sum", ui.Box { w: .Fill, gap: 1.5 }) { mut v =>
+                v.text("counts", summary_line, label_style(mut v, 12.0, BODY, true))
+                v.text("safe", safety_line, label_style(mut v, 11.0, MUTED, false))
+            }
+            v.button_styled("back", "Back", outline, .Migrate(stamp, .Stage(.Discover)))
+            if can_apply {
+                v.button_styled("apply", apply_label, apply_style, .Migrate(stamp, .Apply))
+            } else {
+                v.button_styled("apply", apply_label, apply_style, .Locked)
+                v.describe(ui.DISABLED, "Select at least one actionable item to migrate")
+            }
+        }
+    }
+}
+
+fn migrate_receipt_tile(mut v: ui.View<Msg>, key: str, value: u64, label: str, accent: u32) {
+    let val_color = if value == 0u64 { 0x9ca3af } else { accent }
+    v.col(key, ui.Box { w: .Fill, pad: ui.Insets.xy(11.0, 5.5), gap: 1.0, style: ob_card_style(mut v, OB_CARD_SURFACE, 9.0) }) { mut v =>
+        v.text("val", "${value}", label_style(mut v, 16.0, val_color, true))
+        v.text("lbl", label, label_style(mut v, 11.5, MUTED, false))
+    }
+}
+
+fn migrate_receipt_action_palette(action: str) -> (u32, u32, u32) {
+    let low = std.text.ascii_lower_str(action.trim())
+    if low.contains("added") {
+        return (INK, WASH, LINE)
+    }
+    if low.contains("import") || low.contains("created") {
+        return (OB_SUCCESS_FG, OB_SUCCESS_BG, OB_SUCCESS_BORDER)
+    }
+    if low.contains("pause") {
+        return (OB_PROGRESS_FG, OB_PROGRESS_BG, OB_PROGRESS_BORDER)
+    }
+    if low.contains("flag") || low.contains("reconnect") || low.contains("rollback") || low.contains("rolled") {
+        return (OB_WARNING_FG, OB_WARNING_BG, OB_WARNING_BORDER)
+    }
+    (MUTED, CHROME, LINE)
+}
+
+fn migrate_receipt_sha_pill(
+    s: State,
+    mut v: ui.View<Msg>,
+    receipt_id: str,
+    sha256: str
+) {
+    let short_sha = migrate_short_sha(sha256)
+    let copy_key = "migrate-receipt-sha-${receipt_id}"
+    let copied = s.code_copied_key == copy_key
+    let label = if copied { "Copied · ${short_sha}" } else { "Copy SHA-256 · ${short_sha}" }
+    let text_w = v.measure_text(label, md_font(.Code, 11.0, false))
+    let total_w = text_w + 16.0 + 6.0 + 16.0 + 4.0
+    let btn_style = v.style(ui.Style {
+        bg: .Some(rgb(if copied { OB_SUCCESS_BG } else { CHROME })),
+        hover_bg: .Some(rgb(if copied { OB_SUCCESS_BG } else { WASH })),
+        pressed_bg: .Some(rgb(ACTIVE)),
+        border_w: 1.0,
+        border: .Some(rgb(if copied { OB_SUCCESS_BORDER } else { LINE })),
+        color: .Some(ui.Color.clear()),
+        font: font(1.0, false),
+        radius: 6.0,
+        pad: ui.Insets.zero()
+    })
+    v.stack("sha", ui.Box { w: .Fixed(total_w), h: .Fixed(26.0) }) { mut v =>
+        v.button_box("copy-sha", "Copy receipt SHA-256 hash", .Fill, .Fill, btn_style, .CopyCode(copy_key, sha256.clone()))
+        v.row("inner", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 6.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            v.decorative()
+            v.text("h", label, migrate_mono_style(mut v, 11.0, if copied { OB_SUCCESS_FG } else { BODY }))
+            workspace_icon(mut v, if copied { "check" } else { "doc.on.doc" }, 16.0, if copied { OB_SUCCESS_FG } else { MUTED })
+        }
+    }
+}
+
+fn migrate_receipt_stage(s: State, mut v: ui.View<Msg>, stamp: u64, width: f32, content_w: f32, compact: bool) {
+    let m = s.migration
+    let rec_opt: Option<MigrateReceipt> = if m.receipt is .Some(r) {
+        .Some(r.clone())
+    } else if !m.history.is_empty() {
+        .Some(m.history[0].clone())
+    } else {
+        .None
+    }
+    let meta = label_style(mut v, 12.0, MUTED, false)
+    let outline = migrate_outline_btn(mut v, 12.0)
+
+    let .Some(r) = rec_opt else {
+        v.col("receipt-empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 8.0 }) { mut v =>
+            v.system_symbol("sym", "checkmark.seal", 26.0, 22.0, 1, .Color(rgb(MUTED)))
+            v.decorative()
+            v.text("head", "No migration receipts yet", label_style(mut v, 15.0, INK, true))
+            v.text("hint", "Completed migrations record a verifiable SHA-256 audit trail here.", meta)
+            v.button_styled("back", "Discover sources", migrate_cobalt_btn(mut v, 12.0), .Migrate(stamp, .Stage(.Discover)))
+        }
+        return
+    }
+
+    let src_label = if r.source_label.is_empty() { migrate_source_name(r.source) } else { r.source_label.clone() }
+    let ts_text = migrate_format_timestamp(r.applied_at_s)
+    let sub_parts: Vec<str> = [src_label.clone()]
+    if !ts_text.is_empty() {
+        sub_parts.push(if r.rolled_back { "Rolled back ${ts_text}" } else { "Completed ${ts_text}" })
+    }
+    let sub_line = std.text.join(sub_parts, " · ")
+    let shown_src_path = if r.source_path.is_empty() { "" } else { migrate_middle_truncate(r.source_path, 52u64) }
+
+    if compact {
+        v.col("receipt-head", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+            v.row("top", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                v.system_symbol("seal", if r.rolled_back { "arrow.uturn.backward.circle" } else { "checkmark.seal.fill" }, 22.0, 18.0, 2, .Color(rgb(if r.rolled_back { OB_WARNING_FG } else { OB_SUCCESS_FG })))
+                v.decorative()
+                v.text("title", if r.rolled_back { "Migration rolled back" } else { "Migration complete" }, label_style(mut v, 15.5, INK, true))
+            }
+            v.text("src", fit(mut v, sub_line, content_w - 8.0, 11.5, false), meta)
+            if !shown_src_path.is_empty() {
+                v.text("src-path", fit(mut v, shown_src_path, content_w - 8.0, 10.5, false), migrate_mono_style(mut v, 10.5, MUTED))
+            }
+            v.row("pills", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                migrate_receipt_sha_pill(s, mut v, r.receipt_id, r.sha256)
+                if r.redacted_secrets > 0 {
+                    ob_status_pill(mut v, "redacted", "${r.redacted_secrets} ${migrate_plural(r.redacted_secrets, "secret", "secrets")} excluded", OB_SUCCESS_FG, OB_SUCCESS_BG)
+                }
+            }
+        }
+    } else {
+        v.row("receipt-head", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+            v.system_symbol("seal", if r.rolled_back { "arrow.uturn.backward.circle" } else { "checkmark.seal.fill" }, 24.0, 20.0, 2, .Color(rgb(if r.rolled_back { OB_WARNING_FG } else { OB_SUCCESS_FG })))
+            v.decorative()
+            v.col("id", ui.Box { w: .Fill, gap: 1.5 }) { mut v =>
+                v.text("title", if r.rolled_back { "Migration rolled back" } else { "Migration complete" }, label_style(mut v, 16.0, INK, true))
+                v.text("src", fit(mut v, sub_line, std.num.max(220.0, content_w - 430.0), 11.5, false), meta)
+                if !shown_src_path.is_empty() {
+                    v.text("src-path", shown_src_path, migrate_mono_style(mut v, 10.5, MUTED))
+                }
+            }
+            if r.redacted_secrets > 0 {
+                ob_status_pill(mut v, "redacted", "${r.redacted_secrets} ${migrate_plural(r.redacted_secrets, "secret", "secrets")} excluded", OB_SUCCESS_FG, OB_SUCCESS_BG)
+            }
+            migrate_receipt_sha_pill(s, mut v, r.receipt_id, r.sha256)
+        }
+    }
+
+    if width < 760.0 {
+        v.col("metrics", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+            v.row("row-1", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                migrate_receipt_tile(mut v, "t-bots", r.bots_added, "Bots added", if r.bots_added > 0 { OB_SUCCESS_FG } else { INK })
+                migrate_receipt_tile(mut v, "t-autos", r.automations_added, "Automations (paused)", if r.automations_added > 0 { OB_PROGRESS_FG } else { INK })
+            }
+            v.row("row-2", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                migrate_receipt_tile(mut v, "t-rules", r.memory_added, "Workspace rules", INK)
+                migrate_receipt_tile(mut v, "t-conn", r.connectors_flagged, "Connectors (reconnect)", if r.connectors_flagged > 0 { OB_WARNING_FG } else { MUTED })
+            }
+        }
+    } else {
+        v.row("metrics", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+            migrate_receipt_tile(mut v, "t-bots", r.bots_added, "Bots added", if r.bots_added > 0 { OB_SUCCESS_FG } else { INK })
+            migrate_receipt_tile(mut v, "t-autos", r.automations_added, "Automations (paused)", if r.automations_added > 0 { OB_PROGRESS_FG } else { INK })
+            migrate_receipt_tile(mut v, "t-rules", r.memory_added, "Workspace rules", INK)
+            migrate_receipt_tile(mut v, "t-conn", r.connectors_flagged, "Connectors (reconnect)", if r.connectors_flagged > 0 { OB_WARNING_FG } else { MUTED })
+        }
+    }
+
+    v.row("audit-head", ui.Box { w: .Fill, align: .Center, pad: ui.Insets { top: 2.0 } }) { mut v =>
+        v.text("lbl", "Audit trail · ${r.entries.len()} ${migrate_plural(r.entries.len(), "item", "items")}", label_style(mut v, 12.5, INK, true))
+        v.space()
+        v.text("ver", "Verified locally · Source untouched", label_style(mut v, 11.5, MUTED, false))
+    }
+
+    let has_receipt_scroll = r.entries.len() > 9u64
+    let entry_text_w = std.num.max(120.0, content_w - (if has_receipt_scroll { 165.0 } else { 156.0 }))
+    v.row("receipt-entries-wrap", ui.Box { w: .Fill, h: .Fill, gap: 5.0 }) { mut v =>
+        v.scroll("receipt-entries", ui.Box { w: .Fill, h: .Fill, gap: 3.0 }) { mut v =>
+            if r.entries.is_empty() {
+                v.text("empty", "No individual audit entries recorded.", meta)
+            } else {
+                for i in 0..r.entries.len() {
+                    let e = r.entries[i]
+                    let (fg, bg, border) = migrate_receipt_action_palette(e.action)
+                    let pill = v.style(ui.Style { bg: .Some(rgb(bg)), border_w: 1.0, border: .Some(rgb(border)), radius: 6.0 })
+                    v.row("entry-${i}", ui.Box { w: .Fill, align: .Center, gap: 9.0, pad: ui.Insets.xy(10.0, 3.8), style: ob_card_style(mut v, OB_CARD_SURFACE, 8.0) }) { mut v =>
+                        v.col("sym-box", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), align: .Center, justify: .Center }) { mut v =>
+                            v.system_symbol("sym", migrate_kind_symbol(e.kind), 18.0, 14.0, 2, .Color(rgb(BODY)))
+                            v.decorative()
+                        }
+                        v.col("info", ui.Box { w: .Fill, gap: 0.5 }) { mut v =>
+                            v.text("name", fit(mut v, e.name, entry_text_w, 12.5, true), label_style(mut v, 12.5, INK, true))
+                            if !e.note.is_empty() {
+                                v.text("note", fit(mut v, e.note, entry_text_w, 11.0, false), label_style(mut v, 11.0, MUTED, false))
+                            }
+                        }
+                        v.row("act", ui.Box { w: .Hug, style: pill, pad: ui.Insets.xy(7.0, 2.5) }) { mut v =>
+                            v.text("l", if e.action.is_empty() { "Recorded" } else { e.action.clone() }, medium_style(mut v, 11.0, fg))
+                        }
+                    }
+                }
+            }
+        }
+        if has_receipt_scroll {
+            v.col("scroll-track", ui.Box { w: .Fixed(3.5), h: .Fill, pad: ui.Insets.xy(0.0, 2.0), style: surface(mut v, 0xf1f5f9, 2.0) }) { mut v =>
+                v.decorative()
+                v.rect("scroll-thumb", ui.Box { w: .Fixed(3.5), h: .Fill, style: surface(mut v, 0xcbd5e1, 2.0) })
+                v.spacer("scroll-rest", .Fixed(3.5), .Fill)
+            }
+        }
+    }
+
+    separator(mut v, "receipt-footer-rule", false)
+    let space_display = if r.space_name.trim().is_empty() { r.space_id.clone() } else { r.space_name.trim().clone() }
+    let has_space = !r.space_id.is_empty()
+    let open_cta_label = if has_space {
+        "Open ${space_display} workspace"
+    } else {
+        "Open imported bots"
+    }
+    let open_cta_msg = if has_space {
+        Msg.Migrate(stamp, .OpenMigratedSpace(r.space_id.clone()))
+    } else {
+        Msg.Migrate(stamp, .OpenBots)
+    }
+    let primary = migrate_cobalt_btn(mut v, if width < 660.0 { 11.5 } else { 12.0 })
+    let nav_outline = if width < 660.0 { migrate_outline_btn(mut v, 11.5) } else { outline }
+    let dest_outline = migrate_destructive_outline_btn(mut v)
+    let dest_confirm = migrate_destructive_confirm_btn(mut v)
+
+    if width < 660.0 {
+        v.col("receipt-footer", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+            v.row("nav-row", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                v.button_styled("open-bots", open_cta_label, primary, open_cta_msg.clone())
+                v.button_styled("open-autos", "Review automations", nav_outline, .Migrate(stamp, .OpenAutomations))
+                if r.connectors_flagged > 0 {
+                    v.button_styled("open-conns", "Reconnect connectors (${r.connectors_flagged})", nav_outline, .Migrate(stamp, .OpenConnectors))
+                }
+            }
+            if !r.rolled_back {
+                v.row("rb-row", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                    v.text("rb-hint", "Removes imported items only", label_style(mut v, 11.0, MUTED, false))
+                    v.space()
+                    if m.rollback_confirm {
+                        v.button_styled("confirm-rb", "Confirm rollback", dest_confirm, .Migrate(stamp, .Rollback(r.receipt_id.clone())))
+                        v.button_styled("cancel-rb", "Cancel", outline, .Migrate(stamp, .ConfirmRollback(false)))
+                    } else {
+                        v.button_styled("rollback", "Roll back migration…", dest_outline, .Migrate(stamp, .ConfirmRollback(true)))
+                    }
+                }
+            }
+        }
+    } else {
+        v.row("receipt-footer", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+            v.button_styled("open-bots", open_cta_label, primary, open_cta_msg.clone())
+            v.button_styled("open-autos", "Review automations", outline, .Migrate(stamp, .OpenAutomations))
+            if r.connectors_flagged > 0 {
+                v.button_styled("open-conns", "Reconnect connectors (${r.connectors_flagged})", outline, .Migrate(stamp, .OpenConnectors))
+            }
+            v.space()
+            if !r.rolled_back {
+                v.text("rb-hint", "Removes imported items only", label_style(mut v, 11.5, MUTED, false))
+                if m.rollback_confirm {
+                    v.button_styled("cancel-rb", "Cancel", outline, .Migrate(stamp, .ConfirmRollback(false)))
+                    v.button_styled("confirm-rb", "Confirm rollback", dest_confirm, .Migrate(stamp, .Rollback(r.receipt_id.clone())))
+                } else {
+                    v.button_styled("rollback", "Roll back migration…", dest_outline, .Migrate(stamp, .ConfirmRollback(true)))
+                }
+            }
+        }
+    }
+}
+
+fn migrate_format_row(mut v: ui.View<Msg>, key: str, sym: str, title: str, detail: str) {
+    v.row(key, ui.Box { w: .Fill, align: .Center, gap: 10.0, pad: ui.Insets.xy(11.0, 8.0), style: ob_card_style(mut v, PAPER, 8.0) }) { mut v =>
+        v.system_symbol("sym", sym, 18.0, 14.5, 2, .Color(rgb(BODY)))
+        v.decorative()
+        v.col("copy", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+            v.text("t", title, label_style(mut v, 13.0, INK, true))
+            v.text_box("d", detail, .Fill, .Hug, label_style(mut v, 11.5, MUTED, false))
+        }
+    }
+}
+
+fn migrate_preset_chip(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg) {
+    let f = ui.Font.sized(11.5, CHROME_MEDIUM)
+    let w = v.measure_text(label, f) + 13.0 + 5.0 + 18.0
+    let hit = v.style(ui.Style {
+        bg: .Some(rgb(OB_CARD_SURFACE)),
+        hover_bg: .Some(rgb(WASH)),
+        pressed_bg: .Some(rgb(ACTIVE)),
+        border_w: 1.0,
+        border: .Some(rgb(LINE)),
+        color: .Some(ui.Color.clear()),
+        font: font(1.0, false),
+        radius: 7.0,
+        pad: ui.Insets.zero()
+    })
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(28.0) }) { mut v =>
+        v.button_box("btn", label, .Fill, .Fill, hit, move msg)
+        v.row("inner", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 5.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            v.decorative()
+            v.system_symbol("f", "folder", 13.0, 11.0, 2, .Color(rgb(0x4b5563)))
+            v.text("lbl", label, medium_style(mut v, 11.5, BODY))
+        }
+    }
+}
+
+fn migrate_centered_btn_36(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    w: f32,
+    primary: bool,
+    move msg: Msg
+) {
+    let hit = if primary {
+        v.style(ui.Style {
+            bg: .Some(rgb(OB_PROGRESS_FG)),
+            hover_bg: .Some(rgb(0x1e40af)),
+            pressed_bg: .Some(rgb(0x1e3a8a)),
+            color: .Some(ui.Color.clear()),
+            font: font(1.0, false),
+            radius: 8.0,
+            pad: ui.Insets.zero()
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(rgb(PAPER)),
+            hover_bg: .Some(rgb(WASH)),
+            pressed_bg: .Some(rgb(ACTIVE)),
+            border_w: 1.0,
+            border: .Some(rgb(OB_NEUTRAL_BORDER)),
+            color: .Some(ui.Color.clear()),
+            font: font(1.0, false),
+            radius: 8.0,
+            pad: ui.Insets.zero()
+        })
+    }
+    let ink = label_style(mut v, 12.5, if primary { PAPER } else { INK }, true)
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(36.0) }) { mut v =>
+        v.button_box("btn", label, .Fill, .Fill, hit, move msg)
+        v.row("inner", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            v.text("lbl", label, ink)
+        }
+    }
+}
+
+fn migrate_custom_path_stage(s: State, mut v: ui.View<Msg>, stamp: u64, width: f32, compact: bool) {
+    let m = s.migration
+    let meta = label_style(mut v, 12.5, MUTED, false)
+    let section = label_style(mut v, 12.5, INK, true)
+    let field = v.style(ui.Style {
+        bg: .Some(rgb(OB_CARD_SURFACE)),
+        border_w: 1.0,
+        border: .Some(rgb(OB_NEUTRAL_BORDER)),
+        color: .Some(rgb(INK)),
+        font: md_font(.Code, 12.5, false),
+        radius: 8.0,
+        pad: ui.Insets.xy(10.0, 7.0),
+        caret_ink: .Some(rgb(OB_PROGRESS_FG))
+    })
+    let dropzone_style = v.style(ui.Style {
+        bg: .Some(rgb(0xf4f6f9)),
+        border_w: 1.5,
+        border: .Some(rgb(0xcbd5e1)),
+        radius: 10.0
+    })
+    let drop_icon_badge = v.style(ui.Style {
+        bg: .Some(rgb(OB_PROGRESS_BG)),
+        border_w: 1.0,
+        border: .Some(rgb(OB_PROGRESS_BORDER)),
+        radius: 8.0
+    })
+    let placeholder = "Paste path to ~/.orca, ~/Library/Application Support/OpenBot, .orca archive, or OpenBot JSON"
+    let inspect_lbl = if m.pending_custom { "Inspecting…" } else { "Inspect source" }
+    let inspect_w = v.measure_text(inspect_lbl, ui.Font.sized(12.5, CHROME_SEMIBOLD)) + 28.0
+    let browse_w = v.measure_text("Browse…", ui.Font.sized(12.5, CHROME_SEMIBOLD)) + 26.0
+
+    v.key(.Enter, ui.Mods { cmd: true }, .Migrate(stamp, .LoadCustomPath))
+
+    if compact {
+        v.scroll("custom-scroll", ui.Box { w: .Fill, h: .Fill, gap: 9.0 }) { mut v =>
+            v.text_box("hint", "Point Substrate at a local Orca.dev directory, exported .orca bot package, or OpenBot database/JSON bundle. Everything is inspected read-only before any write.", .Fill, .Hug, meta)
+            v.col("custom-input-row", ui.Box { w: .Fill, gap: 7.0 }) { mut v =>
+                v.field("custom-path", placeholder, m.custom_path, ui.FieldSpec { w: .Fill, h: .Fixed(36.0), style: field }, { move val => Msg.Migrate(stamp, .CustomPathInput(move val)) })
+                v.row("inspect-row", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                    migrate_centered_btn_36(mut v, "browse", "Browse…", browse_w, false, .Migrate(stamp, .CustomPreset(3u64)))
+                    v.space()
+                    migrate_centered_btn_36(mut v, "inspect", inspect_lbl, inspect_w, true, .Migrate(stamp, .LoadCustomPath))
+                }
+            }
+            v.col("presets", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                v.text("p-head", "Quick fill:", label_style(mut v, 11.5, MUTED, false))
+                v.row("p-row-1", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                    migrate_preset_chip(mut v, "p3", "Orca.dev (App Support)", .Migrate(stamp, .CustomPreset(3u64)))
+                    migrate_preset_chip(mut v, "p0", "Orca Bots (~/.orca)", .Migrate(stamp, .CustomPreset(0u64)))
+                }
+                v.row("p-row-2", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                    migrate_preset_chip(mut v, "p1", "OpenBot (App Support)", .Migrate(stamp, .CustomPreset(1u64)))
+                    migrate_preset_chip(mut v, "p2", "OpenBot Workspace (~/OpenBot)", .Migrate(stamp, .CustomPreset(2u64)))
+                }
+            }
+            if !m.custom_error.is_empty() {
+                let err_box = v.style(ui.Style {
+                    bg: .Some(rgb(OB_DESTRUCTIVE_BG)),
+                    border_w: 1.0,
+                    border: .Some(rgb(OB_DESTRUCTIVE_BORDER)),
+                    radius: 8.0
+                })
+                v.row("custom-error", ui.Box { w: .Fill, align: .Center, gap: 8.0, pad: ui.Insets.xy(11.0, 8.0), style: err_box }) { mut v =>
+                    v.system_symbol("sym", "exclamationmark.triangle", 16.0, 13.5, 2, .Color(rgb(OB_DESTRUCTIVE_FG)))
+                    v.decorative()
+                    v.text_box("msg", m.custom_error, .Fill, .Hug, medium_style(mut v, 12.0, OB_DESTRUCTIVE_FG))
+                }
+            }
+            v.col("formats-card", ui.Box { w: .Fill, pad: ui.Insets.xy(13.0, 11.0), gap: 7.0, style: ob_card_style(mut v, OB_CARD_SURFACE, 10.0) }) { mut v =>
+                v.text("head", "Supported formats", section)
+                migrate_format_row(mut v, "fmt-orca", "folder", "Orca.dev local workspace", "Reads bots, skills, automations, and MCP entries from ~/.orca or Orca App Support. Source files stay untouched; API keys and OAuth tokens are excluded.")
+                migrate_format_row(mut v, "fmt-pkg", "archivebox", "Orca .orca bot package", "Extracts a single exported .orca archive with its persona, skills, and workspace rules while excluding embedded credentials and runtime session state.")
+                migrate_format_row(mut v, "fmt-openbot", "doc.text", "OpenBot SQLite & JSON export", "Reads agents, routines, workspace rules, skills, and MCP server metadata from OpenBot storage or JSON exports. Routines import as paused automations and connectors prompt for fresh credentials.")
+            }
+            v.col("dropzone", ui.Box { w: .Fill, align: .Center, justify: .Center, gap: 6.0, pad: ui.Insets.xy(16.0, 18.0), style: dropzone_style }) { mut v =>
+                v.col("dz-icon", ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), align: .Center, justify: .Center, style: drop_icon_badge }) { mut v =>
+                    v.decorative()
+                    v.system_symbol("sym", "tray.and.arrow.down", 18.0, 14.0, 2, .Color(rgb(OB_PROGRESS_FG)))
+                }
+                v.text("dz-title", "Drop a local Orca folder, .orca archive, openbot.db, or OpenBot JSON export", label_style(mut v, 12.5, INK, true))
+                v.text("dz-sub", "Drop here to populate the path and inspect read-only.", label_style(mut v, 11.5, MUTED, false))
+            }
+        }
+    } else {
+        v.col("custom-body", ui.Box { w: .Fill, h: .Fill, gap: 11.0, pad: ui.Insets { bottom: 4.0 } }) { mut v =>
+            v.text_box("hint", "Point Substrate at a local Orca.dev directory, exported .orca bot package, or OpenBot database/JSON bundle. Everything is inspected read-only before any write.", .Fill, .Hug, meta)
+            v.row("custom-input-row", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                v.field("custom-path", placeholder, m.custom_path, ui.FieldSpec { w: .Fill, h: .Fixed(36.0), style: field }, { move val => Msg.Migrate(stamp, .CustomPathInput(move val)) })
+                migrate_centered_btn_36(mut v, "browse", "Browse…", browse_w, false, .Migrate(stamp, .CustomPreset(3u64)))
+                migrate_centered_btn_36(mut v, "inspect", inspect_lbl, inspect_w, true, .Migrate(stamp, .LoadCustomPath))
+            }
+
+            if width < 920.0 {
+                v.col("presets", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                    v.text("p-head", "Quick fill:", label_style(mut v, 11.5, MUTED, false))
+                    v.row("p-row-1", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                        migrate_preset_chip(mut v, "p3", "Orca.dev (App Support)", .Migrate(stamp, .CustomPreset(3u64)))
+                        migrate_preset_chip(mut v, "p0", "Orca Bots (~/.orca)", .Migrate(stamp, .CustomPreset(0u64)))
+                    }
+                    v.row("p-row-2", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+                        migrate_preset_chip(mut v, "p1", "OpenBot (App Support)", .Migrate(stamp, .CustomPreset(1u64)))
+                        migrate_preset_chip(mut v, "p2", "OpenBot Workspace (~/OpenBot)", .Migrate(stamp, .CustomPreset(2u64)))
+                    }
+                }
+            } else {
+                v.row("presets", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+                    v.text("p-head", "Quick fill:", label_style(mut v, 11.5, MUTED, false))
+                    migrate_preset_chip(mut v, "p3", "Orca.dev (App Support)", .Migrate(stamp, .CustomPreset(3u64)))
+                    migrate_preset_chip(mut v, "p0", "Orca Bots (~/.orca)", .Migrate(stamp, .CustomPreset(0u64)))
+                    migrate_preset_chip(mut v, "p1", "OpenBot (App Support)", .Migrate(stamp, .CustomPreset(1u64)))
+                    migrate_preset_chip(mut v, "p2", "OpenBot Workspace (~/OpenBot)", .Migrate(stamp, .CustomPreset(2u64)))
+                }
+            }
+
+            if !m.custom_error.is_empty() {
+                let err_box = v.style(ui.Style {
+                    bg: .Some(rgb(OB_DESTRUCTIVE_BG)),
+                    border_w: 1.0,
+                    border: .Some(rgb(OB_DESTRUCTIVE_BORDER)),
+                    radius: 8.0
+                })
+                v.row("custom-error", ui.Box { w: .Fill, align: .Center, gap: 8.0, pad: ui.Insets.xy(11.0, 8.0), style: err_box }) { mut v =>
+                    v.system_symbol("sym", "exclamationmark.triangle", 16.0, 13.5, 2, .Color(rgb(OB_DESTRUCTIVE_FG)))
+                    v.decorative()
+                    v.text_box("msg", m.custom_error, .Fill, .Hug, medium_style(mut v, 12.0, OB_DESTRUCTIVE_FG))
+                }
+            }
+
+            v.col("formats-card", ui.Box { w: .Fill, pad: ui.Insets.xy(13.0, 11.0), gap: 7.0, style: ob_card_style(mut v, OB_CARD_SURFACE, 10.0) }) { mut v =>
+                v.text("head", "Supported formats", section)
+                migrate_format_row(mut v, "fmt-orca", "folder", "Orca.dev local workspace", "Reads bots, skills, automations, and MCP entries from ~/.orca or Orca App Support. Source files stay untouched; API keys and OAuth tokens are excluded.")
+                migrate_format_row(mut v, "fmt-pkg", "archivebox", "Orca .orca bot package", "Extracts a single exported .orca archive with its persona, skills, and workspace rules while excluding embedded credentials and runtime session state.")
+                migrate_format_row(mut v, "fmt-openbot", "doc.text", "OpenBot SQLite & JSON export", "Reads agents, routines, workspace rules, skills, and MCP server metadata from OpenBot storage or JSON exports. Routines import as paused automations and connectors prompt for fresh credentials.")
+            }
+
+            v.col("dropzone", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 7.0, pad: ui.Insets.xy(18.0, 20.0), style: dropzone_style }) { mut v =>
+                v.col("dz-icon", ui.Box { w: .Fixed(34.0), h: .Fixed(34.0), align: .Center, justify: .Center, style: drop_icon_badge }) { mut v =>
+                    v.decorative()
+                    v.system_symbol("sym", "tray.and.arrow.down", 18.0, 14.5, 2, .Color(rgb(OB_PROGRESS_FG)))
+                }
+                v.text("dz-title", "Drop a local Orca folder, .orca archive, openbot.db, or OpenBot JSON export", label_style(mut v, 13.0, INK, true))
+                v.text("dz-sub", "Drop here to populate the path and inspect read-only.", label_style(mut v, 11.5, MUTED, false))
+            }
+        }
+    }
+
+    separator(mut v, "custom-footer-rule", false)
+    v.row("custom-footer", ui.Box { w: .Fill, align: .Center }) { mut v =>
+        v.text("left", "Read-only inspection · 0 source writes", label_style(mut v, 11.5, MUTED, false))
+        v.space()
+        if !compact {
+            v.text("right", "Source archives and databases remain untouched", label_style(mut v, 11.5, MUTED, false))
+        }
+    }
+}
+
+fn migrate_view(s: State, mut v: ui.View<Msg>) {
+    let stamp = s.service_token
+    let m = s.migration
+    let close = Msg.Migrate(stamp, .Close)
+    let width = v.width()
+    let height = v.height()
+    let compact = width < 760.0 || height < 540.0
+    let outer_x = if compact { 10.0 } else { std.num.max(16.0, (width - 960.0) * 0.5) }
+    let outer_y = if compact { 8.0 } else { 20.0 }
+    let inner_x = if compact { 12.0 } else { 22.0 }
+    let inner_y = if compact { 10.0 } else { 16.0 }
+    let content_w = std.num.max(240.0, width - outer_x * 2.0 - inner_x * 2.0)
+
+    let card = v.style(ui.Style {
+        bg: .Some(rgb(PAPER)),
+        border_w: 1.0,
+        border: .Some(rgb(LINE)),
+        radius: 12.0,
+        shadow_dy: 2.0,
+        shadow_blur: 10.0,
+        shadow_alpha: 0.05
+    })
+    let badge_box = v.style(ui.Style {
+        bg: .Some(rgb(OB_PROGRESS_BG)),
+        border_w: 1.0,
+        border: .Some(rgb(OB_PROGRESS_BORDER)),
+        radius: 7.0
+    })
+    let src_pill = v.style(ui.Style {
+        bg: .Some(rgb(CHROME)),
+        border_w: 1.0,
+        border: .Some(rgb(LINE)),
+        radius: 6.0
+    })
+    let title = label_style(mut v, if compact { 15.0 } else { 18.0 }, INK, true)
+    let outline = migrate_outline_btn(mut v, if compact { 11.5 } else { 12.0 })
+    let has_receipt = m.receipt.is_some() || !m.history.is_empty()
+    let header_source = if m.stage == .Review {
+        if m.plan.source_label.is_empty() { migrate_source_name(m.active_source) } else { m.plan.source_label.clone() }
+    } else if m.stage == .Receipt {
+        if m.receipt is .Some(r) {
+            if r.source_label.is_empty() { migrate_source_name(r.source) } else { r.source_label.clone() }
+        } else if !m.history.is_empty() {
+            let r = m.history[0]
+            if r.source_label.is_empty() { migrate_source_name(r.source) } else { r.source_label.clone() }
+        } else {
+            ""
+        }
+    } else {
+        ""
+    }
+    let header_space = if m.stage == .Receipt {
+        if m.receipt is .Some(r) && !r.space_id.is_empty() {
+            if r.space_name.trim().is_empty() { r.space_id.clone() } else { r.space_name.trim().clone() }
+        } else if m.receipt.is_none() && !m.history.is_empty() && !m.history[0].space_id.is_empty() {
+            let r = m.history[0]
+            if r.space_name.trim().is_empty() { r.space_id.clone() } else { r.space_name.trim().clone() }
+        } else {
+            ""
+        }
+    } else {
+        ""
+    }
+    let space_pill = v.style(ui.Style {
+        bg: .Some(rgb(OB_PROGRESS_BG)),
+        border_w: 1.0,
+        border: .Some(rgb(OB_PROGRESS_BORDER)),
+        radius: 6.0
+    })
+    let review_muted = m.plan.items.is_empty()
+    let receipt_muted = !has_receipt
+
+    v.key(.Escape, ui.Mods {}, close.clone())
+    v.key(.Char(119u32), ui.Mods { cmd: true }, close.clone())
+    v.key(.Char(113u32), ui.Mods { cmd: true }, .Quit)
+
+    v.col("migrate-shell", ui.Box {
+        h: .Fill,
+        pad: ui.Insets { left: outer_x, right: outer_x, top: outer_y, bottom: outer_y },
+        style: surface(mut v, CHROME, 0.0)
+    }) { mut v =>
+        v.col("migrate-card", ui.Box {
+            h: .Fill,
+            pad: ui.Insets.xy(inner_x, inner_y),
+            gap: if compact { 6.0 } else { 9.0 },
+            style: card
+        }) { mut v =>
+            let card_index = v.open[v.open.len() - 1].to_u64()
+            v.decl.id[card_index] = ui.key("migrate-card")
+
+            v.row("header", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+                v.col("icon", ui.Box { w: .Fixed(if compact { 24.0 } else { 26.0 }), h: .Fixed(if compact { 24.0 } else { 26.0 }), align: .Center, justify: .Center, style: badge_box }) { mut v =>
+                    v.decorative()
+                    v.system_symbol("sym", "tray.and.arrow.down", if compact { 14.0 } else { 16.0 }, if compact { 11.5 } else { 12.5 }, 2, .Color(rgb(OB_PROGRESS_FG)))
+                }
+                v.text("title", "Migrate to Substrate", title)
+                if !header_source.is_empty() {
+                    v.row("src-pill", ui.Box { w: .Hug, style: src_pill, pad: ui.Insets.xy(7.0, 2.5) }) { mut v =>
+                        v.text("l", header_source, medium_style(mut v, if compact { 11.0 } else { 11.5 }, BODY))
+                    }
+                }
+                if !header_space.is_empty() {
+                    let space_pill_text = fit(mut v, "Space · ${header_space}", if compact { 130.0 } else { 220.0 }, if compact { 11.0 } else { 11.5 }, false)
+                    v.row("space-pill", ui.Box { w: .Hug, style: space_pill, pad: ui.Insets.xy(7.0, 2.5) }) { mut v =>
+                        v.text("l", space_pill_text, medium_style(mut v, if compact { 11.0 } else { 11.5 }, OB_PROGRESS_FG))
+                    }
+                }
+                v.space()
+                if m.stage == .Discover {
+                    v.button_styled("rescan", if m.pending_scan { "Scanning…" } else { "Rescan" }, outline, .Migrate(stamp, .Rescan))
+                }
+                v.button_styled("done", "Done", outline, move close)
+                v.describe(0u8, "Close Migration Studio. Escape.")
+            }
+
+            v.col("nav-band", ui.Box { w: .Fill, gap: 0.0 }) { mut v =>
+                v.row("nav", ui.Box { w: .Fill, align: .Center, gap: if compact { 10.0 } else { 16.0 } }) { mut v =>
+                    migrate_nav_tab(mut v, "tab-discover", "Discover", m.stage == .Discover, false, compact, "Discover local sources", .Migrate(stamp, .Stage(.Discover)))
+                    migrate_nav_tab(mut v, "tab-review", if compact { "Review" } else { "Review plan" }, m.stage == .Review, review_muted, compact, "Review migration plan", if review_muted { .Locked } else { .Migrate(stamp, .Stage(.Review)) })
+                    migrate_nav_tab(mut v, "tab-custom", "Custom path", m.stage == .CustomPath, false, compact, "Inspect custom path or archive", .Migrate(stamp, .Stage(.CustomPath)))
+                    migrate_nav_tab(mut v, "tab-receipt", "Receipt", m.stage == .Receipt, receipt_muted, compact, "View migration receipt", if receipt_muted { .Locked } else { .Migrate(stamp, .Stage(.Receipt)) })
+                }
+                separator(mut v, "header-rule", false)
+            }
+
+            if !m.notice.is_empty() {
+                let n_fg = if m.notice_error { OB_DESTRUCTIVE_FG } else { OB_PROGRESS_FG }
+                let n_bg = if m.notice_error { OB_DESTRUCTIVE_BG } else { OB_PROGRESS_BG }
+                let n_bd = if m.notice_error { OB_DESTRUCTIVE_BORDER } else { OB_PROGRESS_BORDER }
+                let n_box = v.style(ui.Style { bg: .Some(rgb(n_bg)), border_w: 1.0, border: .Some(rgb(n_bd)), radius: 7.0 })
+                v.row("notice", ui.Box { w: .Fill, pad: ui.Insets.xy(10.0, 5.0), style: n_box }) { mut v =>
+                    v.text_box("copy", m.notice, .Fill, .Hug, medium_style(mut v, 11.5, n_fg))
+                }
+            }
+
+            match m.stage {
+                .Discover => migrate_discover_stage(s, mut v, stamp, content_w, compact)
+                .Review => migrate_review_stage(s, mut v, stamp, width, content_w, compact)
+                .Receipt => migrate_receipt_stage(s, mut v, stamp, width, content_w, compact)
+                .CustomPath => migrate_custom_path_stage(s, mut v, stamp, width, compact)
+            }
+        }
+    }
+}
+
+fn migrate_action(mut s: State, stamp: u64, op: MigrateOp, mut cmds: ui.Cmds<Msg>) {
+    if stamp != s.service_token || s.local { return }
+    if op is .Open {
+        if s.migration.open { return }
+        s.migration.open = true
+        s.migration.stage = .Discover
+        s.migration.notice = ""
+        s.migration.notice_error = false
+        s.migration.custom_error = ""
+        s.migration.rollback_confirm = false
+        s.migration.compact_inspect = false
+        s.migration.pending_scan = true
+        s.refresh = true
+        cmds.focus(ui.key("migrate-card").child("header").child("done"))
+        return
+    }
+    if !s.migration.open { return }
+    match op {
+        .Open => {}
+        .Close => {
+            s.migration.open = false
+            s.migration.rollback_confirm = false
+            s.migration.compact_inspect = false
+            s.migration.notice = ""
+            s.migration.notice_error = false
+            s.service_token += 1
+            s.refresh = true
+        }
+        .Rescan => {
+            s.migration.pending_scan = true
+            s.migration.notice = "Scanning local Orca.dev and OpenBot directories…"
+            s.migration.notice_error = false
+            s.refresh = true
+        }
+        .PickSource(src) => {
+            s.migration.active_source = src
+            s.migration.active_source_path = ""
+            s.migration.selected_group = ""
+            s.migration.stage = .Review
+            s.migration.filter = .All
+            s.migration.cursor = 0
+            s.migration.rollback_confirm = false
+            s.migration.compact_inspect = false
+            s.migration.notice = ""
+            s.migration.notice_error = false
+            s.migration.pending_scan = true
+            s.refresh = true
+        }
+        .Stage(stage) => {
+            if stage == .Receipt && s.migration.receipt.is_none() && !s.migration.history.is_empty() {
+                s.migration.receipt = .Some(s.migration.history[0].clone())
+            }
+            s.migration.stage = stage
+            s.migration.rollback_confirm = false
+            s.migration.compact_inspect = false
+            s.migration.notice = ""
+            s.migration.notice_error = false
+            s.refresh = true
+        }
+        .Filter(filter) => {
+            s.migration.filter = filter
+            s.migration.compact_inspect = false
+            if migrate_active_index(s.migration.plan.items, filter, s.migration.cursor) is .Some(i) {
+                s.migration.cursor = i
+            }
+            s.refresh = true
+        }
+        .SelectItem(idx) => {
+            if idx < s.migration.plan.items.len() {
+                s.migration.cursor = idx
+                s.migration.compact_inspect = true
+                s.refresh = true
+            }
+        }
+        .InspectCompact(open) => {
+            s.migration.compact_inspect = open
+            s.refresh = true
+        }
+        .ToggleItem(idx) => {
+            if idx < s.migration.plan.items.len() {
+                s.migration.plan.items[idx].selected = !s.migration.plan.items[idx].selected
+                s.migration.cursor = idx
+                s.refresh = true
+            }
+        }
+        .SelectAllNew => {
+            for i in 0..s.migration.plan.items.len() {
+                let item = s.migration.plan.items[i]
+                if !migrate_filter_matches(item, s.migration.filter) { continue }
+                s.migration.plan.items[i].selected =
+                    item.conflict == .New || (item.conflict == .Collision && s.migration.policy == .Rename)
+            }
+            s.refresh = true
+        }
+        .SelectAll => {
+            for i in 0..s.migration.plan.items.len() {
+                let item = s.migration.plan.items[i]
+                if !migrate_filter_matches(item, s.migration.filter) { continue }
+                s.migration.plan.items[i].selected = item.conflict != .Exists
+            }
+            s.refresh = true
+        }
+        .ClearSelection => {
+            for i in 0..s.migration.plan.items.len() {
+                if !migrate_filter_matches(s.migration.plan.items[i], s.migration.filter) { continue }
+                s.migration.plan.items[i].selected = false
+            }
+            s.refresh = true
+        }
+        .SetPolicy(policy) => {
+            s.migration.policy = policy
+            if !s.migration.plan.items.is_empty() {
+                s.migration.plan = migrate_annotate_plan(s.migration.plan, s.fleet, s.automations.registry, s.workspace_memory, policy)
+            }
+            s.refresh = true
+        }
+        .CustomPathInput(val) => {
+            s.migration.custom_path = val.clone()
+            s.migration.custom_error = ""
+            s.refresh = true
+        }
+        .CustomPreset(idx) => {
+            if idx == 0u64 {
+                s.migration.custom_path = "~/.orca"
+            } else if idx == 1u64 {
+                s.migration.custom_path = "~/Library/Application Support/OpenBot"
+            } else if idx == 2u64 {
+                s.migration.custom_path = "~/OpenBot"
+            } else if idx == 3u64 {
+                s.migration.custom_path = "~/Library/Application Support/orca"
+            }
+            s.migration.custom_error = ""
+            s.refresh = true
+        }
+        .LoadCustomPath => {
+            let trimmed = s.migration.custom_path.trim().clone()
+            if trimmed.is_empty() {
+                s.migration.custom_error = "Enter a local folder path, .orca archive, or OpenBot JSON export to inspect."
+                s.refresh = true
+                return
+            }
+            s.migration.custom_path = move trimmed
+            s.migration.custom_error = ""
+            s.migration.pending_custom = true
+            s.migration.notice = "Inspecting custom source (read-only)…"
+            s.migration.notice_error = false
+            s.refresh = true
+        }
+        .Apply => {
+            if s.migration.pending_apply { return }
+            let (b, a, mem, c, _) = migrate_selected_counts(s.migration.plan.items, s.migration.policy)
+            if b + a + mem + c == 0 {
+                s.migration.notice = "Select at least one actionable item to migrate."
+                s.migration.notice_error = true
+                s.refresh = true
+                return
+            }
+            s.migration.pending_apply = true
+            s.migration.notice = "Applying migration…"
+            s.migration.notice_error = false
+            s.refresh = true
+        }
+        .ConfirmRollback(confirm) => {
+            s.migration.rollback_confirm = confirm
+            s.refresh = true
+        }
+        .Rollback(receipt_id) => {
+            let rid = receipt_id.trim().clone()
+            if rid.is_empty() || !s.migration.pending_rollback.is_empty() { return }
+            s.migration.rollback_confirm = false
+            s.migration.pending_rollback = move rid
+            s.migration.notice = "Rolling back migration…"
+            s.migration.notice_error = false
+            s.refresh = true
+        }
+        .OpenBots => {
+            s.migration.open = false
+            s.migration.rollback_confirm = false
+            s.migration.compact_inspect = false
+            s.migration.notice = ""
+            s.migration.notice_error = false
+            s.automations.open = false
+            s.inbox.open = false
+            s.fleet_session = false
+            s.fleet_tab = 0
+            s.panel = .Bots
+            s.service_token += 1
+            s.refresh = true
+        }
+        .OpenAutomations => {
+            s.migration.open = false
+            s.migration.rollback_confirm = false
+            s.migration.compact_inspect = false
+            s.migration.notice = ""
+            s.migration.notice_error = false
+            s.inbox.open = false
+            s.fleet_session = false
+            s.automations.open = true
+            s.automations.note = ""
+            s.automations.last_refresh_ns = 0
+            s.service_token += 1
+            s.refresh = true
+            cmds.focus(ui.key("automations").child("heading").child("done"))
+        }
+        .OpenConnectors => {
+            s.migration.open = false
+            s.migration.rollback_confirm = false
+            s.migration.compact_inspect = false
+            s.migration.notice = ""
+            s.migration.notice_error = false
+            s.automations.open = false
+            s.inbox.open = false
+            s.fleet_session = false
+            if !s.fleet.is_empty() {
+                s.desk.active = 0
+            }
+            s.fleet_tab = 2
+            s.panel = .Bots
+            s.service_token += 1
+            s.refresh = true
+        }
+        .PickOrcaProfile(path) => {
+            s.migration.active_source = .Orca
+            s.migration.active_source_path = path.clone()
+            s.migration.selected_group = ""
+            s.migration.stage = .Review
+            s.migration.filter = .All
+            s.migration.cursor = 0
+            s.migration.rollback_confirm = false
+            s.migration.compact_inspect = false
+            s.migration.notice = ""
+            s.migration.notice_error = false
+            s.migration.pending_scan = true
+            s.refresh = true
+        }
+        .PickGroup(g) => {
+            s.migration.selected_group = g.clone()
+            if !g.trim().is_empty() {
+                s.migration.target_new_space = true
+                s.migration.target_space_name = g.trim().clone()
+            }
+            s.migration.cursor = 0
+            s.migration.compact_inspect = false
+            s.migration.notice = ""
+            s.migration.notice_error = false
+            s.migration.pending_scan = true
+            s.refresh = true
+        }
+        .SetTargetSpace(on) => {
+            s.migration.target_new_space = on
+            if on && s.migration.target_space_name.trim().is_empty() {
+                s.migration.target_space_name = if !s.migration.selected_group.trim().is_empty() {
+                    s.migration.selected_group.trim().clone()
+                } else {
+                    "Migrated Workspace"
+                }
+            }
+            s.refresh = true
+        }
+        .TargetSpaceName(val) => {
+            s.migration.target_space_name = val.clone()
+            s.refresh = true
+        }
+        .OpenMigratedSpace(space_id) => {
+            let sid = space_id.trim().clone()
+            if sid.is_empty() { return }
+            let blocked = space_can_switch(s)
+            if !blocked.is_empty() {
+                s.migration.notice = blocked
+                s.migration.notice_error = true
+                s.refresh = true
+                return
+            }
+            s.migration.open = false
+            s.migration.rollback_confirm = false
+            s.migration.compact_inspect = false
+            s.migration.notice = ""
+            s.migration.notice_error = false
+            s.pending_space_switch = .Some(move sid)
+            s.pending_space_bot = .None
+            s.service_token += 1
+            s.refresh = true
+        }
+    }
+}

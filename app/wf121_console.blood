@@ -1,0 +1,50 @@
+namespace substrate
+
+// Called only with an exact URL established by a private, native bridge receipt.
+// A model's clean-isolated assertion never supplies this authority.
+fn wf121_console_page(text:str,url:str)->bool {
+    if !url.starts_with("https://") {return false}
+    let rest=url[8..].clone()
+    let host=rest.split("/")[0]
+    if host.is_empty() {return false}
+    let path=url[(8+host.len())..].clone()
+    if text.contains("https://") && !wf121_console_token(text,url) {return false}
+    wf121_console_token(text,url) || (path!="/" && !path.is_empty() && wf121_console_token(text,path))
+}
+
+fn wf121_console_token(text:str,token:str)->bool {
+    for word in text.replace("("," ").replace(")"," ").replace(","," ").replace(";"," ").replace(": "," ").split(" ") {
+        if word==token || word=="${token}." || word=="${token}:" {return true}
+    }
+    false
+}
+
+fn wf121_console_checks(text:str,page_url:str)->str {
+    if page_url.is_empty() {return text.clone()}
+    let kept=Vec.new<str>()
+    for line in text.split("\n") {
+        let lower=std.text.ascii_lower_str(line)
+        let budget=wf_eval_any(lower,["capped","request cap","request limit","request budget","isolated","not reproduced","clean_isolated"])
+        let independent=lower.contains("reproduced errors") || lower.contains("still has errors") || lower.contains("still shows errors") || lower.contains("failed render") || lower.contains("desktop") || lower.contains("tablet console") || lower.contains("browser observed") || lower.contains("browser detected") || lower.contains("unavailable") || lower.contains("inconclusive") || lower.contains("failed") || lower.contains("missing") || lower.contains("reproduced in a real") || lower.contains("reproduced in the browser") || lower.contains("errors persist") || lower.contains("nonzero") || lower.contains("non-zero") || lower.contains("browser reports") || lower.contains("browser reported") || lower.contains("real-browser")
+        if !budget || !lower.contains("console") || !lower.contains("mobile") || !wf121_console_page(line,page_url) || independent {
+            kept.push(line.clone())
+            continue
+        }
+        let fragments=Vec.new<str>()
+        for sentence in line.split(". ") {
+            for part in sentence.split("; ") {
+                let low=std.text.ascii_lower_str(part)
+                // Recognize only console followups and their old budget rationale.
+                // Unrecognized prose stays visible for the human reviewer.
+                let separate=low.contains("screenshot") || low.contains("contrast") || low.contains("keyboard") || low.contains(" form ") || low.contains("ticket") || low.contains("designer") || low.contains("overflow") || low.contains("404")
+                let redundant=!separate && (low.contains("console") || low.contains("original run hit") || low.contains("isolated mobile run showed 0") || low.contains("cause is unproven"))
+                if !redundant && !part.trim().is_empty() {fragments.push(part.clone())}
+            }
+        }
+        if !fragments.is_empty() {
+            let retained=std.text.join(fragments,". ")
+            if !task_digits(retained.trim(),3) {kept.push(retained.clone())}
+        }
+    }
+    std.text.join(kept,"\n")
+}

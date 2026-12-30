@@ -1,0 +1,58 @@
+namespace substrate
+
+test "thread transfer prompt and local snapshot paste review remove send" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let s=conversation_sample()
+        let cmds=ui.Cmds.new<Msg>()
+        let prompt=reply_target(s,s.bot.lines[0])
+        on(mut s,.Reply(prompt,.Prompt),mut cmds)
+        let .Some(p)=s.copy_target else {assert false;return}
+        assert prepare_clip(mut s,p)==.Some(s.bot.lines[0].body.clone())
+        s.bot.lines=fleet_resume_example().lines.clone()
+        let t=reply_target(s,s.bot.lines[31])
+        on(mut s,.Reply(t,.Thread),mut cmds)
+        let .Some(target)=s.copy_target else {assert false;return}
+        let .Some(token)=prepare_clip(mut s,target) else {assert false;return}
+        assert !token.contains("Question") && s.thread_clip.data.len()>4096
+        let dest=conversation_sample()
+        dest.thread_clip=s.thread_clip.clone()
+        let original=dest.bot.draft.clone()
+        let scene=ui.Scene.open<Msg>(4096,1120.0,740.0)
+        scene.prefer(.Instant)
+        frame(mut scene,dest)
+        assert click(mut scene,mut dest,bot_field())
+        event(mut scene,mut dest,.Commit {text:token.clone()})
+        assert dest.bot.draft==original && dest.bot.attachment.data==s.thread_clip.data
+        let chip=bot_page().child("bot-input").child("attached-thread")
+        assert click(mut scene,mut dest,chip.child("review"))
+        assert dest.bot.inspecting && dest.bot.stage==.Completed
+        assert capture(dest,"plan/thread-review",1120,740)
+        assert capture(dest,"plan/thread-small",550,460)
+        let .Some(ctx)=dest.bot.fleet_context else {assert false;return}
+        let pin=task_pin(ctx)
+        let wire=ChatWire {task_pin:pin.clone(),phase:.Complete,thread:"synthetic",requests:dest.bot.requests}
+        let brief=thread_brief(dest.bot,pin)
+        dest.bot.submitted_task=.Some(brief.clone())
+        let .Some(request)=task_turn(mut wire,dest.bot,TaskProposal {brief}) else {assert false;return}
+        assert request.contains("Answer 15") && request.contains(original) && !request.contains(token)
+        assert click(mut scene,mut dest,chip.child("remove").child("action"))
+        assert dest.bot.attachment.data.is_empty() && dest.bot.draft==original
+        s.service_token+=1
+        assert prepare_clip(mut s,target).is_none()
+    }
+}
+
+test "thread transfer ignores ordinary brackets rejects expired and oversized context" {
+    let s=conversation_sample()
+    let draft=s.bot.draft.clone()
+    assert !thread_paste(mut s,"Explain [Substrate thread examples]")
+    assert thread_paste(mut s,"[Substrate thread ${output_digest("expired")}]")
+    assert s.bot.attachment.data.is_empty() && s.bot.draft==draft
+    let t=reply_target(s,s.bot.lines[1])
+    t.kind=.Thread
+    s.bot.lines[1].body=std.text.repeat("x",FLEET_RESUME_BYTES)
+    assert prepare_clip(mut s,t).is_none() && s.thread_clip.data.is_empty()
+    s.bot.uncertain=true
+    assert !valid_clip_target(s,t)
+}

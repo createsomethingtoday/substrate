@@ -1,0 +1,151 @@
+namespace substrate
+
+// Recovery entries are inert. Never manufacture a live BotChat, restore a
+// provider handle, or infer that an interrupted message needs another send.
+enum RestoreOp {Review,Forget,Confirm,Cancel}
+struct Recovery {
+    enabled:bool = false
+    failed:bool = false
+    previous:WorkspaceFile = WorkspaceFile {}
+    removed:Vec<u64> = []
+    confirm:Option<u64> = .None
+    pending:Option<u64> = .None
+    note:str = ""
+}
+
+fn restore_owner(s:State,key:str) -> Option<u64> {
+    let found:Option<u64> = .None
+    for i in 0..s.fleet.len() {
+        if saved_owner(s,i,key) {
+            if found.is_some() {return .None}
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+fn restore_left(s:State) -> u64 {s.recovery.previous.items.len()-s.recovery.removed.len()}
+
+fn restore_full(s:State) -> bool {
+    s.recovery.enabled && s.memory.recovered.is_none() && s.parked.len()+restore_left(s) >= 5
+}
+
+fn restore_reader(mut s:State,root:str,key:str,id:str) -> bool needs {std.sys.Fs} {
+    if id.is_empty() || !saved_owner(s,s.desk.active,key) {return false}
+    let .Some(a) = archive_load(root,key) else {return false}
+    for c in a.chats {
+        if c.id == id {
+            s.memory = FleetMemory {owner:key.clone(),archive:a.clone(),selected:id.clone()}
+            s.fleet_tab = 6
+            return true
+        }
+    }
+    false
+}
+
+fn restore_start(mut s:State,root:str) needs {std.sys.Fs} {
+    if !s.fleet_chat_enabled || s.local || s.fleet_session || s.fleet.is_empty() {return}
+    s.recovery = Recovery {enabled:true}
+    let .Some(file) = workspace_load(root) else {s.recovery.failed = true;return}
+    s.sidebar = file.sidebar
+    if restore_owner(s,file.owner) is .Some(i) {
+        s.desk.active = i
+        if !file.selected.is_empty() && !restore_reader(mut s,root,file.owner,file.selected) {
+            s.recovery.note = "The previous saved chat is unavailable."
+        }
+    }
+    s.inbox.open = !file.items.is_empty()
+    s.recovery.previous = move file
+}
+
+fn restore_action(mut s:State,stamp:u64,n:u64,op:RestoreOp) {
+    if !s.recovery.enabled || !s.inbox.open || stamp != s.service_token || s.fleet_session ||
+        s.recovery.pending.is_some() || n >= s.recovery.previous.items.len() || s.recovery.removed.contains(n) {return}
+    if op is .Forget {s.recovery.confirm = .Some(n);return}
+    if op is .Confirm && s.recovery.confirm == .Some(n) {
+        s.recovery.removed.push(n)
+        if s.memory.recovered == .Some(n) {s.memory = FleetMemory {};s.fleet_tab = 4}
+        s.service_token += 1
+    }
+    s.recovery.confirm = .None
+    if op is .Review {s.recovery.pending = .Some(n)}
+}
+
+fn restore_open(mut s:State,root:str) needs {std.sys.Fs} {
+    let .Some(n) = s.recovery.pending else {return}
+    s.recovery.pending = .None
+    if !s.inbox.open || s.fleet_session || n >= s.recovery.previous.items.len() || s.recovery.removed.contains(n) {return}
+    let item = s.recovery.previous.items[n].clone()
+    let .Some(i) = restore_owner(s,item.key) else {return}
+    s.inbox = ActivityInbox {}
+    s.service_token += 1
+    s.totals = UsageHistory {}
+    s.fleet_query = ""
+    s.roster_filter = .All
+    s.desk.active = i
+    s.fleet_tab = 4
+    s.fleet_doc = 0
+    s.fleet_skill = .None
+    s.memory = FleetMemory {}
+    s.recovery.note = ""
+    if !restore_reader(mut s,root,item.key,item.id) {
+        if !item.id.is_empty() {s.recovery.note = "Saved chat unavailable. Review as a new chat."}
+        s.memory.draft = item.draft.clone()
+    }
+    s.memory.missing_thread=item.missing_thread
+    s.memory.recovered = .Some(n)
+    s.refresh = true
+}
+
+fn restore_item(b:BotChat,m:FleetMemory) -> WorkspaceItem {
+    let interrupted = bot_busy(b) || b.uncertain || !b.read_request.is_empty()
+    WorkspaceItem {key:b.key.clone(),id:if m.saving {m.active.clone()} else {""},
+        draft:if b.stage == .Queued || b.oversized {""} else {b.draft.clone()},interrupted,
+        missing_thread:b.missing_thread || !b.attachment.data.is_empty()}
+}
+
+fn restore_snapshot(s:State,revision:u64) -> WorkspaceFile {
+    let file = WorkspaceFile {revision,sidebar:s.sidebar}
+    let i = s.desk.active
+    if i < s.desk.spaces.len() && saved_owner(s,i,s.desk.spaces[i].entry.key) {
+        file.owner = s.desk.spaces[i].entry.key.clone()
+        if !s.fleet_session && s.fleet_tab == 6 && s.memory.owner == file.owner {file.selected = s.memory.selected.clone()}
+    }
+    if s.fleet_session && s.bot.opened && !quick_chat(s.bot) && s.bot.key == file.owner {
+        file.items.push(restore_item(s.bot,s.memory))
+    }
+    for t in s.parked {
+        if !quick_chat(t.bot) && t.bot.at is .Some(at) && saved_owner(s,at.space,t.bot.key) {
+            file.items.push(restore_item(t.bot,t.memory))
+        }
+    }
+    for n in 0..s.recovery.previous.items.len() {
+        if !s.recovery.removed.contains(n) {file.items.push(s.recovery.previous.items[n].clone())}
+    }
+    move file
+}
+
+struct WorkspaceWriter {
+    last:WorkspaceFile = WorkspaceFile {}
+    pending:Option<WorkspaceFile> = .None
+    since:u64 = 0
+}
+
+fn restore_sync(mut s:State,mut w:WorkspaceWriter,root:str,now:u64,flush:bool) needs {std.sys.Fs} {
+    if !s.recovery.enabled || s.recovery.failed {return}
+    if s.fleet_session && s.bot.opened && s.memory.recovered is .Some(n) &&
+        n < s.recovery.previous.items.len() && s.recovery.previous.items[n].key == s.bot.key {
+        if !s.recovery.removed.contains(n) {s.recovery.removed.push(n)}
+        s.memory.recovered = .None
+    }
+    let file = restore_snapshot(s,w.last.revision)
+    if file == w.last {w.pending = .None;return}
+    if w.pending != .Some(file.clone()) {
+        w.pending = .Some(file.clone())
+        w.since = now
+    }
+    if !flush && now >= w.since && now-w.since < 450_000_000 {return}
+    if workspace_save(root,mut file) {w.last = move file}
+    else {s.recovery.failed = true;s.refresh = true}
+    w.pending = .None
+}

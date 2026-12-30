@@ -1,0 +1,229 @@
+namespace substrate
+
+fn daily_test_connect(mut s: State) {
+    let cmds = ui.Cmds.new<Msg>()
+    let at = current(s.desk)
+    let stamp = s.service_token
+    on(mut s,.Service(at,stamp,.Open),mut cmds)
+    bot_test_event(mut s,.Connect)
+}
+
+fn daily_test_event(mut s: State, action: DailyAction) {
+    let cmds = ui.Cmds.new<Msg>()
+    let at = current(s.desk)
+    let stamp = s.service_token
+    on(mut s,.Daily(at,stamp,action),mut cmds)
+}
+
+// The test can pump a provided child but has no service launch or environment
+// capability. Its only child is the sandboxed Blood fixture executable.
+fn daily_wait(mut worker: BotWorker, mut s: State, stage: BotStage, models: bool = false) -> bool
+    needs { std.sys.Process, std.sys.Clock } {
+    let end = std.sys.Clock.now() + 3_000_000_000
+    while std.sys.Clock.now() < end {
+        bot_pump(mut worker,mut s,BotAccess {desktop:true})
+        if s.bot.stage == stage && (!models || s.bot.catalog.ready) { return true }
+        if s.bot.stage == .Failed { return false }
+        std.sys.Clock.sleep(std.time.millis(8))
+    }
+    false
+}
+
+test "daily signed protocol fixture checks two turns and restart without account access" {
+    provide { std.sys.Host } {
+        let root = sub_scratch()?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let exe = std.sys.Fs.resolve("substrate")?
+        for scenario in ["daily","daily-change"] {
+            let pool = Vec.new<BotWorker>()
+            defer bot_shutdown(move pool)
+            let s = bot_test_state()
+            let before = std.json.encode(s.desk)
+            daily_restore(mut s,root)
+            daily_test_connect(mut s)
+            assert s.bot.stage == .Connecting && !s.bot.discover
+            let cmd = bot_fixture_command(exe,scenario)
+            assert cmd.program == SUB_SANDBOX && cmd.args[1].contains("(deny network*)")
+            assert bot_child(mut pool,s.bot,cmd,"")
+            assert daily_wait(mut pool[0],mut s,.Checked)
+            assert !s.bot.open_requested && s.bot.catalog.last_id == 0
+            daily_test_event(mut s,.Fetch)
+            bot_test_event(mut s,.StartChat)
+            assert s.bot.stage == .Checked && s.bot.choosing
+            if scenario == "daily-change" {
+                assert daily_wait(mut pool[0],mut s,.Failed)
+                assert s.bot.issue == .AccountChanged && s.bot.requests == 0 && !s.bot.open_requested
+                continue
+            }
+            assert daily_wait(mut pool[0],mut s,.Checked,true)
+            assert s.bot.catalog.session_used == .Some(28.0) && s.bot.catalog.models.len() == 2
+            daily_test_event(mut s,.Model(0))
+            daily_test_event(mut s,.Effort)
+            assert s.daily.effort == "high"
+            daily_test_event(mut s,.Apply)
+            assert s.save_preference && !s.bot.open_requested
+            daily_commit(mut s,root)
+            assert s.bot.config.model == "synthetic-chat-fixture" && daily_can_start(s.bot)
+            bot_test_event(mut s,.StartChat)
+            assert daily_wait(mut pool[0],mut s,.Ready)
+            for prompt in ["first fixture","second fixture"] {
+                bot_test_send(mut s,prompt)
+                assert daily_wait(mut pool[0],mut s,.Completed)
+            }
+            assert s.bot.completions == 2 && s.bot.lines.len() == 4 && pool[0].account_reads == 1
+            assert std.json.encode(s.desk) == before
+            let again = bot_test_state()
+            daily_restore(mut again,root)
+            daily_test_connect(mut again)
+            assert again.bot.config == s.bot.config && !daily_can_start(again.bot)
+            assert daily_for(again.preferences,"local/bobbin") == DailyConfig {}
+        }
+    }
+}
+
+fn daily_test_catalog(mut s: State) {
+    assert daily_catalog_request(mut s.bot.catalog,1000).is_some()
+    assert daily_consume(mut s.bot,DAILY_MODELS_SAMPLE)
+    assert daily_catalog_request(mut s.bot.catalog,1001).is_some()
+    assert daily_consume(mut s.bot,DAILY_LIMITS_SAMPLE)
+    assert s.bot.catalog.ready
+}
+
+test "daily user actions are bound to the same bot and checked session" {
+    let s = bot_test_state()
+    s.daily_enabled = true
+    daily_test_connect(mut s)
+    daily_test_event(mut s,.Fetch)
+    assert !s.bot.discover
+    s.bot.stage = .Checked
+    s.bot.account_checked = true
+    let stamp = s.service_token
+    let at = current(s.desk)
+    daily_test_event(mut s,.Fetch)
+    daily_test_catalog(mut s)
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s,.Daily(at,stamp,.Model(0)),mut cmds)
+    assert s.daily.model.is_empty()
+    daily_test_event(mut s,.Model(1))
+    assert s.daily.model == "synthetic-review"
+    daily_test_event(mut s,.Back)
+    assert s.daily.model.is_empty() && s.bot.config.model.is_empty()
+    assert !s.save_preference && daily_can_start(s.bot)
+    assert !daily_matches(s.bot.catalog,DailyConfig {model:"missing"})
+    assert !daily_matches(s.bot.catalog,DailyConfig {model:"synthetic-review",effort:"high"})
+    assert !daily_matches(s.bot.catalog,DailyConfig {agent:.Claude})
+    assert daily_percent(.None) == "unknown"
+}
+
+test "daily provider picker and saved model controls fit native windows" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let root = sub_scratch()?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for size in [(550u64,460u64),(880u64,540u64),(1120u64,740u64)] {
+            let (w,h) = size
+            let s = bot_test_state()
+            daily_restore(mut s,root)
+            let scene = ui.Scene.open<Msg>(1024,w.to_f32(),h.to_f32())
+            scene.prefer(.Instant)
+            frame(mut scene,s)
+            let page = bot_page()
+            let detail = page.child("providers").child("detail")
+            let actions = page.child("bot-input").child("buttons")
+            assert click(mut scene,mut s,provider_button())
+            assert native_label(scene,detail.child("company")).contains("System default")
+            assert capture(s,"plan/daily-provider",w,h)
+            assert click(mut scene,mut s,detail.child("actions").child("connect"))
+            s.bot.stage = .Checked
+            s.bot.account_checked = true
+            scene.invalidate()
+            frame(mut scene,s)
+            assert inside_output(scene,page,actions.child("models"))
+            assert click(mut scene,mut s,actions.child("models"))
+            assert s.bot.discover && s.bot.choosing && scene.focused() == actions.child("back")
+            daily_test_catalog(mut s)
+            scene.invalidate()
+            frame(mut scene,s)
+            let model = page.child("models").child("choice-0")
+            assert inside_output(scene,page,model) && click(mut scene,mut s,model)
+            assert click(mut scene,mut s,page.child("effort"))
+            assert native_label(scene,page.child("summary").child("usage")).contains("28%")
+            assert inside_output(scene,page,actions.child("apply"))
+            assert capture(s,"plan/daily-choices",w,h)
+            assert click(mut scene,mut s,actions.child("apply"))
+            daily_commit(mut s,root)
+            scene.invalidate()
+            frame(mut scene,s)
+            assert !s.bot.choosing && s.bot.config.effort == "high"
+            assert inside_output(scene,page,actions.child("start"))
+            assert capture(s,"plan/daily-saved",w,h)
+        }
+    }
+}
+
+test "daily role editor saves only after confirmation and resets locally" {
+    provide { std.sys.Host, ui.WindowHost } {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for size in [(550u64,460u64),(880u64,540u64),(1120u64,740u64)] {
+            let root = sub_scratch()?
+            defer { let _ = try std.sys.Fs.remove_tree(root) }
+            let (w,h) = size
+            let s = bot_test_state()
+            daily_restore(mut s,root)
+            let scene = ui.Scene.open<Msg>(1024,w.to_f32(),h.to_f32())
+            scene.prefer(.Instant)
+            frame(mut scene,s)
+            let page = bot_page()
+            let panel = page.child("providers")
+            let button = panel.child("options").child("role")
+            let editor = page.child("roles")
+            let controls = editor.child("controls")
+            let save = controls.child("save")
+            assert click(mut scene,mut s,provider_button())
+            assert click(mut scene,mut s,button)
+            assert s.editing_role && scene.focused() == editor.child("text")
+            event(mut scene,mut s,.Commit {text:"Cancel this edit."})
+            event(mut scene,mut s,.Key {key:.Escape})
+            assert !s.editing_role && !s.pending_role && s.daily.role.is_empty() && scene.focused() == button
+            assert click(mut scene,mut s,button)
+            let custom = "Review the layout. Flag inaccessible controls and suggest one improvement."
+            event(mut scene,mut s,.Commit {text:custom.clone()})
+            assert s.role_text == custom && s.bot.at.is_none()
+            assert inside_output(scene,page,save)
+            assert capture(s,"plan/daily-role",w,h)
+            assert click(mut scene,mut s,save) && s.pending_role
+            assert daily_load(root,"local/kata").role.is_empty()
+            role_commit(mut s,root)
+            assert s.daily.role == custom && !s.editing_role && s.bot.at.is_none()
+            let next = bot_test_state()
+            daily_restore(mut next,root)
+            daily_test_connect(mut next)
+            next.bot.account_checked = true
+            next.bot.stage = .Checked
+            assert next.bot.config.role == custom && !next.bot.open_requested
+            let check = ui.Scene.open<Msg>(1024,w.to_f32(),h.to_f32())
+            frame(mut check,next)
+            assert native_label(check,page.child("confirmation").child("preview")) == custom
+            assert capture(next,"plan/daily-disclosure",w,h)
+            scene.invalidate()
+            frame(mut scene,s)
+            assert click(mut scene,mut s,button)
+            assert click(mut scene,mut s,controls.child("reset"))
+            assert click(mut scene,mut s,save)
+            role_commit(mut s,root)
+            assert daily_load(root,"local/kata").role.is_empty() && s.bot.at.is_none()
+        }
+    }
+}
+
+test "daily native account-only read uses the sandboxed model picker with no turn" {
+    provide { std.sys.Host, ui.WindowHost } {
+        assert daily_observe(false,"") == 0u8
+        let b = BotChat {stage:.Checked,route:.Codex,key:"local/kata"}
+        assert daily_read_only(b)
+        for stage in [BotStage.Starting,.Opening,.Queued,.Sending,.Stopping] {
+            b.stage = stage
+            assert !daily_read_only(b)
+        }
+    }
+}

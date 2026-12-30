@@ -1,0 +1,73 @@
+namespace substrate
+
+test "profile reader removes only an exact repeated first title" {
+    assert profile_title_repeated(profile_blocks("# Canon\n\nHello"),"Canon")
+    for raw in ["# Canon","# Canon design\n\nHello","## Canon\n\nHello","Canon\n\nHello",""] {
+        assert !profile_title_repeated(profile_blocks(raw),"Canon")
+    }
+}
+
+test "profile reader keeps long paragraphs lists and fenced source across parse limits" {
+    let paragraph = std.text.repeat("Atlas and Canon. ",2200)
+    let raw = "# Atlas\n\n${paragraph}\n\n## Review\n\n- One\n- Two"
+    let blocks = profile_blocks(raw)
+    assert blocks.len()==5 && blocks[1].text.trim()==paragraph.trim()
+    assert blocks[2].kind==.Heading && blocks[4].text=="Two"
+    let list = std.text.repeat("- One\n",130)
+    let items = profile_blocks("${list}- Last")
+    assert items.len()==131 && items[130].kind==.Bullet && items[130].text=="Last"
+    let code = std.text.repeat("## Code\n",70)
+    let fenced = profile_blocks("${list}```text\n${code}```\n## Final")
+    assert fenced.len()==132 && fenced[130].kind==.Fence && fenced[131].text=="Final"
+    let prefix = std.text.repeat("- Item\n",220)
+    let tail = profile_blocks("${prefix}- Final")
+    assert tail[tail.len()-1].text.ends_with("- Final")
+}
+
+fn profile_reader_fixture(s:State,mut v:ui.View<Msg>) {
+    v.col("sample",ui.Box {w:.Fill}) {mut v =>
+        profile_document(mut v,s.fleet[0].soul,v.width(),s.fleet[0].name)
+    }
+}
+
+test "profile reader draws inert headings lists and literal code on compact and regular surfaces" {
+    let s = fleet_sample_ui()
+    s.fleet[0].soul = "# Kata\n\nPlan the review.\n\n## Details\n\n- [Guide](https://example.org)\n\n```text\n**literal**\n```"
+    for width in [330.0f32,780.0f32] {
+        let scene = ui.Scene.open<Msg>(1024,width,500.0)
+        let sh = ui.FakeShell {}
+        let _ = scene.step_with(s,mut sh,ui.OutlineText {},profile_reader_fixture)
+        let body = ui.key("sample").child("body")
+        assert scene.rect_of(body.child("block-0")).is_none()
+        assert native_label(scene,body.child("block-2").child("text"))=="Details"
+        let link = body.child("block-3").child("line").child("text")
+        let .Some(node) = scene.a11y.node(link) else {assert false;return}
+        assert node.role==.Label && native_label(scene,link)=="Guide (https://example.org)"
+        assert native_label(scene,body.child("block-4").child("code").child("literal"))=="**literal**"
+    }
+}
+
+fn profile_source_fixture(s:State,mut v:ui.View<Msg>) {
+    v.col("source",ui.Box {w:.Fill}) {mut v =>
+        profile_source(mut v,s.fleet[0].soul,v.width()-32.0)
+    }
+}
+
+test "literal profile source has explicit leading and paragraph air without removing source" {
+    let s=fleet_sample_ui()
+    s.fleet[0].soul="# Canon\n\nHelp the user turn a rough idea into a workable plan. Start with the outcome they want and suggest a small first step.\n\nKeep the full final sentence."
+    for width in [333.0f32,680.0f32] {
+        let scene=ui.Scene.open<Msg>(1024,width,900.0)
+        let sh=ui.FakeShell {}
+        let _=scene.step_with(s,mut sh,ui.OutlineText {},profile_source_fixture)
+        let body=ui.key("source").child("body")
+        assert native_label(scene,body.child("source"))==s.fleet[0].soul
+        let .Some(first)=scene.rect_of(body.child("lines").child("line-0-0")) else {assert false;return}
+        let .Some(blank)=scene.rect_of(body.child("lines").child("blank-1")) else {assert false;return}
+        let .Some(paragraph)=scene.rect_of(body.child("lines").child("line-2-0")) else {assert false;return}
+        let .Some(final)=scene.rect_of(body.child("lines").child("line-4-0")) else {assert false;return}
+        assert first.h==24.0 && blank.h==15.0
+        assert paragraph.y>=first.y+first.h+15.0 && final.y>paragraph.y
+        assert final.h==24.0
+    }
+}

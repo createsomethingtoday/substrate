@@ -1,0 +1,103 @@
+namespace substrate
+
+// Read-only first pages; no cursors or user-controlled request fields.
+// https://linear.app/developers/graphql
+// https://linear.app/developers/pagination
+// https://developers.notion.com/reference/post-search
+// Notion 2026-12-01 search defaults to title properties only.
+fn titles_command(provider:str) -> std.sys.Command {
+    if provider == "google" {return fleet_google_command(true)}
+    let cmd = profile_command(provider)
+    if provider != "linear" && provider != "notion" {
+        cmd.args = ["-q","--config","-","--version"]
+        return move cmd
+    }
+    cmd.args = ["-q","--config","-","--silent","--fail","--proto","=https","--proto-redir","=https",
+        "--tlsv1.2","--proxy","","--noproxy","*","--connect-timeout","3","--max-time","6",
+        "--max-filesize","131072","--max-redirs","0","--write-out","\n%{http_code}",
+        "--request","POST","--header","Content-Type: application/json"]
+    if provider == "linear" {
+        for arg in ["--data-binary",r#"{"query":"{ viewer { assignedIssues(first: 10) { nodes { id identifier title } } } }"}"#,
+            "https://api.linear.app/graphql"] {cmd.args.push(arg.clone())}
+    } else {
+        for arg in ["--header","Notion-Version: 2026-12-01","--data-binary",
+            r#"{"page_size":10,"filter":{"property":"object","value":"page"}}"#,
+            "https://api.notion.com/v1/search"] {cmd.args.push(arg.clone())}
+    }
+    move cmd
+}
+
+fn titles_line(value:str) -> Option<str> {
+    if value.is_empty() || value.len() > 2000 {return .None}
+    let clean = value.replace("\r"," ").replace("\n"," ").replace("\t"," ").trim()
+    if clean.is_empty() {return .None}
+    for c in clean.chars() {
+        if c < 32 || (c >= 127 && c <= 159) || c == 8232 || c == 8233 ||
+            (c >= 8234 && c <= 8238) || (c >= 8294 && c <= 8297) {return .None}
+    }
+    .Some(clean.clone())
+}
+
+fn titles_notion_page(page:std.json.Value) -> Option<str> {
+    if rpc_text(page,"object") != "page" {return .None}
+    let .Object {values,..} = rpc_field(page,"properties") else {return .None}
+    let found = false
+    let title = ""
+    for i in 0..values.len() {
+        let prop = values[i]
+        if rpc_text(prop,"type") != "title" {continue}
+        if found {return .None}
+        found = true
+        let .List {items} = rpc_field(prop,"title") else {return .None}
+        if items.len() == 0 || items.len() > 100 {return .None}
+        for j in 0..items.len() {
+            let part = items[j]
+            let .Some(text) = rpc_field(part,"plain_text").as_str() else {return .None}
+            if title.len()+text.len() > 2000 {return .None}
+            title.push(text)
+        }
+    }
+    if !found {return .None}
+    titles_line(title)
+}
+
+// Never expose raw provider errors, IDs, links, descriptions or envelope metadata.
+// Reject the entire page if any row is malformed; never present partial success.
+fn titles_response(provider:str,raw:str,live:bool = false) -> Option<str> {
+    if ext_provider(provider) {return ext_response(provider,true,raw)}
+    if provider == "google" {return fleet_google_titles(raw)}
+    if (provider != "linear" && provider != "notion") || raw.len() > 131072 || !raw.ends_with("\n200") {return .None}
+    try {
+        let data = std.json.decode<std.json.Value>(raw[0..raw.len()-4])?
+        if !unique_object_tree(data) || !(data is .Object {..}) || rpc_has(data,"errors") {return .None}
+        let rows = if provider == "linear" {
+            rpc_field(rpc_field(rpc_field(rpc_field(data,"data"),"viewer"),"assignedIssues"),"nodes")
+        } else {
+            if rpc_text(data,"object") != "list" || rpc_has(data,"error") {return .None}
+            rpc_field(data,"results")
+        }
+        let .List {items} = rows else {return .None}
+        if live && provider=="linear" && items.len()==0 {return .Some("No assigned Linear issues.")}
+        if items.len() == 0 || items.len() > 10 {return .None}
+        let output = ""
+        for i in 0..items.len() {
+            let row = items[i]
+            let line = if provider == "linear" {
+                let id = rpc_text(row,"identifier")
+                if id.is_empty() || id.len() > 64 {return .None}
+                for c in id.chars() {
+                    if !((c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 45) {return .None}
+                }
+                let .Some(title) = titles_line(rpc_text(row,"title")) else {return .None}
+                "${id} · ${title}"
+            } else {
+                let .Some(title) = titles_notion_page(row) else {return .None}
+                title.clone()
+            }
+            let prefix = if output.is_empty() {""} else {"\n"}
+            if output.len()+prefix.len()+line.len() > 2000 {return .None}
+            output.push("${prefix}${line}")
+        }
+        .Some(move output)
+    } catch {_ => .None}
+}

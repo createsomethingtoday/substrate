@@ -1,0 +1,131 @@
+namespace substrate
+
+// Saved settings are keyed by the directory identity, never a display name.
+// The only account route is the standalone client's sign-in on this host.
+struct DailyPreference { key: str, config: DailyConfig, explicit:bool = false }
+@derive(Copy,Eq)
+enum DailyAction { Instructions, Fetch, Choose, Model(u64), Effort, Default, Apply, Back }
+
+fn daily_restore(mut s: State, root: str) needs { std.sys.Fs } {
+    s.daily_enabled = true
+    s.preferences.clear()
+    for item in DIRECTORY {
+        if bot_eligible(item) {
+            s.preferences.push(DailyPreference {key:item.key.clone(),config:daily_load(root,item.key)})
+        }
+    }
+}
+
+fn daily_for(all: Vec<DailyPreference>, key: str) -> DailyConfig {
+    for item in all { if item.key == key { return item.config.clone() } }
+    DailyConfig {}
+}
+
+fn daily_matches(c: DailyCatalog, config: DailyConfig) -> bool {
+    if config.agent != .Codex || !daily_config_valid(config) { return false }
+    if config.model.is_empty() { return true }
+    if !c.ready || c.failed { return false }
+    for m in c.models {
+        if m.id == config.model { return config.effort.is_empty() || m.efforts.contains(config.effort) }
+    }
+    false
+}
+
+fn daily_can_start(b: BotChat) -> bool {
+    !b.choosing && !b.catalog.failed && b.catalog.pending.is_none() &&
+        (!b.discover || b.catalog.ready) && daily_matches(b.catalog,b.config)
+}
+
+fn daily_commit(mut s: State, root: str) needs { std.sys.Fs } {
+    s.save_preference = false
+    if !s.daily_enabled || !bot_visible(s) || !bot_target(s) || s.bot.stage != .Checked || s.daily.role != s.bot.config.role ||
+       !s.bot.choosing || !daily_matches(s.bot.catalog,s.daily) { return }
+    s.refresh = true
+    let saved = s.daily.clone()
+    if activation_key(s.bot.key) { saved.role = "" }
+    if !daily_save(root,s.bot.key,saved) {
+        s.preference_note = "Couldn’t save. Your previous choice is unchanged."
+        return
+    }
+    for i in 0..s.preferences.len() {
+        if s.preferences[i].key == s.bot.key { s.preferences[i].config = s.daily.clone();s.preferences[i].explicit = true }
+    }
+    s.bot.config = s.daily.clone()
+    s.bot.choosing = false
+    s.preference_note = "Saved for ${s.bot.name}"
+    s.service_token += 1
+}
+
+// Reading the account, listing models and opening a thread are separate actions.
+// Unsolicited notifications stay with ChatWire, including account changes.
+fn daily_consume(mut b: BotChat, raw: str) -> bool {
+    if b.route != .Codex || b.stage != .Checked || !b.discover || b.catalog.pending.is_none() { return false }
+    let frame = try { std.json.decode<std.json.Value>(raw)? } catch { _ => return false }
+    if !rpc_has(frame,"id") || rpc_has(frame,"method") { return false }
+    if !daily_catalog_receive(mut b.catalog,raw) { bot_failed(mut b,.BadReply) }
+    true
+}
+
+fn daily_dispatch(mut w: BotWorker, mut b: BotChat, access: BotAccess) needs { std.sys.Process } {
+    if !b.discover || b.catalog.ready || b.catalog.pending.is_some() || b.leaving { return }
+    if w.fixed || b.stage != .Checked || !b.account_checked || b.open_requested || b.requests != 0 ||
+        b.session != w.session || b.at != .Some(w.owner) || b.route != w.route || w.wire.phase != .Checked ||
+        !bot_account_allowed(access,b) || !w.pending.is_empty() { bot_failed(mut b,.Unsupported); return }
+    let id = 1000u64 + b.catalog.pages
+    let .Some(line) = daily_catalog_request(mut b.catalog,id) else { bot_failed(mut b,.BadReply); return }
+    if !send_line(mut w.child,line) { bot_failed(mut b,.Transport) }
+}
+
+fn daily_action(mut s: State, at: Visit, stamp: u64, action: DailyAction, mut cmds: ui.Cmds<Msg>) {
+    if !s.daily_enabled || !bot_visible(s) || !bot_target(s) || s.bot.leaving || !s.bot.account_checked ||
+       s.bot.stage != .Checked || s.bot.route != .Codex || s.service_token != stamp || s.save_preference ||
+       at != current(s.desk) || s.bot.verification_done || s.bot.sample_check { return }
+    let group = bot_page().child("bot-input").child("buttons")
+    if action == .Instructions {
+        if s.fleet_session && !s.bot.choosing && s.bot.fleet_context.is_some() {
+            s.memory.show_instructions = !s.memory.show_instructions
+        }
+        return
+    }
+    if !s.bot.choosing {
+        if action == .Fetch && !s.bot.discover { s.bot.discover = true }
+        else if action != .Choose || !s.bot.catalog.ready { return }
+        s.bot.choosing = true
+        s.daily = s.bot.config.clone()
+        cmds.focus(group.child("back"))
+    } else if action == .Back {
+        if !s.bot.catalog.ready { return }
+        s.daily = s.bot.config.clone()
+        s.bot.choosing = false
+        cmds.focus(group.child("models"))
+    } else if s.bot.catalog.ready {
+        if action is .Model(index) {
+            if index >= s.bot.catalog.models.len() { return }
+            let model = s.bot.catalog.models[index]
+            let choice = DailyConfig {model:model.id.clone(),role:s.bot.config.role.clone()}
+            if !daily_matches(s.bot.catalog,choice) { return }
+            s.daily = move choice
+        } else if action == .Effort {
+            let options: Vec<str> = [""]
+            for model in s.bot.catalog.models {
+                if model.id == s.daily.model {
+                    for value in model.efforts {
+                        if daily_config_valid(DailyConfig {model:model.id.clone(),effort:value.clone()}) {
+                            options.push(value.clone())
+                        }
+                    }
+                }
+            }
+            for i in 0..options.len() {
+                if options[i] == s.daily.effort { s.daily.effort = options[(i+1)%options.len()].clone(); break }
+            }
+        } else if action == .Default { s.daily = DailyConfig {role:s.bot.config.role.clone()} }
+        else if action == .Apply && daily_matches(s.bot.catalog,s.daily) {
+            s.save_preference = true
+            cmds.focus(group.child("models"))
+        } else { return }
+    } else { return }
+    s.preference_note = ""
+    s.service_token += 1
+    s.refresh = true
+}

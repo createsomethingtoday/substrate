@@ -1,0 +1,167 @@
+namespace substrate
+
+fn output_title(proof: OutputProof) -> str {
+    match proof {
+        .Verified => "Full output verified"
+        .Conflict => "Different output"
+        .Running => "Running preview only"
+        .CopyOnly => "Saved copy only"
+        .Complete => "Complete output matches"
+    }
+}
+
+fn output_explanation(result: OutputReview) -> str {
+    match result.proof {
+        .Verified => "The size, SHA-256 and both saved ends match. You can read the missing middle."
+        .Conflict => if result.received == result.saved.byte_length && result.observed_digest != result.saved.digest {
+            "The sizes match, but the SHA-256 values differ. Only the saved copy is available."
+        } else { "The report differs from the saved copy. Only the saved text is available." }
+        .Running => "The scan was still running when saved. A matching start cannot verify the rest."
+        .CopyOnly => "The report repeats the shortened text. It supplies no missing lines."
+        .Complete => "The saved copy already includes the entire report."
+    }
+}
+
+fn output_number(n: u64) -> str {
+    let digits = "${n}"
+    let grouped = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len()-i)%3 == 0 { grouped.push(",") }
+        grouped.push(digits[i..i+1])
+    }
+    move grouped
+}
+
+fn output_stat(mut v: ui.View<Msg>, key: str, name: str, size: u64, digest: str, small: bool) {
+    let pad: f32 = if small { 9.0 } else { 14.0 }
+    let panel = surface(mut v,CHROME,8.0)
+    let quiet = label_style(mut v,if small { 12.5 } else { 13.0 },MUTED,false)
+    let title = label_style(mut v,if small { 14.0 } else { 16.0 },INK,true)
+    let fingerprint = digest[0..12].clone()
+    v.col(key,ui.Box {w:.Fill,gap:if small { 4.0 } else { 7.0 },pad:ui.Insets.xy(pad,pad),style:panel}) { mut v =>
+        v.text("name",name,quiet)
+        v.text("size","${output_number(size)} bytes",title)
+        v.text("digest","${fingerprint}…",quiet)
+    }
+}
+
+fn output_summary(h: HistoryPanel, index: u64, result: OutputReview, mut v: ui.View<Msg>, small: bool) {
+    let saved = result.saved
+    let warning = result.proof == .Conflict
+    let resolved = result.proof == .Verified
+    let ink = if warning { ALERT } else { INK }
+    let heading = label_style(mut v,if small { 15.0 } else { 17.0 },ink,true)
+    let body = label_style(mut v,if small { 13.5 } else { 15.0 },BODY,false)
+    let quiet = label_style(mut v,if small { 12.5 } else { 13.5 },MUTED,false)
+    let title = output_title(result.proof)
+    v.text("verdict",title,heading)
+    v.text_box("explain",output_explanation(result),.Fill,.Hug,body)
+    v.row("facts",ui.Box {gap:if small { 7.0 } else { 12.0 }}) { mut v =>
+        output_stat(mut v,"original","Original size",saved.byte_length,saved.digest,small)
+        output_stat(mut v,"received","Reported size",result.received,result.observed_digest,small)
+    }
+    let kept = if result.proof == .Running { "Start only" } else if saved.truncated { "Start and end" } else { "Complete" }
+    v.text_box("retained","${kept} · ${output_number(saved.head.len())} bytes saved",.Fill,.Hug,quiet)
+    let secondary = action_style(mut v,WASH,INK,13.0,true)
+    let primary = v.style(ui.Style {
+        bg:.Some(rgb(INK)),color:.Some(rgb(PAPER)),hover_bg:.Some(rgb(0x374858)),
+        pressed_bg:.Some(rgb(0x4b6078)),font:font(13.0,true),radius:6.0,pad:ui.Insets.xy(10.0,6.0)
+    })
+    v.row("read",ui.Box {align:.Center,gap:7.0}) { mut v =>
+        v.button_styled("saved","Read saved copy",if resolved { secondary } else { primary },.History(h.at,h.token,.ReadOutput(index,false)))
+        v.describe(0u8,"Read the saved copy from the beginning")
+        if resolved {
+            v.button_styled("full","Read full output",primary,.History(h.at,h.token,.ReadOutput(index,true)))
+            v.describe(0u8,"Read the verified full output, starting in the missing middle")
+        }
+    }
+    v.text_box("hint","SHA-256 values are shortened here. The chat stays unchanged.",.Fill,.Hug,quiet)
+}
+
+fn output_controls(h: HistoryPanel, index: u64, page: OutputPage, cut: bool, mut v: ui.View<Msg>, searching: bool) {
+    let i = page.index
+    let prior = if i > 0 { i-1 } else { i }
+    let next = if i+1 < page.count { i+1 } else { i }
+    let before = HistoryAction.OutputStep(index,page.full,i,prior)
+    let after = HistoryAction.OutputStep(index,page.full,i,next)
+    if !searching {
+        if prior != i {
+            v.key(.PageUp,ui.Mods {},.History(h.at,h.token,before))
+            v.key(.PageUp,ui.Mods {shift:true},.History(h.at,h.token,.OutputStep(index,page.full,i,output_skip_target(page,false))))
+        }
+        if next != i {
+            v.key(.PageDown,ui.Mods {},.History(h.at,h.token,after))
+            v.key(.PageDown,ui.Mods {shift:true},.History(h.at,h.token,.OutputStep(index,page.full,i,output_skip_target(page,true))))
+        }
+    }
+    let link = action_style(mut v,WASH,INK,12.5,true)
+    let idle = action_style(mut v,CHROME,MUTED,12.5,false)
+    let jump = action_style(mut v,CHROME,LINK,12.5,true)
+    let picked = action_style(mut v,ACTIVE,INK,12.5,true)
+    v.row("navigate",ui.Box {align:.Center,gap:4.0}) { mut v =>
+        v.button_styled("previous","Previous",if i == prior { idle } else { link },.History(h.at,h.token,before))
+        v.describe(if i == prior { ui.DISABLED } else { 0u8 },"Previous page (Page Up). Shift with Page Up skips 20 pages.")
+        v.space()
+        let keys = ["first","middle","last"]
+        let labels = ["Start",if cut { "Gap" } else { "Middle" },"End"]
+        let targets = [0u64,page.middle,page.count-1]
+        for k in 0..3u64 {
+            let j = targets[k]
+            v.button_styled(keys[k],labels[k],if i == j { picked } else { jump },.History(h.at,h.token,.OutputStep(index,page.full,i,j)))
+            let name = if k == 1 && cut { "Saved truncation marker" } else { labels[k].clone() }
+            v.describe(if i == j { ui.SELECTED } else { 0u8 },"${name}, page ${j+1} of ${page.count}")
+        }
+        v.space()
+        v.button_styled("next","Next",if i == next { idle } else { link },.History(h.at,h.token,after))
+        v.describe(if i == next { ui.DISABLED } else { 0u8 },"Next page (Page Down). Shift with Page Down skips 20 pages.")
+    }
+}
+
+fn output_view(h: HistoryPanel, row: ComparedResult, index: u64, result: OutputReview, mut v: ui.View<Msg>, compact: bool, searching: bool) {
+    let small = compact || v.height() < 640.0
+    let link = action_style(mut v,WASH,INK,12.5,true)
+    let quiet = label_style(mut v,if small { 12.5 } else { 13.5 },MUTED,false)
+    let title = label_style(mut v,if small { 16.5 } else { 19.0 },INK,true)
+    let heading = if result.reader is .Some(r) {
+        if r.full { "Verified output" } else if result.proof == .Running { "Running preview" } else { "Saved copy" }
+    } else { "Long output" }
+    let back = if result.reader.is_some() { "Back to overview" } else { "Back to results" }
+    v.row("heading",ui.Box {align:.Center,gap:4.0}) { mut v =>
+        v.text("title",heading,title)
+        v.space()
+        v.button_styled("return",back,link,.History(h.at,h.token,.Back))
+        v.describe(0u8,"${back} (Escape)")
+    }
+    v.row("identity",ui.Box {align:.Center,gap:4.0}) { mut v =>
+        v.text("scope","${result_name(row)} · Extended sample",quiet)
+        v.space()
+        if result.reader is .Some(page) {
+            v.text("position","Page ${page.index+1} of ${page.count}",quiet)
+        } else { v.text("status","Read only",quiet) }
+    }
+    if result.reader is .Some(page) {
+        let cut = !page.full && result.saved.truncated && result.proof != .Running
+        output_controls(h,index,page,cut,mut v,searching)
+        separator(mut v,"rule",false)
+        let ink = if result.proof == .Conflict { ALERT } else { INK }
+        v.text("verdict",output_title(result.proof),label_style(mut v,if small { 14.0 } else { 16.0 },ink,true))
+        let start = output_number(page.start+1)
+        let end = output_number(page.start+page.text.len())
+        let total = output_number(page.total)
+        v.text("range","Bytes ${start}–${end} of ${total}",quiet)
+        let body = label_style(mut v,if small { 13.5 } else { 15.0 },BODY,false)
+        let pad: f32 = if small { 9.0 } else { 15.0 }
+        let fill = surface(mut v,CHROME,8.0)
+        let limit = if page.text.ends_with("\n") { page.text.len()-1 } else { page.text.len() }
+        v.col("page",ui.Box {w:.Fill,pad:ui.Insets.xy(pad,pad),style:fill}) { mut v =>
+            v.text_box("text",page.text[0..limit],.Fill,.Hug,body)
+        }
+        let hint = if page.full { "The full report matches. The saved copy stays shortened." }
+            else if cut { "Gap marks the section left out when this copy was saved." }
+            else { "Only the beginning was saved while the scan was running." }
+        v.text_box("hint","${hint} Shift + Page Up or Page Down skips 20 pages.",.Fill,.Hug,quiet)
+    } else {
+        separator(mut v,"rule",false)
+        output_summary(h,index,result,mut v,small)
+    }
+}

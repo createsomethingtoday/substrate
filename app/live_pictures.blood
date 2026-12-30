@@ -1,0 +1,99 @@
+namespace substrate
+
+const LIVE_SAMPLES: [str;5] = ["sample-reply","sample-error","sample-history","sample-unavailable","sample-failure"]
+
+fn live_capture(s: State, tag: str) -> bool needs { std.sys.Fs, ui.WindowHost } {
+    let sample = tag.starts_with("sample-")
+    let observation = tag == "decision" || tag == "sample-error" || tag == "sample-reply"
+    if !observation && tag != "record" && tag != "sample-history" && tag != "sample-unavailable" &&
+        tag != "sample-failure" { return false }
+    if observation {
+        if !bot_visible(s) || !s.bot.verification_done || s.bot.sample_check != sample ||
+            s.bot.key != "local/kata" || !s.bot.draft.is_empty() || s.bot.leaving { return false }
+        if s.bot.stage == .Completed {
+            if s.bot.requests != 1 || s.bot.completions != 1 || !bot_reply_visible(s) || tag == "sample-error" { return false }
+        } else if !bot_before_chat(s.bot) || s.bot.stage != .Failed || !s.bot.lines.is_empty() || tag == "sample-reply" { return false }
+    } else if !s.bot.review_records || s.bot.review_earlier || s.bot.at.is_some() ||
+        (sample && s.live_history.kind != .Simulation && s.live_history.kind != .Invalid) ||
+        (!sample && s.live_history.kind != .Saved) { return false }
+    try {
+        if !account_roots() || !(std.sys.Fs.lstat(".blood")?.kind is .Dir) ||
+            !(std.sys.Fs.lstat(".blood/plan")?.kind is .Dir) { return false }
+        let paths: Vec<str> = []
+        for size in [(550u64,460u64),(880u64,540u64),(1120u64,740u64)] {
+            let (w,h) = size
+            if !capture(s,"plan/live-${tag}",w,h) { return false }
+            if sample { continue }
+            let name = "live-${tag}-${w}x${h}.png"
+            let src = ".blood/plan/${name}"
+            let dest = "${EVIDENCE_ROOT}/${name}"
+            if !std.sys.Fs.exists(dest)? { let _ = std.sys.Fs.copy_file(src,dest)? }
+            if !inv_identical(src,dest) { return false }
+            paths.push(dest)
+        }
+        if sample { return true }
+        paths.sort()
+        let manifest = inv_manifest(paths)?
+        let filename = "live-${tag}.sha256"
+        let saved = "${EVIDENCE_ROOT}/${filename}"
+        if std.sys.Fs.exists(saved)? { return sub_artifact(saved)? == manifest }
+        sub_write_once(EVIDENCE_ROOT,filename,manifest)
+    } catch { _ => false }
+}
+
+fn live_archive(verify: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let dest = "${EVIDENCE_ROOT}/live-samples"
+    let target = "${EVIDENCE_ROOT}/live-samples.sha256"
+    try {
+        if !account_roots() { return 2u8 }
+        if !verify {
+            for root in [".blood",".blood/plan"] { if !(std.sys.Fs.lstat(root)?.kind is .Dir) { return 2u8 } }
+            if !std.sys.Fs.exists(dest)? { std.sys.Fs.create_dir_mode(dest,448u32)? }
+        }
+        if !(std.sys.Fs.lstat(dest)?.kind is .Dir) { return 2u8 }
+        let files: Vec<str> = []
+        for size in ["550x460","880x540","1120x740"] {
+            for tag in LIVE_SAMPLES {
+                let name = "live-${tag}-${size}.png"
+                let copy = "${dest}/${name}"
+                if !verify {
+                    let data = std.sys.Fs.read_regular_bounded_nofollow(".blood/plan/${name}",16777216)?
+                    if std.sys.Fs.exists(copy)? && !(std.sys.Fs.lstat(copy)?.kind is .File) { return 2u8 }
+                    std.sys.Fs.write_atomic(copy,data.view_of())?
+                }
+                files.push(copy)
+            }
+        }
+        files.sort()
+        if std.sys.Fs.list(dest)?.len() != files.len() { return 1u8 }
+        let manifest = inv_manifest(files)?
+        if verify {
+            if sub_artifact(target)? != manifest { return 1u8 }
+        } else {
+            if std.sys.Fs.exists(target)? && !(std.sys.Fs.lstat(target)?.kind is .File) { return 2u8 }
+            std.sys.Fs.write_atomic(target,std.bytes.of_str(manifest))?
+        }
+        up_print("${files.len()} offscreen chat verification samples. Manifest SHA256 ${output_digest(manifest)}")?
+        0u8
+    } catch { _ => 2u8 }
+}
+
+fn live_picture_check() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let saved = live_saved()
+    if saved.kind != .Saved { return 2u8 }
+    try {
+        for tag in ["record","decision"] {
+            let manifest = "${EVIDENCE_ROOT}/live-${tag}.sha256"
+            if tag == "decision" && !std.sys.Fs.exists(manifest)? {
+                if live_complete(saved.trace) || saved.trace.visible_in_chat { return 1u8 }
+                up_print("Decision picture unavailable. No unverified chat content was archived.")?
+                continue
+            }
+            let files: Vec<str> = []
+            for size in ["1120x740","550x460","880x540"] { files.push("${EVIDENCE_ROOT}/live-${tag}-${size}.png") }
+            if sub_artifact(manifest)? != inv_manifest(files)? { return 1u8 }
+            up_print("Verified three ${tag} pictures.")?
+        }
+        0u8
+    } catch { _ => 2u8 }
+}

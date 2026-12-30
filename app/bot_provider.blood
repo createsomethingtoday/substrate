@@ -1,0 +1,118 @@
+namespace substrate
+
+// An interactive desk and a separate bounded verification each own their
+// own pipe. Neither can send into the other session.
+@derive(Copy)
+struct BotBudget {
+    mono: u64
+    wall: i64
+}
+
+fn bot_begin() -> BotBudget needs { std.sys.Clock } {
+    BotBudget {mono:std.sys.Clock.now(),wall:std.sys.Clock.wall().ns}
+}
+
+fn bot_remaining(start: BotBudget, now: u64, wall: i64) -> u64 {
+    let limit = 90_000_000_000u64
+    if now < start.mono || wall < start.wall || now-start.mono >= limit || wall-start.wall >= limit.to_i64() { return 0 }
+    let elapsed = std.num.max(now-start.mono,(wall-start.wall).to_u64())
+    limit - elapsed
+}
+
+fn bot_left(start: BotBudget) -> u64 needs { std.sys.Clock } {
+    bot_remaining(start,std.sys.Clock.now(),std.sys.Clock.wall().ns)
+}
+
+struct BotAccess {
+    budget: Option<BotBudget> = .None
+    desktop: bool = false
+    scenario: str = "sample"
+}
+
+fn bot_server_command(cli: str, root: str, home: str, linked: bool, creative:bool = false) -> std.sys.Command {
+    let cmd = std.sys.command(SUB_SANDBOX)
+    cmd.cwd = "${root}/empty"
+    cmd.env = .Some([SUB_PATH,"HOME=${root}/home","TMPDIR=${root}/tmp","CODEX_HOME=${root}/profile",
+        "CODEX_CA_CERTIFICATE=${LIVE_CA}"])
+    let operation = if linked { SubOperation.Submit } else { SubOperation.Inspect }
+    let policy = sub_rules(cli,root,home,operation)
+    // On macOS /var is a symlink. The resolver traverses this exact link
+    // before reaching the permitted system resources under /private/var.
+    // The rule grants no directory enumeration, file data or write access.
+    if linked { policy.push("(allow file-read-metadata (literal \"/var\"))\n") }
+    cmd.args = ["-p",move policy,cli.clone()]
+    for flag in sub_config_args() {
+        if linked && creative && flag=="features.image_generation=false" {cmd.args.push("features.image_generation=true")}
+        else {cmd.args.push(flag.clone())}
+    }
+    // No config is imported from the desk or from the operator's CLI home.
+    // Keep dynamic tools on app-server stdio. The provider's optional
+    // code-mode sidecar cannot execute inside the single-binary sandbox.
+    for option in ["features.code_mode=false","features.code_mode_only=false","features.code_mode_host=false",
+        "features.skill_mcp_dependency_install=false","features.remote_plugin=false","features.view_image=false"] {
+        cmd.args.push("-c")
+        cmd.args.push(option.clone())
+    }
+    for arg in ["app-server","--listen","stdio://"] { cmd.args.push(arg.clone()) }
+    cmd.stdout = .Capture
+    cmd.stderr = .Null
+    cmd.timeout_ns = if linked { 1_800_000_000_000u64 } else { 20_000_000_000u64 }
+    move cmd
+}
+
+fn bot_fixture_command(exe: str, scenario: str) -> std.sys.Command {
+    let cmd = diagnostic_command(exe,scenario)
+    cmd.args[3] = "--bot-chat-fixture"
+    cmd.timeout_ns = 1_800_000_000_000
+    move cmd
+}
+
+fn bot_remove(root: str) -> bool needs { std.sys.Fs } {
+    if root.is_empty() { return true }
+    let prefix = "/private/tmp/substrate-blood-"
+    if !root.starts_with(prefix) || !inv_leaf(root[prefix.len()..root.len()]) { return false }
+    try {
+        if !(std.sys.Fs.lstat(root)?.kind is .Dir) || std.sys.Fs.resolve(root)? != root { return false }
+        // Delete the scratch link itself, never traverse it.
+        let profile = "${root}/profile"
+        if std.sys.Fs.exists(profile)? {
+            if !(std.sys.Fs.lstat(profile)?.kind is .Dir) || std.sys.Fs.resolve(profile)? != profile { return false }
+            let _ = try std.sys.Fs.remove("${profile}/auth.json")
+        }
+        std.sys.Fs.remove_tree(root)?
+        !std.sys.Fs.exists(root)?
+    } catch { _ => false }
+}
+
+fn bot_link_signin(root: str, home: str) -> bool needs { std.sys.Fs } {
+    if !sub_regular_signin(home) { return false }
+    try {
+        if std.sys.Fs.resolve("${root}/profile")? != "${root}/profile" ||
+            !std.sys.Fs.list("${root}/profile")?.is_empty() || !std.sys.Fs.list("${root}/empty")?.is_empty() { return false }
+        let target = "${home}/.codex/auth.json"
+        let alias = "${root}/profile/auth.json"
+        std.sys.Fs.symlink(target,alias)?
+        sub_regular_signin(home) && std.sys.Fs.read_link(alias)? == target
+    } catch { _ => false }
+}
+
+// Same app-server command line and no-refresh account read as the connection,
+// but an empty temporary profile and no network or sign-in access.
+fn bot_preflight() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    if live_ca_digest().is_empty() { return 2u8 }
+    let .Some(home) = sub_user_home() else { return 2u8 }
+    let .Some(cli) = sub_cli_path(home) else { return 2u8 }
+    try {
+        let root = sub_scratch()?
+        let cleaned = false
+        defer { if !cleaned { let _ = bot_remove(root) } }
+        if !sub_prepare(root) { return 2u8 }
+        let version = std.sys.Process.run_status(sub_command(cli,root,"",.Version))?
+        if version.status != .Code(0u8) || version.timed_out || version.stdout.trim() != "codex-cli ${SUB_CLI}" { return 2u8 }
+        if !sub_empty_rpc(bot_server_command(cli,root,"",false)) { return 1u8 }
+        cleaned = bot_remove(root)
+        if !cleaned { return 2u8 }
+        up_print("Verified signed Codex ${SUB_CLI} and chat startup. Empty temporary profile, network denied, no thread or turn.")?
+        0u8
+    } catch { _ => 2u8 }
+}

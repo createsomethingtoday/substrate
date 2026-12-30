@@ -1,0 +1,71 @@
+namespace substrate
+
+const PLAN_SAMPLE: str = r#"{"thread":{"id":"local_a","path":null,"turns":[],"ephemeral":true,"modelProvider":"openai"},"model":"example","modelProvider":"openai","sandbox":{"type":"readOnly","networkAccess":false},"approvalPolicy":"on-request"}"#
+const PLAN_ACK: str = r#"{"id":4,"result":{"turn":{"id":"t","status":"inProgress"}}}"#
+const PLAN_BEGIN: str = r#"{"method":"turn/started","params":{"threadId":"local_a","turn":{"id":"t","status":"inProgress"}}}"#
+const PLAN_ITEM: str = r#"{"method":"item/started","params":{"threadId":"local_a","turnId":"t","item":{"id":"a","type":"agentMessage","text":""}}}"#
+const PLAN_DELTA: str = r#"{"method":"item/agentMessage/delta","params":{"threadId":"local_a","turnId":"t","itemId":"a","delta":"SUBSTRATE_"}}"#
+const PLAN_FINISH: str = r#"{"method":"item/completed","params":{"threadId":"local_a","turnId":"t","item":{"id":"a","type":"agentMessage","text":"SUBSTRATE_BLOOD_OK"}}}"#
+const PLAN_COMPLETE: str = r#"{"method":"turn/completed","params":{"threadId":"local_a","turn":{"id":"t","status":"completed","error":null}}}"#
+
+test "subscription only accepts a fresh read-only thread and one fixed request" {
+    let sample = std.json.decode<std.json.Value>(PLAN_SAMPLE)?
+    let trial = PlanTrial {}
+    for mode in [PlanMode.Inspect,.Preflight] { assert plan_request(mut trial,mode,.ChatGPT,sample).is_none() }
+    for auth in [CodexPlanState.SignedOut,.DifferentAuth] { assert plan_request(mut trial,.Test,auth,sample).is_none() }
+    for raw in [PLAN_SAMPLE.replace("true","false"),PLAN_SAMPLE.replace("openai","custom"),
+        PLAN_SAMPLE.replace("false","true"),PLAN_SAMPLE.replace("readOnly","workspaceWrite"),
+        PLAN_SAMPLE.replace("[]","[{}]"),PLAN_SAMPLE.replace("null","\"history\""),
+        PLAN_SAMPLE.replace("on-request","never"),PLAN_SAMPLE.replace("local_a","")] {
+        let bad = std.json.decode<std.json.Value>(raw)?
+        assert plan_request(mut trial,.Test,.ChatGPT,bad).is_none() && !trial.sent
+    }
+    let .Some(request) = plan_request(mut trial,.Test,.ChatGPT,sample) else { assert false; return }
+    assert trial.sent && request.contains(PLAN_PROMPT) && request.contains("local_a")
+    assert plan_request(mut trial,.Test,.ChatGPT,sample).is_none()
+    for event in [PLAN_BEGIN,PLAN_ACK,PLAN_ITEM,PLAN_DELTA,PLAN_FINISH] {
+        assert plan_event(mut trial,event) && !trial.complete
+    }
+    assert trial.matched && plan_event(mut trial,PLAN_COMPLETE) && trial.complete
+    assert !plan_event(mut trial,PLAN_COMPLETE) && plan_request(mut trial,.Test,.ChatGPT,sample).is_none()
+}
+
+test "subscription rejects tool calls ambiguous events and unrelated replies without retry" {
+    for raw in [PLAN_ITEM,PLAN_FINISH.replace("local_a","elsewhere"),PLAN_FINISH.replace("BLOOD","blood"),
+        PLAN_FINISH.replace("\"t\"","\"other\""),PLAN_FINISH.replace("\"a\"","\"other\""),
+        PLAN_DELTA.replace("SUBSTRATE_","unexpected"),PLAN_COMPLETE,PLAN_ACK,PLAN_BEGIN,
+        r#"{"method":"item/tool/call","id":9,"params":{}}"#,
+        r#"{"method":"item/commandExecution/requestApproval","id":4,"result":{}}"#,
+        r#"{"method":"account/updated","params":{"authMode":"apiKey"}}"#,
+        r#"{"id":4,"result":{},"id":4}"#,r#"{"id":4,"error":{},"result":{}}"#,
+        PLAN_FINISH.replace("agentMessage","commandExecution"),"null","{"] {
+        let trial = PlanTrial {thread:"local_a",sent:true}
+        for event in [PLAN_ACK,PLAN_BEGIN,PLAN_ITEM] { assert plan_event(mut trial,event) }
+        assert !plan_event(mut trial,raw) && !trial.complete && trial.rejected
+        assert !plan_event(mut trial,PLAN_FINISH) && !plan_event(mut trial,PLAN_COMPLETE)
+    }
+    for raw in [PLAN_COMPLETE.replace("completed\"}","failed\"}").replace("\"status\":\"completed\"","\"status\":\"failed\""),
+        PLAN_COMPLETE.replace("null","{}"),PLAN_COMPLETE.replace("local_a","elsewhere"),PLAN_COMPLETE.replace("\"t\"","\"x\""),PLAN_FINISH] {
+        let trial = PlanTrial {thread:"local_a",sent:true}
+        for event in [PLAN_ACK,PLAN_BEGIN,PLAN_ITEM,PLAN_FINISH] { assert plan_event(mut trial,event) }
+        assert !plan_event(mut trial,raw) && !trial.complete
+    }
+}
+
+test "subscription generic handles cannot bind to a mismatched service" {
+    let .Some(codex) = chat_handle(.Codex,"native",.None) else { assert false; return }
+    let .Some(other) = provider_handle("codex-app-server","claude","native",.None) else { assert false; return }
+    assert belongs_to_service(codex,.Codex) && !belongs_to_service(codex,.Claude)
+    assert !belongs_to_service(other,.Codex) && !belongs_to_service(other,.Claude)
+}
+
+test "subscription receipt cannot overstate an uncertain completion" {
+    let raw = "{\"version\":1,\"transport\":\"codex-app-server\",\"authentication\":\"chatgpt\",\"model_provider\":\"openai\",\"reserved\":1,\"tool_replies\":0,\"prompt_sha256\":\"${output_digest(PLAN_PROMPT)}\",\"empty_workspace\":true,\"ephemeral\":true,\"read_only\":true,\"turn_requests\":1,\"stage\":\"complete\",\"matched\":true,\"completed\":true}"
+    assert plan_receipt(raw) == .Some(.Confirmed)
+    assert plan_receipt(raw.replace("chatgpt","apiKey")).is_none()
+    assert plan_receipt(raw.replace("\"read_only\":true","\"read_only\":false")).is_none()
+    assert plan_receipt(raw.replace("\"tool_replies\":0","\"tool_replies\":1")).is_none()
+    assert plan_receipt(raw.replace("\"matched\":true","\"matched\":false")) == .Some(.Unconfirmed)
+    assert plan_receipt(raw.replace("\"turn_requests\":1","\"turn_requests\":2")) == .Some(.Unconfirmed)
+    assert plan_receipt(raw.replace("\"complete\"","\"unknown\"")) == .Some(.Unconfirmed)
+}

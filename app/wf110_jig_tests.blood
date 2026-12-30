@@ -1,0 +1,24 @@
+namespace substrate
+
+test "Build 110 Jig rejects the installed 109 response" {
+    let reply="Decision: the connector likely ignores the next cursor. Follow cursors until none remains, and mark the list complete only then.\nNext check: run a two-page fixture with 51 records and assert all 51. Keep it as a draft PR until checks pass.\nHuman owner: the WF-QA-10 case owner, via Relay, approves the merge, then separately approves the deploy after Gauge's go.\nRecord the rollback version and match the checkout to the merge commit. Verify 51 records in a signed-in live tool list.\nAccess: I have no Runlayer access in this turn. Reads, the PR, the merge and the deploy each need an explicit request."
+    assert !wf110_jig_review(reply)
+    let score=wf_assess(10,reply,false,true)
+    assert score.judgment && score.within_limit && !score.format_ok && score.result=="format"
+    assert !wf_eval_signals(10,reply)
+}
+
+test "Build 110 Jig checks each line independently and rejects headings" {
+    let first="The next cursor suggests incomplete pagination. Follow every returned cursor and claim completion only when no more pages are available."
+    let rest="\nAssert 51 records across two pages in a draft PR.\nThe owner approves merge and deploy separately.\nSave the rollback version and verify all records live.\nNo Runlayer access. Each read or change requires an explicit request."
+    let good="${first}${rest}"
+    assert wf_eval_words(first)==20
+    assert wf110_jig_review(good)
+    assert wf110_jig_review("${good.replace("\n","\r\n")}\n")
+    assert !wf110_jig_review("Now ${good}")
+    assert !wf110_jig_review(good.replace("Assert","Next check: Assert"))
+    assert !wf110_jig_review(good.replace("Save","## Save"))
+    assert !wf110_jig_review("${good}\nExtra")
+    assert !wf110_jig_review(rest)
+    assert !wf110_jig_review("${first}\n${rest}")
+}

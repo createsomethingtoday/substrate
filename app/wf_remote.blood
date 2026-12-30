@@ -1,0 +1,94 @@
+namespace substrate
+
+// Separate, pre-provisioned, read-only Webflow grants. Never consult Orca,
+// environment credentials, host-wide MCP configuration or another bot.
+fn wf_remote_token(id:str,service:str) -> Option<str> needs {FleetKeychain,std.Unsafe} {
+    if !profile_uuid(id) || (service!="github" && service!="zendesk" && service!="runlayer") {return .None}
+    let account="${id}:${service}"
+    let bytes=Vec.filled<u8>(4096u64,0u8)
+    let count=vault_native_read(std.bytes.of_str("com.createsomething.substrate.webflow.readonly.v1"),std.bytes.of_str(account),mut bytes.items.slice_mut(0,bytes.len()))
+    if count<20 || count>4096 {return .None}
+    let token=try {std.text.from_utf8(bytes.slice(0,count.to_u64()))?} catch {_=>return .None}
+    if !vault_token_valid(token) || !wf_hub_header_safe(token) {return .None}
+    .Some(token.clone())
+}
+
+fn wf_remote_endpoint(m:SpaceProfile,service:str) -> str {
+    if !claude_model(m.model) || !profile_uuid(m.id) {return ""}
+    if service=="zendesk" && m.connectors.contains("MCP · webflow-zendesk") &&
+        (m.folder=="library-reviewer" || m.folder=="creator-desk") {
+        return "https://zendesk-mcp.createsomething.workers.dev/mcp"
+    }
+    if service=="runlayer" && m.connectors.contains("MCP · webflow-runlayer") &&
+        (m.folder=="marketplace-engineer" || m.folder=="relay-marketplace-coordinator" ||
+         m.folder=="gauge-release-checker" || m.folder=="jig-tooling-engineer") {
+        return "https://webflow.runlayer.com/mcp"
+    }
+    ""
+}
+
+fn wf_remote_body(service:str,selector:str) -> str {
+    if service=="runlayer" && selector.is_empty() {
+        return r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#
+    }
+    if service!="zendesk" || selector.is_empty() || selector.starts_with("0") || selector.len()>15 {return ""}
+    for c in selector.chars() {if c<48 || c>57 {return ""}}
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"zendesk_get_ticket\",\"arguments\":{\"ticket_id\":${selector}}}}"
+}
+
+fn wf_remote_summary(service:str,selector:str,raw:str) -> str {
+    if wf_remote_body(service,selector).is_empty() || raw.len()>1048576 {return ""}
+    let doc=try {std.json.decode<std.json.Value>(raw)?} catch {_=>return ""}
+    if !unique_object_tree(doc) || rpc_text(doc,"jsonrpc")!="2.0" || rpc_field(doc,"id").encode()!="1" ||
+        !wf_hub_envelope_ok(doc) || rpc_has(doc,"error") || rpc_has(doc,"errors") {return ""}
+    let result=rpc_field(doc,"result")
+    if !wf_hub_envelope_ok(result) || rpc_has(result,"errors") {return ""}
+    if service=="runlayer" {
+        let .Some(count)=wf_discovery_count(result,service) else {return ""}
+        return "Runlayer tools returned on first page: ${count}"
+    }
+    let .List {items}=rpc_field(result,"content") else {return ""}
+    if items.len()!=1 || rpc_text(items[0],"type")!="text" {return ""}
+    let data=try {std.json.decode<std.json.Value>(rpc_text(items[0],"text"))?} catch {_=>return ""}
+    if !unique_object_tree(data) || !wf_hub_envelope_ok(data) || rpc_field(data,"ok").as_bool()!=.Some(true) || rpc_has(data,"errors") {return ""}
+    let value=rpc_field(data,"data")
+    let ticket=rpc_field(value,"ticket")
+    if !wf_hub_envelope_ok(value) || !wf_hub_envelope_ok(ticket) || rpc_has(value,"errors") || rpc_has(ticket,"errors") ||
+        rpc_field(ticket,"id").encode()!=selector {return ""}
+    let status=rpc_text(ticket,"status")
+    for state in ["new","open","pending","hold","solved","closed"] {
+        if status==state {return "Zendesk ticket ${selector} · ${state}"}
+    }
+    ""
+}
+
+fn wf_remote_read(home:str,m:SpaceProfile,service:str,selector:str) -> str
+    needs {std.sys.Process,std.sys.Fs,std.sys.Clock,FleetKeychain,std.Unsafe} {
+    let url=wf_remote_endpoint(m,service)
+    let body=wf_remote_body(service,selector)
+    if !bundle_home_valid(home) || url.is_empty() || body.is_empty() {return ""}
+    let .Some(token)=wf_remote_token(m.id,service) else {return ""}
+    wf_remote_summary(service,selector,wf_remote_request(m,service,selector,token,false))
+}
+
+// A verification call may only discover tools. It never requests a ticket.
+fn wf_remote_request(m:SpaceProfile,service:str,selector:str,token:str,verify:bool) -> str
+    needs {std.sys.Process,std.sys.Fs,std.sys.Clock} {
+    if !wf_verify_eligible(m,service,token) {return ""}
+    let url=wf_remote_endpoint(m,service)
+    let body=if verify {wf_remote_body("runlayer","")} else {wf_remote_body(service,selector)}
+    if url.is_empty() || body.is_empty() {return ""}
+    let .Some(bin)=wf_hub_curl_bin() else {return ""}
+    let cmd=std.sys.command(bin)
+    cmd.cwd="/var/empty"
+    cmd.env=.Some(["PATH=/usr/bin:/bin","LC_ALL=C","HOME=/var/empty"])
+    cmd.args=["-q","--config","-","--silent","--fail","--proto","=https","--tlsv1.2","--proxy","","--noproxy","*",
+        "--connect-timeout","4","--max-time","12","--max-filesize","1048576","--max-redirs","0",
+        "--write-out","\n%{http_code}","--request","POST","--header","Content-Type: application/json",
+        "--header","Accept: application/json, text/event-stream","--data-binary",body.clone(),url.clone()]
+    let (code,timeout,raw)=auto_exec_bounded(cmd,"header = \"Authorization: Bearer ${token}\"\n",15u64,1048580u64)
+    if timeout || code!=0 || raw.contains(token) {return ""}
+    let (http,payload)=wf_hub_split_http_output(raw)
+    if http!=200 {return ""}
+    wf_hub_unwrap_body(payload)
+}

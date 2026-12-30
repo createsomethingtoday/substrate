@@ -1,0 +1,238 @@
+namespace substrate
+
+test "command palette opens filters and escape preserves the conversation draft" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for (w,h) in [(550u64,460u64),(1120u64,740u64)] {
+            let s=conversation_sample()
+            let draft=s.bot.draft.clone()
+            let session=s.bot.session
+            let requests=s.bot.requests
+            let scene=ui.Scene.open<Msg>(8192,w.to_f32(),h.to_f32())
+            scene.prefer(.Instant)
+            frame(mut scene,s)
+            assert click(mut scene,mut s,bot_field())
+            event(mut scene,mut s,.Key {key:.Char(112u32),mods:ui.Mods {cmd:true,shift:true}})
+            assert s.palette.open && scene.focused()==palette_field()
+            assert capture(s,"plan/commands-open",w,h)
+            event(mut scene,mut s,.Commit {text:"Attach chat context"})
+            assert s.palette.query=="Attach chat context"
+            assert capture(s,"plan/commands-filtered",w,h)
+            event(mut scene,mut s,.Key {key:.Escape})
+            assert !s.palette.open && scene.focused()==bot_field()
+            assert s.bot.draft==draft && s.bot.session==session && s.bot.requests==requests
+        }
+    }
+}
+
+test "command palette return opens context review without sending or changing the draft" {
+    let s=conversation_sample()
+    let draft=s.bot.draft.clone()
+    let session=s.bot.session
+    let requests=s.bot.requests
+    let scene=ui.Scene.open<Msg>(8192,1120.0,740.0)
+    scene.prefer(.Instant)
+    frame(mut scene,s)
+    assert click(mut scene,mut s,bot_field())
+    event(mut scene,mut s,.Key {key:.Char(112u32),mods:ui.Mods {cmd:true,shift:true}})
+    event(mut scene,mut s,.Commit {text:"Attach chat context"})
+    event(mut scene,mut s,.Key {key:.Enter})
+    assert !s.palette.open && s.bot.picker.open
+    assert s.bot.draft==draft && s.bot.session==session && s.bot.requests==requests
+    assert scene.focused()==picker_field()
+}
+
+test "command palette token usage opens through keyboard from the roster" {
+    let s=fleet_picker_fixture()
+    let at=current(s.desk)
+    let scene=ui.Scene.open<Msg>(8192,1120.0,740.0)
+    scene.prefer(.Instant)
+    frame(mut scene,s)
+    event(mut scene,mut s,.Key {key:.Char(112u32),mods:ui.Mods {cmd:true,shift:true}})
+    assert s.palette.open && scene.focused()==palette_field()
+    event(mut scene,mut s,.Commit {text:"Token usage"})
+    assert s.palette.query=="Token usage"
+    event(mut scene,mut s,.Key {key:.Enter})
+    assert !s.palette.open && s.totals.open
+    assert current(s.desk)==at && s.bot.requests==0
+}
+
+test "command palette arrow wrapping and switching keep both drafts" {
+    let s=picker_fixture()
+    let id=s.parked[0].bot.session
+    s.parked[0].bot.draft="Other draft"
+    let draft=s.bot.draft.clone()
+    let scene=ui.Scene.open<Msg>(8192,550.0,460.0)
+    scene.prefer(.Instant)
+    frame(mut scene,s)
+    event(mut scene,mut s,.Key {key:.Char(112u32),mods:ui.Mods {cmd:true,shift:true}})
+    event(mut scene,mut s,.Key {key:.Up})
+    assert s.palette.cursor+1==s.palette.rows.len()
+    event(mut scene,mut s,.Key {key:.Down})
+    assert s.palette.cursor==0
+    event(mut scene,mut s,.Key {key:.Enter})
+    assert !s.palette.open && s.bot.session==id && s.bot.draft=="Other draft"
+    assert s.parked.len()==1 && s.parked[0].bot.draft==draft
+}
+
+test "command palette refuses obsolete chats and protects recovered drafts" {
+    let s=picker_fixture()
+    let cmds=ui.Cmds.new<Msg>()
+    on(mut s,palette_msg(s,.Open),mut cmds)
+    s.parked=[]
+    on(mut s,palette_msg(s,.Run),mut cmds)
+    assert s.palette.open && !s.palette.note.is_empty()
+    s.bot.read_request="Review"
+    on(mut s,.Pulse,mut cmds)
+    assert !s.palette.open
+    let r=inbox_fixture()
+    r.memory.draft="Waiting"
+    for row in palette_rows(r,"") {assert !(row.target is .Chat(_))}
+}
+
+test "command palette skill and connector results navigate only" {
+    for term in ["Canon brief","Canon connectors"] {
+        let s=fleet_picker_fixture()
+        let cmds=ui.Cmds.new<Msg>()
+        on(mut s,palette_msg(s,.Open),mut cmds)
+        on(mut s,palette_msg(s,.Query(term.clone())),mut cmds)
+        assert !s.palette.rows.is_empty()
+        on(mut s,palette_msg(s,.Run),mut cmds)
+        assert s.desk.active==3 && !s.palette.open && !s.fleet_session && s.bot.requests==0
+        assert s.fleet_tab==if term=="Canon brief" {3u64} else {2u64}
+        assert s.fleet_skill.is_none() && s.memory.access.pending.is_none()
+    }
+}
+
+test "command palette compact toolbar keeps title on one line and opens search" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let s=fleet_picker_fixture()
+        let scene=ui.Scene.open<Msg>(4096,550.0,460.0)
+        scene.prefer(.Instant)
+        frame(mut scene,s)
+        let bar=ui.key("fleet").child("roster").child("heading")
+        let .Some(title)=scene.rect_of(bar.child("title")) else {assert false;return}
+        assert title.h<20.0 && title.x>=68.0
+        assert capture(s,"plan/commands-toolbar",550,460)
+        assert click(mut scene,mut s,bar.child("commands").child("action"))
+        assert s.palette.open && scene.focused()==palette_field() && s.bot.requests==0
+    }
+}
+
+test "command palette recent destinations rank once and clear from keyboard workspace" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let s=fleet_picker_fixture()
+        let cmds=ui.Cmds.new<Msg>()
+        for name in ["Kata","Bobbin","Folio","Canon","Scout","Canon"] {
+            on(mut s,palette_msg(s,.Open),mut cmds)
+            on(mut s,palette_msg(s,.Query(name.clone())),mut cmds)
+            assert !s.palette.rows[0].recent && s.palette.rows[0].title==name
+            on(mut s,palette_msg(s,.Run),mut cmds)
+        }
+        assert s.recent_commands.len()==4 && s.bot.requests==0
+        let scene=ui.Scene.open<Msg>(4096,550.0,460.0)
+        scene.prefer(.Instant)
+        frame(mut scene,s)
+        event(mut scene,mut s,.Key {key:.Char(112u32),mods:ui.Mods {cmd:true,shift:true}})
+        assert s.palette.rows[0].title=="Canon" && s.palette.rows[1].title=="Scout"
+        assert s.palette.rows[3].recent && !s.palette.rows[4].recent
+        let count=s.palette.rows.len()
+        assert capture(s,"plan/commands-recent",550,460)
+        assert capture(s,"plan/commands-recent",1120,740)
+        assert click(mut scene,mut s,ui.key("commands").child("card").child("foot").child("clear"))
+        assert s.recent_commands.is_empty() && scene.focused()==palette_field()
+        assert s.palette.rows.len()==count && !s.palette.rows[0].recent
+        assert s.desk.active==3 && s.bot.requests==0
+    }
+}
+
+test "command palette recent destinations cannot restore removed or reassigned targets" {
+    let s=picker_fixture()
+    let entries=palette_rows(s,"")
+    remember_command(mut s,entries[0])
+    s.parked=[]
+    let canon=palette_rows(s,"Canon")
+    remember_command(mut s,canon[0])
+    s.fleet[3].id="replaced"
+    for row in palette_rows(s,"") {assert !row.recent}
+}
+
+test "command palette unconfirmed session can navigate without retrying" {
+    let s=disconnect_fixture()
+    s.bot.issue=.WrongThread
+    let original=std.json.encode(s.bot.lines)
+    let id=s.bot.session
+    let scene=ui.Scene.open<Msg>(4096,910.0,600.0)
+    scene.prefer(.Instant)
+    frame(mut scene,s)
+    event(mut scene,mut s,.Key {key:.Char(112u32),mods:ui.Mods {cmd:true,shift:true}})
+    assert s.palette.open && scene.focused()==palette_field()
+    for row in s.palette.rows {assert row.target!=.Context && row.target!=.Float}
+    event(mut scene,mut s,.Key {key:.Escape})
+    assert scene.focused()==ui.key("root").child("tabs").child("inbox")
+    event(mut scene,mut s,.Key {key:.Char(112u32),mods:ui.Mods {cmd:true,shift:true}})
+    event(mut scene,mut s,.Commit {text:"Activity inbox"})
+    event(mut scene,mut s,.Key {key:.Enter})
+    assert s.inbox.open && inbox_count(s,.Attention)==1
+    let cmds=ui.Cmds.new<Msg>()
+    on(mut s,.Inbox(s.service_token,.Open(id)),mut cmds)
+    assert s.bot.session==id && s.bot.requests==2 && tab_uncertain(s.bot)
+    assert std.json.encode(s.bot.lines)==original && s.bot.draft=="FOLLOW_UP"
+}
+
+test "command palette filters match Inbox and preserve chat identity and query" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let s=inbox_fixture()
+        let id=s.parked[3].bot.session
+        let scene=ui.Scene.open<Msg>(4096,550.0,460.0)
+        scene.prefer(.Instant)
+        frame(mut scene,s)
+        event(mut scene,mut s,.Key {key:.Char(112u32),mods:ui.Mods {cmd:true,shift:true}})
+        let bar=ui.key("commands").child("card").child("filters")
+        for (label,f) in [("Unread",InboxFilter.Unread),("Working",InboxFilter.Working),("Needs you",InboxFilter.Attention)] {
+            assert click(mut scene,mut s,bar.child(label))
+            assert scene.focused()==palette_field() && s.palette.filter==f
+            assert s.palette.rows.len()==inbox_count(s,f) && s.parked[0].unread
+        }
+        assert capture(s,"plan/commands-attention",550,460)
+        assert capture(s,"plan/commands-attention",1120,740)
+        event(mut scene,mut s,.Commit {text:"Kata"})
+        assert s.palette.rows.len()==1 && s.palette.rows[0].target==.Chat(id)
+        assert click(mut scene,mut s,bar.child("Working"))
+        assert s.palette.rows.is_empty() && s.palette.query=="Kata"
+        assert click(mut scene,mut s,bar.child("Needs you"))
+        event(mut scene,mut s,.Key {key:.Enter})
+        assert !s.palette.open && s.bot.session==id && s.bot.read_request=="pending" && s.bot.read_choice.is_none()
+    }
+}
+
+test "command palette refuses a resolved request while filtering" {
+    let s=inbox_fixture()
+    let cmds=ui.Cmds.new<Msg>()
+    on(mut s,palette_msg(s,.Open),mut cmds)
+    on(mut s,palette_msg(s,.Filter(.Attention)),mut cmds)
+    on(mut s,palette_msg(s,.Query("Kata")),mut cmds)
+    assert s.palette.rows.len()==1
+    s.parked[3].bot.read_request=""
+    on(mut s,palette_msg(s,.Run),mut cmds)
+    assert s.palette.open && !s.fleet_session && s.palette.rows.is_empty() && !s.palette.note.is_empty()
+}
+
+test "command palette live changes never silently redirect Return" {
+    let s=inbox_fixture()
+    let cmds=ui.Cmds.new<Msg>()
+    on(mut s,palette_msg(s,.Open),mut cmds)
+    on(mut s,palette_msg(s,.Filter(.Attention)),mut cmds)
+    assert s.palette.rows[0].target==.Chat(s.parked[3].bot.session)
+    s.parked[3].bot.read_request=""
+    on(mut s,.Pulse,mut cmds)
+    assert s.palette.rows.len()==1 && s.palette.rows[0].target==.Chat(s.parked[2].bot.session)
+    on(mut s,palette_msg(s,.Run),mut cmds)
+    assert s.palette.open && !s.fleet_session
+    on(mut s,palette_msg(s,.Next),mut cmds)
+    on(mut s,palette_msg(s,.Run),mut cmds)
+    assert !s.palette.open && s.fleet_session && s.memory.failed
+}

@@ -1,0 +1,65 @@
+namespace substrate
+
+// Exercise the desktop pump, including the scheduled repaint after layout.
+test "desktop reply reveal keeps a long answer at its opening and respects reader movement" {
+    provide {std.sys.Host,ui.WindowHost} {
+        let s=team_picker_ready_fixture()
+        s.instant_ink=true
+        s.bot.draft=""
+        s.bot.stage=.Sending
+        s.bot.requests=1
+        let prompt=""
+        for i in 0..40u64 {prompt.push("Readback point ${i}.\n")}
+        s.bot.lines=[Line {id:1,body:prompt}]
+        let raw=""
+        for i in 0..55u64 {raw.push("Response line ${i} remains available for review.\n")}
+        bot_progress(mut s.bot,ChatWire {phase:.Complete,requests:1,accepted:true,started:true,message:"long",text:raw})
+        assert s.bot.stage==.Completed && s.bot.reveal.pending
+        let r=ui.app.Runner.open_headless<DesktopWindow,Msg>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        r.set_quit_policy(.LastWindowClosed)
+        r.font(ui.FACE_USER,std.sys.Fs.resolve("fonts/OpenMono-Regular.ttf")?)
+        r.font(ui.FACE_USER+1u8,std.sys.Fs.resolve("fonts/OpenMono-Bold.ttf")?)
+        assert desktop_next(mut r,mut s)
+        assert desktop_next(mut r,mut s)
+        let list=bot_page().child(transcript_scroll_key(s.bot,2))
+        let key=list.child("reply-2").child("answer")
+        let manual=0.0f32
+        let .Some(index)=r.find_slot(.Main) else {assert false;return}
+        let lease=r.take_slot(index)
+        if move lease is .Some(slot) {
+            defer r.restore_slot(index,move slot)
+            let .Some(view)=slot.session.scene.rect_of(list) else {assert false;return}
+            let .Some(answer)=slot.session.scene.rect_of(key) else {assert false;return}
+            assert answer.h>view.h && answer.y>=view.y && answer.y<view.y+60.0
+            let first=slot.session.scene.scroll_of(list)
+            assert first>80.0
+            slot.session.scene.input_with(mut s,.Wheel {x:view.x+50.0,y:view.y+50.0,dy:-70.0},review_draw,dispatch)
+            manual=slot.session.scene.scroll_of(list)
+            assert manual<first && manual>0.0
+        } else {assert false;return}
+        s.bot.suggestions=BotSuggestionState {session:s.bot.session,turn:1,requested:true,items:[SuggestedPrompt {text:"Review the prior decision."}]}
+        r.invalidate(.Main)
+        assert desktop_next(mut r,mut s) && desktop_next(mut r,mut s)
+        assert !s.bot.reveal.pending
+        let again=r.take_slot(index)
+        if move again is .Some(slot) {
+            defer r.restore_slot(index,move slot)
+            assert slot.session.scene.scroll_of(list)==manual
+        } else {assert false}
+    }
+}
+
+test "desktop reply reveal leaves earlier history undisturbed" {
+    provide {ui.WindowHost} {
+        let s=team_picker_ready_fixture()
+        s.bot.reveal=ReplyReveal {pending:true}
+        s.page=1
+        let r=ui.app.Runner.open_headless<DesktopWindow,Msg>(.Scale1x)
+        defer r.close()
+        desktop_reply_reveal(mut r,mut s)
+        assert s.page==1 && !s.bot.reveal.pending
+    }
+}
+

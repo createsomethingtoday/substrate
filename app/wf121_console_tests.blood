@@ -1,0 +1,43 @@
+namespace substrate
+
+test "wf121 console clean isolated reconciles only the exact mobile checklist" {
+    let stale="6. Console check for /platform on mobile (390px): the original run hit its request cap with 40 errors, and the isolated mobile run showed 0. The cause is unproven, so keep a manual console check on a real browser."
+    let original="Ticket route failed.\n${stale}\n7. Tablet screenshot missing."
+    let clean=wf121_console_checks(original,"https://example.webflow.io/platform")
+    assert !clean.contains("Console check")
+    assert !clean.contains("cause is unproven")
+    assert clean.contains("Ticket route failed") && clean.contains("Tablet screenshot missing")
+    assert wf121_console_checks(original,"")==original
+    assert wf121_console_checks(original,"https://example.webflow.io/platform-other")==original
+}
+
+test "wf121 console keeps independent failure evidence and mixed tasks" {
+    let url="https://example.webflow.io/platform"
+    let failure="Console check for /platform mobile: real browser reproduced errors."
+    assert wf121_console_checks(failure,url)==failure
+    let failure2="Console check for /platform mobile: isolated run still has errors."
+    assert wf121_console_checks(failure2,url)==failure2
+    let mixed="Console check for /platform mobile: original capped errors; verify tablet screenshot."
+    let clean=wf121_console_checks(mixed,url)
+    assert clean.contains("verify tablet screenshot") && !clean.contains("Console check")
+    let desktop="Console check for /platform desktop: inspect errors."
+    assert wf121_console_checks(desktop,url)==desktop
+    let other="Console check for /platform-other mobile: inspect errors."
+    assert wf121_console_checks(other,url)==other
+    let external="Console check for https://other.webflow.io/platform mobile: inspect errors."
+    assert wf121_console_checks(external,url)==external
+}
+
+ test "wf121 console retains missing tools and mixed independent checks" {
+    let url="https://example.webflow.io/platform"
+    for text in ["Console check /platform mobile: browser tool unavailable.","Console check /platform mobile and verify contrast.","Console check /platform mobile: isolated evidence missing."] {
+        assert wf121_console_checks(text,url)==text
+    }
+}
+
+test "wf121 do not remove separate mobile console evidence or leave orphaned numbering" {
+    let url="https://example.webflow.io/platform"
+    let issue="Manual console: /platform mobile has a TypeError during checkout."
+    assert wf121_console_checks(issue,url)==issue
+    assert wf121_console_checks("6. Console check for /platform mobile: original capped errors.",url).is_empty()
+}

@@ -1,0 +1,72 @@
+namespace substrate
+
+test "floating activity follow targets only the session and preserves draft unread and focus" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let s=conversation_sample()
+        s.autonomous=true
+        let id=s.parked[0].bot.session
+        let owner=s.bot.session
+        let draft=s.bot.draft.clone()
+        s.parked[0].bot.stage=.Sending
+        s.parked[0].bot.auto_working=true
+        s.parked[0].bot.read_request="private request"
+        s.parked[0].bot.host_kind="ctx_search"
+        s.parked[0].bot.host_input="private query"
+        s.parked[0].bot.dispatch_ns=1000000000
+        s.observed_at=72000000000
+        let r=ui.app.Runner.open_headless<DesktopWindow,Msg>(.Scale1x)
+        defer r.close()
+        r.set_idle_wait_ms(0)
+        r.set_quit_policy(.LastWindowClosed)
+        r.font(ui.FACE_USER,std.sys.Fs.resolve("fonts/OpenMono-Regular.ttf")?)
+        r.font(ui.FACE_USER+1u8,std.sys.Fs.resolve("fonts/OpenMono-Bold.ttf")?)
+        assert desktop_next(mut r,mut s)
+        assert r.send(mut s,.Main,.Float(.Show),on)
+        assert desktop_next(mut r,mut s)
+        let root=ui.key("floating")
+        assert float_frame(mut r,"follow-list")
+        assert float_press(mut r,root.child("list").child("row-${id}").child("follow"))
+        assert desktop_next(mut r,mut s)
+        assert desktop_next(mut r,mut s)
+        assert s.floating.followed==id && s.bot.session==owner && s.bot.draft==draft && s.parked[0].unread
+        assert follow_changed(mut s) && !follow_changed(mut s)
+        assert s.floating.last_label.starts_with("Searching CTX|1m 11s elapsed") && !s.floating.last_label.contains("private")
+        assert float_frame(mut r,"follow-ctx")
+        s.observed_at+=1000000000
+        assert follow_changed(mut s)
+        s.parked[0].bot.host_kind="mac_command"
+        assert follow_changed(mut s)
+        assert s.floating.last_label.starts_with("Running command")
+        s.parked[0].bot.stage=.Completed
+        s.parked[0].bot.read_request=""
+        s.parked[0].bot.auto_working=false
+        assert follow_changed(mut s)
+        r.invalidate(.Activity)
+        assert desktop_next(mut r,mut s)
+        assert float_frame(mut r,"follow-done")
+        assert s.parked[0].unread && s.bot.session==owner && s.bot.draft==draft
+        assert float_press(mut r,root.child("heading").child("back"))
+        assert desktop_next(mut r,mut s)
+        assert s.floating.followed==0 && s.floating.open
+    }
+}
+
+test "floating activity follow rejects stale taps and never follows a replacement" {
+    let s=conversation_sample()
+    let cmds=ui.Cmds.new<Msg>()
+    let id=s.parked[0].bot.session
+    float_action(mut s,.Show,mut cmds)
+    float_action(mut s,.Follow(s.service_token+1,id),mut cmds)
+    assert s.floating.followed==0
+    float_action(mut s,.Follow(s.service_token,id),mut cmds)
+    assert s.floating.followed==id
+    let prior=s.parked.remove(0)?
+    assert follow_changed(mut s) && s.floating.followed==0
+    assert prior.unread && s.floating.notice.contains("closed")
+    let b=BotChat {stage:.Sending,read_request:"secret",host_kind:"browser_open"}
+    assert follow_operation(b,false)=="Needs review" && follow_operation(b,true)=="Opening browser"
+    b.stage=.Failed
+    b.uncertain=true
+    assert follow_operation(b,true)=="Delivery unconfirmed"
+}

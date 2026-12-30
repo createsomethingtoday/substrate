@@ -1,0 +1,324 @@
+namespace substrate
+
+fn md_font(kind:MdKind,pt:f32,heading:bool) -> ui.Font {
+    if kind == .Code {return ui.Font.sized(pt*(CHAT_CODE/CHAT_TEXT),ui.FACE_USER)}
+    let face = if heading || kind == .Strong || kind == .Em || kind == .FindHit || kind == .FindActive {ui.FACE_BOLD} else {ui.FACE_REGULAR}
+    ui.Font.sized(pt,face)
+}
+
+fn md_style(mut v:ui.View<Msg>,kind:MdKind,pt:f32,heading:bool,phase:f32 = 1.0) -> ui.StyleId {
+    let ink = match kind {
+        .Link => LINK
+        .Strong => INK
+        .Em => MUTED
+        .Code => INK
+        .FindHit => 0x92400e
+        .FindActive => INK
+        .Plain => if heading {INK} else {BODY}
+    }
+    v.style(ui.Style {font:md_font(kind,pt,heading),color:.Some(stream_color(ink,phase)),
+        bg:if kind == .Code {.Some(rgb(WASH))} else {.None},radius:4.0})
+}
+
+fn reading_leading(pt:f32) -> f32 {std.num.max(CHAT_LEADING,pt*1.4)}
+
+fn md_block_gap(previous:MdBlock,current:MdBlock) -> f32 {
+    let before_list=previous.kind == .Bullet || previous.kind == .Number
+    let in_list=current.kind == .Bullet || current.kind == .Number
+    if before_list && in_list && !current.gap {3.0}
+    else if current.kind == .Heading {14.0}
+    else if previous.kind == .Heading {6.0}
+    else {10.0}
+}
+
+// Measure with the same host and font used to paint. Coalesce words into
+// style runs so the accessibility tree doesn't contain one node per word.
+const MD_CODE_INSET:f32 = 4.5
+const MD_FIND_INSET:f32 = 3.0
+fn md_run_inset(kind:MdKind) -> f32 {
+    if kind == .Code {MD_CODE_INSET*2.0}
+    else if kind == .FindHit || kind == .FindActive {MD_FIND_INSET*2.0}
+    else {0.0}
+}
+
+fn md_apply_find(spans:Vec<MdSpan>,term:str,active:bool) -> Vec<MdSpan> {
+    if term.trim().is_empty() { return spans.clone() }
+    let out:Vec<MdSpan> = []
+    let hit_kind:MdKind = if active { .FindActive } else { .FindHit }
+    for sp in spans {
+        if sp.kind == .Code {
+            out.push(sp.clone())
+            continue
+        }
+        let hits = saved_multi_spans(sp.text, term)
+        if hits.is_empty() {
+            out.push(sp.clone())
+            continue
+        }
+        let cur = 0u64
+        for pair in hits {
+            let (pos, mlen) = pair
+            if pos > cur {
+                out.push(MdSpan { kind: sp.kind, text: sp.text[cur..pos].clone(), offset: sp.offset + cur, phase: sp.phase })
+            }
+            out.push(MdSpan { kind: hit_kind, text: sp.text[pos..pos + mlen].clone(), offset: sp.offset + pos, phase: sp.phase })
+            cur = pos + mlen
+        }
+        if cur < sp.text.len() {
+            out.push(MdSpan { kind: sp.kind, text: sp.text[cur..sp.text.len()].clone(), offset: sp.offset + cur, phase: sp.phase })
+        }
+    }
+    move out
+}
+
+fn md_find_run(mut v:ui.View<Msg>,key:str,part:MdSpan,pt:f32,heading:bool,search_blue:bool = false) {
+    let (bg_c, bd_c, fg_c) = if search_blue {
+        (OB_PROGRESS_BG, OB_PROGRESS_BORDER, OB_PROGRESS_FG)
+    } else if part.kind == .FindActive {
+        (0xfde047u32, 0xd97706u32, INK)
+    } else {
+        (0xfef3c7u32, 0xfde68au32, 0x92400eu32)
+    }
+    let pill = v.style(ui.Style { bg:.Some(rgb(bg_c)), border_w:1.0, border:.Some(rgb(bd_c)), radius:4.0 })
+    v.row(key, ui.Box { w:.Hug, h:.Hug, pad:ui.Insets.xy(MD_FIND_INSET, 0.5), style:pill }) { mut v =>
+        let ink = v.style(ui.Style { font:md_font(part.kind, pt, heading), color:.Some(rgb(fg_c)) })
+        v.text("hl", part.text, ink)
+    }
+}
+
+// Text hosts do not paint a rounded text background. Give code an actual
+// surface, and reserve its horizontal inset in the same wrapping calculation.
+fn md_code_run(mut v:ui.View<Msg>,key:str,part:MdSpan,pt:f32,heading:bool) {
+    let pill = v.style(ui.Style { bg:.Some(rgb(0xf3f4f6)), border_w:1.0, border:.Some(rgb(0xe6e8ec)), radius:4.5 })
+    v.row(key,ui.Box {w:.Hug,h:.Hug,pad:ui.Insets.xy(MD_CODE_INSET,1.0),style:pill}) {mut v =>
+        let ink = v.style(ui.Style {font:md_font(.Code,pt,heading),color:.Some(stream_color(INK,part.phase))})
+        v.text("literal",part.text,ink)
+    }
+}
+
+struct MdRow {runs:Vec<MdSpan> = []}
+fn md_rows(mut v:ui.View<Msg>,spans:Vec<MdSpan>,room:f32,pt:f32,heading:bool,ink:StreamInk,base:u64) -> Vec<MdRow> {
+    let rows:Vec<MdRow> = []
+    let row = MdRow {}
+    let used = 0.0f32
+    for span in spans {
+        let cursor = base + span.offset
+        let face = md_font(span.kind,pt,heading)
+        let space_width = if span.text.contains(" ") {v.measure_text(" ",face)} else {0.0}
+        let lines = span.text.split("\n")
+        for l in 0..lines.len() {
+            if l > 0 {cursor += 1;rows.push(move row);row = MdRow {};used = 0.0}
+            let words = lines[l].split(" ")
+            for w in 0..words.len() {
+                let word = words[w]
+                if w > 0 {cursor += 1}
+                cursor += word.len()
+                let progress = if cursor > 0 && cursor <= ink.size {ink_progress(ink,ink.size-cursor)} else {1.0}
+                let width = v.measure_text(word,face)
+                if width + md_run_inset(span.kind) > room {return []}
+                let n = row.runs.len()
+                let new_run = n == 0 || row.runs[n-1].kind != span.kind || row.runs[n-1].phase != progress
+                let inset = if new_run {md_run_inset(span.kind)} else {0.0}
+                let space = w > 0
+                let gap = if space {space_width} else {0.0}
+                if used + gap + width + inset > room {
+                    rows.push(move row)
+                    row = MdRow {}
+                    used = 0.0
+                    space = false
+                }
+                if word.is_empty() && !space {continue}
+                let n = row.runs.len()
+                if n == 0 || row.runs[n-1].kind != span.kind || row.runs[n-1].phase != progress {
+                    row.runs.push(MdSpan {kind:span.kind,text:"",phase:progress,offset:cursor-word.len()-(if space {1u64} else {0u64})})
+                    used += md_run_inset(span.kind)
+                }
+                let last = row.runs.len()-1
+                if space {row.runs[last].text.push(" ");used += gap}
+                row.runs[last].text.push(word)
+                used += width
+            }
+        }
+    }
+    if !row.runs.is_empty() {rows.push(move row)}
+    move rows
+}
+
+fn md_prose(mut v:ui.View<Msg>,raw:str,width:f32,pt:f32,heading:bool,ink:StreamInk,reading:bool=false,find_term:str="",find_active:bool=false,find_blue:bool=false) {
+    if raw.starts_with("    ") || raw.starts_with("\t") || raw.contains("\n    ") || raw.contains("\n\t") {
+        v.text_box("text",raw,.Fill,.Hug,md_style(mut v,.Plain,pt,heading))
+        return
+    }
+    let spans = md_apply_find(md_inline(raw), find_term, find_active)
+    // Keep short labels intact. Give wrapped profile paragraphs the same
+    // baseline rhythm as mixed bold and plain text without changing chat.
+    if spans.len() == 1 && spans[0].kind != .Code && spans[0].kind != .FindHit && spans[0].kind != .FindActive && (ink.batches.is_empty() || raw.len() > 1200) &&
+        ((heading && reading) || raw.len()>4096 || (!raw.contains("\n") &&
+            v.measure_text(spans[0].text,md_font(spans[0].kind,pt,heading))<=width-8.0)) {
+        v.text_box("text",spans[0].text,.Fill,.Hug,md_style(mut v,spans[0].kind,pt,heading))
+        return
+    }
+    let base = if ink.size >= raw.len() {ink.size-raw.len()} else {0u64}
+    let rows = md_rows(mut v,spans,width-8.0,pt,heading,ink,base)
+    if rows.is_empty() || rows.len() > 96 || spans.len() > 128 {
+        let plain = ""
+        for part in spans {plain.push(part.text)}
+        v.text_box("text",plain,.Fill,.Hug,md_style(mut v,.Plain,pt,heading))
+        return
+    }
+    v.col("text",ui.Box {w:.Fill}) {mut v =>
+        for i in 0..rows.len() {
+            v.row("row-${i}",ui.Box {h:.Fixed(reading_leading(pt)),align:.Center}) {mut v =>
+                for j in 0..rows[i].runs.len() {
+                    let part = rows[i].runs[j]
+                    let key = if part.kind == .Strong {"strong-${j}"} else {"run-${j}"}
+                    if part.kind == .Code {
+                        md_code_run(mut v,key,part,pt,heading)
+                    } else if part.kind == .FindHit || part.kind == .FindActive {
+                        md_find_run(mut v,key,part,pt,heading,find_blue)
+                    } else if part.phase < 1.0 && ink.size >= part.offset && ink.size-part.offset <= 40 && wave_letters(part.text) {
+                        wave_run(mut v,key,part,pt,heading,ink)
+                    } else {v.text(key,part.text,md_style(mut v,part.kind,pt,heading,part.phase))}
+                }
+            }
+        }
+    }
+}
+
+// Subtle neutral-calibrated syntax tinting for fenced code blocks (comments,
+// declarations/keywords, and string literals) while preserving exact copyability.
+fn md_code_keyword_prefix(trimmed:str) -> u64 {
+    for kw in ["fn ", "let ", "const ", "struct ", "enum ", "impl ", "return ", "if ", "else ", "for ", "while ", "match ", "import ", "export ", "pub ", "async ", "type ", "namespace ", "test "] {
+        if trimmed.starts_with(kw) { return kw.len() - 1 }
+    }
+    0u64
+}
+
+fn md_fence_code_lines(mut v:ui.View<Msg>,text:str,width:f32,pt:f32) {
+    let lines = text.split("\n")
+    let mono = v.style(ui.Style {font:md_font(.Code,pt,false),color:.Some(rgb(INK))})
+    if lines.len() > 64 {
+        v.text_box("literal",text,.Fill,.Hug,mono)
+        return
+    }
+    let comment_style = v.style(ui.Style {font:md_font(.Code,pt,false),color:.Some(rgb(0x6b7280))})
+    let kw_style = v.style(ui.Style {font:md_font(.Code,pt,true),color:.Some(rgb(OB_PROGRESS_FG))})
+    let room = std.num.max(120.0, width - 32.0)
+    let code_font = md_font(.Code,pt,false)
+    v.col("literal", ui.Box { w:.Fill, gap:2.0 }) { mut v =>
+        v.describe(0u8, text)
+        for idx in 0..lines.len() {
+            let ln = lines[idx]
+            let trimmed = ln.trim()
+            if trimmed.is_empty() {
+                v.spacer("ln-${idx}", .Fixed(1.0), .Fixed(8.0))
+                continue
+            }
+            if trimmed.starts_with("//") || trimmed.starts_with("# ") || trimmed == "#" {
+                v.text_box("ln-${idx}", ln, .Fill, .Hug, comment_style)
+                continue
+            }
+            let lead = 0u64
+            let b = std.bytes.of_str(ln)
+            while lead < b.len() && (b[lead] == 32u8 || b[lead] == 9u8) { lead += 1 }
+            let kw_len = md_code_keyword_prefix(trimmed)
+            if kw_len > 0 && v.measure_text(ln, code_font) <= room {
+                let indent = ln[0..lead].clone()
+                let kw = ln[lead..(lead + kw_len)].clone()
+                let rest = ln[(lead + kw_len)..ln.len()].clone()
+                v.row("ln-${idx}", ui.Box { w:.Fill, align:.Center }) { mut v =>
+                    if !indent.is_empty() { v.text("ind", indent, mono) }
+                    v.text("kw", kw, kw_style)
+                    if !rest.is_empty() { v.text("rest", rest, mono) }
+                }
+            } else {
+                v.text_box("ln-${idx}", ln, .Fill, .Hug, mono)
+            }
+        }
+    }
+}
+
+fn markdown_answer(mut v:ui.View<Msg>,raw:str,width:f32,pt:f32,body:ui.StyleId,ink:StreamInk = StreamInk {},streaming:bool = false,copied_key:str = "",find_term:str = "",find_active:bool = false,find_blue:bool = false) {
+    let blocks = md_blocks(raw,streaming)
+    // Keep the stable answer label for plain replies, including the provider
+    // host's exact accessibility readback. Only build rows for styled content.
+    if find_term.is_empty() && ink.batches.is_empty() && blocks.len() == 1 && blocks[0].kind == .Paragraph && blocks[0].text == raw {
+        let spans = md_inline(raw)
+        if spans.len() == 1 && spans[0].kind == .Plain {
+            plain_message(mut v,"answer",spans[0].text,width-8.0,pt,body)
+            return
+        }
+    }
+    if blocks.is_empty() {
+        v.text_box("answer",raw,.Fill,.Hug,body)
+        return
+    }
+    v.col("answer",ui.Box {w:.Fill}) {mut v =>
+        for i in 0..blocks.len() {
+            let b = blocks[i]
+            let edge = if i+1 == blocks.len() {ink.clone()} else {StreamInk {}}
+            // Lists and headings trim trailing spaces. Keep word offsets
+            // anchored to the source even when the next chunk starts a word.
+            if !edge.batches.is_empty() && !raw.ends_with(b.text) {
+                let end = raw.len()
+                while end > 0 && (raw.byte(end-1) == 32 || raw.byte(end-1) == 10 || raw.byte(end-1) == 13 || raw.byte(end-1) == 9) {end -= 1}
+                edge.size = end
+            }
+            if i > 0 {v.rect("gap-${i}",ui.Box {h:.Fixed(md_block_gap(blocks[i-1],b))});v.decorative()}
+            let key = "item-${i}"
+            if b.kind == .Table {md_table_view(mut v,key,b.cells,width,pt)} else if b.kind == .Rule {
+                separator(mut v,key,false)
+            } else if b.kind == .Fence {
+                let fence = v.style(ui.Style {bg:.Some(rgb(OB_CARD_SURFACE)),border_w:1.0,border:.Some(rgb(LINE)),radius:9.0})
+                let lang_pill = v.style(ui.Style {bg:.Some(rgb(WASH)),radius:4.5})
+                let lang_label = if b.marker.is_empty() {"code"} else {b.marker.clone()}
+                let line_count = b.text.split("\n").len()
+                let lines_tag = if line_count == 1 {"1 line"} else {"${line_count} lines"}
+                let copy_id = "code-${i}-${b.text.len()}"
+                let is_copied = !copied_key.is_empty() && copied_key == copy_id
+                let copy_btn = v.style(ui.Style {
+                    bg:.Some(if is_copied {rgb(OB_SUCCESS_BG)} else {ui.Color.clear()}),
+                    hover_bg:.Some(rgb(WASH)),pressed_bg:.Some(rgb(ACTIVE)),
+                    border_w:if is_copied {1.0} else {0.0},border:.Some(rgb(OB_SUCCESS_BORDER)),
+                    color:.Some(rgb(if is_copied {OB_SUCCESS_FG} else {MUTED})),
+                    pressed_color:.Some(rgb(INK)),
+                    font:ui.Font.sized(11.5,CHROME_MEDIUM),radius:5.5,pad:ui.Insets.xy(7.0,2.5)
+                })
+                v.col(key,ui.Box {w:.Fill,style:fence}) {mut v =>
+                    v.row("fence-head",ui.Box {w:.Fill,align:.Center,gap:7.0,pad:ui.Insets.xy(12.0,4.0)}) {mut v =>
+                        v.row("lang-badge",ui.Box {w:.Hug,pad:ui.Insets.xy(6.0,1.5),style:lang_pill}) {mut v =>
+                            v.text("language",lang_label,v.style(ui.Style {font:md_font(.Code,11.0,false),color:.Some(rgb(BODY))}))
+                        }
+                        v.text("line-count",lines_tag,v.style(ui.Style {font:md_font(.Code,11.0,false),color:.Some(rgb(MUTED))}))
+                        v.space()
+                        v.button_styled("copy-code",if is_copied {"Copied ✓"} else {"Copy"},copy_btn,.CopyCode(copy_id,b.text.clone()))
+                        v.describe(0u8,"Copy ${lang_label} code block (${lines_tag})")
+                    }
+                    v.rect("fence-rule",ui.Box {h:.Fixed(1.0),style:surface(mut v,OB_CARD_BORDER_LIT,0.0)})
+                    v.decorative()
+                    v.col("fence-body",ui.Box {w:.Fill,pad:ui.Insets.xy(14.0,6.5)}) {mut v =>
+                        md_fence_code_lines(mut v,b.text,width,pt)
+                    }
+                }
+            } else if b.kind == .Quote {
+                let quote_card = v.style(ui.Style {bg:.Some(rgb(0xf8f9fa)),border_w:1.0,border:.Some(rgb(OB_CARD_BORDER_LIT)),radius:7.0})
+                v.row(key,ui.Box {w:.Fill,gap:12.0,pad:ui.Insets {left:10.0,right:12.0,top:6.5,bottom:6.5},style:quote_card}) {mut v =>
+                    v.rect("bar",ui.Box {w:.Fixed(3.0),h:.Fill,style:surface(mut v,0xcbd5e1,1.5)})
+                    v.decorative()
+                    md_prose(mut v,b.text,width-37.0,pt,false,edge,false,find_term,find_active,find_blue)
+                }
+            } else if b.kind == .Bullet || b.kind == .Number {
+                let indent = v.measure_text(b.marker,md_font(.Plain,pt,false)) + 17.0
+                let marker_style = v.style(ui.Style {font:md_font(.Plain,pt,false),color:.Some(rgb(MUTED))})
+                v.row(key,ui.Box {gap:9.0,pad:ui.Insets {left:8.0}}) {mut v =>
+                    v.text("marker",b.marker,marker_style)
+                    md_prose(mut v,b.text,width-indent,pt,false,edge,false,find_term,find_active,find_blue)
+                }
+            } else {
+                let heading = b.kind == .Heading
+                let size = if !heading {pt} else if b.level == 1 {pt+5.0} else if b.level == 2 {pt+3.0} else {pt+1.0}
+                v.col(key,ui.Box {w:.Fill}) {mut v => md_prose(mut v,b.text,width,size,heading,edge,false,find_term,find_active,find_blue)}
+            }
+        }
+    }
+}

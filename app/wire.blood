@@ -1,0 +1,37 @@
+namespace substrate
+
+// JSON Lines. Only the parent can issue Start, Allow or Deny. The session
+// address and ordering checks live in the reducer, outside the provider.
+@derive(Copy, Eq, std.Json) enum PacketType {
+    Start, Delta, Tool, Allow, Deny, Done, Fail,
+    Usage, UsageUnknown, Retry, ContextLimit, StopRequest, StopAccepted, Stopped
+}
+
+@derive(Copy, Eq, std.Json)
+struct ContextUse { used: u64, window: u64 }
+@derive(std.Json) struct Packet {
+    kind: PacketType
+    run: str
+    seq: u64
+    text: str = ""
+    tool: str = ""
+    context: Option<ContextUse> = .None
+}
+
+const WIRE_LIMIT: u64 = 8192
+
+fn valid_start(p: Packet) -> bool {
+    p.kind == .Start && p.context.is_none() && p.seq == 0 && wire_identifier(p.run) &&
+        p.tool.is_empty() && !p.text.trim().is_empty() && p.text.len() <= 1024
+}
+
+fn wire_identifier(value: str) -> bool {
+    if value.is_empty() || value.len() > 96 { return false }
+    for c in value.chars() {
+        if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 45) { return false }
+    }
+    true
+}
+fn bound_decision(a: Packet, b: Packet) -> bool {
+    a.context.is_none() && b.context.is_none() && a.kind == .Tool && (b.kind == .Allow || b.kind == .Deny) && a.run == b.run && a.seq == b.seq && a.tool == b.tool && a.text == b.text
+}

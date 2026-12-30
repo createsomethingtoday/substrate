@@ -1,0 +1,93 @@
+namespace substrate
+
+// Reference links are capability-free, explicit jumps to existing local chats.
+// Leave other Markdown, including unknown targets, visible as written.
+struct ChatLink {visit:Visit,label:str,tail:str}
+fn local_bullet(d:Desk,text:str) -> Option<ChatLink> {
+    if !text.starts_with("[") || text.len() > 2048 {return .None}
+    let parts = text.split("](")
+    if parts.len() != 2 || parts[0].len() < 2 || parts[0].len() > 80 {return .None}
+    let rest = parts[1].split(")")
+    if rest.len() != 2 || !rest[0].starts_with("blood_") {return .None}
+    let .Some(at) = resolve_local_chat(d,rest[0]) else {return .None}
+    if chat_id(at.space,at.chat) != rest[0] {return .None}
+    let label = parts[0][1..parts[0].len()].clone()
+    if label != d.spaces[at.space].chats[at.chat].title {return .None}
+    .Some(ChatLink {visit:at,label:move label,tail:rest[1].trim().clone()})
+}
+
+// Break a verified local reference at a whole word, preserving UTF-8.
+fn link_prefix(mut v:ui.View<Msg>,tail:str,room:f32,pt:f32) -> u64 {
+    let count = 0u64
+    let used = 0.0f32
+    let gap = v.measure_text(" ",font(pt,false))
+    for word in tail.split(" ") {
+        let next = used + v.measure_text(word,font(pt,false)) + gap
+        if next > room {break}
+        if count > 0 {count += 1}
+        count += word.len()
+        used = next
+    }
+    count
+}
+
+fn reply_block(s:State,mut v:ui.View<Msg>,raw:str,width:f32,pt:f32,body:ui.StyleId) {
+    // Only the desk's verified references can offer a navigation action.
+    if bot_visible(s) || !raw.contains("](blood_") {
+        markdown_answer(mut v,raw,width,pt,body,StreamInk {},false,s.code_copied_key)
+        return
+    }
+    if raw.len() > 8192 || raw.contains("```") || raw.contains("~~~") ||
+        !(raw.contains("\n\n") || raw.starts_with("## ") || raw.starts_with("- ")) {
+        v.text_box("answer",raw,.Fill,.Hug,body)
+        return
+    }
+    let lines = raw.split("\n")
+    if lines.len() > 32 {v.text_box("answer",raw,.Fill,.Hug,body);return}
+    let strong = label_style(mut v,pt,BODY,true)
+    v.col("answer",ui.Box {gap:if pt >= 18.0 {7.0} else {4.0}}) {mut v =>
+        let space = false
+        for i in 0..lines.len() {
+            let text = lines[i]
+            if text.is_empty() {space = true;continue}
+            if space {
+                v.rect("space-${i}",ui.Box {h:.Fixed(if pt >= 18.0 {4.0} else {2.0})})
+                v.decorative()
+                space = false
+            }
+            if text.starts_with("## ") && text.len() > 3 {
+                v.text_box("heading-${i}",text[3..text.len()],.Fill,.Hug,strong)
+            } else if text.starts_with("- ") && text.len() > 2 {
+                let prose = text[2..text.len()].clone()
+                v.row("item-${i}",ui.Box {gap:8.0,pad:ui.Insets {left:8.0}}) {mut v =>
+                    v.text("bullet","•",body)
+                    let link:Option<ChatLink> = if !bot_visible(s) && s.desk.spaces[s.desk.active].chats[current(s.desk).chat].archive.is_none() {
+                        local_bullet(s.desk,prose)
+                    } else {.None}
+                    if link is .Some(jump) {
+                        let style = v.style(ui.Style {bg:.Some(rgb(PAPER)),hover_bg:.Some(rgb(WASH)),color:.Some(rgb(LINK)),
+                            font:font(pt,false),pad:ui.Insets.zero(),radius:3.0})
+                        let label = fit(mut v,jump.label,width-48.0,pt,false)
+                        let available = width - 48.0 - v.measure_text(label,font(pt,false))
+                        let inline = v.measure_text(jump.tail,font(pt,false)) < available
+                        if inline {
+                            v.button_styled("chat",label,style,.Pick(Row {index:jump.visit.space,chat:.Some(jump.visit.chat)}))
+                            v.describe(0u8,"Open ${jump.label} with ${s.desk.spaces[jump.visit.space].entry.name}")
+                            v.text_box("text",jump.tail,.Fill,.Hug,body)
+                        } else {
+                            let cut = link_prefix(mut v,jump.tail,available,pt)
+                            v.col("wrapped",ui.Box {gap:1.0}) {mut v =>
+                                v.row("lead",ui.Box {gap:6.0}) {mut v =>
+                                    v.button_styled("chat",label,style,.Pick(Row {index:jump.visit.space,chat:.Some(jump.visit.chat)}))
+                                    v.describe(0u8,"Open ${jump.label} with ${s.desk.spaces[jump.visit.space].entry.name}")
+                                    if cut > 0 {v.text("prefix",jump.tail[0..cut],body)}
+                                }
+                                if cut < jump.tail.len() {v.text_box("text",jump.tail[cut..jump.tail.len()].trim(),.Fill,.Hug,body)}
+                            }
+                        }
+                    } else {v.text_box("text",prose,.Fill,.Hug,body)}
+                }
+            } else {v.text_box("line-${i}",text,.Fill,.Hug,body)}
+        }
+    }
+}

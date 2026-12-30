@@ -1,0 +1,133 @@
+namespace substrate
+
+fn recovery_desk(root:str,m:SpaceProfile) -> SpaceDesk needs {std.sys.Fs} {
+    let d=SpaceDesk {member:.Some(0),loading:true}
+    space_draft(mut d,root,m.id)
+    claude_open(mut d,root,m)
+    move d
+}
+
+test "Claude recovery reviews latest message and restores a draft without delivery" {
+    provide {std.sys.Host,ui.WindowHost} {
+        let root=sub_scratch()?
+        defer {let _=try std.sys.Fs.remove_tree(root)}
+        let m=claude_fixture()
+        let s=space_view_fixture()
+        s.spaces.push(SpaceOverview {id:"webflow",name:"Webflow Marketplace",members:[m.clone()]})
+        s.webflow_root=root.clone()
+        s.spaces_open=true
+        s.space_index=1
+        s.studio_space=recovery_desk(root,m)
+        s.studio_space.value="Synthetic message to recover."
+        assert claude_reserve(mut s.studio_space,m,root)
+        s.studio_space.chat.profile=true
+        let cmds=ui.Cmds.new<Msg>()
+        let stamp=claude_key(m,s.studio_space.chat.history)
+        on(mut s,.SpaceOp("webflow",.ClearPending(stamp.clone())),mut cmds)
+        assert s.studio_space.chat.phase==.Idle
+        on(mut s,.SpaceOp("webflow",.ReviewPending),mut cmds)
+        assert s.studio_space.chat.review && !s.studio_space.chat.profile
+        assert s.studio_space.chat.page==s.studio_space.chat.history.turns.len()
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for size in [(550.0f32,460.0f32),(1120.0f32,740.0f32)] {
+            let (w,h)=size
+            assert capture(s,"plan/guide-canon-recovery",w.to_u64(),h.to_u64())
+            let scene=ui.Scene.open<Msg>(1024,w,h)
+            scene.prefer(.Instant)
+            frame(mut scene,s)
+            let actions=ui.key("detail").child("recovery")
+            assert native_label(scene,actions.child("recover"))=="Recover as draft"
+            assert click(mut scene,mut s,actions.child("cancel"))
+            assert !s.studio_space.chat.review && claude_pending(s.studio_space.chat.history)
+            on(mut s,.SpaceOp("webflow",.ReviewPending),mut cmds)
+        }
+        let jobs=Vec.new<HostJob>()
+        defer host_shutdown(move jobs)
+        on(mut s,.SpaceOp("webflow",.ClearPending("old")),mut cmds)
+        assert s.studio_space.chat.phase==.Idle
+        on(mut s,.SpaceOp("webflow",.RecoverPending(stamp.clone())),mut cmds)
+        claude_step(mut s.studio_space,m,root,"",mut jobs)
+        assert jobs.is_empty() && s.bot.requests==0
+        assert !claude_pending(s.studio_space.chat.history) && !s.studio_space.chat.review
+        assert s.studio_space.value=="Synthetic message to recover." && !s.studio_space.dirty
+        let reopened=recovery_desk(root,m)
+        assert reopened.value==s.studio_space.value && !claude_pending(reopened.chat.history)
+    }
+}
+
+test "Claude recovery preserves conflicting drafts failed saves and changed history" {
+    provide {std.sys.Host} {
+        let root=sub_scratch()?
+        defer {let _=try std.sys.Fs.remove_tree(root)}
+        let m=claude_fixture()
+        let d=recovery_desk(root,m)
+        d.value="Synthetic pending prompt"
+        assert claude_reserve(mut d,m,root)
+        d.chat.review=true
+        let jobs=Vec.new<HostJob>()
+        defer host_shutdown(move jobs)
+        d.value="Different draft"
+        d.chat.phase=.Recover
+        claude_step(mut d,m,root,"",mut jobs)
+        assert d.value=="Different draft" && claude_pending(d.chat.history)
+        d.value=""
+        let lock="${root}/draft-${m.id}/${WORKSPACE_LEAF}.lock"
+        std.sys.Fs.create_dir_mode(lock,448u32)?
+        d.chat.phase=.Recover
+        claude_step(mut d,m,root,"",mut jobs)
+        assert d.value.is_empty() && claude_pending(d.chat.history)
+        std.sys.Fs.remove_tree(lock)?
+        let settled=d.chat.history.clone()
+        settled.turns[settled.turns.len()-1].reply="Confirmed elsewhere"
+        assert claude_save(root,mut settled)
+        d.chat.phase=.Recover
+        claude_step(mut d,m,root,"",mut jobs)
+        assert d.value.is_empty() && claude_pending(d.chat.history)
+        let reopened=recovery_desk(root,m)
+        assert !claude_pending(reopened.chat.history) && reopened.value.is_empty()
+        assert jobs.is_empty()
+    }
+}
+
+test "Claude recovery draft clear failure keeps the unsent text editable" {
+    provide {std.sys.Host} {
+        let root=sub_scratch()?
+        defer {let _=try std.sys.Fs.remove_tree(root)}
+        let m=claude_fixture()
+        let d=recovery_desk(root,m)
+        d.value="Preserve the unsent draft."
+        d.dirty=true
+        let dir="${root}/draft-${m.id}"
+        std.sys.Fs.create_dir_mode(dir,448u32)?
+        std.sys.Fs.create_dir_mode("${dir}/${WORKSPACE_LEAF}.lock",448u32)?
+        assert !claude_reserve(mut d,m,root)
+        assert d.value=="Preserve the unsent draft." && d.dirty
+        assert !claude_pending(d.chat.history)
+        assert !claude_pending(recovery_desk(root,m).chat.history)
+    }
+}
+
+test "Claude recovery interrupted between writes keeps both local copies until explicit resolution" {
+    provide {std.sys.Host} {
+        let root=sub_scratch()?
+        defer {let _=try std.sys.Fs.remove_tree(root)}
+        let m=claude_fixture()
+        let d=recovery_desk(root,m)
+        d.value="Synthetic review"
+        assert claude_reserve(mut d,m,root)
+        let lock="${root}/${claude_journal_leaf(m.id)}.lock"
+        std.sys.Fs.create_dir_mode(lock,448u32)?
+        let jobs=Vec.new<HostJob>()
+        defer host_shutdown(move jobs)
+        d.chat.review=true
+        d.chat.phase=.Recover
+        claude_step(mut d,m,root,"",mut jobs)
+        let reopened=recovery_desk(root,m)
+        assert reopened.value=="Synthetic review" && claude_pending(reopened.chat.history)
+        std.sys.Fs.remove_tree(lock)?
+        reopened.chat.review=true
+        reopened.chat.phase=.Recover
+        claude_step(mut reopened,m,root,"",mut jobs)
+        assert !claude_pending(reopened.chat.history) && reopened.value=="Synthetic review" && jobs.is_empty()
+    }
+}

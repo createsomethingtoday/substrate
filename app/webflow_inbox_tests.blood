@@ -1,0 +1,165 @@
+namespace substrate
+
+test "webflow inbox enforces digest-bound two-step Phase 5 confirmation, blocks stale/invalid writes, and persists dismissals" {
+    provide { std.sys.Host } {
+        let root = auto_test_dir("wf-inbox")
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+
+        let c = WfReviewCase {
+            case_id: "wf-rectnrQJtujmpcyLL",
+            asset_id: "reca6CFXWfNgjudNa",
+            version_id: "rectnrQJtujmpcyLL",
+            name: "Maya Daniel",
+            starting_status: WF_STATUS_READY,
+            is_new_asset: true,
+            has_hold_note: false,
+            hold_note_verified: true,
+            recommendation:"changes-requested",
+            evidence_version:1, preview_url:"https://maya-daniel.webflow.io/", confirmed_findings:evidence_case109().confirmed_findings.replace("minuete-128.","maya-daniel."),
+            draft_feedback:evidence_case109().draft_feedback,
+            updated_s: 1798395000
+        }
+        assert wf_review_save_case(root, c)
+
+        let s = auto_ui_fixture()
+        s.inbox.open = true
+        s.wf_inbox.dirty = true
+        wf_inbox_sync(mut s, root)
+        assert wf_inbox_count(s) == 1
+
+        let stamp = s.service_token
+        let cmds = ui.Cmds.new<Msg>()
+        let cr_dig = wf_case_binding_digest(c, .RequestChanges)
+        let app_dig = wf_case_binding_digest(c, .Approve)
+
+        // 1. Arming Approve on incomplete New Asset fails closed with PUBLISHING_INCOMPLETE
+        wf_inbox_action(mut s, stamp, .ArmDecision(c.version_id.clone(), .Approve, app_dig), mut cmds)
+        assert s.wf_inbox.armed_version.is_empty() && s.wf_inbox.notice.contains("PUBLISHING_INCOMPLETE")
+
+        // 2. Arming Changes Requested with wrong digest is rejected
+        wf_inbox_action(mut s, stamp, .ArmDecision(c.version_id.clone(), .RequestChanges, "bad_digest"), mut cmds)
+        assert s.wf_inbox.armed_version.is_empty()
+
+        // 3. Arming Changes Requested with exact digest arms confirmation
+        wf_inbox_action(mut s, stamp, .ArmDecision(c.version_id.clone(), .RequestChanges, cr_dig.clone()), mut cmds)
+        assert s.wf_inbox.armed_version == c.version_id && s.wf_inbox.armed_action == .Some(.RequestChanges)
+
+        // 4. Dry-run gate check passes when armed digest matches
+        wf_inbox_action(mut s, stamp, .VerifyDryRun(c.version_id.clone(), .RequestChanges, cr_dig.clone()), mut cmds)
+        assert s.wf_inbox.notice.contains("Dry-run gate PASSED")
+
+        // 5. ConfirmWrite holds safely under read_only Hub policy and disarms
+        wf_inbox_action(mut s, stamp, .ConfirmWrite(c.version_id.clone(), .RequestChanges, cr_dig.clone()), mut cmds)
+        assert s.wf_inbox.armed_version.is_empty() && s.wf_inbox.notice.contains("read_only")
+
+        // 6. RecheckHold immediately invalidates prior hold verification; failed tick keeps it unverified (Major 1)
+        wf_inbox_action(mut s, stamp, .RecheckHold(c.version_id.clone()), mut cmds)
+        assert s.wf_inbox.pending_hold == c.version_id && !s.wf_inbox.cases[0].hold_note_verified
+        wf_inbox_action(mut s, stamp, .ArmDecision(c.version_id.clone(), .RequestChanges, cr_dig.clone()), mut cmds)
+        assert s.wf_inbox.armed_version.is_empty()
+        let jobs = Vec.new<HostJob>()
+        defer host_shutdown(move jobs)
+        wf_inbox_tick(mut jobs, mut s, "/nonexistent/substrate-bin", root)
+        assert s.wf_inbox.pending_hold.is_empty() && !s.wf_inbox.cases[0].hold_note_verified
+        let disk_after_fail = wf_review_load_cases(root)
+        assert disk_after_fail.cases.len() == 1 && !disk_after_fail.cases[0].hold_note_verified
+
+        // Persistence-failure during hold re-check followed by Refresh/sync MUST NOT restore stale hold_note_verified=true
+        let stale_disk = c.clone()
+        stale_disk.hold_note_verified = true
+        assert wf_review_save_case(root, stale_disk)
+        s.wf_inbox.dirty = true
+        wf_inbox_sync(mut s, root)
+        assert s.wf_inbox.cases.len() == 1 && !s.wf_inbox.cases[0].hold_note_verified
+        wf_inbox_action(mut s, stamp, .ArmDecision(c.version_id.clone(), .RequestChanges, wf_case_binding_digest(s.wf_inbox.cases[0], .RequestChanges)), mut cmds)
+        assert s.wf_inbox.armed_version.is_empty()
+        wf_inbox_clear_invalidated_hold(mut s, c.version_id)
+
+        // 7. Atomic hold update preserves concurrent draft_feedback edits on disk
+        let updated_case = c.clone()
+        updated_case.draft_feedback = "1. Updated concurrent draft feedback text."
+        assert wf_review_save_case(root, updated_case)
+        assert wf_review_update_hold(root, c.version_id, WfHoldCheck { verified: true, has_hold: true, note: "Hold detected." }, 1798395100)
+        let after_hold = wf_review_load_cases(root)
+        assert after_hold.cases.len() == 1 && after_hold.cases[0].has_hold_note && after_hold.cases[0].hold_note_verified
+        assert after_hold.cases[0].draft_feedback == "1. Updated concurrent draft feedback text."
+
+        // 8. Inbox display counts include active review cases in All and Needs you, and on(.WfInbox) routes when open
+        assert inbox_display_count(s, .All) >= 1 && inbox_display_count(s, .Attention) >= 1
+        // ArmDecision already expanded the card; first toggle collapses, second re-expands.
+        on(mut s, .WfInbox(stamp, .ToggleExpand(c.version_id.clone())), mut cmds)
+        assert s.wf_inbox.expanded.is_empty()
+        on(mut s, .WfInbox(stamp, .ToggleExpand(c.version_id.clone())), mut cmds)
+        assert s.wf_inbox.expanded == c.version_id
+
+        // 9. Dismissal persistence failure retains pending dismissal and reports visible error (Minor 1)
+        let fail_state = auto_ui_fixture()
+        fail_state.wf_inbox.dismiss_pending = [c.version_id.clone()]
+        let fail_jobs = Vec.new<HostJob>()
+        defer host_shutdown(move fail_jobs)
+        wf_inbox_tick(mut fail_jobs, mut fail_state, "", "/dev/null/impossible-root")
+        assert fail_state.wf_inbox.dismiss_pending.contains(c.version_id) && fail_state.wf_inbox.notice.contains("Could not persist dismissal")
+
+        // 10. Dismissing persists atomically and removes case from active Inbox count
+        assert wf_dismissed_add(root, c.version_id)
+        s.wf_inbox.dirty = true
+        wf_inbox_sync(mut s, root)
+        assert wf_inbox_count(s) == 0
+    }
+}
+
+test "webflow inbox Phase 5 approval cards render cleanly at desktop and compact widths" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let root = auto_test_dir("wf-inbox-ui")
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let c = WfReviewCase {
+            case_id: "wf-rectnrQJtujmpcyLL",
+            asset_id: "reca6CFXWfNgjudNa",
+            version_id: "rectnrQJtujmpcyLL",
+            name: "Maya Daniel",
+            starting_status: WF_STATUS_READY,
+            is_new_asset: true,
+            has_hold_note: false,
+            hold_note_verified: true,
+            recommendation:"changes-requested",
+            rubric_coverage: "published_site_plus_ego_designer",
+            designer_summary: "Designer loaded (read-only=true); title=\"Maya Daniel\"; /401=password_form_present; /404=404",
+            designer_artifacts: ["a.png", "b.png", "c.png", "d.png", "e.png"],
+            evidence_version:1, preview_url:"https://maya-daniel.webflow.io/", confirmed_findings:evidence_case109().confirmed_findings.replace("minuete-128.","maya-daniel."),
+            draft_feedback:evidence_case109().draft_feedback,
+            updated_s: 1798395000
+        }
+        assert wf_review_save_case(root, c)
+        let s = auto_ui_fixture()
+        s.inbox.open = true
+        s.wf_inbox.dirty = true
+        wf_inbox_sync(mut s, root)
+        let stamp = s.service_token
+        let cmds = ui.Cmds.new<Msg>()
+        let cr_dig = wf_case_binding_digest(c, .RequestChanges)
+        wf_inbox_action(mut s, stamp, .ArmDecision(c.version_id.clone(), .RequestChanges, cr_dig), mut cmds)
+        assert s.wf_inbox.armed_version == c.version_id
+        assert capture(s, "plan/b74-wf-inbox", 1120, 740)
+        assert capture(s, "plan/b74-wf-inbox", 550, 460)
+    }
+}
+
+test "Review Inbox keeps unconfirmed suggestions private" {
+    provide {std.sys.Host, ui.WindowHost} {
+        let root=auto_test_dir("wf-review-private")
+        defer {let _=try std.sys.Fs.remove_tree(root)}
+        let c=WfReviewCase {version_id:"recReviewPrivate",asset_id:"recAssetPrivate",name:"Private review",starting_status:WF_STATUS_READY,hold_note_verified:true,
+            recommendation:"changes-requested",draft_feedback:"1. Revise the listing copy.",manual_checks:"Confirm whether the Features field appears to buyers."}
+        assert wf_review_save_case(root,c)
+        let s=auto_ui_fixture()
+        s.inbox.open=true
+        s.wf_inbox.dirty=true
+        wf_inbox_sync(mut s,root)
+        let shown=s.wf_inbox.cases[0].clone()
+        assert shown.draft_feedback.is_empty() && shown.editorial_suggestions.contains("listing copy")
+        assert !wf_review_evaluate_gate(shown,.RequestChanges).allowed
+        s.wf_inbox.expanded=c.version_id.clone()
+        assert capture(s,"plan/review-private",550,460)
+        assert capture(s,"plan/review-private",1120,740)
+    }
+}

@@ -1,0 +1,87 @@
+namespace substrate
+
+test "tunnel client rejects unsafe socket paths and permissions" {
+    provide {std.sys.Host,std.os.Libc} {
+        assert !tunnel_socket_safe("")
+        assert !tunnel_socket_safe("relative/host.sock")
+        assert !tunnel_socket_safe("/private/tmp/../host.sock")
+        assert !tunnel_socket_safe("/private/tmp//host.sock")
+        assert !tunnel_socket_safe("/private/tmp/${std.text.repeat("a",110)}.sock")
+
+        let (pid,seed) = std.sys.Fs.temp_seed("tunnel-safe")
+        let root_open = "/private/tmp/sb-open-${pid}-${seed}"
+        std.sys.Fs.create_dir_mode(root_open,493u32)?
+        defer {let _ = try std.sys.Fs.remove_tree(root_open)}
+        assert !tunnel_socket_safe("${root_open}/host.sock")
+
+        let root_priv = "/private/tmp/sb-priv-${pid}-${seed}"
+        std.sys.Fs.create_dir_mode(root_priv,448u32)?
+        defer {let _ = try std.sys.Fs.remove_tree(root_priv)}
+        std.sys.Fs.write_atomic("${root_priv}/not-a-sock",std.bytes.of_str("x"))?
+        assert !tunnel_socket_safe("${root_priv}/not-a-sock")
+
+        // Real socket with 0700 dir passes only when mode is 0600.
+        let sock_path = "${root_priv}/host.sock"
+        let listener = std.os.unix_listen(sock_path,4)?
+        defer std.sys.Net.close_quiet(move listener)
+        let chmod_bad = std.sys.command("/bin/chmod")
+        chmod_bad.args = ["0666",sock_path.clone()]
+        let _ = std.sys.Process.run_status(chmod_bad)?
+        assert !tunnel_socket_safe(sock_path)
+        let chmod_ok = std.sys.command("/bin/chmod")
+        chmod_ok.args = ["0600",sock_path.clone()]
+        let _ = std.sys.Process.run_status(chmod_ok)?
+        assert tunnel_socket_safe(sock_path)
+    }
+}
+
+test "tunnel client completes local unix socket roundtrip and fails closed on bad id or error" {
+    provide {std.sys.Host,std.os.Libc} {
+        let (pid,seed) = std.sys.Fs.temp_seed("tunnel-rpc")
+        let root = "/private/tmp/sb-rpc-${pid}-${seed}"
+        std.sys.Fs.create_dir_mode(root,448u32)?
+        defer {let _ = try std.sys.Fs.remove_tree(root)}
+        let sock_path = "${root}/host.sock"
+
+        let py = "import os,socket,sys,json\np=sys.argv[1]\nmode=sys.argv[2]\ns=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)\ns.bind(p)\nos.chmod(p,0o600)\ns.listen(1)\nc,_=s.accept()\nd=c.recv(4096).decode().strip()\nreq=json.loads(d)\nif mode=='ok': out={'jsonrpc':'2.0','id':req['id'],'result':{'hostId':'host_fx','hostLabel':'Fixture','rpcVersion':1,'leaseEpoch':3}}\nelif mode=='badid': out={'jsonrpc':'2.0','id':'wrong-id','result':{'ok':True}}\nelse: out={'jsonrpc':'2.0','id':req['id'],'error':{'code':-32003,'message':'space_denied:webflow'}}\nc.sendall((json.dumps(out)+'\\n').encode())\nc.close();s.close()\n"
+
+        // OK case
+        let cmd1 = std.sys.command("/usr/bin/python3")
+        cmd1.args = ["-c",py.clone(),sock_path.clone(),"ok"]
+        let child1 = std.sys.spawn_io(cmd1,std.sys.SpawnOptions {stdin:.Null,stdout:.Null,stderr:.Null,own_group:true,reset_sigpipe:true})?
+        defer child1.abort()
+        let deadline1 = std.sys.Clock.now()+2000000000
+        while !tunnel_socket_safe(sock_path) && std.sys.Clock.now() < deadline1 {
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        let .Some(reply1) = tunnel_rpc_call(sock_path,"req-ok","status.get","{}") else {assert false;return}
+        assert reply1.contains("\"host_fx\"")
+        let _ = child1.wait_within(2000000000)?
+        let _ = try std.sys.Fs.remove(sock_path)
+
+        // Mismatched ID must fail closed
+        let cmd2 = std.sys.command("/usr/bin/python3")
+        cmd2.args = ["-c",py.clone(),sock_path.clone(),"badid"]
+        let child2 = std.sys.spawn_io(cmd2,std.sys.SpawnOptions {stdin:.Null,stdout:.Null,stderr:.Null,own_group:true,reset_sigpipe:true})?
+        defer child2.abort()
+        let deadline2 = std.sys.Clock.now()+2000000000
+        while !tunnel_socket_safe(sock_path) && std.sys.Clock.now() < deadline2 {
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        assert tunnel_rpc_call(sock_path,"req-expected","status.get","{}").is_none()
+        let _ = child2.wait_within(2000000000)?
+        let _ = try std.sys.Fs.remove(sock_path)
+
+        // JSON-RPC error object must fail closed
+        let cmd3 = std.sys.command("/usr/bin/python3")
+        cmd3.args = ["-c",py.clone(),sock_path.clone(),"err"]
+        let child3 = std.sys.spawn_io(cmd3,std.sys.SpawnOptions {stdin:.Null,stdout:.Null,stderr:.Null,own_group:true,reset_sigpipe:true})?
+        defer child3.abort()
+        let deadline3 = std.sys.Clock.now()+2000000000
+        while !tunnel_socket_safe(sock_path) && std.sys.Clock.now() < deadline3 {
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        assert tunnel_rpc_call(sock_path,"req-err","handoff.transfer","{\"spaceId\":\"webflow\"}").is_none()
+        let _ = child3.wait_within(2000000000)?
+    }
+}

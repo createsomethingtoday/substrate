@@ -1,0 +1,43 @@
+namespace substrate
+
+fn linear_check_bytes(raw:str) -> Vec<u8> {
+    let bytes = Vec.new<u8>()
+    for b in std.bytes.of_str(raw) {bytes.push(b)}
+    move bytes
+}
+
+test "fleet linear receipt requires unique active Canon with saved Linear assignment" {
+    let bot = fleet_slack_fixture()
+    bot.name = "Canon"
+    bot.connectors = ["Linear"]
+    assert linear_check_canon([bot.clone()]) == .Some(0u64)
+    assert linear_check_canon([]).is_none()
+    assert linear_check_canon([bot.clone(),bot.clone()]).is_none()
+    bot.paused = true
+    assert linear_check_canon([bot.clone()]).is_none()
+    bot.paused = false
+    bot.connectors = ["Linear injected"]
+    assert linear_check_canon([bot.clone()]).is_none()
+    bot.connectors = ["Linear"]
+    bot.name = "canon"
+    assert linear_check_canon([bot.clone()]).is_none()
+}
+
+test "fleet linear receipt selects only first validated list ID and rejects stale or invalid mapping" {
+    let raw = preview_fixture_raw("linear")
+    let display = titles_response("linear",raw) ?? ""
+    let id = "01234567-89ab-4cde-8f01-23456789abcd"
+    assert linear_check_first(linear_check_bytes(raw),display) == .Some(id.clone())
+    assert linear_check_first(linear_check_bytes(raw),"stale").is_none()
+    let invalid = raw.replace(id,"../other")
+    assert linear_check_first(linear_check_bytes(invalid),display).is_none()
+    assert linear_check_first([],display).is_none()
+    let empty = "{\"data\":{\"viewer\":{\"assignedIssues\":{\"nodes\":[]}}}}\n200"
+    assert linear_check_first(linear_check_bytes(empty),"").is_none()
+    let two = raw.replace("}]}","},{\"id\":\"11234567-89ab-4cde-8f01-23456789abcd\",\"identifier\":\"QA-43\",\"title\":\"Second\"}]}")
+    let two_display = titles_response("linear",two) ?? ""
+    assert !two_display.is_empty()
+    assert linear_check_first(linear_check_bytes(two),two_display) == .Some(id.clone())
+    let duplicate = two.replace("11234567-89ab-4cde-8f01-23456789abcd",id)
+    assert linear_check_first(linear_check_bytes(duplicate),two_display).is_none()
+}

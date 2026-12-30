@@ -1,0 +1,124 @@
+namespace substrate
+
+test "native MCP exact capability contract refuses scope or argument expansion" {
+    assert mcp_compatible("role-context",r#"{"type":"object","properties":{},"additionalProperties":false,"required":[]}"#)
+    assert !mcp_compatible("role-context",r#"{"type":"object","properties":{},"additionalProperties":true,"required":[]}"#)
+    assert !mcp_compatible("repository-context",r#"{"type":"object","properties":{"query":{"type":"string","minLength":1,"maxLength":513}},"additionalProperties":false,"required":["query"]}"#)
+    assert mcp_tool_for("stripe") == "list_stripe_products"
+    assert mcp_tool_for("unassigned-service").is_empty()
+}
+
+test "native MCP real pipes complete reject malformed time out cancel and drop stale requests" {
+    provide {std.sys.Host,std.os.Libc} {
+        if std.sys.Env.var("SUBSTRATE_MCP_QA") != .Some("1") {return}
+        let exe = mcp_test_worker()?
+        assert mcp_check(exe) == 0
+        let pool = Vec.new<McpWorker>()
+        defer {for p in move pool {mcp_close(move p)}}
+        let s = fleet_picker_fixture()
+        s.fleet_tab = 2
+        s.fleet[0].connectors = ["MCP · role-context"]
+        assert mcp_command(exe,"repository-context",s.fleet[0],"/private").is_none()
+        assert mcp_command(exe,"stripe",s.fleet[0],"/private").is_none()
+        for mode in ["malformed","timeout","cancel","stale"] {
+            memory_action(mut s,"fleet/kata",.LocalRead("role-context"))
+            assert s.memory.lookup.pending == "role-context"
+            let .Some(cmd) = mcp_command(exe,if mode == "malformed" {mode} else {"timeout"},s.fleet[0],"") else {assert false;return}
+            assert mcp_start(mut pool,cmd,s.mcp_generation,"kata","role-context","")
+            if mode == "cancel" || mode == "stale" {
+                if mode == "cancel" {memory_action(mut s,"fleet/kata",.CancelLocal)} else {s.fleet_tab = 4}
+                mcp_step(mut pool,mut s,exe,"/private")
+                assert pool.is_empty() && s.memory.lookup.pending.is_empty() && !s.memory.share && s.memory.channels.is_empty()
+            } else {
+                loop {
+                    if mcp_poll(mut pool[0],if mode == "timeout" {50000000u64} else {3000000000u64}) is .Some(text) {
+                        assert text.is_empty()
+                        break
+                    }
+                    std.sys.Clock.sleep(std.time.millis(8))
+                }
+                mcp_stop(mut pool)
+                local_finish(mut s.memory,.None)
+                assert pool.is_empty() && !local_bound(s.memory,s.fleet[0])
+            }
+        }
+    }
+}
+
+test "native MCP sandbox returns identical verified previews for all assigned local bots" {
+    provide {std.sys.Host,std.os.Libc} {
+        if std.sys.Env.var("SUBSTRATE_MCP_QA") != .Some("1") || std.sys.Env.var("SUBSTRATE_CHECK_CONNECTOR_FILES") != .Some("1") {return}
+        let exe = mcp_test_worker()?
+        let .Some(home) = sub_user_home() else {assert false;return}
+        let .Some(s) = fleet_open("../substrate-blood-roster/.cs-fleet") else {assert false;return}
+        s.fleet_chat_enabled = true
+        s.fleet_tab = 2
+        let pool = Vec.new<McpWorker>()
+        defer {for p in move pool {mcp_close(move p)}}
+        let count = 0u64
+        let paths = local_repository(home,"README.md")
+        for i in 0..s.fleet.len() {
+            s.desk.active = i
+            let bot = s.fleet[i].clone()
+            for provider in ["role-context","repository-context"] {
+                if !local_assigned(bot,provider) {continue}
+                let expected = if provider == "role-context" {local_role("${home}/Library/Application Support/orca-dev-business-suggestions/bots",bot)} else {paths.clone()}
+                let key = "fleet/${bot.id}"
+                memory_action(mut s,key,.LocalQuery(" README.md "))
+                memory_action(mut s,key,.LocalRead(provider.clone()))
+                assert s.memory.lookup.pending == provider
+                while !s.memory.lookup.pending.is_empty() {
+                    mcp_step(mut pool,mut s,exe,home)
+                    std.sys.Clock.sleep(std.time.millis(8))
+                }
+                assert pool.is_empty() && !s.memory.share && !s.fleet_session
+                assert local_bound(s.memory,bot)
+                assert expected == .Some(s.memory.channels.clone())
+                count += 1
+            }
+        }
+        assert count == 15
+    }
+}
+
+test "native MCP paginated discovery delays reads rejects duplicates loops missing tools and schema drift" {
+    provide {std.sys.Host,std.os.Libc} {
+        if std.sys.Env.var("SUBSTRATE_MCP_QA") != .Some("1") {return}
+        let exe = mcp_test_worker()?
+        let s = fleet_picker_fixture()
+        let .Some(cmd) = mcp_command(exe,"timeout",s.fleet[0],"") else {assert false;return}
+        let pool = Vec.new<McpWorker>()
+        defer {for p in move pool {mcp_close(move p)}}
+        let start = r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"unrelated","inputSchema":{"type":"object"}}],"nextCursor":"page2"}}"#
+        let pages = [
+            r#"{"jsonrpc":"2.0","id":3,"result":{"tools":[],"nextCursor":"page2"}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"result":{"tools":[{"name":"unrelated","inputSchema":{"type":"object"}}]}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"result":{"tools":[{"name":"read_role_context","inputSchema":{"type":"object"}}]}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"result":{"tools":[]}}"#,
+            mcp_server_result("3",mcp_server_catalog("role-context"))
+        ]
+        for i in 0..pages.len() {
+            assert mcp_start(mut pool,cmd,1,"kata","role-context","")
+            pool[0].phase = .Listing
+            pool[0].id = 2
+            assert mcp_advance(mut pool[0],start)
+            assert pool[0].phase == .Listing && pool[0].id == 3
+            let allowed = i+1 == pages.len()
+            assert mcp_advance(mut pool[0],pages[i]) == allowed
+            assert (pool[0].phase == .Reading) == allowed
+            mcp_stop(mut pool)
+        }
+    }
+}
+
+// Verify the signed worker in place when requested. Never accept an arbitrary
+// command or path override from an imported connector.
+fn mcp_test_worker() -> str needs {std.sys.Env,std.sys.Fs} fails {std.sys.IoError} {
+    if std.sys.Env.var("SUBSTRATE_MCP_INSTALLED_QA") == .Some("1") {
+        let home = sub_user_home() ?? ""
+        let path = "${home}/Applications/Substrate Blood.app/Contents/MacOS/SubstrateBlood"
+        assert !home.is_empty() && std.sys.Fs.resolve(path)? == path
+        return path.clone()
+    }
+    std.sys.Fs.resolve("substrate-mcp")?
+}

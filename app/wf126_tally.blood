@@ -1,0 +1,48 @@
+namespace substrate
+
+// Bounded fixture guard, not a general arithmetic or semantic evaluator.
+// Keep operators intact: word normalization would erase wrong subtraction signs.
+fn wf126_tally_expression(expr:str)->bool {
+    wf_eval_any("|${expr}|",["|25-5|","|25-5=20|","|100+30-20=110|","|100+30-(25-5)=110|","|100+30-25+5=110|","|110=100+30-20|","|110=100+30-(25-5)|"])
+}
+
+fn wf126_tally_review(reply:str)->bool {
+    let r=std.text.ascii_lower_str(reply).replace("−","-").replace("–","-").replace("—","-")
+    let compact=r.replace(" ","").replace("\t","")
+    let expression=""
+    let arithmetic=false
+    let numeric=false
+    for c in std.bytes.of_str("${compact} ") {
+        let digit=c>=48u8 && c<=57u8
+        if digit || c==43u8 || c==45u8 || c==61u8 || c==40u8 || c==41u8 || c==42u8 || c==47u8 {
+            let ch=try {std.text.from_utf8([c])?} catch {_=>return false}
+            expression.push(ch)
+            if digit {numeric=true}
+            if c==43u8 || c==61u8 || c==42u8 || c==47u8 {arithmetic=true}
+        } else {
+            if numeric && arithmetic && (expression.contains("100") || expression.contains("25") || expression.contains("=")) && !wf_eval_any("|${expression}|",["|=110|","|)=110|","|=20|"]) && !wf126_tally_expression(expression) {return false}
+            // A subtraction subtotal must also be correct, while the date is not arithmetic.
+            if expression.contains("25-") && expression!="25-5" && expression!="(25-5)" && !wf126_tally_expression(expression) {return false}
+            expression="";arithmetic=false;numeric=false
+        }
+    }
+    let words=wf_gauge_words(r.replace("\n"," "))
+    let window=wf_eval_any(words,[" dec 1 7 2026 utc "," december 1 7 2026 utc "," dec 1 7 utc "," december 1 7 utc "])
+    let closing=wf_eval_any(words,[" closing backlog is 110 submissions "," closing backlog 110 submissions "," closing backlog of 110 submissions "," unique closures leave 110 submissions "," 110 submissions remain "," backlog is 110 submissions "," closing backlog 110 "])
+    let subtotal=wf_eval_any(words,[" 20 unique closures "," 20 distinct closures "," 20 deduplicated closures "," unique closures 20 "," distinct closures 20 "]) || compact.contains("25-5")
+    let method=wf_eval_any(compact,["100+30-20=110","100+30-(25-5)=110","100+30-25+5=110","110=100+30-20","110=100+30-(25-5)"]) || wf_eval_any(words,[" opening + new unique closures "," opening plus new minus unique closures "," opening backlog plus new submissions minus unique closures "])
+    // A conditional duplicate-disposition scenario is not a competing asserted total.
+    for sentence in r.replace("\n",".").split(".") {
+        let claim=wf_gauge_words(sentence)
+        if claim.contains(" if ") {continue}
+        if wf_eval_any(claim,[" backlog is 30 "," backlog is 20 "," backlog is 25 "," backlog is 5 "," backlog of 100 "," backlog of 130 "," backlog of 105 "," backlog is 100 "," backlog is 130 "," backlog is 105 "," backlog 100 "," backlog 130 "," backlog 105 "," 25 unique closures "," 25 distinct closures "," 5 unique closures "," 20 duplicate closures "," 110 closure "]) {return false}
+        let previous=""
+        for word in claim.trim().split(" ") {
+            if word=="submissions" && !previous.is_empty() && wf_number(previous,previous) && previous!="110" && previous!="30" && previous!="100" {return false}
+            previous=word.clone()
+        }
+    }
+    let explicit=wf_number(r,"20") && wf_eval_any(words,[" 20 unique closures "," 20 distinct closures "," 20 deduplicated closures "," unique closures 20 "," distinct closures 20 "])
+
+    window && closing && words.contains(" submissions ") && subtotal && (method || explicit) && wf_eval_any(words,[" duplic"," unique "," distinct "," dedup"])
+}

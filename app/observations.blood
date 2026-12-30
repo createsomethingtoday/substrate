@@ -1,0 +1,184 @@
+namespace substrate
+
+// This is a bounded journal projection, never a provider command or a desk
+// record. Separate types keep unfinished observations out of HistoryPart.
+const MAX_OBSERVATIONS: u64 = 12
+@derive(Copy, Eq)
+enum ToolStage { Running, Completed, Failed, Interrupted, Unverified }
+@derive(Copy, Eq)
+enum ToolEffect { Started, Progress, Settled, Added, Repeat, StatusConflict, OutputConflict, TimingConflict }
+
+struct ToolNotice {
+    call: SparseCall
+    owner: bool = false
+    explicit_empty: bool = false
+    stage: Option<ToolStage> = .None
+    started: Option<u64> = .None
+    ended: Option<u64> = .None
+}
+
+struct ToolFacts {
+    stage: ToolStage = .Running
+    owner_ended: bool = false
+    awaiting_outcome: bool = false
+    settled_at: Option<u64> = .None
+    started: Option<u64> = .None
+    ended: Option<u64> = .None
+    duration_ms: Option<u64> = .None
+    text: Vec<str> = []
+}
+
+struct TimelineStep {
+    update: ToolNotice
+    result: ToolFacts
+    effect: ToolEffect
+}
+
+struct ToolTimeline {
+    steps: Vec<TimelineStep> = []
+    index: u64 = 0
+}
+
+fn tool_notice(v: std.json.Value, saved: HistoryPart) -> Option<ToolNotice> {
+    // The complete document has already been checked for duplicate keys.
+    let .Object { keys, .. } = v else { return .None }
+    if rpc_text(v,"id") != saved.id { return .None }
+    if rpc_has(v,"ownerEnd") {
+        if keys.len() != 2 { return .None }
+        let reason = rpc_text(v,"ownerEnd")
+        let stage: ToolStage = if reason == "interrupted" { .Interrupted }
+            else if reason == "unverifiable" { .Unverified }
+            else if reason == "completed" { .Completed }
+            else { return .None }
+        return .Some(ToolNotice { call:SparseCall { id:saved.id.clone(),raw:v.encode() }, owner:true,stage:.Some(stage) })
+    }
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if key != "type" && key != "id" && key != "namespace" && key != "tool" && key != "arguments" &&
+           key != "status" && key != "success" && key != "durationMs" && key != "contentItems" &&
+           key != "startedAtMs" && key != "completedAtMs" { return .None }
+    }
+    let .Some(call) = sparse_values(v) else { return .None }
+    // Invocation identity is immutable even when output is still in progress.
+    let .Some(differences) = invocation_differences(saved,call) else { return .None }
+    if !differences.is_empty() { return .None }
+    let note = ToolNotice { call:move call }
+    if rpc_field(v,"contentItems") is .List { items } { note.explicit_empty = items.len() == 0 }
+    if rpc_has(v,"status") {
+        let status = rpc_text(v,"status")
+        if status == "inProgress" { note.stage = .Some(.Running) }
+        else if status == "completed" { note.stage = .Some(.Completed) }
+        else if status == "failed" { note.stage = .Some(.Failed) }
+        else if status == "interrupted" { note.stage = .Some(.Interrupted) }
+        else { return .None }
+    }
+    if rpc_has(v,"success") && !(rpc_field(v,"success") is .Null) {
+        let .Some(stage) = note.stage else { return .None }
+        let .Some(ok) = rpc_field(v,"success").as_bool() else { return .None }
+        if stage == .Running || ok != (stage == .Completed) { return .None }
+        note.call.success = .Some(ok)
+    }
+    for key in ["startedAtMs","completedAtMs"] {
+        if !rpc_has(v,key) { continue }
+        let .Some(ms) = rpc_field(v,key).as_u64() else { return .None }
+        if ms > 9223372036854775807u64 { return .None }
+        if key == "startedAtMs" { note.started = .Some(ms) }
+        else if ms > 0 { note.ended = .Some(ms) }
+    }
+    .Some(move note)
+}
+
+// Preserve what the turn actually reported. A completed turn leaves an
+// unfinished tool failed, even if the enclosing turn itself succeeded.
+fn notice_outcome(note: ToolNotice) -> Option<ToolStage> {
+    if note.owner && note.stage == .Some(ToolStage.Completed) { return .Some(.Failed) }
+    note.stage
+}
+
+fn terminal_conflict(before: ToolFacts, next: ToolNotice) -> Option<ToolEffect> {
+    // An interruption is stored by Orca as a failure with an ending marker.
+    // A later bare failure confirms that state without erasing the marker.
+    if notice_outcome(next) is .Some(stage) {
+        let echo = before.owner_ended && !next.owner && stage == .Failed &&
+            (before.stage == .Interrupted || before.stage == .Unverified)
+        if !before.awaiting_outcome && stage != before.stage && !echo { return .Some(.StatusConflict) }
+    }
+    if !before.text.is_empty() && next.explicit_empty { return .Some(.OutputConflict) }
+    if !before.text.is_empty() && !next.call.text.is_empty() &&
+       std.json.encode(next.call.text) != std.json.encode(before.text) { return .Some(.OutputConflict) }
+    if before.duration_ms.is_some() && next.call.duration_ms.is_some() &&
+       before.duration_ms != next.call.duration_ms { return .Some(.TimingConflict) }
+    if before.ended.is_some() && next.ended.is_some() && before.ended != next.ended { return .Some(.TimingConflict) }
+    .None
+}
+
+// Decide whether the whole update is admissible before changing any fact.
+// A rejected update stays inspectable. It cannot donate its other fields.
+fn observe_tool(mut facts: ToolFacts, next: ToolNotice, number: u64) -> ToolEffect {
+    let finished = facts.settled_at.is_some()
+    if finished {
+        if terminal_conflict(facts,next) is .Some(reason) { return reason }
+    }
+    let changed = false
+    if facts.started.is_none() && next.started.is_some() { facts.started = next.started; changed = true }
+    if facts.ended.is_none() && next.ended.is_some() { facts.ended = next.ended; changed = true }
+    if next.call.duration_ms.is_some() && facts.duration_ms != next.call.duration_ms {
+        facts.duration_ms = next.call.duration_ms
+        changed = true
+    }
+    if !next.call.text.is_empty() && std.json.encode(next.call.text) != std.json.encode(facts.text) {
+        facts.text = next.call.text.clone()
+        changed = true
+    }
+    if number == 1 { return .Started }
+    if !finished {
+        if notice_outcome(next) is .Some(stage) { facts.stage = stage }
+        // A completion timestamp closes the result even without a usable
+        // outcome. Never infer success or an interruption from the clock.
+        if facts.stage == .Running && facts.ended.is_some() {
+            facts.stage = .Unverified
+            facts.awaiting_outcome = true
+        }
+        if facts.stage != .Running {
+            facts.owner_ended = next.owner
+            facts.settled_at = .Some(number)
+            return .Settled
+        }
+    }
+    if finished && facts.awaiting_outcome {
+        if notice_outcome(next) is .Some(stage) {
+            if stage != .Running {
+                facts.stage = stage
+                facts.owner_ended = next.owner
+                facts.awaiting_outcome = false
+                changed = true
+            }
+        }
+    }
+    if !changed { .Repeat } else if finished { .Added } else { .Progress }
+}
+
+fn read_timeline(thread: str, turn: str, saved: HistoryPart, raw: str) -> Option<ToolTimeline> {
+    if raw.len() >= WIRE_LIMIT || !wire_identifier(thread) || !wire_identifier(turn) ||
+       !wire_identifier(saved.id) || !history_tool(saved) { return .None }
+    let doc = try { std.json.decode<std.json.Value>(raw)? } catch { _ => return .None }
+    if !unique_object_tree(doc) || !history_object_size(doc,4) || rpc_text(doc,"threadId") != thread ||
+       rpc_text(doc,"turnId") != turn || rpc_text(doc,"callId") != saved.id { return .None }
+    let .List { items } = rpc_field(doc,"observations") else { return .None }
+    if items.len() == 0 || items.len() > MAX_OBSERVATIONS { return .None }
+    let log = ToolTimeline { index:items.len()-1 }
+    let facts = ToolFacts {}
+    for i in 0..items.len() {
+        let .Some(update) = tool_notice(items[i],saved) else { return .None }
+        if i == 0 && (update.owner || update.stage != .Some(ToolStage.Running) || update.started.is_none() ||
+            update.ended.is_some() || update.call.tool.is_none() || update.call.input_json.is_none() ||
+            (!saved.scope.is_empty() && update.call.scope.is_none())) { return .None }
+        if facts.started.is_some() && update.started.is_some() && update.started != facts.started { return .None }
+        if update.ended is .Some(end) {
+            if facts.started is .Some(begin) { if end < begin { return .None } }
+        }
+        let effect = observe_tool(mut facts,update,i+1)
+        log.steps.push(TimelineStep { update:move update,result:facts.clone(),effect })
+    }
+    .Some(move log)
+}

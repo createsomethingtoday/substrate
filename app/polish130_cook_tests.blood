@@ -1,0 +1,171 @@
+namespace substrate
+
+test "polish 130 cook harness renders all ten flagship shots" {
+    provide { std.sys.Host, ui.WindowHost } {
+        std.sys.Fs.make_dir_all(".blood/plan/polish130")?
+
+        // R01 (1120x740): Docked agent shell mid-turn.
+        let s1 = terminal_cook_base()
+        s1.bot.stage = .Sending
+        s1.bot.completions = 0
+        s1.bot.lines = [
+            Line { id: 1, author: "", body: "Verify the OpenBot polish tests and check git status." },
+            Line { id: 2, author: s1.bot.name.clone(), body: "Running the native Blood test shard for `openbot` now — I’ll summarize any failures." }
+        ]
+        s1.console.request = "cook130-cmd"
+        s1.console.step = 2
+        s1.console.command = "blood test -k openbot"
+        s1.console.started_at = 1000000000
+        s1.observed_at = 5200000000
+        let b1 = Vec.new<u8>()
+        console_bytes(mut s1.console, mut b1, std.bytes.of_str(
+            "Compiling substrate (0.0.19)...\nRunning 14 native tests...\n\u{1b}[32m✓\u{1b}[0m openbot mid-turn queue\n\u{1b}[32m✓\u{1b}[0m openbot slash skill picker\n\u{1b}[32m✓\u{1b}[0m openbot scoped approvals\n"
+        ))
+        assert capture(s1, "plan/polish130/R01", 1120, 740)
+
+        // R02 (1120x740): Rich markdown transcript (heading, bullets, blockquote, code block, table, inline code).
+        let s2 = polish_cook_chat_state()
+        s2.bot.lines = [
+            Line { id: 1, author: "", body: "Summarize the Build 129 anti-flash architecture and show the verification table." },
+            Line { id: 2, author: s2.bot.name.clone(), body: "## Anti-Flash Terminal Architecture\n\n- **Grace window**: commands under `900ms` show only a calm inline ribbon.\n- **Docked drawer**: longer runs dock beneath visible chat with an `Expand` toggle.\n\n> Plain `Console.output` remains strictly OSC/CSI stripped so provider boundaries never drift.\n\n```blood\nfn console_docked_agent(s: State) -> bool {\n    console_should_show(s) && !s.console.request.is_empty() && !s.console.expanded\n}\n```\n\n| Surface | Mode | Status |\n| --- | --- | --- |\n| `<900ms` command | Inline ribbon | Zero flash |\n| `>=900ms` command | Docked drawer | Context visible |\n| Personal `zsh` | Full-height | ANSI 24-bit |" }
+        ]
+        assert capture(s2, "plan/polish130/R02", 1120, 740)
+
+        // R03 (1120x740): Composer with expanded Context Usage popover + mid-turn ready state.
+        let s3 = polish_cook_chat_state()
+        s3.bot.lines = [
+            Line { id: 1, author: "", body: "Check our token budget before starting the next polish chapter." },
+            Line { id: 2, author: s3.bot.name.clone(), body: "You are at 38% of the active context window with plenty of headroom for the full audit." }
+        ]
+        s3.bot.usage = ChatUsage {
+            used: 76400, window: 200000,
+            total: .Some(142800), input: .Some(61200), cached: .Some(48900),
+            output: .Some(11400), reasoning: .Some(3800)
+        }
+        s3.bot.usage_open = true
+        assert capture(s3, "plan/polish130/R03", 1120, 740)
+
+        // R04 (1120x740): Activity Inbox with Attention, Unread, Working, Draft rows.
+        let s4 = starter_fleet()
+        s4.fleet_chat_enabled = true
+        s4.daily_enabled = true
+        s4.instant_ink = true
+        s4.inbox.open = true
+        s4.parked = [
+            openbot_parked(BotChat {
+                enabled: true, at: .Some(Visit { space: 0, chat: 0 }), session: 41, route: .Codex,
+                key: s4.desk.spaces[0].entry.key.clone(), name: s4.fleet[0].name.clone(),
+                stage: .Sending, opened: true, requests: 2, read_request: "req-inbox-1",
+                host_kind: "ctx_search", host_input: "release notes"
+            }),
+            openbot_parked(BotChat {
+                enabled: true, at: .Some(Visit { space: 1, chat: 0 }), session: 42, route: .Codex,
+                key: s4.desk.spaces[1].entry.key.clone(), name: s4.fleet[1].name.clone(),
+                stage: .Completed, opened: true, requests: 3, completions: 3, draft: "Follow up on felt lighting"
+            }),
+            openbot_parked(BotChat {
+                enabled: true, at: .Some(Visit { space: 2, chat: 0 }), session: 43, route: .Codex,
+                key: s4.desk.spaces[2].entry.key.clone(), name: s4.fleet[2].name.clone(),
+                stage: .Sending, opened: true, requests: 1
+            })
+        ]
+        s4.parked[1].unread = true
+        assert capture(s4, "plan/polish130/R04", 1120, 740)
+
+        // R05 (1120x740): Home Workspace with NeedsYouStrip, WorkingNowPill & Bot Profile Skills Tab.
+        let s5 = starter_fleet()
+        s5.fleet_chat_enabled = true
+        s5.daily_enabled = true
+        s5.sidebar = true
+        s5.instant_ink = true
+        s5.fleet_tab = 1
+        s5.parked = [
+            openbot_parked(BotChat {
+                enabled: true, at: .Some(Visit { space: 0, chat: 0 }), session: 51, route: .Codex,
+                key: s5.desk.spaces[0].entry.key.clone(), name: s5.fleet[0].name.clone(),
+                stage: .Sending, opened: true, read_request: "req-home-1", host_kind: "ctx_search",
+                host_input: "release checklist"
+            }),
+            openbot_parked(BotChat {
+                enabled: true, at: .Some(Visit { space: 1, chat: 0 }), session: 52, route: .Codex,
+                key: s5.desk.spaces[1].entry.key.clone(), name: s5.fleet[1].name.clone(),
+                stage: .Sending, opened: true
+            })
+        ]
+        assert capture(s5, "plan/polish130/R05", 1120, 740)
+
+        // R06 (1120x740): Active Approval Gate card (review_action_view with Allow for this chat).
+        let s6 = openbot_test_state()
+        s6.bot.stage = .Sending
+        s6.bot.read_request = "req-approve-ctx"
+        s6.bot.host_kind = "ctx_search"
+        s6.bot.host_input = "Substrate Blood Build 129 typography, anti-flash terminal, and release sign-off notes"
+        assert capture(s6, "plan/polish130/R06", 1120, 740)
+
+        // R07 (1120x740): Automations with populated Recent Runs (completed, unread, failed).
+        let s7 = starter_fleet()
+        s7.fleet_chat_enabled = true
+        s7.daily_enabled = true
+        s7.sidebar = true
+        s7.instant_ink = true
+        s7.automations.open = true
+        s7.automations.registry.jobs = [
+            AutomationJob { id: "j1", name: "Morning release brief", bot_id: "canon", bot_name: "Canon", schedule: "0 9 * * 1-5", enabled: true, execution_mode: "read-only", last_status: "completed", total_runs: 14, last_summary: "All 1,553 native tests passed and Build 129 is notarized." },
+            AutomationJob { id: "j2", name: "Weekly design audit", bot_id: "loupe", bot_name: "Loupe", schedule: "0 10 * * 1", enabled: false, execution_mode: "read-only", last_status: "completed", total_runs: 6 },
+            AutomationJob { id: "j3", name: "Telemetry digest", bot_id: "nib", bot_name: "Nib", schedule: "0 8 * * *", enabled: true, blocked_reason: "Needs Slack connector grant", execution_mode: "read-only", last_status: "failed", total_runs: 2 }
+        ]
+        s7.automations.runs.runs = [
+            AutomationRun { run_id: "run-129", job_id: "j1", job_name: "Morning release brief", bot_name: "Canon", status: "completed", precheck_exit: 0, summary: "Verified Build 129 notarization receipt and rollback slot 28.", unread: true },
+            AutomationRun { run_id: "run-128", job_id: "j1", job_name: "Morning release brief", bot_name: "Canon", status: "completed", precheck_exit: 0, summary: "Obsidian terminal 256-color and truecolor SGR checks green.", unread: false },
+            AutomationRun { run_id: "run-127", job_id: "j1", job_name: "Morning release brief", bot_name: "Canon", status: "failed", precheck_exit: 1, summary: "Keychain locked during notarization check; retried after unlock.", unread: false }
+        ]
+        s7.automations.selected = "j1"
+        assert capture(s7, "plan/polish130/R07", 1120, 740)
+
+        // R08 (1120x740): Command Palette (Cmd+Shift+P) open over workspace.
+        let s8 = starter_fleet()
+        s8.fleet_chat_enabled = true
+        s8.daily_enabled = true
+        s8.instant_ink = true
+        s8.parked = [
+            openbot_parked(BotChat {
+                enabled: true, at: .Some(Visit { space: 0, chat: 0 }), session: 61, route: .Codex,
+                key: s8.desk.spaces[0].entry.key.clone(), name: s8.fleet[0].name.clone(),
+                stage: .Completed, opened: true, requests: 1, completions: 1
+            })
+        ]
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s8, palette_msg(s8, .Open), mut cmds)
+        assert capture(s8, "plan/polish130/R08", 1120, 740)
+
+        // R09 (1120x740): Full-height Personal Interactive Obsidian zsh with 256-color/truecolor/bg ANSI & live cwd.
+        let s9 = terminal_cook_base()
+        s9.console.cwd_display = "~/Code/create-something-monorepo"
+        let b9 = Vec.new<u8>()
+        console_bytes(mut s9.console, mut b9, std.bytes.of_str(
+            "› git status -sb\n\u{1b}[32m## main...origin/main\u{1b}[0m\n \u{1b}[33mM\u{1b}[0m terminal_session.blood\n \u{1b}[33mM\u{1b}[0m automations_view.blood\n\n› blood test -k terminal\n\u{1b}[1;32m PASS \u{1b}[0m \u{1b}[38;5;39mterminal_cook_tests.blood\u{1b}[0m  \u{1b}[48;5;236;38;2;120;220;160m 4/4 green \u{1b}[0m  142ms\n\n› "
+        ))
+        s9.console.draft = "blood check --all"
+        assert capture(s9, "plan/polish130/R09", 1120, 740)
+
+        // R10 (550x460): Compact Responsive Stress (active chat + docked agent shell).
+        let s10 = s1.clone()
+        assert capture(s10, "plan/polish130/R10", 550, 460)
+    }
+}
+
+test "polish 130 invariants approval reach copy and ANSI background rendering" {
+    // 1. Approval reach notes match the exact primary button verbs.
+    assert ob_approval_reach_note(true, "ctx_search", false).starts_with("Search CTX covers only this action")
+    assert ob_approval_reach_note(true, "turbopuffer_search", false).starts_with("Search Turbopuffer covers only this action")
+    assert ob_approval_reach_note(true, "mac_command", false).starts_with("Run command covers only this action")
+    assert ob_approval_reach_note(false, "", false, "slack").starts_with("Allow once covers only this action")
+
+    // 2. Extended ANSI background spans populate TermSpan.bg cleanly for Metal surface rendering.
+    let c = Console {}
+    let buf = Vec.new<u8>()
+    console_bytes(mut c, mut buf, std.bytes.of_str("\u{1b}[48;5;236;38;2;120;220;160m 4/4 green \u{1b}[0m"))
+    assert c.output == " 4/4 green "
+    assert c.display.lines[0].spans[0].bg == .Some(0x303030)
+    assert c.display.lines[0].spans[0].fg == 0x78dca0
+}

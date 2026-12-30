@@ -1,0 +1,53 @@
+namespace substrate
+
+// Pair validated display lines with opaque, local-only references in the same
+// response. An incomplete mapping keeps the list readable without drill-down.
+struct PreviewChoice {id:str,label:str}
+
+fn preview_choices(provider:str,bytes:Vec<u8>,display:str) -> Vec<PreviewChoice> {
+    if provider == "google" || display.is_empty() || bytes.len() > 131072 {return []}
+    try {
+        let raw = std.text.from_utf8(bytes)?
+        let slack = provider == "slack"
+        let text = if slack {slack_channels(raw)} else {titles_response(provider,raw)}
+        if text != .Some(display.clone()) {return []}
+        let data = std.json.decode<std.json.Value>(raw[0..raw.len()-4])?
+        let rows = if slack {rpc_field(data,"channels")} else if provider == "notion" {rpc_field(data,"results")}
+            else {rpc_field(rpc_field(rpc_field(rpc_field(data,"data"),"viewer"),"assignedIssues"),"nodes")}
+        let .List {items} = rows else {return []}
+        let lines = display.split("\n")
+        let offset = if slack {1u64} else {0u64}
+        if lines.len() != items.len()+offset {return []}
+        let choices = Vec.new<PreviewChoice>()
+        for i in 0..items.len() {
+            let id = rpc_text(items[i],"id")
+            if (slack && !fleet_slack_id(id,"C")) || (!slack && !profile_uuid(id)) {return []}
+            for choice in choices {if choice.id == id {return []}}
+            choices.push(PreviewChoice {id:id.clone(),label:lines[i+offset].clone()})
+        }
+        move choices
+    } catch {_ => []}
+}
+
+fn preview_member(access:ConnectorAccess,id:str) -> bool {
+    for choice in access.choices {if choice.id == id {return true}}
+    false
+}
+
+fn preview_select(mut s:State,provider:str,id:str) {
+    if s.fleet_tab != 2 || s.memory.access.removing || s.memory.access.pending.is_some() ||
+        s.memory.slack || s.memory.snapshot_provider != provider || !preview_member(s.memory.access,id) {return}
+    if s.memory.access.hosted.status == "connected" {
+        s.memory.access.selected = id.clone()
+        grant_action(mut s,provider,.Hosted(.Detail,s.rotation_generation))
+        return
+    }
+    grant_action(mut s,provider,.Detail)
+    if s.memory.access.pending == .Some(.Detail) {s.memory.access.selected = id.clone()}
+}
+
+fn preview_label(provider:str) -> str {
+    if provider == "slack" {"Preview 5 recent messages"}
+    else if provider == "linear" {"Preview issue description"}
+    else {"Preview page text"}
+}

@@ -1,0 +1,150 @@
+namespace substrate
+
+// Use Codex's supported certificate-bundle input for this isolated client.
+// Keep Keychain access denied. No custom trust path, proxy or inherited
+// environment is accepted. This is the system's public PEM file.
+fn live_ca_digest() -> str needs { std.sys.Fs } {
+    try {
+        if std.sys.Fs.resolve(LIVE_CA)? != LIVE_CA || !(std.sys.Fs.lstat(LIVE_CA)?.kind is .File) { return "" }
+        let pem = sub_artifact(LIVE_CA,1048576)?
+        if !pem.contains("-----BEGIN CERTIFICATE-----") || !pem.contains("-----END CERTIFICATE-----") ||
+            pem.contains("PRIVATE KEY") { return "" }
+        output_digest(pem)
+    } catch { _ => "" }
+}
+
+fn live_command(cli: str, root: str, home: str) -> std.sys.Command {
+    let cmd = bot_server_command(cli,root,home,true)
+    cmd.timeout_ns = LIVE_LIMIT_NS
+    move cmd
+}
+
+fn live_location() -> bool needs { std.sys.Fs, std.sys.Process } {
+    try {
+        account_roots() && std.sys.Fs.resolve(".")?.ends_with("/experiments/substrate-blood-resolver") &&
+            std.sys.Fs.resolve(std.sys.Process.self_path()?)? == std.sys.Fs.resolve("substrate")? &&
+            std.sys.Fs.lstat("substrate")?.kind is .File
+    } catch { _ => false }
+}
+
+fn live_qualified() -> bool needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    live_location() && live_contract() && inventory("verify") == 0 && inventory("verify-frames") == 0 &&
+        inventory("verify-archive") == 0 && inventory("verify-samples") == 0 && inventory("verify-live") == 0 &&
+        resolver_prior() == 0 && live_handoff() == 0 && account_handoff() == 0 && connection_handoff() == 0
+}
+
+// An offline rehearsal can only identify a qualified executable. It has no
+// environment access, receives no credential and cannot invoke live_once.
+fn live_rehearse() -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio, ui.WindowHost } {
+    try {
+        if !live_qualified() || std.sys.Fs.exists(LIVE_RECORD)? ||
+            std.sys.Fs.exists("${EVIDENCE_ROOT}/${LIVE_REHEARSAL}")? { return 2u8 }
+        let exe = std.sys.Fs.resolve("substrate")?
+        let example = live_simulate("ok",exe)
+        if example.source != .Simulation || !example.verified || !live_complete(example.trace) { return 1u8 }
+        for row in [("requirements",BotIssue.Service,0u64),("changed",.AccountChanged,0u64),
+            ("open-error",.Service,0u64),("after-tool",.Tool,1u64),("bad-exit",.None,1u64)] {
+            let (scenario,issue,count) = row
+            let r = live_simulate(scenario,exe)
+            if r.source != .Simulation || r.verified || !live_trace_valid(r.trace) ||
+                r.trace.issue != issue || r.trace.turn_requests != count || !r.trace.reaped ||
+                !r.trace.cleaned_up || r.trace.automatic_retry || !r.trace.desk_unchanged { return 1u8 }
+        }
+        let p = LiveBinding {
+            source_sha256:output_digest(sub_artifact("${EVIDENCE_ROOT}/sources.sha256",SUB_MANIFEST_MAX)?),
+            executable_sha256:account_native_digest()?,folder_sha256:output_digest(std.sys.Fs.resolve(".")?),
+            samples_sha256:output_digest(sub_artifact("${EVIDENCE_ROOT}/live-samples.sha256")?),
+            protocol_sha256:live_protocol_digest(),system_ca_sha256:live_ca_digest(),
+            qualified:bot_stamp(),example:example.trace.clone()
+        }
+        let raw = "${std.json.encode(p)}\n"
+        let digest = output_digest(raw)
+        if !live_binding_ok(p,raw,digest) || !sub_write_once(EVIDENCE_ROOT,LIVE_REHEARSAL,raw) { return 2u8 }
+        up_print("Offline rehearsal only. One matching sample and five refusal cases. No account activity.")?
+        up_print("Rehearsal SHA256 ${digest}")?
+        0u8
+    } catch { _ => 2u8 }
+}
+
+fn live_authority(digest: str) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    if !sub_digest(digest) || !live_location() { return .None }
+    try {
+        if std.sys.Fs.exists(LIVE_RECORD)? { return .None }
+        let raw = sub_artifact("${EVIDENCE_ROOT}/${LIVE_REHEARSAL}")?
+        let p = std.json.decode<LiveBinding>(raw)?
+        if !live_binding_ok(p,raw,digest) || p.folder_sha256 != output_digest(std.sys.Fs.resolve(".")?) ||
+            p.executable_sha256 != account_native_digest()? || p.system_ca_sha256 != live_ca_digest() ||
+            p.samples_sha256 != output_digest(sub_artifact("${EVIDENCE_ROOT}/live-samples.sha256")?) ||
+            p.source_sha256 != output_digest(sub_artifact("${EVIDENCE_ROOT}/sources.sha256",SUB_MANIFEST_MAX)?) ||
+            !live_qualified() { return .None }
+        let stamp = bot_stamp()
+        if !account_in_window(p.qualified,stamp,ACCOUNT_FRESH_NS) { return .None }
+        let claim = LiveReservation {binding:digest.clone(),reserved:stamp}
+        let guard = "${std.json.encode(claim)}\n"
+        if !live_reserve_at(EVIDENCE_ROOT,guard) { return .None }
+        .Some(output_digest(guard))
+    } catch { _ => .None }
+}
+
+fn live_owner(mut runner: ui.app.Runner<ui.app.Main,Msg>, mut s: State, guard: str, start: BotBudget, mut t: LiveTrace)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, ui.WindowHost } {
+    if !t.pressed || t.launched || !account_current(s) || !live_pending_at(EVIDENCE_ROOT,guard,false) {
+        t.outcome = .Reservation
+        return
+    }
+    let .Some(home) = sub_user_home() else { t.outcome = .Setup; t.issue = .Version; return }
+    try {
+        if std.sys.Fs.resolve(".")? != "${home}/Code/create-something-monorepo/experiments/substrate-blood-resolver" {
+            t.outcome = .Setup
+            return
+        }
+        let .Some(cli) = sub_cli_path(home) else { t.outcome = .Setup; t.issue = .Version; return }
+        if !sub_regular_signin(home) { t.outcome = .Setup; t.issue = .SignIn; return }
+        if bot_left(start) < 60_000_000_000 { t.outcome = .Deadline; return }
+        let root = sub_scratch()?
+        t.cleaned_up = false
+        if !sub_prepare(root) || !bot_link_signin(root,home) { t.outcome = .Setup }
+        else { live_exchange(mut runner,mut s,live_command(cli,root,home),.ExistingSignIn,guard,start,mut t) }
+        t.cleaned_up = bot_remove(root)
+        if !t.cleaned_up { t.outcome = .Cleanup }
+    } catch { _ => { t.outcome = .Setup } }
+}
+
+fn live_reserved(guard: str) -> LiveReceipt
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, ui.WindowHost } {
+    let start = bot_begin()
+    let began = bot_stamp()
+    let t = LiveTrace {cleaned_up:true}
+    let s = account_desk()
+    let before = std.json.encode(s.desk)
+    let runner = ui.app.Runner.open_headless<ui.app.Main,Msg>(.Scale1x)
+    defer runner.close()
+    runner.set_idle_wait_ms(0)
+    if !account_press(mut runner,mut s) { t.outcome = .Display }
+    else {
+        t.pressed = true
+        live_owner(mut runner,mut s,guard,start,mut t)
+        live_finish(mut runner,mut s,before,.ExistingSignIn,mut t,true)
+        if bot_left(start) == 0 && t.outcome == .Confirmed { t.outcome = .Deadline }
+    }
+    live_receipt(.ExistingSignIn,guard,began,t)
+}
+
+// The only noninteractive signed-in entry. Never reachable from the unit
+// suite, the sample commands, the renderer or a clean reproduction.
+fn live_once(digest: str) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, ui.WindowHost } {
+    let .Some(guard) = live_authority(digest) else {
+        std.sys.Stdio.eprintln("Verification unavailable or already reserved. No new connection started.")
+        return 2u8
+    }
+    let r = live_reserved(guard)
+    let data = "${std.json.encode(r)}\n"
+    if !live_trace_valid(r.trace) || !live_pending_at(EVIDENCE_ROOT,guard,r.trace.send_reserved) ||
+        !sub_write_once(LIVE_RECORD,"result.json",data) ||
+        !sub_write_once(LIVE_RECORD,"result.sha256","${output_digest(data)}\n") {
+        std.sys.Stdio.eprintln("Action consumed. Result could not be verified. Do not retry.")
+        return 3u8
+    }
+    live_report()
+}

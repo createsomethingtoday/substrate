@@ -1,0 +1,54 @@
+namespace substrate
+
+test "reply preview preserves editor focus draft and local state" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for (w,h) in [(550u64,460u64),(1120u64,740u64)] {
+            let s=fleet_picker_fixture()
+            let root=sub_scratch()?
+            defer {let _=try std.sys.Fs.remove_tree(root)}
+            fleet_enable(mut s,root)
+            s.autonomous=true
+            let scene=ui.Scene.open<Msg>(4096,w.to_f32(),h.to_f32())
+            scene.prefer(.Instant)
+            frame(mut scene,s)
+            assert click(mut scene,mut s,ui.key("fleet").child("roster").child("group").child("new-bot"))
+            let form=ui.key("custom")
+            event(mut scene,mut s,.Commit {text:"Finch"})
+            assert click(mut scene,mut s,form.child("role"))
+            event(mut scene,mut s,.Commit {text:"Review weekly notes."})
+            let tag=form.child("preview").child("identity").child("tag")
+            let old=s.service_token
+            assert click(mut scene,mut s,tag)
+            let page=ui.key("reply-demo")
+            let modes=page.child("modes")
+            assert s.custom.demo.playing && scene.focused()==modes.child("Wave")
+            let cmds=ui.Cmds.new<Msg>()
+            on(mut s,.Fleet(.Custom(old,.Save)),mut cmds)
+            assert !s.custom.pending
+            for mode in ["Glide","Pulse","Still","Wave"] {
+                assert click(mut scene,mut s,modes.child(mode))
+                assert scene.focused()==modes.child(mode)
+                for t in [0u64,80u64,270u64,465u64,705u64,880u64] {
+                    reply_demo_step(mut s,1000+t)
+                    assert capture(s,"plan/demo-${mode}-${t}",w,h)
+                }
+                assert !s.custom.demo.playing
+                let (body,ink)=demo_sample(s.custom.demo)
+                assert body=="I found three things to review." && ink.batches.is_empty()
+            }
+            assert click(mut scene,mut s,page.child("foot").child("play"))
+            assert scene.focused()==page.child("foot").child("play")
+            assert s.custom.demo.playing
+            event(mut scene,mut s,.Key {key:.Escape,mods:ui.Mods {}})
+            assert !s.custom.demo.open && !s.custom.demo.playing && scene.focused()==tag
+            assert s.custom.name=="Finch" && s.custom.role=="Review weekly notes."
+            s.instant_ink=true
+            assert click(mut scene,mut s,tag)
+            assert !s.custom.demo.playing
+            assert capture(s,"plan/demo-reduced",w,h)
+            assert click(mut scene,mut s,page.child("head").child("back"))
+            assert s.bot.requests==0 && !s.custom.pending && custom_load(root)==.Some(CustomFile {})
+        }
+    }
+}

@@ -1,0 +1,100 @@
+namespace substrate
+
+test "CTX default regular and delegated chats advertise only CTX" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let cmds = ui.Cmds.new<Msg>()
+        let s = fleet_picker_fixture()
+        s.ctx_default = true
+        on(mut s,.Fleet(.Tab(4)),mut cmds)
+        assert ctx_default_for(s)
+        assert capture(s,"plan/ctx-default",550,460)
+        assert capture(s,"plan/ctx-default",1120,740)
+        on(mut s,.Fleet(.Continue),mut cmds)
+        assert s.memory.host && s.memory.ctx_only && s.fleet_session
+        bot_test_event(mut s,.Connect)
+        assert bot_target(s) && bot_source(s.bot) == "Codex · CTX"
+        s.bot.stage = .Ready
+        s.bot.opened = true
+        s.bot.account_checked = true
+        s.bot.draft = "Use CTX for context"
+        parallel_act(mut s,.Show)
+        parallel_act(mut s,.Delegate)
+        assert worker_bound(s)
+        for chat in [s.bot.clone(),s.aside.chat.clone()] {
+            let b = chat.clone()
+            b.opened = false
+            b.account_checked = true
+            b.stage = .Starting
+            b.catalog.ready = true
+            let wire = ChatWire {phase:.Checked}
+            let .Some(open) = fleet_launch_open(mut wire,b) else {assert false;return}
+            let p = rpc_field(std.json.decode<std.json.Value>(open)?,"params")
+            assert rpc_text(p,"baseInstructions") == CTX_BASE && rpc_text(p,"developerInstructions").contains(CTX_BASE)
+            let .List {items} = rpc_field(p,"dynamicTools") else {assert false;return}
+            assert items.len() == 1 && rpc_text(items[0],"name") == "ctx_search"
+            assert wire.tool.channels == CTX_MARK
+            for name in ["mac_command","mac_screen","mac_pointer"] {
+                let cmd = "{\"tool\":\"${name}\",\"arguments\":{\"input\":\"main\"}}"
+                assert !host_matches(wire.tool,std.json.decode<std.json.Value>(cmd)?,true)
+            }
+        }
+        s.memory.ctx_only = false
+        assert !bot_target(s) && !worker_bound(s)
+    }
+}
+
+test "CTX default keeps text only and Quick ask isolated and Mac explicit" {
+    for mode in ["quick","text","mac"] {
+        let cmds = ui.Cmds.new<Msg>()
+        let s = fleet_picker_fixture()
+        s.ctx_default = true
+        on(mut s,.Fleet(.Tab(4)),mut cmds)
+        if mode == "text" {on(mut s,.Fleet(.TextOnly),mut cmds)}
+        if mode == "mac" {on(mut s,.Fleet(.Host),mut cmds)}
+        if mode == "quick" {on(mut s,.Fleet(.Quick),mut cmds)} else {on(mut s,.Fleet(.Continue),mut cmds)}
+        bot_test_event(mut s,.Connect)
+        assert bot_target(s) && !s.memory.ctx_only
+        assert s.memory.host == (mode == "mac")
+        assert s.memory.quick == (mode == "quick")
+        let .Some(c) = s.bot.fleet_context else {assert false;return}
+        if mode == "mac" {assert c.channels == HOST_MARK}
+        else {assert c.channels.is_empty() && c.provider != "host"}
+    }
+}
+
+test "CTX default desktop searches the installed index and withholds all matches from the peer" {
+    provide {std.sys.Host} {
+        if std.sys.Env.var("SUBSTRATE_HOST_PEER") != .Some("1") {return}
+        let s = fleet_picker_fixture()
+        s.ctx_default = true
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s,.Fleet(.Tab(4)),mut cmds)
+        on(mut s,.Fleet(.Continue),mut cmds)
+        bot_test_event(mut s,.Connect)
+        let pool = Vec.new<BotWorker>()
+        defer bot_shutdown(move pool)
+        let cmd = bot_fixture_command(std.sys.Fs.resolve(".blood/host-candidate")?,"host-ctx")
+        assert cmd.program == SUB_SANDBOX && cmd.args[1].contains("(deny network*)")
+        assert bot_child(mut pool,s.bot,cmd,"")
+        assert daily_wait(mut pool[0],mut s,.Checked)
+        bot_test_event(mut s,.StartChat)
+        assert daily_wait(mut pool[0],mut s,.Ready)
+        assert pool[0].wire.tool.channels == CTX_MARK
+        bot_test_send(mut s,"Use CTX for context")
+        assert fleet_wait_request(mut pool[0],mut s)
+        assert s.bot.host_kind=="ctx_search" && s.bot.host_input=="Substrate Blood"
+        let query = s.bot.read_request.clone()
+        bot_test_event(mut s,.ReadDecision(query,true))
+        let deadline = std.sys.Clock.now()+6000000000
+        while s.bot.host_output.is_empty() && !pool.is_empty() && std.sys.Clock.now()<deadline {
+            bot_step(mut pool,mut s,"",BotAccess {desktop:true})
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        assert s.bot.host_output.starts_with("Exit 0\n")
+        let share = s.bot.read_request.clone()
+        bot_test_event(mut s,.ReadDecision(share,false))
+        assert daily_wait(mut pool[0],mut s,.Completed)
+        assert pool[0].wire.tool.declined
+    }
+}

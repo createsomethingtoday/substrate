@@ -1,0 +1,86 @@
+namespace substrate
+
+test "broker host command keeps session and decision off argv and environment" {
+    let secret = "synthetic.session.jwt"
+    let ticket = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let .Some(input) = broker_input("kata","slack",2,"approve",secret,ticket) else {assert false;return}
+    let c = std.json.decode<BrokerHostCommand>(input)?
+    assert c.session == secret && c.decision == ticket && c.slot == 2
+    assert input.ends_with("\n")
+    let .Some(cmd) = broker_command("/fixture/broker") else {assert false;return}
+    assert cmd.args == ["--host"] && cmd.cwd == "/" && cmd.timeout_ns == BROKER_PIPE_LIMIT
+    assert !std.json.encode(cmd.env).contains(secret) && !std.json.encode(cmd.env).contains(ticket)
+    assert cmd.env == .Some(["PATH=/usr/bin:/bin","HOME=/var/empty","LC_ALL=C"])
+    assert broker_command("broker").is_none() && broker_command("/fixture/broker\n").is_none()
+    assert broker_input("kata","google",1,"status",secret,"").is_none()
+    assert broker_input("kata","slack",0,"status",secret,"").is_none()
+    assert broker_input("kata","slack",13,"status",secret,"").is_none()
+    assert broker_input("kata","slack",1,"unknown",secret,"").is_none()
+    assert broker_input("kata","slack",1,"status","","").is_none()
+    assert broker_input("kata","slack",1,"status",secret,ticket).is_none()
+    assert broker_input("kata","slack",1,"approve",secret,"short").is_none()
+    assert broker_input("kata\n","slack",1,"status",secret,"").is_none()
+    // JSON encoding, rather than interpolation, protects the private record.
+    let .Some(escaped) = broker_input("quoted\"owner","notion",1,"status",secret,"") else {assert false;return}
+    assert std.json.decode<BrokerHostCommand>(escaped)?.owner == "quoted\"owner"
+    let opener = broker_open_command("https://slack.com/oauth/v2/authorize?synthetic")
+    assert opener.args == ["https://slack.com/oauth/v2/authorize?synthetic"]
+    assert opener.cwd == "/" && opener.timeout_ns == 2000000000
+}
+
+// Only /bin/cat is executed. No broker, Keychain, browser, Identity, provider,
+// network or existing account data is accessed by these fixtures.
+fn broker_test_pipe(raw:str,closed:bool=true) -> SlackProbe needs {std.sys.Process,std.sys.Clock} fails {std.sys.IoError} {
+    let cmd = std.sys.command("/bin/cat")
+    cmd.cwd = "/"
+    cmd.env = .Some([])
+    let child = std.sys.spawn_io(cmd,std.sys.SpawnOptions {
+        stdin:.Pipe,stdout:.Capture,stderr:.Null,own_group:true,reset_sigpipe:true
+    })?
+    try {child.write_all(std.bytes.of_str(raw))?} catch {error => {child.abort();fail error}}
+    if closed {child.close_stdin()}
+    SlackProbe {owner:"fixture",provider:"slack",account_slot:2,listing:false,child:move child,start:std.sys.Clock.now()}
+}
+
+fn broker_test_result(mut p:SlackProbe,action:str) -> BrokerResult needs {std.sys.Process,std.sys.Clock} {
+    let deadline = std.sys.Clock.now()+3000000000
+    while std.sys.Clock.now() < deadline {
+        if broker_poll(mut p,action) is .Some(result) {return move result}
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    assert false
+    BrokerResult {status:"unavailable"}
+}
+
+test "broker synthetic pipe final record requires newline EOF bounded bytes and valid envelope" {
+    provide {std.sys.Host} {
+        let good = "${std.json.encode(BrokerResult {status:"idle"})}\n"
+        let p = broker_test_pipe(good)?
+        defer p.child.abort()
+        assert broker_test_result(mut p,"status").status == "idle" && p.data.is_empty()
+        for raw in ["", "{", "{\"status\":\"unavailable\"}", "{\"status\":\"unknown\"}\n",
+            "{\"status\":\"unavailable\"}\n{}\n", "{\"status\":\"unavailable\"}\ntrailing",
+            "{\"status\":\"authorize\",\"url\":\"https://evil.invalid/\"}\n"] {
+            let invalid = broker_test_pipe(raw)?
+            defer invalid.child.abort()
+            assert broker_test_result(mut invalid,"status").status == "unavailable"
+            assert invalid.data.is_empty() && !invalid.broker_opened
+        }
+        let auth = BrokerResult {status:"authorize",url:"https://slack.com/oauth/v2/authorize?client_id=synthetic&redirect_uri=https%3A%2F%2Fsubstrate-auth.createsomething.space%2Fcallback%2Fslack&state=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&response_type=code&scope=channels%3Aread%2Cchannels%3Ahistory"}
+        assert broker_decode(std.json.encode(auth),"slack","connect").is_some()
+        let repeat = broker_test_pipe("${std.json.encode(auth)}\n")?
+        defer repeat.child.abort()
+        repeat.broker_opened = true
+        assert broker_test_result(mut repeat,"connect").status == "unavailable" && repeat.data.is_empty()
+        let pending = broker_test_pipe("",false)?
+        defer pending.child.abort()
+        assert broker_poll(mut pending,"status").is_none()
+        pending.start = std.sys.Clock.now()+1000000000
+        assert broker_poll(mut pending,"status").is_some() && pending.data.is_empty()
+        let overflow = broker_test_pipe("",false)?
+        defer overflow.child.abort()
+        for _ in 0..BROKER_PIPE_BYTES+1 {overflow.data.push(120u8)}
+        overflow.child.close_stdin()
+        assert broker_test_result(mut overflow,"status").status == "unavailable" && overflow.data.is_empty()
+    }
+}

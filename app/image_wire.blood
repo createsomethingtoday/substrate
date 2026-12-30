@@ -1,0 +1,68 @@
+namespace substrate
+
+const CREATIVE_FRAME:u64 = 16777216
+
+// Only an inline image can justify a larger notification. Retain the
+// ordinary envelope budget for everything except its encoded bytes.
+fn image_wire_frame(w:ChatWire,raw:str,limit:u64) -> Option<std.json.Value> {
+    if raw.len()<=limit {return plan_bounded_frame(raw,limit)}
+    if !w.creative || w.phase!=.Streaming || w.image_item.is_empty() ||
+        raw.len()>CREATIVE_FRAME {return .None}
+    let frame = try {std.json.decode<std.json.Value>(raw)?} catch {_ => return .None}
+    let .Object {keys,..} = frame else {return .None}
+    if !unique_object_tree(frame) {return .None}
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if key=="method" || key=="params" {continue}
+        if key=="jsonrpc" && rpc_text(frame,key)=="2.0" {continue}
+        if key=="emittedAtMs" && rpc_field(frame,key).as_u64().is_some() {continue}
+        return .None
+    }
+    let method = rpc_text(frame,"method")
+    let params = rpc_field(frame,"params")
+    let size = 0u64
+    if method=="item/completed" {
+        let item = rpc_field(params,"item")
+        if rpc_text(item,"type")!="imageGeneration" {return .None}
+        size = rpc_text(item,"result").len()
+    } else if method=="turn/completed" {
+        let .List {items} = rpc_field(rpc_field(params,"turn"),"items") else {return .None}
+        for item in std.buf.view_of(items) {
+            if rpc_text(item,"type")=="imageGeneration" {size = rpc_text(item,"result").len()}
+        }
+    } else {return .None}
+    if raw.len()>limit+size {return .None}
+    .Some(move frame)
+}
+
+fn image_wire_snapshot(w:ChatWire,item:std.json.Value) -> bool {
+    w.creative && !w.image_result.is_empty() && rpc_text(item,"id")==w.image_item &&
+        rpc_text(item,"status")=="completed" && rpc_field(item,"failure") is .Null &&
+        rpc_field(item,"fileId") is .Null && rpc_text(item,"result")==w.image_result
+}
+
+fn image_wire_item(mut w:ChatWire,item:std.json.Value,start:bool) -> bool {
+    if !w.creative || (!w.tool.channels.is_empty() && !(w.tool.provider=="host" && w.tool.channels==HOST_MARK)) {return chat_wire_fail(mut w,.Tool)}
+    if w.phase!=.Streaming || !w.started || !w.accepted {return chat_wire_fail(mut w,.Protocol)}
+    let id = rpc_text(item,"id")
+    if !single_line(id,160) || id==w.message || w.interim.contains(id) {return chat_wire_fail(mut w,.Mismatch)}
+    let status = rpc_text(item,"status")
+    if !(rpc_field(item,"failure") is .Null) || status=="failed" {return chat_wire_fail(mut w,.TurnFailed)}
+    // File references and provider-supplied paths grant no local file access.
+    if !(rpc_field(item,"fileId") is .Null) {return chat_wire_fail(mut w,.Protocol)}
+    if start {
+        if !w.image_item.is_empty() || (status!="inProgress" && status!="in_progress" && status!="generating") ||
+            (!(rpc_field(item,"result") is .Null) && rpc_field(item,"result").as_str()!=.Some("")) {return chat_wire_fail(mut w,.Protocol)}
+        w.image_item = id.clone()
+        return true
+    }
+    if id!=w.image_item || !w.image_result.is_empty() {return chat_wire_fail(mut w,.Mismatch)}
+    let result = rpc_text(item,"result")
+    if status!="completed" || result.is_empty() || result.len()>CREATIVE_FRAME {return chat_wire_fail(mut w,.Protocol)}
+    let valid = try {
+        std.enc.base64_decode_vec_with(std.bytes.of_str(result),.Standard,.Strict)?.len()>0
+    } catch {_ => false}
+    if !valid {return chat_wire_fail(mut w,.Protocol)}
+    w.image_result = move result
+    true
+}

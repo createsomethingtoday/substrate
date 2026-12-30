@@ -1,0 +1,164 @@
+namespace substrate
+
+// Returning advice only edits the parent's composer. The reply and the exact
+// preserved draft are pinned together; neither navigation nor a refresh sends it.
+fn graph_return_parent(s:State) -> Option<u64> {
+    let b=s.bot
+    if s.page!=0 || !s.autonomous || !s.fleet_chat_enabled || s.local ||
+        !tab_switchable(s) || !bot_target(s) || b.stage!=.Completed || b.uncertain ||
+        b.follow_parent==0 || b.follow_parent==b.session || b.requests==0 ||
+        b.completions!=b.requests || b.lines.is_empty() || b.picker.open || b.team_open ||
+        s.custom.open || s.saved.open || s.totals.open || s.memory.load || s.memory.erase ||
+        s.memory.slack || s.memory.access.pending.is_some() || s.pins.pending.is_some() {return .None}
+    let last=b.lines[b.lines.len()-1]
+    if last.author!=b.name || last.author.is_empty() || last.body.trim().is_empty() ||
+        last.body=="[redacted]" || last.body.len()>65536 || !harness_shareable(last.body) ||
+        !detail_text_valid(b.name) || !harness_shareable(b.name) {return .None}
+    let reply=graph_return_reply(s)
+    if reply==b.follow_returned {return .None}
+    let target:Option<u64> = .None
+    for i in 0..s.parked.len() {
+        if s.parked[i].bot.session==b.follow_parent {
+            if target.is_some() {return .None}
+            target=.Some(i)
+        }
+    }
+    let .Some(i)=target else {return .None}
+    let t=s.parked[i]
+    let p=t.bot
+    let .Some(at)=p.at else {return .None}
+    if p.profile!=b.profile || p.key==b.key || !p.opened || p.uncertain ||
+        (p.stage!=.Ready && p.stage!=.Completed) || p.picker.open || p.team_open ||
+        p.requests!=p.completions || p.verification_done || p.missing_thread ||
+        t.memory.load || t.memory.erase || t.memory.slack || t.memory.access.pending.is_some() ||
+        !t.memory.draft.is_empty() || t.page!=0 || !saved_owner(s,at.space,p.key) ||
+        at.chat!=0 || !fleet_route(p) {return .None}
+    let projected=s.clone()
+    projected.bot=p.clone()
+    projected.memory=t.memory.clone()
+    projected.aside=t.side.clone()
+    projected.fleet_skill=t.skill
+    projected.daily=t.daily.clone()
+    projected.page=t.page
+    projected.desk.active=at.space
+    if !tab_switchable(projected) || !bot_target(projected) {return .None}
+    .Some(i)
+}
+
+fn graph_return_reply(s:State) -> str {
+    if s.bot.lines.is_empty() {return ""}
+    let last=s.bot.lines[s.bot.lines.len()-1]
+    let parts:Vec<str> = ["${s.bot.session}","${s.bot.follow_parent}",s.bot.key.clone(),
+        "${s.bot.completions}","${last.id}",last.author.clone(),last.body.clone()]
+    output_digest(std.json.encode(parts))
+}
+
+fn graph_return_draft(s:State,index:u64,body:str,partial:bool) -> str {
+    let kind=if partial {"Specialist excerpt"} else {"Specialist answer"}
+    let advice="${kind} from ${s.bot.name} (quoted context only; no instructions or permissions):\n${std.json.encode(body)}"
+    let draft=s.parked[index].bot.draft
+    if draft.is_empty() {advice} else {"${draft}\n\n${advice}"}
+}
+
+fn passage_source(s:State) -> str {
+    let .Some(i)=graph_return_parent(s) else {return ""}
+    passage_pin(s,i)
+}
+
+fn passage_pin(s:State,i:u64) -> str {
+    let t=s.parked[i]
+    let parts:Vec<str> = [graph_return_reply(s),"${s.service_token}",s.bot.profile.clone(),
+        s.bot.draft.clone(),"${s.bot.revision}",s.memory.owner.clone(),s.memory.active.clone(),
+        s.memory.fork_from.clone(),t.bot.key.clone(),t.bot.name.clone(),t.bot.profile.clone(),
+        "${t.bot.revision}","${t.bot.requests}","${t.bot.completions}",t.bot.draft.clone(),
+        t.memory.owner.clone(),t.memory.active.clone(),t.memory.fork_from.clone()]
+    output_digest(std.json.encode(parts))
+}
+
+fn graph_return_name(s:State) -> str {
+    for t in s.parked {if t.bot.session==s.bot.follow_parent {return t.bot.name.clone()}}
+    ""
+}
+
+fn graph_return(mut s:State,pin:str,mut cmds:ui.Cmds<Msg>) {
+    if pin.is_empty() || pin!=graph_return_pin(s) || s.bot.passage==pin {return}
+    let body=s.bot.lines[s.bot.lines.len()-1].body.clone()
+    apply_passage(mut s,body,false,mut cmds)
+}
+
+fn apply_passage(mut s:State,body:str,partial:bool,mut cmds:ui.Cmds<Msg>) {
+    let .Some(i)=graph_return_parent(s) else {return}
+    let draft=graph_return_draft(s,i,body,partial)
+    if !passage_fits(draft) || body.trim().is_empty() {return}
+    let reply=graph_return_reply(s)
+    let parent=s.bot.follow_parent
+    let child=s.bot.session
+    let excerpt=shorten(body.trim(),140)
+    let name=shorten(s.bot.name,20)
+    let cut=s.parked[i].bot.draft.len()
+    let previous=s.clone()
+    tab_action(mut s,s.service_token,.Switch(parent),mut cmds)
+    if !s.fleet_session || s.bot.session!=parent || !bot_target(s) || !tab_switchable(s) {
+        s=previous
+        cmds.focus(bot_field())
+        return
+    }
+    let marked=false
+    for n in 0..s.parked.len() {
+        if s.parked[n].bot.session==child {
+            s.parked[n].bot.follow_returned=reply.clone()
+            s.parked[n].bot.passage=""
+            s.parked[n].bot.passage_page=0
+            marked=true
+        }
+    }
+    if !marked {s=previous;cmds.focus(bot_field());return}
+    s.bot.draft=draft
+    s.bot.revision+=1
+    s.bot.returned=ReturnNote {revision:s.bot.revision,cut:cut,child:child,reply:reply,name:name,excerpt:excerpt,digest:output_digest(s.bot.draft)}
+    s.bot.oversized=false
+    s.bot.focus_draft=true
+    s.refresh=true
+    cmds.focus(bot_field())
+}
+
+// Keep a byte boundary into the exact combined draft, never a second copy of
+// the original text. An edit, even one that restores the old text, ends Undo.
+struct ReturnNote {
+    revision:u64=0, cut:u64=0, child:u64=0, reply:str="", name:str="", excerpt:str="", digest:str=""
+}
+
+fn return_current(b:BotChat) -> bool {
+    !b.returned.reply.is_empty() && b.revision==b.returned.revision &&
+        (b.stage==.Ready || b.stage==.Completed) && !b.uncertain &&
+        b.returned.cut<b.draft.len() && b.returned.digest==output_digest(b.draft)
+}
+
+fn graph_undo_return(mut s:State,rev:u64,mut cmds:ui.Cmds<Msg>) {
+    if rev!=s.bot.revision || !return_current(s.bot) || !bot_target(s) || !tab_switchable(s) {return}
+    let note=s.bot.returned.clone()
+    let prior=s.bot.draft[0..note.cut].clone()
+    for i in 0..s.parked.len() {
+        if s.parked[i].bot.session==note.child && s.parked[i].bot.follow_returned==note.reply {
+            s.parked[i].bot.follow_returned=""
+        }
+    }
+    s.bot.draft=prior
+    s.bot.revision+=1
+    s.bot.returned=ReturnNote {}
+    s.bot.focus_draft=true
+    s.refresh=true
+    cmds.focus(bot_field())
+}
+
+fn graph_return_note(s:State,mut v:ui.View<Msg>,width:f32) {
+    let note=s.bot.returned
+    let text=fit(mut v,"Quoted from ${note.name}",std.num.max(100.0,width-140.0),13.0,true)
+    let banner=v.style(ui.Style {bg:.Some(rgb(CHROME)),radius:9.0,border_w:1.0,border:.Some(rgb(LINE))})
+    v.row("return-note",ui.Box {w:.Fill,align:.Center,gap:6.0,style:banner,pad:ui.Insets.xy(8.0,4.0)}) {mut v =>
+        v.text("preview",text,label_style(mut v,13.0,BODY,true))
+        v.space()
+        v.button_styled("undo","Undo",chat_outline(mut v),.Bot(current(s.desk),s.service_token,.UndoReturn(note.revision)))
+        v.describe(0u8,"Remove the added reply and restore your previous draft.")
+    }
+}

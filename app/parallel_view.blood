@@ -1,0 +1,141 @@
+namespace substrate
+
+fn aside_title(a:SideChat) -> str {
+    if !a.chat.read_request.is_empty() {"Working…"}
+    else if a.chat.stage == .Completed {"Answer ready"}
+    else if a.worker && bot_busy(a.chat) {"Working…"}
+    else if a.worker {"Delegate"}
+    else if bot_busy(a.chat) {"Quick ask…"}
+    else if a.exists && a.chat.stage != .Closed {"Quick ask"} else {"Side chat"}
+}
+
+fn aside_focus(b:BotChat,automatic:bool = false) -> ui.Id {
+    let root = ui.key("aside")
+    if !automatic && !b.read_request.is_empty() {return root.child("read-actions").child("deny")}
+    if b.stage == .Ready && worker_chat(b) {return root.child("buttons").child("send")}
+    if b.stage == .Ready {return root.child("draft")}
+    if b.stage == .Closed {return root.child("buttons").child("check")}
+    if b.stage == .Checked {return root.child("buttons").child("start")}
+    root.child("top").child("back")
+}
+
+fn aside_view(s:State,mut v:ui.View<Msg>) {
+    let b = s.aside.chat
+    let session = s.bot.session
+    let epoch = s.aside.epoch
+    let stage = b.stage
+    let worker = s.aside.worker
+    let small = v.width() < 790.0 || v.height() < 600.0
+    let inset = std.num.max(if small {20.0} else {36.0},(v.width()-CHAT_COLUMN)*0.5)
+    let quiet = label_style(mut v,13.0,MUTED,false)
+    let body = v.style(ui.Style {color:.Some(rgb(BODY)),font:md_font(.Plain,CHAT_TEXT,false)})
+    let secondary = action_style(mut v,CHROME,INK,13.0,true)
+    let primary = bot_primary(mut v)
+    let back = Msg.Aside(session,epoch,.Back)
+    v.key(.Escape,ui.Mods {},back.clone())
+    v.key(.Char(106u32),ui.Mods {cmd:true},back.clone())
+    v.key(.Char(113u32),ui.Mods {cmd:true},.Quit)
+    v.key(.Char(119u32),ui.Mods {cmd:true},.Close)
+    v.col("aside",ui.Box {h:.Fill,pad:ui.Insets.xy(inset,if small {20.0} else {32.0}),gap:14.0,style:surface(mut v,PAPER,0.0)}) {mut v =>
+        v.row("top",ui.Box {align:.Center,gap:9.0}) {mut v =>
+            chat_badge(mut v,26.0)
+            v.text("title",if worker {"Delegate"} else if stage == .Closed {"Side chat"} else {"Quick ask"},label_style(mut v,17.0,INK,true))
+            v.text("route",if worker && worker_creative(s) {"Codex · Images"} else if worker && s.memory.ctx_only {"Codex · CTX"} else if worker && s.memory.host {"Codex · CTX & Mac"} else {"Codex · Default"},quiet)
+            v.space()
+            v.button_styled("back",if s.aside.confirm {"Keep"} else {"Back to chat"},secondary,back.clone())
+        }
+        let waiting = !s.bot.read_request.is_empty()
+        let progress = if waiting {if s.autonomous {"Working…"} else {"Read approval needed"}} else {bot_status(s.bot)}
+        v.row("main",ui.Box {align:.Center,gap:9.0,style:surface(mut v,CHROME,9.0),pad:ui.Insets.xy(12.0,10.0)}) {mut v =>
+            v.text("name",fit(mut v,s.bot.name,155.0,13.0,true),label_style(mut v,13.0,INK,true))
+            v.space()
+            v.text("status",progress,if waiting {label_style(mut v,13.0,ALERT,true)} else {quiet})
+        }
+        if worker && !s.autonomous && !b.read_request.is_empty() && !s.aside.confirm {
+            review_action_view(s,mut v,b,true)
+        } else {
+        v.scroll("transcript",ui.Box {h:.Fill,gap:12.0}) {mut v =>
+            if s.aside.confirm {
+                v.text("confirm",if worker {"Clear this task?"} else {"Clear Quick ask?"},label_style(mut v,16.0,INK,true))
+                v.text_box("note",if worker {"Your original draft stays in the main chat. A task already sent may still finish at OpenAI."} else {"This clears only the separate question and answer. A request already sent may still finish at the provider."},.Fill,.Hug,body)
+            } else if worker && (stage == .Closed || stage == .Connecting || stage == .Checked || bot_starting(b) || stage == .Ready) {
+                v.text_box("model",if !b.catalog.ready {"Model · selected automatically after checking your available models"} else if b.config.model.is_empty() {"Model · account default"} else {"Model · ${b.config.model}${if b.config.effort.is_empty() {""} else {" · ${b.config.effort}"}}${if !s.aside.preference.model.is_empty() {" · your selection"} else if !s.aside.recommendation.is_empty() {" · bot recommendation"} else {" · automatic"}}"},.Fill,.Hug,quiet)
+                v.text("heading","Your task",label_style(mut v,16.0,INK,true))
+                v.col("brief",ui.Box {w:.Fill,style:surface(mut v,CHROME,8.0),pad:ui.Insets.xy(12.0,10.0)}) {mut v =>
+                    v.text_box("task",s.aside.task,.Fill,.Hug,body)
+                }
+                v.text_box("scope",if worker_creative(s) {"One separate worker can generate images through your signed-in account. Generated images are saved locally. No prior history, connectors or Mac access. Your original draft stays in the main chat."} else if s.memory.ctx_only {"CTX searches run automatically and matching context is sent to OpenAI. No Mac control or prior history. Your original draft stays in the main chat."} else if s.memory.host {"CTX searches and matching context sharing are automatic. Mac permits pwd, uname -s, sw_vers and date, plus user-requested screen captures and exact pointer targets while this chat is foreground. Other actions are declined automatically. No prior history."} else {"One separate Codex response using the bot’s role and any selected skill. No history, connectors or tools. Your original draft stays in the main chat."},.Fill,.Hug,body)
+                if stage == .Closed {
+                    v.text_box("notice","Checking sign-in contacts OpenAI. You’ll review the instructions before starting.",.Fill,.Hug,quiet)
+                } else if stage == .Checked {
+                    if !b.catalog.ready {v.text_box("model-status","Checking available models…",.Fill,.Hug,quiet)}
+                    else if !daily_matches(b.catalog,b.config) {v.text_box("model-status","Your selected model or reasoning effort is unavailable for this account. Return to the main chat to change it.",.Fill,.Hug,label_style(mut v,13.0,ALERT,true))}
+                    v.text("review","Start worker shares these instructions with OpenAI",label_style(mut v,13.0,INK,true))
+                    if b.fleet_context is .Some(ctx) {v.text_box("instructions","${if worker_creative(s) {""} else if s.memory.ctx_only {CTX_BASE} else if s.memory.host {HOST_BASE} else {WORKER_BASE}}\n${ctx.instructions}",.Fill,.Hug,body)}
+                } else if stage == .Ready {
+                    v.text_box("ready","Delegate sends this exact task through your subscription. You can return to the main chat while the worker responds.",.Fill,.Hug,quiet)
+                }
+            } else if stage == .Closed || bot_before_chat(b) && stage != .Failed {
+                if stage == .Closed {
+                    v.text("worker","Delegate a task",label_style(mut v,16.0,INK,true))
+                    if worker_available(s) {
+                        v.text_box("explain","Use your current draft as a separate task with the bot’s role and any selected skill.",.Fill,.Hug,body)
+                        v.button_styled("delegate","Review draft",secondary,.Aside(session,epoch,.Delegate))
+                    } else {
+                        v.text_box("explain","Return to the main chat and type a draft to prepare a separate task.",.Fill,.Hug,quiet)
+                    }
+                    separator(mut v,"rule",false)
+                }
+                v.text("heading","Quick ask",label_style(mut v,16.0,INK,true))
+                v.text_box("scope","One temporary answer without the bot’s role, history or tools. Checking sign-in contacts OpenAI. Sending uses your subscription.",.Fill,.Hug,body)
+                if stage == .Checked {
+                    v.text("review","Start chat shares these instructions",label_style(mut v,13.0,INK,true))
+                    v.text_box("instructions","${QUICK_BASE}\n${QUICK_INSTRUCTIONS}",.Fill,.Hug,body)
+                }
+            } else {
+                if stage == .Ready {v.text_box("ready","Ask one question. Your other chat keeps running, and its messages stay separate.",.Fill,.Hug,body)}
+                if !b.lines.is_empty() {v.text_box("question",b.lines[0].body,.Fill,.Hug,label_style(mut v,14.0,INK,true))}
+                if b.first_text_ms is .Some(ms) {v.text("time","First text · ${ms} ms",quiet)}
+                if b.lines.len() > 1 {markdown_answer(mut v,b.lines[1].body,v.width()-2.0*inset-12.0,CHAT_TEXT,body)}
+                if !s.aside.confirm {bot_thinking_view(s,b,mut v,true)}
+                if b.lines.len()>1 && b.image_line==b.lines[1].id {creative_preview(mut v,s.artwork,b,v.width()-2.0*inset-12.0)}
+                if aside_copyable(s) {
+                    let label = if s.aside.copied {"Copied"} else if s.aside.copy_failed {"Retry copy"} else {"Copy answer"}
+                    v.button_styled("copy",label,secondary,.Aside(session,epoch,.Copy))
+                }
+                if stage == .Failed {
+                    v.text_box("error",bot_issue(b),.Fill,.Hug,label_style(mut v,13.0,ALERT,true))
+                    v.text_box("delivery",if b.uncertain {"Your message may have reached Codex. No retry."} else if b.requests == 0 {"No message was sent."} else {"No retry."},.Fill,.Hug,quiet)
+                }
+            }
+        }
+        if worker && !s.aside.confirm {tool_activity(s,b,mut v)}
+        if stage == .Ready && !worker && !s.aside.confirm {
+            if b.oversized {v.text("limit","Shorten your question to 4,096 bytes.",quiet)}
+            let field = field_style(mut v,CHROME,CHAT_UI,ui.FACE_REGULAR)
+            v.field("draft","Ask Codex one question",b.draft,ui.FieldSpec {style:field,h:.Fixed(43.0)},{move value => Msg.Aside(session,epoch,.Draft(move value))})
+            v.on_key(.Enter,ui.Mods {},.Aside(session,epoch,.Send(b.revision)))
+        }
+        v.row("buttons",ui.Box {align:.Center,gap:8.0}) {mut v =>
+            if s.aside.confirm {
+                v.button_styled("keep",if worker {"Keep task"} else {"Keep Quick ask"},secondary,.Aside(session,epoch,.Keep))
+                v.space()
+                v.button_styled("discard","Clear",primary,.Aside(session,epoch,.Discard))
+            } else {
+                if stage != .Closed || worker {v.button_styled("clear",if stage == .Closed {"Cancel"} else {"Clear"},secondary,.Aside(session,epoch,.Clear))}
+                v.space()
+                if stage != .Closed {v.text("state",if bot_busy(b) {local_phase(b)} else if worker && stage == .Completed {"Answer ready"} else {bot_status(b)},quiet)}
+                if stage == .Closed {v.button_styled("check",if worker {"Check sign-in"} else {"Check sign-in for Quick ask"},primary,.Aside(session,epoch,.Check))}
+                else if stage == .Checked {
+                    v.button_styled("start",if worker {"Start worker"} else {"Start chat"},if daily_can_start(b) {primary} else {secondary},.Aside(session,epoch,.Start))
+                    if !daily_can_start(b) {v.describe(ui.DISABLED,"Waiting for an available model")}
+                }
+                else if stage == .Ready {
+                    v.button_styled("send",if worker {"Delegate"} else {"Send"},if bot_can_send(b) {primary} else {secondary},.Aside(session,epoch,.Send(b.revision)))
+                    if !bot_can_send(b) {v.describe(ui.DISABLED,if worker {"Task unavailable"} else {"Type one question"})}
+                } else if stage == .Queued || stage == .Sending {v.button_styled("stop","Stop",secondary,.Aside(session,epoch,.Stop))}
+            }
+        }
+        }
+    }
+}

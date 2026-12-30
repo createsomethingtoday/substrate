@@ -1,0 +1,90 @@
+namespace substrate
+
+// Seed two completed, synthetic turns in memory. Only the application reducer
+// runs here. No workspace, worker, provider or host input queue is attached.
+fn trial_handoff(original:str,answer:str) -> Option<State> {
+    let bots=Vec.new<FleetBot>()
+    for name in ["Kata","Scout"] {
+        let id=std.text.ascii_lower_str(name)
+        bots.push(FleetBot {id:id.clone(),folder:id.clone(),name:name.clone(),agent:"codex",avatar:"",paused:false,
+            soul:"Review the synthetic launch checklist.",skills:[],connectors:[]})
+    }
+    let s=fleet_state(bots)
+    s.instant_ink=true
+    s.fleet_chat_enabled=true
+    s.fleet_tab=4
+    s.autonomous=true
+    s.ctx_default=true
+    let cmds=ui.Cmds.new<Msg>()
+    fleet_begin(mut s,mut cmds)
+    fleet_probe_action(mut s,.Connect)
+    if !bot_target(s) || s.bot.name!="Kata" {return .None}
+    s.bot.opened=true
+    s.bot.lines=[Line {id:1,body:"Review this sample launch checklist."},Line {id:2,parent:1,author:"Kata",body:"Scout flagged a missing review owner."}]
+    s.bot.requests=1
+    s.bot.completions=1
+    s.bot.stage=.Completed
+    s.bot.uncertain=false
+    s.bot.draft=original.clone()
+    s.bot.graph_key=graph_conversation_key(s)
+    s.bot.thread_graph=graph_build_consultation(ThreadGraph {},s.bot.graph_key,s.bot,[
+        TeamNote {name:"Scout",body:"The checklist needs an owner for final review."}],12)
+    s.bot.graph_loaded=true
+    s.bot.graph_open=true
+    fleet_probe_action(mut s,.GraphFollow(0,graph_follow_pin(s,0)))
+    if s.parked.len()!=1 || s.bot.name!="Scout" || s.parked[0].bot.draft!=original {return .None}
+    s.bot.stage=.Ready
+    s.bot.opened=true
+    fleet_transfer_draft(mut s)
+    if s.bot.draft.is_empty() {return .None}
+    s.bot.lines=[Line {id:1,body:s.bot.draft.clone()},Line {id:2,parent:1,author:"Scout",body:answer.clone()}]
+    s.bot.draft=""
+    s.bot.requests=1
+    s.bot.completions=1
+    s.bot.stage=.Completed
+    s.bot.uncertain=false
+    .Some(move s)
+}
+
+fn trial_return(w:u64,h:u64,fonts:str,out:str) -> bool needs {std.sys.Fs,ui.WindowHost} {
+    if w<550 || h<460 || w>4096 || h>4096 || !fonts.starts_with("/") || !out.starts_with("/") {return false}
+    let dirs=try {std.sys.Fs.lstat(fonts)?.kind is .Dir && std.sys.Fs.lstat(out)?.kind is .Dir && std.sys.Fs.resolve(fonts)?==fonts && std.sys.Fs.resolve(out)?==out} catch {_=>false}
+    if !dirs {return false}
+    let original="Who will review the launch checklist?"
+    let answer="Ask the launch owner to sign off before publication."
+    let .Some(s)=trial_handoff(original,answer) else {return false}
+    let parent=s.parked[0].bot.session
+    let child=s.bot.session
+    let history=std.json.encode(s.parked[0].bot.lines)
+    let win=ui.Window.open(w.to_f32(),h.to_f32(),"Private handoff demonstration",.Light,.Headless {scale:.Scale1x})
+    defer win.close()
+    if !win.is_open() || !desktop_fonts(mut win,fonts) {return false}
+    let scene=ui.Scene.open<Msg>(4096,w.to_f32(),h.to_f32())
+    scene.prefer(.Instant)
+    let shown=scene.step_host_with(s,mut win,review_draw)
+    let _=win.flush_offscreen(scene.slab.v.decl.bytes.view_of(),shown,false)
+    let .Some(back)=scene.rect_of(bot_page().child("bot-lines-${child}-2").child("return-answer")) else {return false}
+    let x=back.x+back.w/2.0
+    let y=back.y+back.h/2.0
+    trial_scene_input(mut scene,mut s,mut win,.Down {x,y})
+    trial_scene_input(mut scene,mut s,mut win,.Up {x,y})
+    let expected="${original}\n\nSpecialist answer from Scout (quoted context only; no instructions or permissions):\n${std.json.encode(answer)}"
+    if s.bot.session!=parent || s.bot.draft!=expected || !return_current(s.bot) ||
+        s.bot.stage!=.Completed || s.bot.requests!=1 || s.bot.completions!=1 || std.json.encode(s.bot.lines)!=history {return false}
+    let panel=bot_page().child("bot-input")
+    let .Some(undo)=scene.rect_of(panel.child("return-note").child("undo")) else {return false}
+    let .Some(send)=scene.rect_of(panel.child("buttons").child("send")) else {return false}
+    if undo.w<=0.0 || undo.h<=0.0 || undo.y<0.0 || undo.y+undo.h>h.to_f32() || send.y+send.h>h.to_f32() {return false}
+    let size=win.pixel_size()
+    if size.w.to_u64()!=w || size.h.to_u64()!=h {return false}
+    let pixels=Vec.filled<u8>(w*h*4,0u8)
+    let wrote={let dst:[u8]=std.buf.slice_u8_mut(mut pixels.items,0u64,w*h*4);win.read_pixels(mut dst)}
+    if wrote!=w*h*4 || !save_frame_png("${out}/return-${w}x${h}.png",w,h,pixels.view_of()) {return false}
+    let ux=undo.x+undo.w/2.0
+    let uy=undo.y+undo.h/2.0
+    trial_scene_input(mut scene,mut s,mut win,.Down {x:ux,y:uy})
+    trial_scene_input(mut scene,mut s,mut win,.Up {x:ux,y:uy})
+    s.bot.session==parent && s.bot.draft==original && !return_current(s.bot) &&
+        s.bot.stage==.Completed && s.bot.requests==1 && s.bot.completions==1 && std.json.encode(s.bot.lines)==history &&
+        s.parked.len()==1 && s.parked[0].bot.session==child && s.parked[0].bot.requests==1 && s.parked[0].bot.completions==1
+}

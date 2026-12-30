@@ -1,0 +1,84 @@
+namespace substrate
+
+test "setup offers explicit browser login and safe cancellation at both sizes" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for size in [(550u64,460u64),(1120u64,740u64)] {
+            let (w,h)=size
+            let s=starter_fleet()
+            s.onboarding=Onboarding {enabled:true,open:true,setup:FirstSetup {enabled:true,ready:true,bundled:true}}
+            let scene=ui.Scene.open<Msg>(4096,w.to_f32(),h.to_f32())
+            scene.prefer(.Instant)
+            frame(mut scene,s)
+            let actions=ui.key("guide").child("actions")
+            assert capture(s,"plan/setup-new",w,h)
+            assert !s.onboarding.setup.waiting && !s.profiles.adding
+            assert click(mut scene,mut s,actions.child("sign-in"))
+            assert s.onboarding.setup.waiting && !s.fleet_session
+            assert capture(s,"plan/setup-wait",w,h)
+            assert click(mut scene,mut s,actions.child("cancel-login"))
+            assert !s.onboarding.setup.waiting && s.profiles.choices.is_empty()
+            assert click(mut scene,mut s,actions.child("sign-in"))
+            setup_finish(mut s,"")
+            assert !s.onboarding.setup.waiting && !s.onboarding.setup.note.is_empty()
+            assert capture(s,"plan/setup-retry",w,h)
+            scene.invalidate();frame(mut scene,s)
+            assert click(mut scene,mut s,actions.child("sign-in"))
+            assert click(mut scene,mut s,actions.child("next"))
+            assert !s.onboarding.setup.waiting && s.onboarding.step==1 && s.bot.requests==0
+            s.onboarding.step=0
+            s.onboarding.setup=FirstSetup {enabled:true}
+            setup_action(mut s,.SignIn)
+            assert !s.onboarding.setup.waiting && capture(s,"plan/setup-missing",w,h)
+            s.onboarding.setup=FirstSetup {enabled:true,detected:true,ready:true}
+            assert capture(s,"plan/setup-existing",w,h)
+        }
+    }
+}
+
+test "setup preserves saved choices and persists only new starter aliases" {
+    provide {std.sys.Host} {
+        let root=sub_scratch()?
+        defer {let _=try std.sys.Fs.remove_tree(root)}
+        let s=starter_fleet()
+        s.onboarding=Onboarding {enabled:true,open:true,setup:FirstSetup {enabled:true,ready:true}}
+        s.profiles.aliases=["account-2"]
+        s.profiles.choices=[ProfileChoice {key:"fleet/starter-flick",alias:""}]
+        setup_finish(mut s,"account-2")
+        assert !s.profiles.dirty
+        setup_action(mut s,.SignIn)
+        setup_finish(mut s,"account-2")
+        assert s.profiles.dirty && s.profiles.choices.len()==4 && s.onboarding.setup.detected
+        profile_commit(mut s.profiles,root)
+        let p=CodexProfiles {}
+        profile_restore(mut p,root)
+        assert !p.store_failed && p.choices.len()==4
+        assert profile_for(p,"fleet/starter-flick")==""
+        assert profile_for(p,"fleet/starter-canon")=="account-2"
+    }
+}
+
+test "completed login child selects a new local profile without sending a message" {
+    provide {std.sys.Host} {
+        let home=sub_scratch()?
+        defer {let _=try std.sys.Fs.remove_tree(home)}
+        let .Some(root)=portable_root(home) else {assert false;return}
+        let .Some(slot)=fresh_account(home) else {assert false;return}
+        std.sys.write_text("${profile_folder(home)}/${slot}/.codex/auth.json","{}")?
+        let s=starter_fleet()
+        s.onboarding=Onboarding {enabled:true,open:true,setup:FirstSetup {enabled:true,ready:true}}
+        setup_action(mut s,.SignIn)
+        let child=std.sys.spawn_io(std.sys.command("/usr/bin/true"),std.sys.SpawnOptions {stdin:.Null,stdout:.Null,stderr:.Null,own_group:true,reset_sigpipe:true})?
+        let jobs=Vec.new<ProfileLogin>()
+        defer {for job in move jobs {job.child.abort()}}
+        jobs.push(ProfileLogin {child:move child,slot:slot.clone(),token:s.service_token,started:std.sys.Clock.now()})
+        while !jobs.is_empty() {
+            profile_tick(mut jobs,mut s,home)
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        assert !s.onboarding.setup.waiting && s.onboarding.setup.detected && s.bot.requests==0
+        assert profile_for(s.profiles,"fleet/starter-canon")==slot
+        profile_commit(mut s.profiles,"${root}/${STORE_DIR}")
+        assert !s.profiles.store_failed && s.profiles.revision==1
+    }
+}

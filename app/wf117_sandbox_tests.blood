@@ -1,0 +1,27 @@
+namespace substrate
+
+test "wf117 sandbox forces a single upstream page" {
+    for raw in [r#"{"published_url":"https://example.webflow.io"}"#, r#"{"published_url":"https://example.webflow.io","max_pages":1}"#, r#"{"published_url":"https://example.webflow.io","max_pages":12,"include_screenshots":false}"#] {
+        let .Ok(encoded)=wf_hub_proxy_args("template_review_run_published_site_sandbox",raw) else {assert false; return}
+        let doc=std.json.decode<std.json.Value>(encoded)?
+        assert rpc_field(doc,"max_pages").as_u64()==.Some(1u64)
+        assert rpc_text(doc,"published_url")=="https://example.webflow.io"
+    }
+}
+
+test "wf117 sandbox rejects malformed and invalid pagination" {
+    for raw in ["{", "[]", r#"{"max_pages":1,"max_pages":2}"#,r#"{"max_pages":0}"#,r#"{"max_pages":-1}"#,r#"{"max_pages":1.5}"#,r#"{"max_pages":"1"}"#,r#"{"max_pages":null}"#,r#"{"max_pages":true}"#] {
+        assert wf_hub_proxy_args("template_review_run_published_site_sandbox",raw) is .Err(_)
+    }
+}
+
+test "wf117 sandbox preserves other routes and caller options" {
+    let raw=r#"{"published_url":"https://example.webflow.io/about","max_pages":9,"include_screenshots":false,"viewports":[{"name":"desktop","width":1280,"height":720}]}"#
+    for name in ["template_review_prepare_published_site_sandbox","template_review_run_published_site_validation","template_review_health"] {
+        assert wf_hub_proxy_args(name,raw.clone())==.Ok(raw.clone())
+    }
+    let .Ok(encoded)=wf_hub_proxy_args("template_review_run_published_site_sandbox",raw) else {assert false; return}
+    let doc=std.json.decode<std.json.Value>(encoded)?
+    assert rpc_field(doc,"include_screenshots").as_bool()==.Some(false)
+    assert rpc_field(doc,"viewports").encode()==r#"[{"name":"desktop","width":1280,"height":720}]"#
+}

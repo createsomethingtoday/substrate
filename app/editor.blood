@@ -1,0 +1,60 @@
+namespace substrate
+
+fn kind_name(kind: Kind) -> str {
+    match kind { .Bot => "Bot", .Group => "Group", .Project => "Workspace" }
+}
+
+fn edit_view(s: State, mut v: ui.View<Msg>) {
+    let f = s.form
+    let title = if f.edit { "Edit" } else { "New" }
+    let kind = std.text.ascii_lower_str(kind_name(f.kind))
+    let heading = label_style(mut v, 20.0, INK, true)
+    let body = label_style(mut v, 13.0, MUTED, false)
+    let bold = label_style(mut v, 13.0, INK, true)
+    let selected = action_style(mut v, ACTIVE, INK, 13.0, true)
+    let plain = action_style(mut v, CHROME, BODY, 13.0, false)
+    let save = v.style(ui.Style {
+        bg: .Some(rgb(INK)), hover_bg: .Some(rgb(0x354658)), pressed_bg: .Some(rgb(0x425870)),
+        color: .Some(rgb(PAPER)), radius: 7.0, font: font(13.5, true), pad: ui.Insets.xy(15.0, 7.0)
+    })
+    let form_bg = v.style(ui.Style { bg: .Some(rgb(PAPER)), radius: 13.0, border: .Some(rgb(LINE)), border_w: 1.0 })
+    let base = surface(mut v, CHROME, 0.0)
+    let field = field_style(mut v, WASH, 15.0)
+    let card_h = std.num.min(v.height() - 50.0, if f.kind == .Group { 540.0 } else { 340.0 })
+    v.key(.Escape, ui.Mods {}, .CancelForm)
+    v.key(.Char(119u32), ui.Mods { cmd: true }, .CancelForm)
+    v.key(.Enter, ui.Mods { cmd: true }, .SaveForm)
+    v.col("editor", ui.Box { h: .Fill, align: .Center, justify: .Center, style: base, pad: ui.Insets { top: 16.0 } }) { mut v =>
+        v.col("form", ui.Box { w: .Fixed(464.0), h: .Fixed(card_h), style: form_bg, gap: 12.0, pad: ui.Insets.all(22.0) }) { mut v =>
+            v.text("heading", "${title} ${kind}", heading)
+            if !f.edit && f.kind != .Project {
+                v.row("type", ui.Box { gap: 6.0 }) { mut v =>
+                    v.button_box("bot", "Bot", .Fill, .Fixed(30.0), if f.kind == .Bot { selected } else { plain }, .ChooseKind(.Bot))
+                    v.button_box("group", "Group", .Fill, .Fixed(30.0), if f.kind == .Group { selected } else { plain }, .ChooseKind(.Group))
+                }
+            }
+            v.text("description", "Saved in this demo only. No agent or external service is started.", body)
+            v.field("name", "Name", f.name, ui.FieldSpec { style: field, h: .Fixed(38.0) }, { move name => Msg.Name(move name) })
+            v.on_key(.Enter, ui.Mods {}, .SaveForm)
+            if f.kind == .Group {
+                v.text("label", "Members   ·   ${f.members.len()} selected", bold)
+                v.scroll("members", ui.Box { h: .Fill, gap: 3.0 }) { mut v =>
+                    for space in s.desk.spaces {
+                        let e = space.entry
+                        if e.kind != .Bot || !e.key.starts_with("local/") { continue }
+                        let checked = f.members.contains(e.key)
+                        let marker = if checked { "✓" } else { "○" }
+                        let name = fit(mut v, e.name, 350.0, 13.0, checked)
+                        v.button_box(e.key, "${marker}    ${name}", .Fill, .Fixed(31.0), if checked { selected } else { plain }, .Member(e.key.clone()))
+                        v.describe(if checked { ui.CHECKED } else { 0u8 }, e.name)
+                    }
+                }
+            } else { v.space() }
+            if !s.notice.is_empty() { v.text("error", s.notice, label_style(mut v, 13.0, ALERT, true)) }
+            v.row("actions", ui.Box { align: .Center, gap: 8.0, justify: .End }) { mut v =>
+                v.button_styled("cancel", "Cancel", plain, .CancelForm)
+                v.button_styled("save", if f.edit { "Save changes" } else { "Create ${kind}" }, save, .SaveForm)
+            }
+        }
+    }
+}

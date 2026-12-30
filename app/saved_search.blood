@@ -1,0 +1,351 @@
+namespace substrate
+
+const SAVED_PAGE:u64 = 10
+
+@derive(Copy,Eq)
+enum SearchScope { All, Saved, Open, Skills, Memory }
+
+@derive(Copy,Eq)
+enum WorkspaceHitKind { OpenChat, Skill, MemoryRule, Automation }
+
+struct WorkspaceSearchHit {
+    kind: WorkspaceHitKind = .OpenChat
+    bot_index: Option<u64> = .None
+    session: u64 = 0
+    skill_index: u64 = 0
+    job_id: str = ""
+    title: str = ""
+    subtitle: str = ""
+    excerpt: str = ""
+}
+
+enum SavedAction {
+    Show,Back,Clear,Edit(str),Run,Page(u64),Inspect(u64),Read,Results,
+    Scope(SearchScope),BotFilter(Option<u64>),PickQuery(str),
+    OpenLiveChat(u64),OpenSkill(u64,u64),OpenMemory,OpenAutomation(str)
+}
+struct SavedSearch {
+    open:bool = false
+    query:str = ""
+    term:str = ""
+    scope:SearchScope = .All
+    bot_filter:Option<u64> = .None
+    scanning:bool = false
+    cursor:u64 = 0
+    failed:u64 = 0
+    hits:Vec<SavedHit> = []
+    page:u64 = 0
+    pending:Option<u64> = .None
+    detail:Option<u64> = .None
+    question:str = ""
+    reply:str = ""
+    note:str = ""
+}
+
+fn saved_field() -> ui.Id {ui.key("saved").child("find").child("query")}
+fn saved_button() -> ui.Id {ui.key("fleet").child("roster").child("row-saved-search").child("saved-search")}
+
+fn saved_active_term(p:SavedSearch) -> str {
+    if !p.term.is_empty() { return p.term.clone() }
+    let q = std.text.ascii_lower_str(p.query.trim())
+    if q.len() >= 2 && q.len() <= 120 { q } else { "" }
+}
+
+fn saved_bot_matches(bot_filter:Option<u64>, index:Option<u64>) -> bool {
+    let .Some(wanted) = bot_filter else { return true }
+    index == .Some(wanted)
+}
+
+fn saved_bot_index_by_name(s:State, bot_id:str, bot_name:str) -> Option<u64> {
+    for i in 0..s.fleet.len() {
+        if (!bot_id.is_empty() && s.fleet[i].id == bot_id) || (!bot_name.is_empty() && s.fleet[i].name == bot_name) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+// Instant, 100% local in-memory search across open/parked chats, bot skills & souls,
+// operator-approved workspace memory rules, and automations/runs.
+fn saved_workspace_hits(s:State, term:str, bot_filter:Option<u64>) -> Vec<WorkspaceSearchHit> {
+    let out:Vec<WorkspaceSearchHit> = []
+    if term.is_empty() || term.len() > 120 { return move out }
+
+    // 1. Open / parked chats (messages and unsent drafts).
+    for t in s.parked {
+        let b = t.bot
+        let b_idx:Option<u64> = if b.at is .Some(at) && at.space < s.fleet.len() { .Some(at.space) } else { .None }
+        if !saved_bot_matches(bot_filter, b_idx) { continue }
+        let matched = ""
+        let where_label = ""
+        if !b.draft.trim().is_empty() {
+            let ex = saved_excerpt(b.draft, term)
+            if !ex.is_empty() { matched = ex; where_label = "Draft" }
+        }
+        if matched.is_empty() {
+            let n = b.lines.len()
+            let k = n
+            while k > 0 {
+                k -= 1
+                let ex = saved_excerpt(b.lines[k].body, term)
+                if !ex.is_empty() {
+                    matched = ex
+                    where_label = if b.lines[k].author.is_empty() { "Question · Turn ${k / 2 + 1}" } else { "Reply · Turn ${k / 2 + 1}" }
+                    break
+                }
+            }
+        }
+        if matched.is_empty() {
+            let label = session_label(s, b)
+            if saved_match_span(std.text.ascii_lower_str(label), term).is_some() {
+                matched = if !b.lines.is_empty() { shorten(b.lines[b.lines.len() - 1].body.replace("\n", " "), 140) } else { "Open conversation" }
+                where_label = "Open chat"
+            }
+        }
+        if !matched.is_empty() {
+            let act = tab_activity(t)
+            let sub = if act.is_empty() { where_label.clone() } else { "${act} · ${where_label}" }
+            out.push(WorkspaceSearchHit {
+                kind: .OpenChat, bot_index: b_idx, session: b.session,
+                title: session_label(s, b), subtitle: move sub, excerpt: move matched
+            })
+        }
+    }
+
+    // 2. Operator-approved workspace memory rules.
+    for i in 0..s.workspace_memory.notes.len() {
+        let note = s.workspace_memory.notes[i]
+        let b_idx = saved_bot_index_by_name(s, "", note.saved_by)
+        if !saved_bot_matches(bot_filter, b_idx) { continue }
+        let ex = saved_excerpt(note.text, term)
+        if !ex.is_empty() {
+            let sub = if note.saved_by.is_empty() { "Local rule" } else { "via ${note.saved_by}" }
+            out.push(WorkspaceSearchHit {
+                kind: .MemoryRule, bot_index: b_idx,
+                title: "Workspace rule ${i + 1}", subtitle: move sub, excerpt: move ex
+            })
+        }
+    }
+
+    // 3. Automations & recent run summaries.
+    for j in s.automations.registry.jobs {
+        let b_idx = saved_bot_index_by_name(s, j.bot_id, j.bot_name)
+        if !saved_bot_matches(bot_filter, b_idx) { continue }
+        let hay = "${j.name} ${j.prompt} ${j.last_summary}"
+        let ex = saved_excerpt(j.prompt, term)
+        if ex.is_empty() { ex = saved_excerpt(j.last_summary, term) }
+        if ex.is_empty() && saved_match_span(std.text.ascii_lower_str(hay), term).is_some() {
+            ex = if !j.last_summary.is_empty() { j.last_summary.clone() } else if !j.prompt.is_empty() { shorten(j.prompt, 160) } else { ob_routine_sentence(j) }
+        }
+        if !ex.is_empty() {
+            out.push(WorkspaceSearchHit {
+                kind: .Automation, bot_index: b_idx, job_id: j.id.clone(),
+                title: j.name.clone(), subtitle: "${ob_schedule_sentence(j.schedule)} · ${j.bot_name}", excerpt: move ex
+            })
+        }
+    }
+
+    // 4. Bot skills & SOUL.md docs (capped cleanly at 6 hits so chats & memory stay prominent).
+    let skill_hits = 0u64
+    for i in 0..s.fleet.len() {
+        if !saved_bot_matches(bot_filter, .Some(i)) { continue }
+        let bot = s.fleet[i]
+        for j in 0..bot.skills.len() {
+            if skill_hits >= 6 { break }
+            let sk = bot.skills[j]
+            let title = ob_skill_display_name(sk)
+            let ex = saved_excerpt(sk.body, term)
+            if ex.is_empty() && saved_match_span(std.text.ascii_lower_str("${title} ${sk.path}"), term).is_some() {
+                ex = ob_skill_summary(sk)
+            }
+            if !ex.is_empty() {
+                out.push(WorkspaceSearchHit {
+                    kind: .Skill, bot_index: .Some(i), skill_index: j,
+                    title: move title, subtitle: "${bot.name} · ${sk.path}", excerpt: move ex
+                })
+                skill_hits += 1
+            }
+        }
+    }
+
+    move out
+}
+
+fn saved_filtered_archive_indices(p:SavedSearch) -> Vec<u64> {
+    let out:Vec<u64> = []
+    for i in 0..p.hits.len() {
+        if saved_bot_matches(p.bot_filter, .Some(p.hits[i].index)) {
+            out.push(i)
+        }
+    }
+    move out
+}
+
+fn saved_action(mut s:State,action:SavedAction,mut cmds:ui.Cmds<Msg>) {
+    if !s.fleet_chat_enabled || s.fleet_session || s.memory.load || s.memory.erase ||
+        s.memory.slack || s.memory.access.pending.is_some() || s.compact.open {return}
+    if action is .Results {
+        if s.saved.open || s.fleet_tab!=6 || s.memory.confirm || s.memory.failed || s.totals.open {return}
+        let .Some(previous)=s.memory.results else {return}
+        let .Some(i)=previous.detail else {return}
+        if i>=previous.hits.len() || i/SAVED_PAGE!=previous.page {return}
+        let hit=previous.hits[i]
+        if !saved_owner(s,s.desk.active,hit.key) || hit.key!=s.memory.owner || hit.id!=s.memory.selected {return}
+        s.saved=previous.clone()
+        s.saved.open=true
+        s.saved.detail=.None
+        cmds.focus(ui.key("saved").child("matches-${s.saved.page}").child("row-${i}").child("open"))
+        return
+    }
+    if action is .Show {
+        if !s.saved.open {
+            s.totals = UsageHistory {}
+            s.saved = SavedSearch {open:true}
+            cmds.focus(saved_field())
+        }
+        return
+    }
+    if action is .PickQuery(q) {
+        let trimmed = q.trim()
+        if trimmed.is_empty() || trimmed.len() > 120 { return }
+        s.totals = UsageHistory {}
+        let scope:SearchScope = if s.saved.open { s.saved.scope } else { .All }
+        let bf:Option<u64> = if s.saved.open { s.saved.bot_filter } else { .None }
+        s.saved = SavedSearch {
+            open: true, query: trimmed.clone(), term: std.text.ascii_lower_str(trimmed),
+            scope, bot_filter: bf, scanning: true
+        }
+        cmds.focus(saved_field())
+        return
+    }
+    if !s.saved.open {return}
+    if action is .Back {
+        if s.saved.detail is .Some(i) {
+            s.saved.detail = .None
+            s.saved.pending = .None
+            s.saved.question = ""
+            s.saved.reply = ""
+            cmds.focus(ui.key("saved").child("matches-${s.saved.page}").child("row-${i}").child("open"))
+        } else {
+            s.saved = SavedSearch {}
+            cmds.focus(profile_control(s,"saved-search"))
+        }
+        return
+    }
+    if s.saved.pending.is_some() {return}
+    if s.saved.detail is .Some(i) {
+        if action is .Read {s.saved.pending = .Some(i)}
+        return
+    }
+    if action is .Scope(scope) {
+        s.saved.scope = scope
+        s.saved.page = 0
+        s.refresh = true
+    } else if action is .BotFilter(bf) {
+        s.saved.bot_filter = bf
+        s.saved.page = 0
+        s.refresh = true
+    } else if action is .OpenLiveChat(session) {
+        s.saved = SavedSearch {}
+        tab_action(mut s, s.service_token, .Switch(session), mut cmds)
+    } else if action is .OpenSkill(bot_idx, sk_idx) {
+        if bot_idx < s.fleet.len() && sk_idx < s.fleet[bot_idx].skills.len() {
+            s.saved = SavedSearch {}
+            fleet_action(mut s, .Pick(bot_idx), mut cmds)
+            fleet_action(mut s, .Skill(sk_idx), mut cmds)
+        }
+    } else if action is .OpenMemory {
+        s.saved = SavedSearch {}
+        workspace_memory_action(mut s, s.service_token, .Open, mut cmds)
+    } else if action is .OpenAutomation(job_id) {
+        s.saved = SavedSearch {}
+        s.automations.selected = job_id.clone()
+        automations_action(mut s, s.service_token, .Show, mut cmds)
+    } else if action is .Clear {
+        s.saved = SavedSearch {open:true}
+        cmds.focus(saved_field())
+    } else if action is .Edit(q) {
+        let scope = s.saved.scope
+        let bf = s.saved.bot_filter
+        s.saved = SavedSearch {open:true,query:q.clone(),scope,bot_filter:bf}
+    } else if action is .Run {
+        let q = s.saved.query.trim()
+        if q.is_empty() || q.len() > 120 {
+            s.saved.note = if q.is_empty() {"Enter a word or phrase."} else {"Shorten your search to 120 bytes or less."}
+            return
+        }
+        let scope = s.saved.scope
+        let bf = s.saved.bot_filter
+        s.saved = SavedSearch {open:true,query:s.saved.query.clone(),term:std.text.ascii_lower_str(q),scope,bot_filter:bf,scanning:true}
+    } else if action is .Inspect(i) && i < s.saved.hits.len() && i/SAVED_PAGE == s.saved.page {
+        s.saved.pending = .Some(i)
+        s.saved.note = ""
+    } else if action is .Page(n) && !s.saved.hits.is_empty() && n <= (s.saved.hits.len()-1)/SAVED_PAGE {
+        s.saved.page = n
+        cmds.focus(ui.key("saved").child("matches-${n}").child("row-${n*SAVED_PAGE}").child("open"))
+    }
+}
+
+fn saved_owner(s:State,i:u64,key:str) -> bool {
+    i < s.fleet.len() && i < s.desk.spaces.len() && i < MAX_SPACES &&
+        key == "fleet/${s.fleet[i].id}" && key == s.desk.spaces[i].entry.key
+}
+
+// Revalidate the exact hit on preview and again when entering the saved reader.
+fn saved_open(mut s:State,root:str,h:SavedHit,at:u64) -> bool needs {std.sys.Fs} {
+    if !saved_owner(s,h.index,h.key) {return false}
+    let .Some(a) = archive_load(root,h.key) else {return false}
+    if a.revision != h.revision {return false}
+    for c in a.chats {
+        if c.id != h.id || h.line >= c.lines.len() {continue}
+        let first = h.line-h.line%2
+        if saved_excerpt(c.lines[h.line].body,s.saved.term) != h.excerpt {return false}
+        if s.saved.detail.is_none() {
+            s.saved.question = c.lines[first].body.clone()
+            s.saved.reply = c.lines[first+1].body.clone()
+            s.saved.detail = .Some(at)
+            return true
+        }
+        if s.saved.detail != .Some(at) || s.saved.question != c.lines[first].body || s.saved.reply != c.lines[first+1].body {return false}
+        s.desk.active = h.index
+        s.fleet_query = ""
+        s.roster_filter = .All
+        s.fleet_skill = .None
+        s.fleet_doc = 0
+        s.fleet_tab = 6
+        s.memory = FleetMemory {owner:h.key.clone(),selected:h.id.clone(),archive:a.clone()}
+        // Retain only the search results and cursor for this reader. Every
+        // reopened result still passes saved_open's archive revision check.
+        s.saved.question=""
+        s.saved.reply=""
+        s.saved.open=false
+        s.memory.results=.Some(s.saved.clone())
+        s.saved = SavedSearch {}
+        return true
+    }
+    false
+}
+
+fn saved_step(mut s:State,root:str) needs {std.sys.Fs} {
+    if !s.saved.open || s.fleet_session || !s.fleet_chat_enabled {return}
+    if s.saved.pending is .Some(at) {
+        s.refresh = true
+        s.saved.pending = .None
+        if at < s.saved.hits.len() {
+            let h = s.saved.hits[at].clone()
+            if saved_open(mut s,root,h,at) {return}
+        }
+        s.saved = SavedSearch {open:true,query:s.saved.query.clone(),note:"This chat changed or is unavailable. Search again."}
+        return
+    }
+    if !s.saved.scanning || s.saved.detail.is_some() {return}
+    s.refresh = true
+    let i = s.saved.cursor
+    if i >= s.fleet.len() || i >= MAX_SPACES {s.saved.scanning = false;return}
+    s.saved.cursor += 1
+    s.saved.scanning = s.saved.cursor < s.fleet.len()
+    let key = "fleet/${s.fleet[i].id}"
+    if !saved_owner(s,i,key) {s.saved.failed += 1;return}
+    let .Some(a) = archive_load(root,key) else {s.saved.failed += 1;return}
+    saved_lookup(mut s.saved.hits,i,a,s.saved.term)
+}

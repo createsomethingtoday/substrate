@@ -1,0 +1,94 @@
+namespace substrate
+
+fn archive_example() -> FleetArchive {
+    FleetArchive {chats:[FleetRecordChat {id:output_digest("chat"),lines:[
+        Line {id:1,body:"Question"},Line {id:2,parent:1,author:"Kata",body:"Answer"}
+    ]}]}
+}
+
+test "fleet archive rejects incomplete pairs invalid IDs duplicate chats and overflow" {
+    let a = archive_example()
+    a.key = "fleet/kata"
+    assert archive_valid(a)
+    let _ = a.chats[0].lines.pop()?
+    assert !archive_valid(a)
+    a = archive_example()
+    a.key = "fleet/kata"
+    a.chats[0].lines[1].parent = 0
+    assert !archive_valid(a)
+    a.chats[0].lines[1].parent = 1
+    a.chats[0].lines[1].root_sequence = 1
+    assert !archive_valid(a)
+    a = archive_example()
+    a.key = "fleet/kata"
+    a.chats.push(a.chats[0].clone())
+    assert !archive_valid(a)
+    a = archive_example()
+    a.key = "fleet/kata"
+    a.chats[0].id = "../other"
+    assert !archive_valid(a)
+    a = archive_example()
+    a.key = "fleet/kata"
+    a.chats[0].lines[0].body = std.text.repeat("x",FLEET_ARCHIVE_BODY+1)
+    assert !archive_valid(a)
+    a = archive_example()
+    a.key = "fleet/kata"
+    for i in 0..FLEET_ARCHIVE_CHATS {
+        let c = a.chats[0].clone()
+        c.id = output_digest("chat-${i}")
+        a.chats.push(move c)
+    }
+    assert !archive_valid(a)
+    assert !archive_key("fleet/../other") && !archive_key("local/kata")
+}
+
+test "fleet archive scratch round trip isolation and stale writer conflict" {
+    provide {std.sys.Host} {
+        let root = sub_scratch()?
+        defer {let _ = try std.sys.Fs.remove_tree(root)}
+        let data = "${root}/chats"
+        let .Some(empty) = archive_load(data,"fleet/kata") else {assert false; return}
+        assert empty.chats.is_empty() && empty.revision == 0
+        let a = archive_example()
+        assert archive_save(data,"fleet/kata",mut a)
+        assert a.revision == 1 && a.key == "fleet/kata"
+        assert (std.sys.Fs.lstat(data)?.mode & 63u16) == 0
+        let .Some(saved) = archive_load(data,"fleet/kata") else {assert false; return}
+        assert saved.chats[0].lines[1].body == "Answer"
+        let .Some(other) = archive_load(data,"fleet/bobbin") else {assert false; return}
+        assert other.chats.is_empty()
+        assert !archive_save(data,"fleet/bobbin",mut saved)
+        assert archive_save(data,"fleet/kata",mut a)
+        assert !archive_save(data,"fleet/kata",mut saved)
+        assert saved.revision == 1
+        std.sys.write_text("${data}/${archive_leaf("fleet/kata")}","{}")?
+        assert archive_load(data,"fleet/kata").is_none()
+        assert !archive_save(data,"fleet/kata",mut a)
+    }
+}
+
+test "fleet archive rejects scratch symlinks corrupt records and occupied locks" {
+    provide {std.sys.Host} {
+        let root = sub_scratch()?
+        defer {let _ = try std.sys.Fs.remove_tree(root)}
+        let data = "${root}/chats"
+        let a = archive_example()
+        assert archive_save(data,"fleet/kata",mut a)
+        let path = "${data}/${archive_leaf("fleet/kata")}"
+        let outside = "${root}/untouched"
+        std.sys.write_text(outside,"untouched")?
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.symlink(outside,path)?
+        assert archive_load(data,"fleet/kata").is_none()
+        assert !archive_save(data,"fleet/kata",mut a)
+        assert sub_artifact(outside)? == "untouched"
+        let alias = "${root}/alias"
+        std.sys.Fs.symlink(data,alias)?
+        assert archive_load(alias,"fleet/kata").is_none()
+        let b = archive_example()
+        let lock = "${data}/${archive_leaf("fleet/bobbin")}.lock"
+        std.sys.Fs.create_dir_mode(lock,448u32)?
+        assert !archive_save(data,"fleet/bobbin",mut b)
+        assert b.revision == 0
+    }
+}

@@ -1,0 +1,18 @@
+namespace substrate
+
+// Only one replay of read-only queue requests, before any HTTP response.
+// Refuse watchdog, TLS verification, response-size, local I/O and configuration failures.
+fn wf118_queue_retryable(tool_name: str, attempt: u64, curl_rc: i64, timed_out: bool, http_code: i64) -> bool {
+    if attempt != 0u64 || timed_out || http_code != 0i64 { return false }
+    if tool_name != "template_review_list_queue" && tool_name != "template_review_my_queue" { return false }
+    match curl_rc {
+        0 | 5 | 6 | 7 | 18 | 28 | 35 | 52 | 55 | 56 => true
+        _ => false
+    }
+}
+
+// A missing trailer is eligible only with wholly empty output. Partial/malformed
+// bodies and truncated captures cannot be promoted into retryable HTTP zero.
+fn wf118_queue_empty_response(raw: str) -> bool {
+    raw.is_empty() || raw == "\n000" || raw == "000"
+}

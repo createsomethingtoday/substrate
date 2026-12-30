@@ -1,0 +1,64 @@
+namespace substrate
+
+// Resolve only the exact credential previously checked by the operator. Desktop
+// grants are used while current; this read transport never renews or saves them.
+fn linear_fetch_access(raw:str,m:FleetMemory,now:i64) -> Option<str> {
+    if m.access.token_binding.is_empty() || output_digest(raw) != m.access.token_binding ||
+        !profile_uuid(m.verified) {return .None}
+    if profile_token_valid("linear",raw) {return .Some(raw.clone())}
+    let .Some(session) = drive_session(raw,"linear") else {return .None}
+    if session.permission != m.verified || drive_due(session,now) {return .None}
+    .Some(session.grant.access.clone())
+}
+
+fn linear_fetch_close(mut pool:Vec<SlackProbe>) needs {std.sys.Process} {
+    while !pool.is_empty() {
+        try {slack_close(pool.swap_remove(0)?)} catch {_ => {}}
+    }
+}
+
+// Caller supplies a fresh pool per pending invocation and cancels it on grant,
+// tab, bot or session changes. Only sanitized fresh titles leave this function.
+fn linear_fetch(mut pool:Vec<SlackProbe>,bot:FleetBot,m:FleetMemory) -> Option<str>
+    needs {FleetKeychain,std.Unsafe,std.sys.Clock,std.sys.Process} {
+    if !profile_eligible(bot,"linear") || pool.len() > 1 {
+        linear_fetch_close(mut pool)
+        return .Some("")
+    }
+    if pool.is_empty() {
+        let .Some(raw) = vault_slot_read(bot.id,"linear",m.access.linear_slot) else {return .Some("")}
+        let .Some(token) = linear_fetch_access(raw,m,std.sys.Clock.wall().ns) else {return .Some("")}
+        if !profile_pipe(mut pool,bot,"linear",token,profile_command("linear"),false) {
+            linear_fetch_close(mut pool)
+            return .Some("")
+        }
+        pool[0].prior_digest = m.access.token_binding.clone()
+        pool[0].account_slot = m.access.linear_slot
+        pool[0].drive_identity = m.verified.clone()
+        return .None
+    }
+    if pool[0].provider != "linear" || pool[0].owner != bot.id ||
+        pool[0].account_slot != m.access.linear_slot || pool[0].prior_digest != m.access.token_binding ||
+        pool[0].drive_identity != m.verified || !pool[0].detail_id.is_empty() {
+        linear_fetch_close(mut pool)
+        return .Some("")
+    }
+    let .Some(result) = slack_poll(mut pool[0],true) else {return .None}
+    let listing = pool[0].listing
+    linear_fetch_close(mut pool)
+    // Re-read after every completed request, including the identity request.
+    // A changed/deleted slot or expiring desktop session invalidates the result.
+    let .Some(current) = vault_slot_read(bot.id,"linear",m.access.linear_slot) else {return .Some("")}
+    let .Some(fresh_token) = linear_fetch_access(current,m,std.sys.Clock.wall().ns) else {return .Some("")}
+    if result.is_empty() {return .Some("")}
+    if listing {return .Some(result.clone())}
+    if result != m.verified {return .Some("")}
+    if !profile_pipe(mut pool,bot,"linear",fresh_token,titles_command("linear"),true) {
+        linear_fetch_close(mut pool)
+        return .Some("")
+    }
+    pool[0].prior_digest = m.access.token_binding.clone()
+    pool[0].account_slot = m.access.linear_slot
+    pool[0].drive_identity = m.verified.clone()
+    .None
+}

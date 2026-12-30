@@ -1,0 +1,90 @@
+namespace substrate
+
+fn background_peer_send(mut primary:Vec<BotWorker>,mut s:State,text:str) -> bool
+    needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock} {
+    bot_test_send(mut s,text)
+    let deadline = std.sys.Clock.now() + 3_000_000_000
+    while s.bot.stage == .Queued && std.sys.Clock.now() < deadline {
+        bot_step(mut primary,mut s,"",BotAccess {desktop:true})
+    }
+    s.bot.stage == .Sending && primary.len() == 1 && primary[0].wire.requests == 2
+}
+
+test "background tabs isolated sample peers finish behind another chat and on Home" {
+    provide {std.sys.Host} {
+        if std.sys.Env.var("SUBSTRATE_TABS_PEER") != .Some("1") {return}
+        let exe = std.sys.Fs.resolve("substrate-background")?
+        let root = sub_scratch()?
+        defer {let _ = try std.sys.Fs.remove_tree(root)}
+        let primary = Vec.new<BotWorker>()
+        defer bot_shutdown(move primary)
+        let parked = Vec.new<BotWorker>()
+        defer bot_shutdown(move parked)
+        let s = fleet_picker_fixture()
+        let cmds = ui.Cmds.new<Msg>()
+        assert tab_peer_start(mut primary,mut s,exe,"FIRST")
+        let first = s.bot.session
+        let first_pid = primary[0].child.pid()
+        assert background_peer_send(mut primary,mut s,"FIRST_MORE")
+        bot_test_event(mut s,.Draft("First draft"))
+        on(mut s,.Tabs(s.service_token,.Home),mut cmds)
+        tab_route(mut primary,mut parked,mut s)
+        assert !s.fleet_session && primary.is_empty() && parked.len() == 1
+        on(mut s,.Fleet(.Pick(1)),mut cmds)
+        assert tab_peer_start(mut primary,mut s,exe,"SECOND")
+        let second = s.bot.session
+        let second_pid = primary[0].child.pid()
+        assert first != second && first_pid != second_pid
+        assert background_peer_send(mut primary,mut s,"SECOND_MORE")
+        bot_test_event(mut s,.Draft("Second draft"))
+
+        // Both sends are on the wire. Only the parked pipe should advance.
+        on(mut s,.Tabs(s.service_token,.Switch(first)),mut cmds)
+        tab_route(mut primary,mut parked,mut s)
+        assert s.bot.session == first && s.bot.stage == .Sending
+        assert primary[0].child.pid() == first_pid && parked[0].child.pid() == second_pid
+        assert s.parked.len() == 1 && !s.parked[0].unread
+        let active = s.desk.active
+        let token = s.service_token
+        let lines = std.json.encode(s.bot.lines)
+        s.bot.focus_draft = false
+        let deadline = std.sys.Clock.now() + 5_000_000_000
+        while s.parked[0].bot.stage == .Sending && std.sys.Clock.now() < deadline {
+            background_step(mut parked,mut s,root)
+            assert s.fleet_session && s.desk.active == active && s.bot.session == first
+            assert s.service_token == token && !s.bot.focus_draft && s.bot.draft == "First draft"
+            std.sys.Clock.sleep(std.time.millis(8))
+        }
+        assert s.bot.stage == .Sending && std.json.encode(s.bot.lines) == lines
+        assert s.parked[0].bot.stage == .Completed && s.parked[0].unread
+        assert s.parked[0].bot.session == second && s.parked[0].bot.draft == "Second draft"
+        assert s.parked[0].bot.lines[3].body == "Sample reply — you wrote: \"SECOND_MORE\""
+
+        on(mut s,.Tabs(s.service_token,.Home),mut cmds)
+        tab_route(mut primary,mut parked,mut s)
+        assert !s.fleet_session && primary.is_empty() && parked.len() == 2
+        assert s.parked.len() == 2 && s.parked[1].bot.session == first && !s.parked[1].unread
+        let home = s.service_token
+        let end = std.sys.Clock.now() + 5_000_000_000
+        while s.parked[1].bot.stage == .Sending && std.sys.Clock.now() < end {
+            background_step(mut parked,mut s,root)
+            assert !s.fleet_session && s.service_token == home
+            std.sys.Clock.sleep(std.time.millis(8))
+        }
+        background_step(mut parked,mut s,root)
+        assert s.parked[1].bot.stage == .Completed && s.parked[1].unread && s.parked[0].unread
+        assert parked[0].wire.requests == 2 && parked[1].wire.requests == 2
+
+        on(mut s,.Tabs(s.service_token,.Switch(first)),mut cmds)
+        tab_route(mut primary,mut parked,mut s)
+        assert s.bot.session == first && primary[0].child.pid() == first_pid
+        assert s.bot.draft == "First draft" && s.bot.lines.len() == 4
+        assert s.bot.lines[3].body == "Sample reply — you wrote: \"FIRST_MORE\""
+        on(mut s,.Tabs(s.service_token,.Switch(second)),mut cmds)
+        tab_route(mut primary,mut parked,mut s)
+        assert s.bot.session == second && primary[0].child.pid() == second_pid
+        assert s.bot.draft == "Second draft" && s.bot.lines.len() == 4
+        assert s.bot.lines[3].body == "Sample reply — you wrote: \"SECOND_MORE\""
+        assert primary[0].wire.requests == 2 && parked[0].wire.requests == 2
+    }
+}

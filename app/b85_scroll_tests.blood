@@ -1,0 +1,125 @@
+namespace substrate
+
+// Same native scene and real wheel events: fresh-scene capture would hide stale offsets.
+test "b85 next suggestion opens shorter CTX source at its heading after bottom scroll and resize" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let s = team_picker_ready_fixture()
+        s.bot.stage = .Completed
+        s.bot.requests = 1
+        s.bot.completions = 1
+        s.bot.lines = [
+            Line { id: 1, author: "", body: "Approved: let's create the film: deploy to Flick" },
+            Line { id: 2, author: "Canon", body: "Creative direction is locked. Native Blood rendering capabilities still need verification before the first motion proof." }
+        ]
+        s.bot.draft = ""
+        let rev = "9b77ab30c719b0f8e0d986102bc549e859eb1e35"
+        s.bot.suggestions = BotSuggestionState {
+            session: s.bot.session, turn: s.bot.completions,
+            loading: false, requested: true, dismissed: false, why_open: false, active: 0,
+            query: "Blood rendering capabilities verification motion",
+            ctx_engine: "Blood CTX", turbo_ns: "cs-complete-${rev}",
+            items: [
+                SuggestedPrompt {
+                    id: "sug-1",
+                    text: "Verify Blood rendering constraints in experiments/canon-felt/README.md before starting the motion proof.",
+                    why: "Grounded in Turbopuffer (experiments/canon-felt/README.md) and Blood CTX history.",
+                    sources: [
+                        SuggestionSource {
+                            kind: "turbopuffer", label: "Turbopuffer",
+                            citation: "experiments/canon-felt/README.md:1-42@${rev}",
+                            excerpt: "Blood-native rendering kernels, typography, and Rattle frame timing."
+                        },
+                        SuggestionSource {
+                            kind: "blood_ctx", label: "Blood CTX",
+                            citation: "session-blood-film-01",
+                            excerpt: "Earlier Canon decision: use native Blood rendering for the 8s loop without Three.js."
+                        }
+                    ]
+                },
+                SuggestedPrompt {
+                    id: "sug-2",
+                    text: "Does this reply conflict with any decisions in CTX?",
+                    why: "Matched Blood CTX history and Blood workspace memory.",
+                    sources: [
+                        SuggestionSource {
+                            kind: "blood_ctx", label: "Blood CTX",
+                            citation: "session-blood-film-01",
+                            excerpt: "Earlier Canon decision: use native Blood rendering for the 8s loop without Three.js."
+                        }
+                    ]
+                }
+            ]
+        }
+
+
+        s.instant_ink=true
+        let win=ui.Window.open(550.0,460.0,"B85 source scroll regression",.Light,.Headless {scale:.Scale1x})
+        defer win.close()
+        assert win.is_open()
+        assert win.font(ui.FACE_USER,std.sys.Fs.resolve("fonts/OpenMono-Regular.ttf")?,0u8)
+        assert win.font(ui.FACE_USER+1u8,std.sys.Fs.resolve("fonts/OpenMono-Bold.ttf")?,0u8)
+        let scene=ui.Scene.open<Msg>(4096,550.0,460.0)
+        scene.prefer(.Instant)
+        s.portraits=cook_workspace_faces(s,mut win)
+        let rendered=scene.step_host_with(s,mut win,review_draw)
+        let _=win.flush_offscreen(scene.slab.v.decl.bytes.view_of(),rendered,false)
+        let suggestion=bot_page().child("bot-input").child("suggestion")
+        assert click(mut scene,mut s,suggestion.child("bar").child("why"))
+        rendered=scene.step_host_with(s,mut win,review_draw)
+        let _=win.flush_offscreen(scene.slab.v.decl.bytes.view_of(),rendered,false)
+        let panel=suggestion.child(suggestion_source_scroll_key(s.bot,550.0,460.0))
+        let .Some(bounds)=scene.rect_of(panel) else {assert false;return}
+        scene.input_with(mut s,.Wheel {x:bounds.x+bounds.w*0.5,y:bounds.y+bounds.h*0.5,dy:100000.0},review_draw,dispatch)
+        rendered=scene.step_host_with(s,mut win,review_draw)
+        let _=win.flush_offscreen(scene.slab.v.decl.bytes.view_of(),rendered,false)
+        assert team_scroll_save(win,".blood/plan/b85-first-source-bottom-550x460.png",550,460)
+        assert scene.scroll_of(panel)>0.0
+        assert click(mut scene,mut s,suggestion.child("bar").child("next"))
+        rendered=scene.step_host_with(s,mut win,review_draw)
+        assert s.bot.suggestions.active==1 && !s.bot.suggestions.why_open
+        assert click(mut scene,mut s,suggestion.child("bar").child("why"))
+        rendered=scene.step_host_with(s,mut win,review_draw)
+        let _=win.flush_offscreen(scene.slab.v.decl.bytes.view_of(),rendered,false)
+        assert team_scroll_save(win,".blood/plan/b85-second-ctx-open-550x460.png",550,460)
+        panel=suggestion.child(suggestion_source_scroll_key(s.bot,550.0,460.0))
+        assert native_label(scene,panel.child("reason"))=="Matched Blood CTX history and Blood workspace memory."
+        assert b85_heading_visible(scene,panel,panel.child("reason"))
+        assert team_scroll_text_visible(scene,panel,panel.child("src-0").child("head"))
+        // Closing and reopening the same suggestion must also reveal its reason.
+        scene.input_with(mut s,.Wheel {x:bounds.x+45.0,y:bounds.y+30.0,dy:300.0},review_draw,dispatch)
+        rendered=scene.step_host_with(s,mut win,review_draw)
+        assert scene.scroll_of(panel)>0.0
+        assert click(mut scene,mut s,suggestion.child("bar").child("why"))
+        rendered=scene.step_host_with(s,mut win,review_draw)
+        assert !s.bot.suggestions.why_open
+        assert click(mut scene,mut s,suggestion.child("bar").child("why"))
+        rendered=scene.step_host_with(s,mut win,review_draw)
+        panel=suggestion.child(suggestion_source_scroll_key(s.bot,550.0,460.0))
+        assert b85_heading_visible(scene,panel,panel.child("reason"))
+        scene.input_with(mut s,.Wheel {x:bounds.x+45.0,y:bounds.y+30.0,dy:300.0},review_draw,dispatch)
+        rendered=scene.step_host_with(s,mut win,review_draw)
+        assert scene.scroll_of(panel)>0.0
+        scene.input_with(mut s,.Resize {width:1120.0,height:740.0},review_draw,dispatch)
+        let wide=ui.Window.open(1120.0,740.0,"B85 resized source",.Light,.Headless {scale:.Scale1x})
+        defer wide.close()
+        assert wide.font(ui.FACE_USER,std.sys.Fs.resolve("fonts/OpenMono-Regular.ttf")?,0u8)
+        assert wide.font(ui.FACE_USER+1u8,std.sys.Fs.resolve("fonts/OpenMono-Bold.ttf")?,0u8)
+        s.portraits=cook_workspace_faces(s,mut wide)
+        scene.invalidate()
+        rendered=scene.step_host_with(s,mut wide,review_draw)
+        let _=wide.flush_offscreen(scene.slab.v.decl.bytes.view_of(),rendered,false)
+        panel=suggestion.child(suggestion_source_scroll_key(s.bot,1120.0,740.0))
+        assert team_scroll_save(wide,".blood/plan/b85-second-ctx-resize-1120x740.png",1120,740)
+        assert b85_heading_visible(scene,panel,panel.child("reason"))
+        assert team_scroll_text_visible(scene,panel,panel.child("src-0").child("head"))
+        assert s.bot.requests==1 && s.bot.completions==1 && s.bot.draft.is_empty()
+    }
+}
+
+fn b85_heading_visible(scene:ui.Scene<Msg>,viewport:ui.Id,heading:ui.Id) -> bool {
+    let .Some(v)=scene.rect_of(viewport) else {return false}
+    let .Some(t)=scene.rect_of(heading) else {return false}
+    t.w>0.0 && t.h>0.0 && t.x>=v.x && t.x+t.w<=v.x+v.w+0.5 &&
+        t.y>=v.y && t.y+t.h<=v.y+v.h+0.5
+}

@@ -1,0 +1,93 @@
+namespace substrate
+
+fn mcp_server_test_json(raw:str) -> std.json.Value {
+    try {std.json.decode<std.json.Value>(raw)?} catch {_ => .Null}
+}
+fn mcp_server_test_request(method:str,params:str = "{}") -> std.json.Value {
+    mcp_server_test_json("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":${std.json.encode(method)},\"params\":${params}}")
+}
+fn mcp_server_test_ready() -> McpServerState {
+    let state = McpServerState {}
+    let reply = mcp_server_reply("fixture",mcp_server_test_request("initialize",r#"{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"offline","version":"1"}}"#),mut state)
+    assert reply.contains("\"protocolVersion\":\"2025-06-18\"") && state.initialized && !state.ready
+    assert mcp_server_reply("fixture",mcp_server_test_json(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#),mut state).is_empty()
+    assert state.ready
+    state
+}
+
+test "native MCP server handshake gates tools and preserves JSON RPC identity" {
+    let state = McpServerState {}
+    assert mcp_server_reply("fixture",mcp_server_test_request("tools/list"),mut state).contains("Server is not initialized")
+    assert mcp_server_reply("fixture",mcp_server_test_request("initialize",r#"{"protocolVersion":"1900-01-01"}"#),mut state).contains("Unsupported initialization")
+    assert !state.initialized
+    let ready = mcp_server_test_ready()
+    let ping = mcp_server_reply("fixture",mcp_server_test_json(r#"{"jsonrpc":"2.0","id":"request-7","method":"ping"}"#),mut ready)
+    assert rpc_text(mcp_server_test_json(ping),"jsonrpc") == "2.0"
+    assert rpc_text(mcp_server_test_json(ping),"id") == "request-7"
+    assert mcp_server_reply("fixture",mcp_server_test_request("unknown"),mut ready).contains("Method not found")
+}
+
+test "native MCP server catalogs expose only scoped read only tools" {
+    for mode in ["role-context","repository-context","fixture"] {
+        let catalog = mcp_server_test_json(mcp_server_catalog(mode))
+        let .List {items} = rpc_field(catalog,"tools") else {assert false; return}
+        assert items.len() == (if mode == "fixture" {2u64} else {1u64})
+        for idx in 0..items.len() {let item = items[idx];
+            let name = rpc_text(item,"name")
+            assert (name == "read_role_context" && mode != "repository-context") || (name == "search_repository_paths" && mode != "role-context")
+            assert rpc_field(rpc_field(item,"annotations"),"readOnlyHint").as_bool() == .Some(true)
+            let schema = rpc_field(item,"inputSchema")
+            assert rpc_text(schema,"type") == "object"
+            assert rpc_field(schema,"additionalProperties").as_bool() == .Some(false)
+            let .List {items:required} = rpc_field(schema,"required") else {assert false; return}
+            assert required.len() == (if name == "read_role_context" {0u64} else {1u64})
+        }
+    }
+}
+
+test "native MCP server rejects unscoped tools and extra or malformed arguments" {
+    let role = mcp_server_test_json(r#"{"name":"read_role_context","arguments":{}}"#)
+    let paths = mcp_server_test_json(r#"{"name":"search_repository_paths","arguments":{"query":"button"}}"#)
+    assert mcp_server_call("role-context",role) == .Some("")
+    assert mcp_server_call("repository-context",paths) == .Some("button")
+    assert mcp_server_call("role-context",paths).is_none()
+    assert mcp_server_call("repository-context",role).is_none()
+    for args in [
+        r#"{"name":"read_role_context","arguments":{"path":"/private"}}"#,
+        r#"{"name":"read_role_context","arguments":null}"#,
+        r#"{"name":"search_repository_paths","arguments":{}}"#,
+        r#"{"name":"search_repository_paths","arguments":{"query":" "}}"#,
+        r#"{"name":"search_repository_paths","arguments":{"query":7}}"#,
+        r#"{"name":"search_repository_paths","arguments":{"query":"a","root":"/private"}}"#,
+        r#"{"name":"search_repository_paths","arguments":{"query":"a\nb"}}"#,
+        r#"{"name":"execute","arguments":{}}"#
+    ] {assert mcp_server_call("fixture",mcp_server_test_json(args)).is_none()}
+}
+
+test "native MCP server fixture content uses standard MCP text results" {
+    let state = mcp_server_test_ready()
+    for pair in [("read_role_context","{}","Fixture role"),("search_repository_paths",r#"{"query":"button"}"#,"Fixture paths")] {
+        let (name,args,expected) = pair
+        let params = "{\"name\":${std.json.encode(name)},\"arguments\":${args}}"
+        let reply = mcp_server_test_json(mcp_server_reply("fixture",mcp_server_test_request("tools/call",params),mut state))
+        let result = rpc_field(reply,"result")
+        assert rpc_field(result,"isError").as_bool() == .Some(false)
+        let .List {items} = rpc_field(result,"content") else {assert false; return}
+        assert items.len() == 1 && rpc_text(items[0],"type") == "text" && rpc_text(items[0],"text") == expected
+    }
+    assert mcp_server_reply("role-context",mcp_server_test_request("tools/call",r#"{"name":"read_role_context","arguments":{}}"#),mut state).contains("\"isError\":true")
+}
+
+test "native MCP server scope validates fixed identity without filesystem access" {
+    let raw = r#"{"id":"bot-1","folder":"bot-one","name":"Example","agent":"codex","soul":"Local","connectors":["MCP · role-context"]}"#
+    assert mcp_server_scope(raw,"role-context").is_some()
+    assert mcp_server_scope(raw,"repository-context").is_none()
+    assert mcp_server_scope(raw,"fixture").is_none()
+    assert mcp_server_scope(r#"{"id":"../private","folder":"bot-one","name":"Example","agent":"codex","soul":"Local","connectors":["MCP · role-context"]}"#,"role-context").is_none()
+    let state = mcp_server_test_ready()
+    for raw in [
+        r#"{"jsonrpc":"1.0","id":7,"method":"tools/call","params":{"name":"read_role_context","arguments":{}}}"#,
+        r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","extra":true,"params":{"name":"read_role_context","arguments":{}}}"#,
+        r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"read_role_context","arguments":{}},"id":8}"#
+    ] {assert mcp_server_reply("fixture",mcp_server_test_json(raw),mut state).contains("Invalid request")}
+}

@@ -1,0 +1,210 @@
+namespace substrate
+
+const DRIVE_SETUP:str = "Setup required. Save the Google Desktop client as ~/Library/Application Support/Substrate Blood/google-desktop.json with owner-only permissions (600)."
+
+// The saved grant is private to a bot and slot. No refresh or access token
+// enters State, workspace recovery, a model tool, argv or the environment.
+@derive(std.Json)
+struct DriveSession {client:str,permission:str,grant:GoogleGrant}
+@derive(std.Json)
+struct DriveExchange {provider:str,client:GoogleClient,refresh:str}
+
+fn drive_registration(raw:str) -> Option<GoogleClient> {
+    if raw.len() > 8192 {return .None}
+    let doc = try {std.json.decode<std.json.Value>(raw)?} catch {_ => return .None}
+    if !unique_object_tree(doc) || rpc_has(doc,"web") {return .None}
+    let installed = rpc_field(doc,"installed")
+    let client = GoogleClient {id:rpc_text(installed,"client_id"),secret:rpc_text(installed,"client_secret")}
+    if !google_client_valid(client) {return .None}
+    .Some(move client)
+}
+
+fn drive_client(home:str) -> Option<GoogleClient> needs {std.sys.Fs,std.os.Libc} {
+    if !mcp_source_home(home) {return .None}
+    let path = "${home}/Library/Application Support/Substrate Blood/google-desktop.json"
+    let info = try {std.sys.Fs.lstat(path)?} catch {_ => return .None}
+    if (info.mode & 63u16) != 0 {return .None}
+    let .Some(raw) = mcp_source_read(path,8192) else {return .None}
+    drive_registration(raw)
+}
+
+const LINEAR_SETUP:str = "Setup required. Save your Linear client ID in ~/Library/Application Support/Substrate Blood/linear-client-id with permissions 600. Register http://127.0.0.1:45873/oauth2callback."
+
+fn desktop_supported(provider:str) -> bool {provider == "linear" || provider == "google"}
+
+fn desktop_binding(provider:str,id:str) -> str {
+    if provider == "linear" {return output_digest("linear:${id}")}
+    output_digest(id)
+}
+
+fn desktop_client(home:str,provider:str) -> Option<GoogleClient> needs {std.sys.Fs,std.os.Libc} {
+    if provider == "google" {return drive_client(home)}
+    if provider != "linear" || !mcp_source_home(home) {return .None}
+    let path = "${home}/Library/Application Support/Substrate Blood/linear-client-id"
+    let info = try {std.sys.Fs.lstat(path)?} catch {_ => return .None}
+    if (info.mode & 63u16) != 0 {return .None}
+    let .Some(raw) = mcp_source_read(path,256) else {return .None}
+    let client = GoogleClient {id:raw.trim().clone(),secret:""}
+    if !linear_client_valid(client) {return .None}
+    .Some(move client)
+}
+
+fn drive_session(raw:str,provider:str = "google") -> Option<DriveSession> {
+    if !vault_token_valid(raw) || !raw.starts_with("{") {return .None}
+    let session = try {std.json.decode<DriveSession>(raw)?} catch {_ => return .None}
+    let valid = if provider == "linear" {profile_uuid(session.permission) && linear_access_valid(session.grant.access)} else {provider == "google" && fleet_google_id(session.permission) && fleet_google_token_valid(session.grant.access)}
+    if std.json.encode(session) != raw || !valid ||
+        !sub_digest(session.client) ||
+        !(if provider == "linear" {linear_refresh_valid(session.grant.refresh)} else {google_refresh_valid(session.grant.refresh)}) || session.grant.expires <= 0 {return .None}
+    .Some(move session)
+}
+
+fn drive_due(session:DriveSession,now:i64) -> bool {
+    session.grant.expires <= now+120000000000
+}
+
+// A dedicated child owns the browser callback, exchange and identity check.
+// Private stdin is one bounded request. Only a verified session reaches stdout.
+fn drive_worker() -> u8 needs {std.sys.Stdio,std.sys.Net,std.sys.Process,std.sys.Clock,std.sys.Fs,std.os.Libc,std.Unsafe} {
+    let request = try {std.json.decode<DriveExchange>(plan_line()?)?} catch {_ => return 2}
+    let linear = request.provider == "linear"
+    if !desktop_supported(request.provider) || !(if linear {linear_client_valid(request.client)} else {google_client_valid(request.client)}) {return 2}
+    let grant = if request.refresh.is_empty() {
+        let .Some(code) = desktop_authorize(request.client.id,linear) else {return 3}
+        if linear {linear_exchange(request.client,code)} else {google_exchange(request.client,code)}
+    } else {
+        if !google_refresh_valid(request.refresh) {return 2}
+        if linear {linear_renew(request.client,request.refresh)} else {google_renew(request.client,request.refresh)}
+    }
+    let .Some(tokens) = grant else {return 4}
+    let verified = if linear {linear_identity(tokens.access)} else {google_identity(tokens.access)}
+    let .Some(permission) = verified else {return 5}
+    let session = DriveSession {client:desktop_binding(request.provider,request.client.id),permission,grant:tokens}
+    let encoded = std.json.encode(session)
+    if drive_session(encoded,request.provider).is_none() {return 6}
+    try {std.sys.Stdio.write_out(std.bytes.of_str(encoded))?;0u8} catch {_ => 7u8}
+}
+
+fn drive_command(exe:str,home:str) -> std.sys.Command {
+    let cmd = std.sys.command(exe)
+    cmd.cwd = "/"
+    cmd.env = .Some(["HOME=${home}",SUB_PATH,"LC_ALL=C"])
+    cmd.args = ["--drive-exchange"]
+    cmd.timeout_ns = 150000000000
+    move cmd
+}
+
+fn drive_launch(mut pool:Vec<SlackProbe>,mut s:State,home:str,old:str,refresh:str,identity:str)
+    -> str needs {std.sys.Fs,std.sys.Process,std.sys.Clock,std.os.Libc} {
+    let a = s.memory.access
+    if !pool.is_empty() || !grant_valid(s,a.provider,a.owner) {return "Check the selected account slot."}
+    let .Some(client) = desktop_client(home,a.provider) else {return if a.provider == "linear" {LINEAR_SETUP} else {DRIVE_SETUP}}
+    let digest = if old.is_empty() {""} else {output_digest(old)}
+    if !a.previous_binding.is_empty() && a.previous_binding != digest {return "Saved account changed. Check it again."}
+    if !refresh.is_empty() {
+        let .Some(session) = drive_session(old,a.provider) else {return "Sign in again."}
+        if session.client != desktop_binding(a.provider,client.id) || session.permission != identity {return "Client registration changed. Sign in again."}
+    }
+    let request = std.json.encode(DriveExchange {provider:a.provider.clone(),client:client.clone(),refresh:refresh.clone()})
+    try {
+        let exe = std.sys.Process.self_path()?
+        let child = std.sys.spawn_io(drive_command(exe,home),std.sys.SpawnOptions {stdin:.Pipe,stdout:.Capture,stderr:.Null,own_group:true,reset_sigpipe:true})?
+        pool.push(SlackProbe {child:move child,owner:a.owner.clone(),provider:a.provider.clone(),detail_id:a.selected.clone(),account_slot:a.pending_slot,
+            start:std.sys.Clock.now(),listing:false,rotation:s.rotation_generation,prior_digest:digest,
+            drive_client_hash:desktop_binding(a.provider,client.id),drive_identity:identity.clone()})
+        pool[0].child.write_all(std.bytes.of_str("${request}\n"))?
+        pool[0].child.close_stdin()
+        ""
+    } catch {_ => "Could not start browser authorization."}
+}
+
+fn drive_poll(mut p:SlackProbe) -> Option<str> needs {std.sys.Process,std.sys.Clock} {
+    let now = std.sys.Clock.now()
+    if now < p.start || now-p.start >= 150000000000 {return .Some("")}
+    let bytes = std.bytes.Bytes.new()
+    let n = try {p.child.read_stdout_within(mut bytes,0)?} catch {
+        std.sys.IoError {kind:.TimedOut,..} => return .None
+        _ => return .Some("")
+    }
+    if n > 16384-p.data.len() {return .Some("")}
+    if n > 0 {
+        for b in bytes.view_of() {p.data.push(b)}
+        return .None
+    }
+    try {
+        let .Some(code) = p.child.wait_within(1000000)? else {return .None}
+        if code != .Code(0u8) {return .Some("")}
+        .Some(std.text.from_utf8(p.data)?)
+    } catch {_ => .Some("")}
+}
+
+fn drive_response(raw:str,client_hash:str,permission:str,now:i64,provider:str = "google") -> Option<DriveSession> {
+    let .Some(session) = drive_session(raw,provider) else {return .None}
+    if session.client != client_hash || (!permission.is_empty() && permission != session.permission) ||
+        drive_due(session,now) || session.grant.expires > now+86400000000000 {return .None}
+    .Some(move session)
+}
+
+fn drive_step(mut pool:Vec<SlackProbe>,mut s:State,op:GrantAction) -> bool
+    needs {std.sys.Process,std.sys.Clock,FleetKeychain,std.Unsafe} {
+    if pool[0].rotation != s.rotation_generation || !desktop_supported(pool[0].provider) ||
+        (op != .Browser && op != .Check && op != .List && op != .Detail) || (op == .Browser) != pool[0].drive_identity.is_empty() {return false}
+    let .Some(raw) = drive_poll(mut pool[0]) else {return true}
+    let .Some(session) = drive_response(raw,pool[0].drive_client_hash,pool[0].drive_identity,std.sys.Clock.wall().ns,pool[0].provider) else {
+        grant_reset_snapshot(mut s.memory)
+        s.memory.access.note = if op == .Browser {"Browser sign-in did not complete. No account saved."} else {"Cannot verify renewal. Check your connection or sign in again."}
+        return false
+    }
+    if op == .Browser {
+        pool[0].drive_expiry = session.grant.expires
+        pool[0].data.clear()
+        pool[0].candidate_id = session.permission.clone()
+        pool[0].pending_secret = raw.clone()
+        pool[0].start = std.sys.Clock.now()
+        s.memory.access.candidate_id = session.permission.clone()
+        s.memory.access.new_slot = pool[0].prior_digest.is_empty()
+        s.memory.access.pending = .Some(.Review)
+        s.refresh = true
+        return true
+    }
+    let saved = vault_slot_replace(pool[0].owner,pool[0].provider,pool[0].account_slot,pool[0].prior_digest,raw)
+    if !saved {
+        grant_reset_snapshot(mut s.memory)
+        s.memory.access.note = "Saved token changed or Keychain unavailable. Check again."
+        return false
+    }
+    s.memory.verified = session.permission.clone()
+    s.memory.access.token_binding = output_digest(raw)
+    s.memory.access.drive_expiry = session.grant.expires
+    s.memory.access.verified_at = std.sys.Clock.now()
+    s.memory.access.note = "Access renewed."
+    if op == .List || op == .Detail {
+        try {slack_close(pool.swap_remove(0)?)} catch {_ => return false}
+        return true
+    }
+    false
+}
+
+fn rotation_credential(a:ConnectorAccess,p:SlackProbe) -> bool {
+    if p.drive_client_hash.is_empty() {
+        return !a.new_slot && sub_digest(p.prior_digest) && profile_token_valid(p.provider,p.pending_secret)
+    }
+    if !desktop_supported(p.provider) || !p.drive_identity.is_empty() ||
+        (if a.new_slot {!p.prior_digest.is_empty()} else {!sub_digest(p.prior_digest)}) {return false}
+    let .Some(session) = drive_session(p.pending_secret,p.provider) else {return false}
+    session.client == p.drive_client_hash && session.permission == p.candidate_id && session.grant.expires == p.drive_expiry
+}
+
+fn connector_health(a:ConnectorAccess,now:u64,wall:i64) -> str {
+    if a.drive_expiry > 0 {
+        if wall >= a.drive_expiry {return "Access expired · Renews on use"}
+        if a.drive_expiry-wall <= 120000000000 {return "Renewal due on next use"}
+        let minutes = (a.drive_expiry-wall)/60000000000
+        return "Auto-renew on use · ${minutes} min remaining"
+    }
+    if a.verified_at == 0 || now < a.verified_at {return ""}
+    let age = (now-a.verified_at)/60000000000
+    if age == 0 {return "Checked just now"}
+    if age >= 15 {return "Last checked ${age} min ago · Check again"}
+    "Checked ${age} min ago"
+}

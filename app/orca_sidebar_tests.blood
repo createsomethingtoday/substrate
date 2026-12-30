@@ -1,0 +1,236 @@
+namespace substrate
+
+test "orca sidebar pins reject invalid duplicate and excess IDs" {
+    let st = OrcaSidebarState {}
+    for id in ["",".","..","../bot","a/b","two words"] {
+        sidebar_apply_pref(mut st,.PinBot(id.clone()))
+    }
+    assert !st.dirty && st.prefs.pinned_bots.is_empty()
+    sidebar_apply_pref(mut st,.PinBot("bot-0"))
+    assert st.dirty && bot_is_pinned(st.prefs,"bot-0")
+    st.dirty = false
+    sidebar_apply_pref(mut st,.PinBot("bot-0"))
+    assert !st.dirty && st.prefs.pinned_bots.len() == 1
+    for i in 1..24 {sidebar_apply_pref(mut st,.PinBot("bot-${i}"))}
+    assert st.prefs.pinned_bots.len() == 24 && sidebar_prefs_valid(st.prefs)
+    st.dirty = false
+    sidebar_apply_pref(mut st,.PinBot("excess"))
+    assert !st.dirty && !bot_is_pinned(st.prefs,"excess")
+    st.prefs.pinned_bots.push("excess")
+    assert !sidebar_prefs_valid(st.prefs)
+    assert !sidebar_prefs_valid(SidebarPrefsFile {pinned_bots:["one","one"]})
+    assert !sidebar_prefs_valid(SidebarPrefsFile {pinned_bots:["../two"]})
+}
+
+test "orca sidebar reordering stops at either end and unpin preserves neighbors" {
+    let st = OrcaSidebarState {}
+    sidebar_apply_pref(mut st,.MovePinDown("missing"))
+    sidebar_apply_pref(mut st,.UnpinBot("missing"))
+    assert !st.dirty
+    for id in ["a","b","c"] {sidebar_apply_pref(mut st,.PinBot(id.clone()))}
+    st.dirty = false
+    sidebar_apply_pref(mut st,.MovePinUp("a"))
+    sidebar_apply_pref(mut st,.MovePinDown("c"))
+    sidebar_apply_pref(mut st,.MovePinUp("missing"))
+    assert !st.dirty && st.prefs.pinned_bots == ["a","b","c"]
+    sidebar_apply_pref(mut st,.MovePinUp("c"))
+    assert st.dirty && st.prefs.pinned_bots == ["a","c","b"]
+    sidebar_apply_pref(mut st,.MovePinDown("a"))
+    assert st.prefs.pinned_bots == ["c","a","b"]
+    sidebar_apply_pref(mut st,.UnpinBot("a"))
+    assert !bot_is_pinned(st.prefs,"a") && st.prefs.pinned_bots == ["c","b"]
+}
+
+test "orca sidebar search retains exact pin order and original fleet indices" {
+    let s = starter_fleet()
+    let prefs = SidebarPrefsFile {pinned_bots:["starter-nib","gone","starter-flick","starter-canon"]}
+    let (pins,bots) = sidebar_ordered_bots(s.fleet,prefs,"")
+    assert pins == [2u64,1u64,0u64] && bots == [3u64]
+    assert pinned_visible_count(s.fleet,prefs) == 3
+    let (matches,others) = sidebar_ordered_bots(s.fleet,prefs," I ")
+    assert matches == [2u64,1u64] && others.is_empty()
+    let (none,loupe) = sidebar_ordered_bots(s.fleet,prefs,"lOu")
+    assert none.is_empty() && loupe == [3u64]
+}
+
+fn orca_sidebar_parked(session:u64,space:u64,name:str) -> ParkedChat {
+    let bot = BotChat {session,at:.Some(Visit {space,chat:0}),name:name.clone(),stage:.Completed}
+    ParkedChat {bot:move bot,memory:FleetMemory {},side:SideChat {},skill:.None,daily:DailyConfig {},page:0}
+}
+
+test "orca sidebar counts one need per chat and only the owning bot's automation items" {
+    let s = starter_fleet()
+    s.fleet_session = true
+    s.bot = BotChat {session:5,at:.Some(Visit {space:0,chat:0}),name:"Canon",stage:.Sending,read_request:"pending"}
+    assert bot_needs_you_count(s,0) == 1 && bot_needs_you_count(s,1) == 0
+    s.bot.auto_working = true
+    assert bot_needs_you_count(s,0) == 0
+    s.bot.read_request = ""
+    s.bot.auto_working = false
+    s.bot.stage = .Cancelled
+    assert bot_needs_you_count(s,0) == 1
+    s.bot.stage = .Failed
+    s.memory.failed = true
+    assert bot_needs_you_count(s,0) == 1
+    s.bot.stage = .Completed
+    assert bot_needs_you_count(s,0) == 1
+    s.parked = [orca_sidebar_parked(1,0,"Canon"),orca_sidebar_parked(2,0,"Canon"),orca_sidebar_parked(3,1,"Flick")]
+    s.parked[0].bot.stage = .Failed
+    s.parked[1].unread = true
+    s.parked[2].memory.failed = true
+    s.automations.attention.items = [AttentionItem {id:"one",bot_id:"starter-canon"},
+        AttentionItem {id:"two",bot_id:"starter-flick"},AttentionItem {id:"unknown"}]
+    assert bot_needs_you_count(s,0) == 3 && bot_needs_you_count(s,1) == 2
+    assert sidebar_unread_count(s,0) == 1 && sidebar_unread_count(s,1) == 0
+    assert bot_needs_you_count(s,99) == 0 && sidebar_unread_count(s,99) == 0
+    s.fleet_session = false
+    assert bot_needs_you_count(s,0) == 2
+}
+
+test "orca sidebar unified rows keep separate sessions and hide collapsed pins only" {
+    let st = OrcaSidebarState {}
+    assert !st.prefs.unified_sidebar && !st.prefs.pinned_collapsed
+    sidebar_apply_pref(mut st,.ToggleUnified)
+    assert st.dirty && st.prefs.unified_sidebar
+    sidebar_apply_pref(mut st,.PinBot("starter-canon"))
+    let s = starter_fleet()
+    s.fleet_session = true
+    s.bot = BotChat {session:8,name:"Canon",at:.Some(Visit {space:0,chat:0}),stage:.Ready,draft:"private draft"}
+    s.parked = [orca_sidebar_parked(7,0,"Canon"),orca_sidebar_parked(6,1,"Flick")]
+    s.parked[0].unread = true
+    s.parked[1].bot.stage = .Cancelled
+    let rows = unified_sidebar_rows(s,st.prefs,"")
+    assert rows.len() == 7
+    assert rows[0].kind == .ActiveThread(8) && rows[0].active && rows[0].title == "Canon 2"
+    assert rows[1].kind == .ActiveThread(7) && rows[1].unread && rows[1].title == "Canon 1"
+    assert rows[2].kind == .ActiveThread(6) && rows[2].needs_you == 1
+    assert rows[3].kind == .PinnedBot(0) && rows[3].unread
+    assert rows[4].kind == .Bot(1) && rows[4].needs_you == 1
+    assert unified_sidebar_rows(s,st.prefs,"private draft").is_empty()
+    sidebar_apply_pref(mut st,.TogglePinnedCollapsed)
+    assert st.prefs.pinned_collapsed && pinned_visible_count(s.fleet,st.prefs) == 1
+    let collapsed = unified_sidebar_rows(s,st.prefs," CaN ")
+    assert collapsed.len() == 2 && collapsed[0].kind == .ActiveThread(8) && collapsed[1].kind == .ActiveThread(7)
+    sidebar_apply_pref(mut st,.TogglePinnedCollapsed)
+    s.parked.push(orca_sidebar_parked(8,0,"Canon"))
+    assert unified_sidebar_rows(s,st.prefs,"Canon").len() == 3
+    sidebar_apply_pref(mut st,.ToggleUnified)
+    assert !st.prefs.unified_sidebar
+}
+
+test "orca sidebar Quick Start stages only and checks size role and credential markers" {
+    let s = starter_fleet()
+    let st = OrcaSidebarState {}
+    sidebar_apply_pref(mut st,.OpenQuickStart)
+    sidebar_apply_pref(mut st,.QuickStartPickBot(1))
+    sidebar_apply_pref(mut st,.QuickStartDraft("Draft an outline"))
+    assert st.quick_start_open && st.quick_start_bot == 1 && st.quick_start_draft == "Draft an outline"
+    assert !st.dirty && quick_start_ready(st.quick_start_draft,st.quick_start_bot,s.fleet)
+    assert !quick_start_ready(" \t\n",1,s.fleet) && !quick_start_ready("hello",s.fleet.len(),s.fleet)
+    for text in ["Authorization: example","API_KEY=example","Bearer example","ghp_example"] {
+        assert !quick_start_ready(text,1,s.fleet)
+    }
+    let draft = ""
+    for _ in 0..MAX_INPUT {draft.push("x")}
+    assert quick_start_ready(draft,1,s.fleet)
+    draft.push("x")
+    assert !quick_start_ready(draft,1,s.fleet)
+    s.fleet[1].paused = true
+    assert !quick_start_ready("hello",1,s.fleet)
+    sidebar_apply_pref(mut st,.CloseQuickStart)
+    assert !st.quick_start_open && st.quick_start_draft.is_empty() && !st.dirty
+}
+
+test "orca sidebar Activity defaults adapt until an explicit All or Unread choice" {
+    let st = OrcaSidebarState {}
+    assert inbox_initial_filter(st.prefs,0) == .All && inbox_initial_filter(st.prefs,2) == .Unread
+    sidebar_apply_pref(mut st,.RememberInboxFilter(.Attention))
+    assert !st.prefs.inbox_initialized && !st.dirty
+    sidebar_apply_pref(mut st,.RememberInboxFilter(.All))
+    assert st.prefs.inbox_initialized && st.dirty && inbox_initial_filter(st.prefs,4) == .All
+    sidebar_apply_pref(mut st,.RememberInboxFilter(.Unread))
+    assert inbox_initial_filter(st.prefs,0) == .Unread
+    let t = orca_sidebar_parked(9,0,"Canon")
+    t.unread = true
+    assert inbox_row_visible_sticky(t,.Unread,.None)
+    st.inbox_sticky_session = .Some(9)
+    t.unread = false
+    assert inbox_row_visible_sticky(t,.Unread,st.inbox_sticky_session)
+    assert !inbox_row_visible_sticky(t,.Unread,.Some(10))
+    assert !inbox_row_visible_sticky(t,.Working,.Some(9))
+    sidebar_apply_pref(mut st,.RememberInboxFilter(.Working))
+    assert st.inbox_sticky_session.is_none() && inbox_initial_filter(st.prefs,0) == .Unread
+}
+
+test "orca sidebar preferences round trip only persistent fields and reject stale writers" {
+    provide {std.sys.Host} {
+        let root = sub_scratch()?
+        defer {let _ = try std.sys.Fs.remove_tree(root)}
+        let data = "${root}/.substrate-blood"
+        let st = OrcaSidebarState {}
+        sidebar_prefs_restore(mut st,data)
+        assert st.loaded && !st.save_failed && st.prefs.revision == 0
+        sidebar_apply_pref(mut st,.PinBot("nib"))
+        sidebar_apply_pref(mut st,.PinBot("canon"))
+        sidebar_apply_pref(mut st,.ToggleUnified)
+        sidebar_apply_pref(mut st,.TogglePinnedCollapsed)
+        sidebar_apply_pref(mut st,.RememberInboxFilter(.All))
+        sidebar_apply_pref(mut st,.QuickStartDraft("private draft"))
+        sidebar_prefs_commit(mut st,data)
+        assert st.prefs.revision == 1 && !st.dirty && !st.save_failed
+        let raw = std.sys.Fs.read_text("${data}/orca-sidebar-v1.json")?
+        assert !raw.contains("private draft") && (std.sys.Fs.lstat(data)?.mode & 63u16) == 0
+        let other = OrcaSidebarState {}
+        sidebar_prefs_restore(mut other,data)
+        assert other.loaded && other.prefs == st.prefs && other.quick_start_draft.is_empty()
+        sidebar_apply_pref(mut st,.MovePinUp("canon"))
+        sidebar_prefs_commit(mut st,data)
+        assert st.prefs.revision == 2 && !st.save_failed
+        sidebar_apply_pref(mut other,.UnpinBot("nib"))
+        sidebar_prefs_commit(mut other,data)
+        assert other.save_failed && other.dirty && other.prefs.revision == 1
+        assert sidebar_prefs_load(data) == .Some(st.prefs.clone())
+        assert !sidebar_prefs_save(data,2,SidebarPrefsFile {revision:4})
+        assert !sidebar_prefs_save(data,2,SidebarPrefsFile {revision:3,pinned_bots:["a","a"]})
+        assert !sidebar_prefs_save(data,18446744073709551615u64,SidebarPrefsFile {})
+    }
+}
+
+test "orca sidebar preferences reject corrupt noncanonical and redirected storage" {
+    provide {std.sys.Host} {
+        let root = sub_scratch()?
+        defer {let _ = try std.sys.Fs.remove_tree(root)}
+        let data = "${root}/prefs"
+        let path = "${data}/${SIDEBAR_PREFS_LEAF}"
+        let first = SidebarPrefsFile {revision:1,pinned_bots:["canon"]}
+        let next = SidebarPrefsFile {revision:2}
+        assert sidebar_prefs_save(data,0,first)
+        let alias = "${root}/alias"
+        std.sys.Fs.symlink(data,alias)?
+        assert sidebar_prefs_load(alias).is_none() && !sidebar_prefs_save(alias,1,next)
+        std.sys.Fs.create_dir_mode("${path}.lock",448u32)?
+        assert !sidebar_prefs_save(data,1,next)
+        std.sys.Fs.remove_tree("${path}.lock")?
+        let invalid = SidebarPrefsFile {revision:1,pinned_bots:["../bad"]}
+        for raw in ["{","{}","${std.json.encode(first)} ","${std.json.encode(invalid)}\n"] {
+            std.sys.write_text(path,raw)?
+            assert sidebar_prefs_load(data).is_none()
+            assert !sidebar_prefs_save(data,0,first) && !sidebar_prefs_save(data,1,next)
+            assert std.sys.Fs.read_text(path)? == raw
+        }
+        let st = OrcaSidebarState {}
+        sidebar_prefs_restore(mut st,data)
+        assert !st.loaded && st.save_failed
+        std.sys.Fs.remove(path)?
+        sidebar_apply_pref(mut st,.PinBot("new"))
+        sidebar_prefs_commit(mut st,data)
+        assert st.save_failed && st.dirty && !std.sys.Fs.exists(path)?
+        let target = "${root}/target"
+        std.sys.Fs.symlink(target,path)?
+        assert sidebar_prefs_load(data).is_none() && !sidebar_prefs_save(data,0,first)
+        assert !std.sys.Fs.exists(target)?
+        std.sys.write_text(target,"${std.json.encode(first)}\n")?
+        assert sidebar_prefs_load(data).is_none() && !sidebar_prefs_save(data,1,next)
+        assert std.sys.Fs.read_text(target)? == "${std.json.encode(first)}\n"
+    }
+}

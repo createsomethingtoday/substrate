@@ -1,0 +1,247 @@
+namespace substrate
+
+// Read the UTF-8 labels in Blood's native accessibility payload. The
+// diagnostic speak() helper replaces each non-ASCII byte with a '?'.
+fn ready_sample() -> State {
+    let s = State { desk:new_desk() }
+    let _ = open_history_sample(mut s.desk)
+    let at = current(s.desk)
+    let thread = archive_thread(at)
+    let reader = HistoryReader { thread:thread.clone(),phase:.Done,entries:launch_read(thread) }
+    s.history = HistoryPanel { at,token:11,stage:.Reading,reader:move reader }
+    preview_history(mut s)
+    move s
+}
+
+test "structured detail opens from a compact history page and returns focus without saving" {
+    let s = ready_sample()
+    let scene = ui.Scene.open<Msg>(1024,550.0,460.0)
+    let original = std.json.encode(s.desk)
+    let panel = ui.key("root").child("workspace").child("page").child("history")
+    let open = panel.child("exchanges-11-0").child("entry-1").child("status").child("details")
+    let back = panel.child("heading").child("list")
+    let restore = panel.child("actions").child("restore")
+    frame(mut scene,s)
+    assert scene.rect_of(restore).is_some() && scene.rect_of(open).is_some()
+    for _ in 0..100u64 {
+        event(mut scene,mut s,.Key { key:.Tab })
+        if scene.focused() == open { break }
+    }
+    assert scene.focused() == open
+    event(mut scene,mut s,.Key { key:.Enter })
+    assert scene.rect_of(restore).is_none() && scene.focused() == back
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s,.History(current(s.desk),11,.Restore),mut cmds)
+    assert s.history.stage == .Ready
+    event(mut scene,mut s,.Key { key:.Escape })
+    assert scene.rect_of(restore).is_some() && scene.focused() == open
+    assert click(mut scene,mut s,open) && click(mut scene,mut s,back)
+    assert scene.focused() == open && s.history.stage == .Ready
+    assert std.json.encode(s.desk) == original && !s.dirty && s.vote.is_none()
+}
+
+test "structured detail item navigation keeps focus on an available action" {
+    let s = ready_sample()
+    let at = current(s.desk)
+    let original = std.json.encode(s.desk)
+    let scene = ui.Scene.open<Msg>(1024,550.0,460.0)
+    let panel = ui.key("root").child("workspace").child("page").child("history")
+    history_action(mut s,at,11,.Later(2))
+    history_action(mut s,at,11,.Later(2))
+    let open = panel.child("exchanges-11-2").child("entry-4").child("status").child("details")
+    frame(mut scene,s)
+    assert native_label(scene,open) == "View 4 messages · 2 tool results"
+    assert click(mut scene,mut s,open)
+    let next = panel.child("items").child("next")
+    let prev = panel.child("items").child("previous")
+    let tool = panel.child("detail-11-4-0").child("tool-2")
+    assert native_label(scene,tool.child("header").child("title")) == "Proof check · Failed"
+    assert scene.a11y.speak(tool.child("input")).contains("/task Check the printed proof")
+    assert scene.a11y.speak(tool.child("output-0")).contains("first scan")
+    let .Some(input) = scene.a11y.node(tool.child("input")) else { assert false; return }
+    assert input.role == .Label
+    event(mut scene,mut s,.Key {key:.Tab})
+    assert scene.focused() == next
+    event(mut scene,mut s,.Key {key:.Enter})
+    assert s.history.item_offset == 3 && scene.focused() == prev
+    assert scene.rect_of(next).is_none() && scene.rect_of(tool).is_none()
+    let last = panel.child("detail-11-4-3")
+    assert scene.a11y.speak(last.child("tool-4").child("header").child("title")).contains("Completed")
+    assert scene.a11y.speak(last.child("answer").child("text")).contains("The date is clear")
+    event(mut scene,mut s,.Key {key:.Enter})
+    assert s.history.item_offset == 0 && scene.focused() == next
+    assert click(mut scene,mut s,next)
+    event(mut scene,mut s,.Resize { width:1120.0,height:740.0 })
+    assert scene.rect_of(next).is_none() && scene.rect_of(prev).is_none()
+    assert scene.a11y.speak(panel.child("detail-11-4-0").child("answer").child("text")).contains("The date is clear")
+    event(mut scene,mut s,.Key { key:.Escape })
+    assert scene.focused() == open && s.history.offset == 4
+    assert std.json.encode(s.desk) == original && s.vote.is_none() && !s.dirty
+}
+
+test "structured detail keeps both results together at medium size" {
+    let s = ready_sample()
+    let at = current(s.desk)
+    let scene = ui.Scene.open<Msg>(1024,880.0,540.0)
+    let panel = ui.key("root").child("workspace").child("page").child("history")
+    history_action(mut s,at,11,.Later(2))
+    history_action(mut s,at,11,.Later(2))
+    history_action(mut s,at,11,.Inspect(4,2))
+    let group = panel.child("detail-11-4-0")
+    frame(mut scene,s)
+    for key in [group.child("tool-2"),group.child("tool-4"),group.child("answer")] {
+        let .Some(r) = scene.rect_of(key) else { assert false; return }
+        assert r.x >= 316.0 && r.x+r.w <= 875.0 && r.y >= 112.0 && r.y+r.h < 478.0
+    }
+    assert scene.rect_of(panel.child("items").child("next")).is_none()
+}
+
+test "structured detail headless window inbox routes focus search and escape without a tool effect" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let s = State { desk:new_desk() }
+        assert open_history_sample(mut s.desk)
+        let pool = Vec.new<Worker>()
+        defer shutdown(move pool)
+        let exe = std.sys.Fs.resolve("substrate")?
+        let original = std.json.encode(s.desk)
+        assert read_history(mut pool,mut s,exe)
+        let at = current(s.desk)
+        let token = s.history.token
+        let panel = ui.key("root").child("workspace").child("page").child("history")
+        let search = ui.key("root").child("sidebar").child("search")
+        let runner = ui.app.Runner.open_headless<ui.app.Main,Msg>(.Scale1x)
+        defer runner.close()
+        runner.set_idle_wait_ms(0)
+        assert desktop_step(mut runner,mut pool,mut s,exe)
+        assert host_press(mut runner,panel.child("pages").child("next"))
+        assert desktop_step(mut runner,mut pool,mut s,exe)
+        let open = panel.child("exchanges-${token}-1").child("entry-4").child("status").child("details")
+        assert host_press(mut runner,open)
+        assert desktop_step(mut runner,mut pool,mut s,exe) && s.history.detail == .Some(4u64)
+        let back_to_list = panel.child("heading").child("list")
+        // The first step dispatches. The next commits the replacement tree.
+        assert desktop_step(mut runner,mut pool,mut s,exe)
+        assert history_host_focused(mut runner,back_to_list)
+        let input = panel.child("detail-${token}-4-0").child("tool-2").child("input")
+        for key in [input,panel.child("actions").child("restore")] {
+            assert host_press(mut runner,key)
+            assert desktop_step(mut runner,mut pool,mut s,exe)
+            assert s.history.stage == .Ready && s.history.detail == .Some(4u64) && s.vote.is_none()
+        }
+        for pointer in [true,false] {
+            assert post(mut runner,ui.engine.EV_KEY,1,102,3)
+            assert desktop_step(mut runner,mut pool,mut s,exe)
+            assert history_host_focused(mut runner,search.child("query"))
+            assert runner.send(mut s,ui.app.MAIN,.Search("Bobbin"),on)
+            assert desktop_step(mut runner,mut pool,mut s,exe)
+            assert s.query == "Bobbin"
+            if pointer { assert host_press(mut runner,search.child("clear").child("action")) }
+            else { assert post(mut runner,ui.engine.EV_KEY,0,27,53) }
+            assert desktop_step(mut runner,mut pool,mut s,exe)
+            assert s.query.is_empty() && !s.browsing && s.history.detail == .Some(4u64)
+            assert s.history.stage == .Ready && s.history.token == token && pool.is_empty()
+        }
+        assert post(mut runner,ui.engine.EV_KEY,0,27,53)
+        assert desktop_step(mut runner,mut pool,mut s,exe)
+        assert s.history.detail.is_none() && s.history.stage == .Ready
+        assert desktop_step(mut runner,mut pool,mut s,exe) && history_host_focused(mut runner,open)
+        assert post(mut runner,ui.engine.EV_KEY,0,27,53)
+        assert desktop_step(mut runner,mut pool,mut s,exe)
+        assert s.history.stage == .Closed && current(s.desk) == at && pool.is_empty()
+        assert desktop_step(mut runner,mut pool,mut s,exe)
+        assert history_host_focused(mut runner,ui.key("root").child("workspace").child("page").child("context").child("history"))
+        assert std.json.encode(s.desk) == original && !s.dirty && s.vote.is_none() && s.desk.items.is_empty()
+    }
+}
+
+test "structured detail ignores stale or unavailable actions and leaves a different chat untouched" {
+    let s = ready_sample()
+    let at = current(s.desk)
+    let token = s.history.token
+    let original = std.json.encode(s.desk)
+    for act in [HistoryAction.Inspect(0,2),.Inspect(4,2),.Inspect(1,0),.Inspect(9,3),.DetailPage(1,3)] {
+        history_action(mut s,at,token,act)
+        assert s.history.detail.is_none() && s.history.stage == .Ready
+    }
+    history_action(mut s,at,token,.Inspect(1,2))
+    for act in [HistoryAction.DetailPage(4,3),.DetailPage(1,100),.DetailPage(1,1),.Restore,.Change,.Later(2),.Inspect(4,2)] {
+        history_action(mut s,at,token,act)
+        assert s.history.detail == .Some(1u64) && s.history.item_offset == 0 && s.history.stage == .Ready
+    }
+    history_action(mut s,at,token-1,.Back)
+    assert s.history.detail == .Some(1u64) && std.json.encode(s.desk) == original
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s,.Select(0),mut cmds)
+    let home = std.json.encode(s.desk)
+    assert current(s.desk) != at && s.history.stage == .Closed
+    on(mut s,.History(at,token,.Restore),mut cmds)
+    assert s.history.stage == .Closed && std.json.encode(s.desk) == home && s.vote.is_none()
+}
+
+test "structured transcript keeps recorded proof results scrollable and never focuses an input as a command" {
+    let s = ready_sample()
+    let at = current(s.desk)
+    history_action(mut s,at,11,.Restore)
+    provide { std.sys.MemFs } { apply_history(mut s,STORE_DIR) }
+    assert s.history.stage == .Restored
+    close_history(mut s)
+    let original = std.json.encode(s.desk)
+    let c = s.desk.spaces[at.space].chats[at.chat]
+    let lines = conversation_lines(c)
+    for i in 0..9u64 {
+        let page = history_slice(lines,i,326.0,460.0,14.0)
+        if page.start <= 12 && page.end > 12 { s.page = i; break }
+    }
+    let scene = ui.Scene.open<Msg>(1024,550.0,460.0)
+    scene.prefer(.Instant)
+    frame(mut scene,s)
+    let view = ui.key("root").child("workspace").child("page").child("transcript-${at.space}-${at.chat}-16")
+    let failed = view.child("result-${lines[12].id}").child("input")
+    let done = view.child("result-${lines[14].id}").child("output-0")
+    let .Some(start) = scene.rect_of(done) else { assert false; return }
+    assert start.y > 300.0
+    let .Some(bounds) = scene.rect_of(view) else { assert false; return }
+    for _ in 0..3u64 { event(mut scene,mut s,.Wheel { x:320.0,y:180.0,dy:60.0 }) }
+    let .Some(input) = scene.a11y.node(failed) else { assert false; return }
+    assert input.role == .Label && native_label(scene,failed).contains("/task Check the printed proof")
+    event(mut scene,mut s,.Activate {id:failed})
+    assert scene.focused() != failed
+    event(mut scene,mut s,.Wheel {x:320.0,y:180.0,dy:600.0})
+    let .Some(end) = scene.rect_of(done) else { assert false; return }
+    assert end.y < start.y && end.y >= bounds.y && end.y + end.h <= bounds.y + bounds.h
+    assert native_label(scene,done) == "Friday is printed. The time is blank."
+    assert std.json.encode(s.desk) == original && s.vote.is_none() && s.desk.items.is_empty()
+}
+
+test "structured compact older desk leaves the full tool count button at its natural width" {
+    provide { ui.WindowHost } {
+        let s = ready_sample()
+        let at = current(s.desk)
+        history_action(mut s,at,11,.Later(2))
+        history_action(mut s,at,11,.Later(2))
+        let win = ui.Window.open(550.0,460.0,"History layout",.Light,.Headless {scale:.Scale1x})
+        defer win.close()
+        assert win.is_open()
+        let scene = ui.Scene.open<Msg>(1024,550.0,460.0)
+        scene.prefer(.Instant)
+        let id = ui.key("root").child("workspace").child("page").child("history").child("exchanges-11-2").child("entry-4").child("status").child("details")
+        let _ = scene.step_host_with(s,mut win,review_draw)
+        let .Some(normal) = scene.rect_of(id) else { assert false; return }
+        assert normal.w > 190.0
+        // Exact prior-format state. Only the new detail groups are missing.
+        let a = Archive { thread:archive_thread(at),text_only:true }
+        for e in s.history.reader.entries {
+            let entry = e.clone()
+            entry.middle.clear()
+            a.entries.push(move entry)
+        }
+        s.desk.spaces[at.space].chats[at.chat].archive = .Some(move a)
+        preview_history(mut s)
+        assert s.history.upgrading && s.history.missing == 3
+        scene.invalidate()
+        let _ = scene.step_host_with(s,mut win,review_draw)
+        let .Some(older) = scene.rect_of(id) else { assert false; return }
+        assert older.w == normal.w
+        assert older.x+older.w < 542.0 && native_label(scene,id) == "View 4 messages · 2 tool results"
+    }
+}

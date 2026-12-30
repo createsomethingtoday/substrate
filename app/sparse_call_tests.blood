@@ -1,0 +1,155 @@
+namespace substrate
+
+fn sparse_fixture(raw: str) -> Option<SparseCall> {
+    let v = try { std.json.decode<std.json.Value>(raw)? } catch { _ => return .None }
+    sparse_call(v)
+}
+fn sparse_saved() -> HistoryPart {
+    HistoryPart { id: "call_1", kind: .Completed, tool: "read", scope: "demo",
+        input_json: r#"{"nested":{"a":1,"b":2},"list":[1,2]}"#, text: ["ok"] }
+}
+test "sparse identity presence and inert null input" {
+    let .Some(v) = sparse_fixture(r#"{"type":"dynamicToolCall","id":"call_1"}"#) else { assert false; return }
+    assert v.input_json.is_none() && v.text.is_empty()
+    assert compare_history_result(sparse_saved(),v).is_some()
+    let .Some(n) = sparse_fixture(r#"{"type":"dynamicToolCall","id":"call_1","arguments":null}"#) else { assert false; return }
+    assert n.input_json == .Some("null")
+    let .Some(pair) = compare_history_result(sparse_saved(),n) else { assert false; return }
+    assert pair.differences.len() == 1 && pair.differences[0] == .Input && pair.resolved.is_none()
+    assert sparse_fixture(r#"{"type":"dynamicToolCall","id":"bad.id"}"#).is_none()
+    let .Some(other) = sparse_fixture(r#"{"type":"dynamicToolCall","id":"call_2"}"#) else { assert false; return }
+    assert compare_history_result(sparse_saved(),other).is_none()
+}
+test "sparse structural objects preserve array ordering and independent conflicts" {
+    let .Some(v) = sparse_fixture(r#"{"type":"dynamicToolCall","id":"call_1","arguments":{"list":[1,2],"nested":{"b":2,"a":1}},"durationMs":4}"#) else { assert false; return }
+    let .Some(p) = compare_history_result(sparse_saved(),v) else { assert false; return }
+    assert p.differences.is_empty() && p.resolved.is_some()
+    let .Some(other) = sparse_fixture(r#"{"type":"dynamicToolCall","id":"call_1","tool":"write","arguments":{"nested":{"a":1,"b":2},"list":[2,1]},"status":"failed","success":false,"contentItems":[{"type":"inputText","text":"different"}],"durationMs":5}"#) else { assert false; return }
+    let saved = sparse_saved()
+    saved.duration_ms = .Some(4u64)
+    let .Some(diff) = compare_history_result(saved,other) else { assert false; return }
+    assert diff.differences.len() == 5 && diff.resolved.is_none()
+    assert diff.differences[0] == .Tool && diff.differences[1] == .Input
+    assert diff.differences[2] == .Status && diff.differences[3] == .Output && diff.differences[4] == .Duration
+}
+test "sparse rejects unknown duplicate malformed and oversized observations" {
+    let large = ""
+    for _ in 0..513u64 { large.push("x") }
+    for tail in [r#", "execute":true"#, r#", "arguments":{"x":{"a":1,"a":2}}"#,
+        r#", "success":true"#, r#", "status":"failed","success":true"#,
+        r#", "contentItems":[{"type":"inputText","text":" "}]"#,
+        r#", "tool":null"#, ",\"arguments\":\"${large}\""] {
+        assert sparse_fixture("{\"type\":\"dynamicToolCall\",\"id\":\"call_1\"${tail}}").is_none()
+    }
+    assert sparse_fixture(r#"{"type":"dynamicToolCall","id":"call_1","arguments":{"command":"/task Check the printed proof","url":"https://invalid"},"contentItems":null,"namespace":null,"durationMs":null}"#).is_some()
+}
+
+test "sparse presence keeps the prior outcome and original fragment boundaries" {
+    let saved = sparse_saved()
+    saved.duration_ms = .Some(750u64)
+    saved.text.push("second")
+    let original = std.json.encode(saved)
+    for tail in ["",r#","status":"completed""#,r#","contentItems":null"#,r#","contentItems":[]"#,
+        r#","contentItems":[{"type":"inputText","text":"ok"},{"type":"inputText","text":"second"}]"#] {
+        let doc = "{\"id\":\"call_1\",\"type\":\"dynamicToolCall\"${tail}}"
+        let .Some(item) = sparse_fixture(doc) else { assert false; return }
+        let .Some(pair) = compare_history_result(saved,item) else { assert false; return }
+        let .Some(result) = pair.resolved else { assert false; return }
+        assert std.json.encode(result) == original && pair.differences.is_empty()
+        assert pair.observed.raw == doc && pair.observed.duration_ms.is_none()
+        assert result.duration_ms == .Some(750u64) && result.kind == .Completed && result.text.len() == 2
+        assert pair.observed.input_json.is_none() && pair.observed.tool.is_none()
+    }
+    for tail in [r#","contentItems":[{"type":"inputText","text":"second"},{"type":"inputText","text":"ok"}]"#,
+                 r#","contentItems":[{"type":"inputText","text":"ok\nsecond"}]"#] {
+        let doc = "{\"id\":\"call_1\",\"type\":\"dynamicToolCall\"${tail}}"
+        let .Some(item) = sparse_fixture(doc) else { assert false; return }
+        let .Some(pair) = compare_history_result(saved,item) else { assert false; return }
+        assert pair.resolved.is_none() && pair.differences.len() == 1 && pair.differences[0] == .Output
+    }
+    assert std.json.encode(saved) == original
+}
+
+test "sparse invocation status and duration conflicts are not successful projections" {
+    let saved = sparse_saved()
+    saved.duration_ms = .Some(100u64)
+    for change in [
+        (r#""namespace":"other""#,SparseDifference.Tool),
+        (r#""tool":"ask_user_question""#,SparseDifference.Tool),
+        (r#""arguments":{}"#,SparseDifference.Input),
+        (r#""arguments":{"nested":{"a":1,"b":2},"list":[2,1]}"#,SparseDifference.Input),
+        (r#""status":"failed","success":false"#,SparseDifference.Status),
+        (r#""durationMs":101"#,SparseDifference.Duration)
+    ] {
+        let (field,reason) = change
+        let .Some(item) = sparse_fixture("{\"id\":\"call_1\",\"type\":\"dynamicToolCall\",${field}}") else { assert false; return }
+        let .Some(pair) = compare_history_result(saved,item) else { assert false; return }
+        assert pair.resolved.is_none() && pair.differences.len() == 1 && pair.differences[0] == reason
+    }
+    saved.kind = .Failed
+    let .Some(done) = sparse_fixture(r#"{"id":"call_1","type":"dynamicToolCall","status":"completed"}"#) else { assert false; return }
+    let .Some(flipped) = compare_history_result(saved,done) else { assert false; return }
+    assert flipped.resolved.is_none() && flipped.differences[0] == .Status
+    saved.kind = .Agent
+    assert compare_history_result(saved,done).is_none()
+}
+
+test "sparse observation bounds reject media excess and nonterminal outcomes" {
+    let full = ""
+    for _ in 0..1024u64 { full.push("x") }
+    let one = "{\"type\":\"inputText\",\"text\":\"${full}\"}"
+    let stem = "{\"id\":\"call_1\",\"type\":\"dynamicToolCall\","
+    let maximum = "${stem}\"contentItems\":[${one},${one},${one}],\"durationMs\":9223372036854775807}"
+    assert sparse_fixture(maximum).is_some()
+    for field in [
+        r#""status":"inProgress""#,r#""status":"interrupted""#,r#""status":"completed","success":false"#,
+        r#""success":false"#,r#""durationMs":-1"#,r#""durationMs":9223372036854775808"#,r#""durationMs":"12""#,
+        r#""contentItems":[{"type":"inputImage","imageUrl":"data:,"}]"#,
+        r#""contentItems":[{"type":"inputText","text":"ok","url":"file:///unused"}]"#,
+        r#""arguments":[[[[[[1]]]]]]"#,r#""arguments":[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17]"#,
+        r#""namespace":"other/tool""#,r#""id":"call_1""#,r#""attempt":2"#,r#""producerKind":"helper""#,
+        "\"contentItems\":[${one},${one},${one},${one}]",
+        "\"contentItems\":[{\"type\":\"inputText\",\"text\":\"${full}x\"}]"
+    ] {
+        assert sparse_fixture("${stem}${field}}").is_none()
+    }
+}
+
+test "sparse named tool distinguishes explicit unqualified identity from no namespace observation" {
+    // Synthetic version of the saved demo/get_status example in Orca v1.4.305.
+    let saved = HistoryPart { id:"call-1",kind:.Completed,scope:"demo",tool:"get_status",
+        duration_ms:.Some(750u64),input_json:r#"{"project":"sample"}"#,text:["ok"] }
+    for fields in ["",r#","namespace":"demo""#,r#","tool":"get_status""#,
+                    r#","namespace":"demo","tool":"get_status","arguments":{"project":"sample"}"#] {
+        let .Some(v) = sparse_fixture("{\"type\":\"dynamicToolCall\",\"id\":\"call-1\",\"status\":\"completed\"${fields}}") else { assert false; return }
+        let .Some(pair) = compare_history_result(saved,v) else { assert false; return }
+        let .Some(kept) = pair.resolved else { assert false; return }
+        assert pair.differences.is_empty() && std.json.encode(kept) == std.json.encode(saved)
+        assert pair.observed.duration_ms.is_none() && pair.observed.text.is_empty()
+    }
+    let .Some(bare) = sparse_fixture(r#"{"type":"dynamicToolCall","id":"call-1","tool":"get_status","namespace":null}"#)
+        else { assert false; return }
+    let .Some(conflict) = compare_history_result(saved,bare) else { assert false; return }
+    assert conflict.resolved.is_none() && conflict.differences.len() == 1 && conflict.differences[0] == .Tool
+    saved.scope = ""
+    let .Some(same) = compare_history_result(saved,bare) else { assert false; return }
+    assert same.resolved.is_some() && same.differences.is_empty()
+}
+
+test "sparse input boundary preserves bounded JSON and refuses an upstream sized payload without truncation" {
+    let sample = ""
+    for _ in 0..510u64 { sample.push("x") }
+    let raw = std.json.encode(sample)
+    assert raw.len() == HISTORY_INPUT_BYTES
+    let prefix = r#"{"type":"dynamicToolCall","id":"call_1","arguments":"#
+    let .Some(exact) = sparse_fixture("${prefix}${raw}}") else { assert false; return }
+    assert exact.input_json == .Some(raw)
+    sample.push("x")
+    assert sparse_fixture("${prefix}${std.json.encode(sample)}}").is_none()
+    let big = ""
+    for _ in 0..20000u64 { big.push("x") }
+    let oversized = "${prefix}{\"payload\":\"${big}\",\"project\":\"sample\"}}"
+    assert sparse_fixture(oversized).is_none()
+    let batch = "{\"threadId\":\"thread_1\",\"observations\":[{\"turnId\":\"turn_1\",\"item\":${oversized}}]}"
+    assert observed_rows(batch,"thread_1",1).is_none()
+}

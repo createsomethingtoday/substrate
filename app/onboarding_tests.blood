@@ -1,0 +1,189 @@
+namespace substrate
+
+test "workspace guide walks through Auto, returns focus and remembers completion" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for size in [(550u64,460u64),(1120u64,740u64)] {
+            let (w,h) = size
+            let root = sub_scratch()?
+            defer {let _ = try std.sys.Fs.remove_tree(root)}
+            let s = fleet_picker_fixture()
+            s.autonomous = true
+            restore_start(mut s,root)
+            onboarding_start(mut s,root)
+            assert s.onboarding.open && !s.onboarding.pending
+            let scene = ui.Scene.open<Msg>(4096,w.to_f32(),h.to_f32())
+            scene.prefer(.Instant)
+            frame(mut scene,s)
+            let actions = ui.key("guide").child("actions")
+            for i in 0..3u64 {
+                assert s.onboarding.open && s.onboarding.step==i
+                assert capture(s,"plan/guide-${i}-${w}",w,h)
+                if i==1 {
+                    assert native_label(scene,ui.key("guide").child("lesson-1").child("body")).contains("change files")
+                    assert click(mut scene,mut s,actions.child("back"))
+                    assert s.onboarding.step==0
+                    assert click(mut scene,mut s,actions.child("next"))
+                }
+                assert click(mut scene,mut s,actions.child("next"))
+            }
+            assert !s.onboarding.open && s.onboarding.pending && s.bot.requests==0 && !s.fleet_session
+            assert scene.focused()==guide_button(s)
+            onboarding_disk(mut s,root)
+            assert s.onboarding.remembered && !s.onboarding.failed
+            let fresh = fleet_picker_fixture()
+            fresh.autonomous = true
+            onboarding_start(mut fresh,root)
+            assert fresh.onboarding.enabled && !fresh.onboarding.open
+            fresh.sidebar = false
+            scene.invalidate();frame(mut scene,fresh)
+            assert capture(fresh,"plan/guide-hidden-${w}",w,h)
+            let guide = fleet_controls(fresh).child("guide")
+            let .Some(r) = scene.rect_of(guide) else {assert false;return}
+            assert r.x+r.w<=w.to_f32()
+            assert click(mut scene,mut fresh,guide)
+            assert fresh.onboarding.open && scene.focused()==actions.child("next")
+            event(mut scene,mut fresh,.Key {key:.Escape})
+            assert !fresh.onboarding.open && !fresh.onboarding.pending && scene.focused()==guide
+        }
+    }
+}
+
+test "workspace guide respects restored sessions, ignores other modes and remembers skip" {
+    provide {std.sys.Host} {
+        let root = sub_scratch()?
+        defer {let _ = try std.sys.Fs.remove_tree(root)}
+        let s = fleet_picker_fixture()
+        onboarding_start(mut s,root)
+        assert !s.onboarding.enabled
+        s.autonomous = true
+        s.inbox.open = true
+        onboarding_start(mut s,root)
+        assert !s.onboarding.open && s.inbox.open
+        s.inbox.open = false
+        s.recovery.previous.revision = 1
+        onboarding_start(mut s,root)
+        assert !s.onboarding.open
+        s.recovery.previous.revision = 0
+        onboarding_start(mut s,root)
+        assert s.onboarding.open
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s,.Fleet(.Continue),mut cmds)
+        assert !s.fleet_session && s.onboarding.open
+        on(mut s,.Guide(.Skip),mut cmds)
+        assert !s.onboarding.open && s.onboarding.pending
+        onboarding_disk(mut s,root)
+        onboarding_start(mut s,root)
+        assert s.onboarding.remembered && !s.onboarding.open
+        assert workspace_load(root)==.Some(WorkspaceFile {})
+    }
+}
+
+test "context setup shows the selected engine separately from the private helper" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for (active,blood) in [(true,false),(false,false),(true,true),(false,true)] {
+            let s=fleet_picker_fixture()
+            s.autonomous=true
+            s.onboarding=Onboarding {enabled:true,open:true,step:1,context:ContextSetup {existing:active,bundled:true,blood_active:blood}}
+            let name=if blood {if active {"both"} else {"blood"}} else if active {"existing"} else {"missing"}
+            for (w,h) in [(550u64,460u64),(1120u64,740u64)] {
+                let scene=ui.Scene.open<Msg>(4096,w.to_f32(),h.to_f32())
+                scene.prefer(.Instant);frame(mut scene,s)
+                let panel=ui.key("guide").child("lesson-1")
+                assert inside_output(scene,panel,panel.child("local"))
+                let label=native_label(scene,panel.child("engine"))
+                assert inside_output(scene,panel,panel.child("engine"))
+                assert label.contains("No history is imported.")
+                if blood {
+                    assert label.contains("Search uses CTX Blood.")
+                    assert !label.contains("inactive") && !label.contains("unavailable")
+                    assert label.contains("Existing CTX is also installed.")==active
+                } else {
+                    assert label.contains(if active {"existing CTX"} else {"unavailable"})
+                    assert label.contains("included but inactive")
+                }
+                assert capture(s,"plan/context-${name}",w,h)
+            }
+            assert !s.fleet_session && s.bot.requests==0
+        }
+    }
+}
+
+test "context setup rejects missing non executable and changed helpers without running them" {
+    provide {std.sys.Host,ContextAccess} {
+        let root=sub_scratch()?
+        defer {let _=try std.sys.Fs.remove_tree(root)}
+        let dir="${root}/Contents/MacOS"
+        let exe="${dir}/SubstrateBlood"
+        let helper="${dir}/ctx-blood"
+        let original=context_cli(root)
+        let none=context_probe(exe,root)
+        assert !none.bundled && !none.existing
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.make_dir_all("${root}/.local/bin")?
+        std.sys.Fs.write_atomic(original,b"fixture")?
+        std.sys.Fs.write_atomic(helper,b"changed")?
+        assert !context_probe(exe,root).existing
+        let mode=std.sys.command("/bin/chmod")
+        mode.args=["700",original.clone(),helper.clone()]
+        let _=std.sys.Process.run(mode)?
+        let found=context_probe(exe,root)
+        assert found.existing && !found.bundled
+        assert context_smoke(exe)==2
+        let .Some(cmd)=host_reviewed_command(root,"ctx_search","example") else {assert false;return}
+        assert cmd.program==original
+    }
+}
+
+test "context setup checks the store without following links or creating history" {
+    provide {std.sys.Host} {
+        let root=sub_scratch()?
+        defer {let _=try std.sys.Fs.remove_tree(root)}
+        let store="${root}/.ctx-blood"
+        assert !context_blood_store("") && !context_blood_store(root)
+        assert !std.sys.Fs.exists(store)?
+        std.sys.Fs.symlink(root,store)?
+        assert !context_blood_store(root)
+        std.sys.Fs.remove(store)?
+        std.sys.Fs.make_dir_all(store)?
+        assert context_blood_store(root)
+    }
+}
+
+// Package qualification supplies a copy of the pinned executable under .blood.
+test "context setup reports the runtime Blood engine with the packaged helper" {
+    provide {std.sys.Host,ContextAccess} {
+        let fixture=".blood/ctx-blood"
+        if !std.sys.Fs.exists(fixture)? {return}
+        let root=sub_scratch()?
+        defer {let _=try std.sys.Fs.remove_tree(root)}
+        let dir="${root}/Contents/MacOS"
+        let exe="${dir}/SubstrateBlood"
+        let helper="${dir}/ctx-blood"
+        let store="${root}/.ctx-blood"
+        std.sys.Fs.make_dir_all(dir)?
+        let _=std.sys.Fs.copy_file(fixture,helper)?
+        let mode=std.sys.command("/bin/chmod")
+        mode.args=["700",helper.clone()]
+        let _=std.sys.Process.run(mode)?
+        for state in ["missing","linked","active","disabled"] {
+            if state=="linked" {std.sys.Fs.symlink(root,store)?}
+            if state=="active" {
+                std.sys.Fs.remove(store)?
+                std.sys.Fs.make_dir_all(store)?
+            }
+            if state=="disabled" {
+                let disable=std.sys.command("/bin/chmod")
+                disable.args=["600",helper.clone()]
+                let _=std.sys.Process.run(disable)?
+            }
+            let setup=context_probe(exe,root)
+            assert setup.bundled==(state!="disabled")
+            assert setup.blood_active==(state=="active")
+            assert setup.blood_active==context_verified_blood_cli(exe,root).is_some()
+            assert setup.blood_active==(host_ctx_program(root,exe)==helper)
+            assert setup.blood_active==context_summary(setup).contains("Search uses CTX Blood.")
+        }
+    }
+}

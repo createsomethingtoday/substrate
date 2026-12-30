@@ -1,0 +1,153 @@
+namespace substrate
+
+test "provider chooser keeps chat draft unchanged blocks fallback and returns focus" {
+    let s = State { desk:new_desk() }
+    new_chat(mut s.desk)
+    let at = current(s.desk)
+    draft(mut s.desk,"Keep this draft here")
+    let before = std.json.encode(s.desk)
+    let scene = ui.Scene.open<Msg>(1024,550.0,460.0)
+    scene.prefer(.Instant)
+    let panel = ui.key("root").child("workspace").child("page").child("providers")
+    let label = panel.child("detail").child("account")
+    let codex = panel.child("choices").child("codex")
+    let claude = panel.child("choices").child("claude")
+    let menu = provider_button()
+    frame(mut scene,s)
+    assert click(mut scene,mut s,menu) && scene.focused() == codex
+    assert native_label(scene,label) == "ChatGPT subscription"
+    assert scene.a11y.speak(codex).contains("selected")
+    let stale = s.service_token
+    event(mut scene,mut s,.Key {key:.Tab})
+    assert scene.focused() == claude
+    event(mut scene,mut s,.Key {key:.Enter})
+    assert scene.focused() == claude && native_label(scene,label) == "Claude account"
+    assert scene.a11y.speak(claude).contains("selected")
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s,.Service(at,stale,.Back),mut cmds)
+    on(mut s,.Send,mut cmds)
+    on(mut s,.Draft("/codex ignore"),mut cmds)
+    on(mut s,.History(at,s.history.token,.Read),mut cmds)
+    on(mut s,.Decide(fixture_vote(),true),mut cmds)
+    assert s.service == .Some(.Claude) && s.vote.is_none() && std.json.encode(s.desk) == before
+    assert click(mut scene,mut s,codex) && s.service == .Some(.Codex)
+    event(mut scene,mut s,.Key {key:.Escape})
+    assert s.service.is_none() && scene.focused() == menu
+    assert std.json.encode(s.desk) == before && !s.dirty && live_count(s.desk) == 0
+    assert click(mut scene,mut s,menu)
+    let switch = s.service_token
+    on(mut s,.New,mut cmds)
+    assert s.service.is_none() && current(s.desk) != at
+    on(mut s,.Service(at,switch,.Pick(.Claude)),mut cmds)
+    assert s.service.is_none() && s.desk.spaces[at.space].chats[at.chat].draft == "Keep this draft here"
+}
+
+test "provider chooser reports available checks and fits the smallest viewport" {
+    let s = State { desk:new_desk() }
+    new_chat(mut s.desk)
+    let scene = ui.Scene.open<Msg>(1024,550.0,460.0)
+    scene.prefer(.Instant)
+    let page = ui.key("root").child("workspace").child("page")
+    let panel = page.child("providers")
+    let widths: [f32;6] = [550.0,680.0,790.0,880.0,1000.0,1120.0]
+    frame(mut scene,s)
+    for w in widths {
+        event(mut scene,mut s,.Resize {width:w,height:460.0})
+        assert inside_output(scene,page,provider_button())
+        assert inside_output(scene,page,page.child("composer").child("controls").child("send"))
+        assert click(mut scene,mut s,provider_button())
+        for service in chat_services() {
+            assert click(mut scene,mut s,panel.child("choices").child(service_agent(service)))
+            for key in ["status","description","account"] { assert inside_output(scene,panel,panel.child("detail").child(key)) }
+            assert inside_output(scene,panel,panel.child("explain"))
+        }
+        assert click(mut scene,mut s,panel.child("heading").child("return"))
+    }
+    let h = restored_sample()
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut h,.Service(current(h.desk),h.service_token,.Open),mut cmds)
+    assert h.service.is_none() && h.history.stage != .Closed
+}
+
+test "provider chooser drops an old open after navigating away and back" {
+    let s = State {desk:new_desk()}
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s,.New,mut cmds)
+    let prior = current(s.desk)
+    let stamp = s.service_token
+    on(mut s,.Select(0),mut cmds)
+    on(mut s,.Select(prior.chat),mut cmds)
+    assert current(s.desk) == prior
+    on(mut s,.Service(prior,stamp,.Open),mut cmds)
+    assert s.service.is_none() && live_count(s.desk) == 0
+}
+
+test "saved subscription result stays separate from the draft and other accounts" {
+    for probe in [ProbeStatus.Confirmed,.Unconfirmed] {
+        let s = State {desk:new_desk(),saved_probe:probe}
+        new_chat(mut s.desk)
+        draft(mut s.desk,"Keep this text local")
+        let before = std.json.encode(s.desk)
+        let scene = ui.Scene.open<Msg>(1024,550.0,460.0)
+        scene.prefer(.Instant)
+        let panel = ui.key("root").child("workspace").child("page").child("providers")
+        let status = panel.child("detail").child("status")
+        frame(mut scene,s)
+        assert click(mut scene,mut s,provider_button())
+        assert s.probe == probe && native_label(scene,status) == probe_title(probe)
+        assert scene.focused() == panel.child("choices").child("codex")
+        assert click(mut scene,mut s,panel.child("choices").child("claude"))
+        assert s.probe == .Idle && native_label(scene,status) == "Not connected"
+        assert click(mut scene,mut s,panel.child("choices").child("codex"))
+        assert s.probe == probe && native_label(scene,panel.child("explain")).contains("Live chat is off")
+        event(mut scene,mut s,.Key {key:.Escape})
+        assert s.probe == .Idle && s.service.is_none() && scene.focused() == provider_button()
+        assert click(mut scene,mut s,provider_button()) && s.probe == probe
+        assert std.json.encode(s.desk) == before && live_count(s.desk) == 0 && !s.dirty
+    }
+}
+
+test "hidden native host routes provider accessibility presses and Escape without sending" {
+    provide { ui.WindowHost } {
+        let state = State {desk:new_desk(),saved_probe:.Confirmed}
+        new_chat(mut state.desk)
+        draft(mut state.desk,"Local draft from an isolated fixture")
+        let text = std.json.encode(state.desk)
+        let runner = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
+        defer runner.close()
+        runner.set_idle_wait_ms(0)
+        assert runner.next(mut state,shell,draw,on)
+        assert host_press(mut runner,provider_button())
+        assert runner.next(mut state,shell,draw,on)
+        assert state.service == .Some(.Codex) && state.probe == .Confirmed
+        let options = ui.key("root").child("workspace").child("page").child("providers").child("choices")
+        assert host_press(mut runner,options.child("claude"))
+        assert runner.next(mut state,shell,draw,on)
+        assert state.service == .Some(.Claude) && state.probe == .Idle
+        assert host_press(mut runner,options.child("codex"))
+        assert runner.next(mut state,shell,draw,on)
+        assert state.service == .Some(.Codex) && state.probe == .Confirmed
+        assert post(mut runner,ui.engine.EV_KEY,0,27,53)
+        assert runner.next(mut state,shell,draw,on)
+        assert state.service.is_none() && state.probe == .Idle
+        assert !state.dirty && live_count(state.desk) == 0 && text == std.json.encode(state.desk)
+    }
+}
+
+test "subscription status title description and disclosure fit six widths with full accessibility labels" {
+    for probe in [ProbeStatus.Confirmed,.Unconfirmed] {
+        let s = State {desk:new_desk(),service:.Some(.Codex),probe,saved_probe:probe}
+        new_chat(mut s.desk)
+        let scene = ui.Scene.open<Msg>(1024,550.0,460.0)
+        scene.prefer(.Instant)
+        let panel = ui.key("root").child("workspace").child("page").child("providers")
+        frame(mut scene,s)
+        let widths: [f32;6] = [550.0,680.0,790.0,880.0,1000.0,1120.0]
+        for width in widths {
+            event(mut scene,mut s,.Resize {width,height:460.0})
+            for key in ["status","description","account"] { assert inside_output(scene,panel,panel.child("detail").child(key)) }
+            assert inside_output(scene,panel,panel.child("explain"))
+            assert native_label(scene,panel.child("detail").child("description")) == probe_explanation(probe)
+        }
+    }
+}

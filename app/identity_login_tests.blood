@@ -1,0 +1,83 @@
+namespace substrate
+
+fn identity_fixture(claims:str) -> str {
+    let h = std.enc.base64_str(std.bytes.of_str(r#"{"alg":"ES256"}"#),.UrlNoPad)
+    let c = std.enc.base64_str(std.bytes.of_str(claims),.UrlNoPad)
+    let sig = std.enc.base64_str(std.bytes.of_str(std.text.repeat("s",64)),.UrlNoPad)
+    "${h}.${c}.${sig}"
+}
+
+test "identity login binds active email subject and audience before storage" {
+    let email = "person@example.test"
+    let claims = r#"{"iss":"https://id.createsomething.space","sub":"user-1","email":"person@example.test","email_verified":true,"kind":"identity_access_token","session_version":2,"aud":["substrate-blood"],"iat":1000,"exp":1900}"#
+    let token = identity_fixture(claims)
+    let reply = r#"{"access_token":"TOKEN","refresh_token":"unused","expires_in":900,"token_type":"Bearer","user":{"email":"person@example.test","id":"user-1"}}"#.replace("TOKEN",token)
+    reply.push("\n200")
+    let me = r#"{"id":"user-1","email":"person@example.test","email_verified":true}"#.clone()
+    me.push("\n200")
+    assert identity_token(reply,email,1001)==.Some(token.clone())
+    assert identity_confirm(me,token,1002)
+    assert !identity_confirm(me,token,1900)
+    for bad in [me.replace("user-1","user-2"),me.replace("person","other"),me.replace("true","false"),me.replace("200","401"),me.replace("{",r#"{"id":"x","#)] {
+        assert !identity_confirm(bad,token,1002)
+    }
+    for bad in [claims.replace("substrate-blood","other"),claims.replace("substrate-blood",r#"substrate-blood","other"#),claims.replace("1000","2000"),claims.replace("1900","2900"),claims.replace("https:","http:"),claims.replace("true","false"),claims.replace("user-1","user-2")] {
+        assert identity_token(reply.replace(token,identity_fixture(bad)),email,1001).is_none()
+    }
+    for bad in [reply.replace("Bearer","Basic"),reply.replace("200","302"),reply.replace("900","3600"),reply.replace(token,"invalid"),reply.replace("{",r#"{"error":"x","#)] {
+        assert identity_token(bad,email,1001).is_none()
+    }
+    assert identity_token(reply,"other@example.test",1001).is_none()
+}
+
+test "identity login fixed transport keeps password in JSON stdin" {
+    assert hosted_allowed(BrokerResult {status:"identity_cancelled"},.Login)
+    assert !hosted_allowed(BrokerResult {status:"review"},.Login)
+    assert !hosted_allowed(BrokerResult {status:"identity_ready"},.Connect)
+    let input = IdentityInput {email:"person@example.test",password:"x\"\nurl = evil\\test"}
+    let doc = std.json.decode<std.json.Value>(identity_body(input))?
+    assert rpc_text(doc,"password")==input.password && rpc_text(doc,"audience")=="substrate-blood"
+    assert identity_body(IdentityInput {email:"",password:""}).is_empty()
+    for check in [false,true] {
+        let cmd = identity_command(check)
+        assert cmd.program=="/usr/bin/curl" && cmd.args[0]=="-q" && cmd.args.contains("@-")
+        assert cmd.args[cmd.args.len()-1]==if check {"https://id.createsomething.space/v1/users/me"} else {"https://id.createsomething.space/v1/auth/login"}
+        assert !cmd.args.contains("--location") && !cmd.args.contains("--retry")
+        for arg in cmd.args {assert !arg.contains("evil") && !arg.contains(input.email)}
+    }
+}
+
+test "identity login offscreen action expires on slot change and drops failed replies" {
+    provide {std.sys.Host,ui.WindowHost,FleetKeychain,ConnectorPrompt,std.Unsafe,std.os.Libc} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for key in ["slack","notion"] {
+            let s = access_fixture()
+            s.fleet[0].connectors = if key=="slack" {["Slack (2)"]} else {["Notion"]}
+            grant_action(mut s,key,.Hosted(.Status,0))
+            s.memory.access.pending = .None
+            s.memory.access.hosted = BrokerResult {status:"signed_out"}
+            let scene = ui.Scene.open<Msg>(4096,1120.0,740.0)
+            scene.prefer(.Instant)
+            let card = ui.key("fleet").child("reader").child("page-0-2-0").child(key)
+            frame(mut scene,s)
+            assert capture(s,"plan/identity-${key}",if key=="slack" {1120} else {550},if key=="slack" {740} else {460})
+            let version = s.rotation_generation
+            assert click(mut scene,mut s,card.child("managed").child("identity"))
+            assert s.memory.access.pending is .Some(.Hosted(.Login,_))
+            let pool = Vec.new<SlackProbe>()
+            defer {for p in move pool {slack_close(move p)}}
+            let p = broker_test_pipe("failed\n401")?
+            p.owner="kata";p.account_slot=1;p.provider=key.clone()
+            pool.push(move p)
+            let deadline = std.sys.Clock.now()+3000000000
+            while !pool.is_empty() && std.sys.Clock.now()<deadline {
+                grant_step(mut pool,mut s)
+                std.sys.Clock.sleep(std.time.millis(5))
+            }
+            assert s.memory.access.hosted.status=="identity_failed" && s.memory.access.pending.is_none()
+            if key=="slack" {grant_select_slot(mut s,key,2)}
+            grant_action(mut s,key,.Hosted(.Login,version))
+            assert s.memory.access.pending.is_none()
+        }
+    }
+}

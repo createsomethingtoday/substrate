@@ -1,0 +1,111 @@
+namespace substrate
+
+fn look_file(i:u64) -> str {
+    if i>=60 {return ""}
+    let shapes=["classic","round","tall"]
+    let colors=["graphite","marine","moss","plum","rust"]
+    let extras=["plain","glasses","bow","scarf"]
+    "${shapes[i/20]}-${colors[(i/4)%5]}-${extras[i%4]}.webp"
+}
+
+fn look_read(base:str,i:u64) -> Option<image.Image> needs {std.sys.Fs} {
+    if i>=60 || base.is_empty() {return .None}
+    try {
+        let bytes=std.sys.Fs.read_regular_bounded_nofollow("${base}/wardrobe/${look_file(i)}",65536)?
+        let art=image.decode(bytes.view_of(),image.Caps {max_pixels:129600,max_chunks:512})?
+        if art.w!=360 || art.h!=360 {return .None}
+        .Some(move art)
+    } catch {_=>.None}
+}
+
+fn look_action(mut s:State,n:u64,mut cmds:ui.Cmds<Msg>) {
+    if !s.custom.dressing {
+        if n!=64 {return}
+        s.custom.dressing=true
+        s.custom.look=s.custom.chosen_look ?? 0
+        s.custom.undo_look=.None
+        cmds.focus(ui.key("dressing").child("actions").child("use"))
+    } else if n==62 || n==63 {
+        if n==63 {
+            if s.wardrobe.key!=look_file(s.custom.look) || s.wardrobe.handle.is_none() {return}
+            s.custom.chosen_look=.Some(s.custom.look)
+        }
+        s.custom.dressing=false
+        cmds.focus(ui.key("custom").child("preview").child("identity").child("dress"))
+    } else {
+        let old=s.custom.look
+        if n==61 {
+            s.custom.look=s.custom.undo_look ?? old
+            s.custom.undo_look=.None
+        } else if n<=60 {
+            s.custom.look=if n==60 {(old+17+s.service_token%29)%60} else {n}
+            if old!=s.custom.look {s.custom.undo_look=.Some(old)}
+        } else {return}
+    }
+    s.service_token+=1
+    s.refresh=true
+}
+
+fn editor_avatar(s:State,mut v:ui.View<Msg>) {
+    let e=s.custom
+    if e.chosen_look.is_some() && !s.wardrobe.handle.is_none() {
+        v.image_styled("chosen",ui.Size {w:32.0,h:32.0},s.wardrobe.handle,surface(mut v,CHROME,7.0))
+        v.describe(0u8,"Selected bot portrait")
+    } else if !e.id.is_empty() && custom_owned(s,s.desk.active) {fleet_face(s,mut v,s.desk.active,32.0)}
+    else {avatar(mut v,Entry {key:"custom-preview",name:e.name.clone(),summary:e.role.clone(),color:0x477075})}
+}
+
+fn store_look(base:str,root:str,id:str,index:u64) -> bool needs {std.sys.Fs} {
+    let .Some(img)=look_read(base,index) else {return false}
+    try {
+        let small=image.resize(img,96,96)?
+        profile_art_pixels(std.sys.Fs.resolve(root)?,id,small.pixels.view_of())
+    } catch {_=>false}
+}
+
+fn look_upload(mut win:ui.Window,base:str,i:u64) -> DeviceTexture needs {ui.WindowHost,std.sys.Fs} {
+    let key=look_file(i)
+    let .Some(img)=look_read(base,i) else {return DeviceTexture {key}}
+    DeviceTexture {key,w:360.0,h:360.0,handle:win.upload_image(img.pixels.view_of(),360,360)}
+}
+
+fn local_art(s:State,mut win:ui.Window,root:str,i:u64) -> Option<Portrait> needs {ui.WindowHost,std.sys.Fs} {
+    if !custom_owned(s,i) {return .None}
+    let b=s.fleet[i]
+    let dir=try {std.sys.Fs.resolve(root)?} catch {_=>""}
+    let .Some(data)=profile_art_load(dir,b.id) else {return .None}
+    let tile=portrait_texture(data.view_of(),23.0)
+    let handle=win.upload_image(tile.view_of(),96,96)
+    if handle.is_none() {return .None}
+    .Some(Portrait {key:"fleet/${b.id}",name:b.name.clone(),handle,circle:handle})
+}
+
+fn look_sync<W: std.Storable>(mut runner:ui.app.Runner<W,Msg>,mut s:State,root:str) needs {ui.WindowHost,std.sys.Fs} {
+    let index=if s.custom.dressing {s.custom.look} else {s.custom.chosen_look ?? 60}
+    if s.art_refresh.is_empty() && s.wardrobe.key==look_file(index) {return}
+    let lease=runner.take_slot(0)
+    if move lease is .Some(slot) {
+        defer runner.restore_slot(0,move slot)
+        if s.wardrobe.key!=look_file(index) {
+            if !s.wardrobe.handle.is_none() {slot.sh.release_image(s.wardrobe.handle)}
+            s.wardrobe=if index<60 {look_upload(mut slot.sh,s.art_base,index)} else {DeviceTexture {}}
+        }
+        if !s.art_refresh.is_empty() {
+            for i in 0..s.fleet.len() {
+                if s.fleet[i].id!=s.art_refresh {continue}
+                if local_art(s,mut slot.sh,root,i) is .Some(p) {
+                    for j in 0..s.portraits.len() {
+                        if s.portraits[j].key==p.key {
+                            slot.sh.release_image(s.portraits[j].handle)
+                            let _=try s.portraits.remove(j)
+                            break
+                        }
+                    }
+                    s.portraits.push(p.clone())
+                }
+            }
+            s.art_refresh=""
+        }
+        s.refresh=true
+    }
+}

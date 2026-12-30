@@ -1,0 +1,63 @@
+namespace substrate
+
+test "consultation notes retain only bound verified replies in job order" {
+    let s=fleet_picker_fixture()
+    s.bot.key="fleet/canon"
+    s.bot.consultation=Consultation {waiting:true,key:"bound"}
+    let .Some(first)=team_prepare(s,"Ask Scout","bound") else {assert false;return}
+    let .Some(second)=team_prepare(s,"Ask Loupe","bound") else {assert false;return}
+    let batch=TeamBatch {local:true,request:"bound",jobs:[first,second]}
+    batch.jobs[0].child.stage=.Completed
+    batch.jobs[0].child.requests=1
+    batch.jobs[0].child.completions=1
+    batch.jobs[0].child.lines=[Line {id:1,body:"Ask Scout"},Line {id:2,author:"Scout",body:"Ready for review"}]
+    batch.jobs[1].child.stage=.Failed
+    let notes=consultation_notes(batch,s)
+    assert notes.len()==2 && notes[0].name=="Scout" && notes[1].name=="Loupe"
+    assert notes[0].body=="Ready for review"
+    assert notes[1].body.is_empty()
+    assert team_note_summary(notes)=="Scout · 1 unavailable"
+    s.bot.consultation.key="stale"
+    let stale=consultation_notes(batch,s)
+    assert stale.len()==2 && stale[0].body.is_empty() && stale[1].body.is_empty()
+    assert team_note_summary(stale)=="No verified replies · 2 unavailable"
+    s.bot.consultation.key="bound"
+    batch.jobs[0].child.uncertain=true
+    assert consultation_notes(batch,s)[0].body.is_empty()
+}
+
+test "consultation note state defaults collapsed and resets with request state" {
+    let r=Consultation {}
+    assert r.notes.is_empty() && !r.expanded
+    r.notes=[TeamNote {name:"Scout",body:"Private fixture advice"}]
+    r.expanded=true
+    assert r.notes.len()==1 && r.expanded
+    assert team_note_summary(r.notes)=="Scout · 1 verified"
+    r=Consultation {}
+    assert r.notes.is_empty() && !r.expanded
+    assert consultation_notes(TeamBatch {},fleet_picker_fixture()).is_empty()
+}
+
+test "consultation notes and expansion survive tab parking without resending" {
+    let s=fleet_picker_fixture()
+    s.autonomous=true
+    let cmds=ui.Cmds.new<Msg>()
+    fleet_action(mut s,.Pick(3),mut cmds)
+    fleet_action(mut s,.Tab(4),mut cmds)
+    fleet_action(mut s,.OpenChat(s.service_token,s.desk.active),mut cmds)
+    s.bot.opened=true
+    s.bot.stage=.Completed
+    s.bot.requests=1
+    s.bot.completions=1
+    s.bot.lines=[Line {id:1,body:"Work with the team"},Line {id:2,author:"Canon",body:"Combined answer"}]
+    s.bot.consultation=Consultation {started:true,expanded:true,notes:[
+        TeamNote {name:"Flick",body:"Visual direction"},
+        TeamNote {name:"Loupe"}]}
+    let session=s.bot.session
+    on(mut s,.Tabs(s.service_token,.Home),mut cmds)
+    assert !s.fleet_session && s.parked.len()==1
+    on(mut s,.Tabs(s.service_token,.Switch(session)),mut cmds)
+    assert s.fleet_session && s.bot.session==session && s.bot.requests==1
+    assert s.bot.consultation.expanded && s.bot.consultation.notes.len()==2
+    assert s.bot.consultation.notes[0].body=="Visual direction" && s.bot.consultation.notes[1].body.is_empty()
+}

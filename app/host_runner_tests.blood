@@ -1,0 +1,41 @@
+namespace substrate
+
+test "host runner validates the exact reviewed input and keeps CTX arguments literal" {
+    for invalid in ["","  ","a\nb","cmd\targ","héllo",std.text.repeat("a",513)] {
+        assert !host_input_valid("ctx_search",invalid)
+        assert !host_input_valid("mac_command",invalid)
+    }
+    assert !host_input_valid("other","printf x")
+    assert !host_input_valid("ctx_search"," --data-root")
+    assert !host_input_valid("mac_command","sudo printf x")
+    let query = "notes; $(printf example)"
+    let .Some(cmd) = host_reviewed_command("/Users/example","ctx_search",query) else {assert false;return}
+    assert cmd.program == "/Users/example/.local/bin/ctx"
+    assert cmd.args == ["search",query.clone(),"--limit","3"]
+    assert cmd.cwd == "/Users/example"
+}
+
+test "host runner captures approved printf only and discards stderr" {
+    provide {std.sys.Host} {
+        let result = host_run("mac_command","printf 'private error' >&2; printf '%s' 'exact output'")
+        assert result == "Exit 0\nexact output"
+        assert !result.contains("private error")
+        let large = host_run("mac_command","printf '%5000s' 'x'")
+        assert large.len() <= 4096 && large.ends_with("[Output clipped]")
+        assert host_run("mac_command","printf '\\033[31m'").contains("withheld")
+    }
+}
+
+fn host_run(kind:str,input:str) -> str needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock} {
+    let jobs = Vec.new<HostJob>()
+    defer host_shutdown(move jobs)
+    if !host_spawn(mut jobs,"fixture",kind,input) {return "Failed"}
+    loop {
+        let status = host_tick(mut jobs[0])
+        if status is .Some(result) {
+            host_stop(mut jobs)
+            return result.clone()
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}

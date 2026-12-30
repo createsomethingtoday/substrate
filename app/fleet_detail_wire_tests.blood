@@ -1,0 +1,75 @@
+namespace substrate
+
+fn fleet_detail_frame(provider:str,method:str,detail:bool = true) -> str {
+    let name = fleet_tool_name(provider,detail)
+    let base = "\"type\":\"dynamicToolCall\",\"id\":\"call-1\",\"tool\":${std.json.encode(name)},\"arguments\":{}"
+    if method == "item/tool/call" {
+        return "{\"id\":91,\"method\":\"item/tool/call\",\"params\":{\"threadId\":\"t\",\"turnId\":\"v\",\"callId\":\"call-1\",\"tool\":${std.json.encode(name)},\"arguments\":{}}}"
+    }
+    let tail = if method == "item/started" {"\"status\":\"inProgress\""} else {"\"status\":\"completed\",\"success\":true,\"contentItems\":[{\"type\":\"inputText\",\"text\":\"Reviewed excerpt\"}]"}
+    "{\"method\":${std.json.encode(method)},\"params\":{\"threadId\":\"t\",\"turnId\":\"v\",\"item\":{${base},${tail}}}}"
+}
+
+test "fleet reviewed detail advertise exactly one provider specific tool" {
+    for provider in ["linear","notion","slack"] {
+        let .List {items} = std.json.decode<std.json.Value>(fleet_tool_spec(provider,true))? else {assert false;return}
+        assert items.len() == 1 && rpc_text(items[0],"name") == fleet_tool_name(provider,true)
+        assert rpc_field(rpc_field(items[0],"inputSchema"),"additionalProperties").as_bool() == .Some(false)
+        assert fleet_tool_name(provider,true) != fleet_tool_name(provider)
+    }
+    assert fleet_tool_name("linear") != fleet_tool_name("notion")
+    assert fleet_tool_spec("unknown") == "[]"
+}
+
+test "fleet reviewed detail require matching tool and ordered single call lifecycle" {
+    for provider in ["linear","notion","slack"] {
+        let w = ChatWire {phase:.Streaming,thread:"t",turn:"v",started:true,accepted:true,
+            tool:FleetTool {detail:true,provider:provider.clone(),channels:"Reviewed excerpt"}}
+        let writes:Vec<str> = []
+        assert !fleet_tool_event(mut w,fleet_detail_frame(provider,"item/tool/call"),mut writes)
+        assert !fleet_tool_event(mut w,fleet_detail_frame(provider,"item/completed"),mut writes)
+        for wrong in [if provider == "slack" {"linear"} else {"slack"},if provider == "notion" {"linear"} else {"notion"}] {
+            assert !fleet_tool_event(mut w,fleet_detail_frame(wrong,"item/started"),mut writes)
+        }
+        assert !fleet_tool_event(mut w,fleet_detail_frame(provider,"item/started",false),mut writes)
+        assert fleet_tool_event(mut w,fleet_detail_frame(provider,"item/started"),mut writes)
+        assert !fleet_tool_event(mut w,fleet_detail_frame(provider,"item/tool/call",false),mut writes)
+        assert fleet_tool_event(mut w,fleet_detail_frame(provider,"item/tool/call"),mut writes)
+        assert writes.len() == 1 && !fleet_tool_settled(w)
+        assert !fleet_tool_event(mut w,fleet_detail_frame(provider,"item/tool/call"),mut writes)
+        assert fleet_tool_event(mut w,fleet_detail_frame(provider,"item/completed"),mut writes)
+        assert fleet_tool_settled(w)
+        let frame = std.json.decode<std.json.Value>(fleet_detail_frame(provider,"item/completed"))?
+        assert fleet_tool_snapshot(w,rpc_field(rpc_field(frame,"params"),"item"))
+        assert !fleet_tool_event(mut w,fleet_detail_frame(provider,"item/completed"),mut writes)
+        assert writes.len() == 1
+    }
+}
+
+
+test "fleet detail sharing remains bound to the reviewed bot service and mode" {
+    let s = access_fixture()
+    s.memory.channels = "Reviewed excerpt"
+    s.memory.status = "Reviewed excerpt"
+    s.memory.verified = "Synthetic verified identity"
+    s.memory.detail = true
+    for provider in ["linear","notion","slack"] {
+        s.memory.snapshot_provider = provider.clone()
+        s.memory.access.provider = provider.clone()
+        s.memory.access.owner = s.fleet[0].id.clone()
+        s.memory.access.selected = if provider == "slack" {"C123"} else {"01234567-89ab-4cde-8f01-23456789abcd"}
+        s.memory.access.token_binding = "fixture"
+        s.memory.access.choices.clear()
+        assert !fleet_snapshot_bound(s,s.fleet[0])
+        s.memory.access.choices.push(PreviewChoice {id:s.memory.access.selected.clone(),label:"Listed"})
+        assert fleet_snapshot_bound(s,s.fleet[0])
+        s.memory.access.owner = "other"
+        assert !fleet_snapshot_bound(s,s.fleet[0])
+        s.memory.access.owner = s.fleet[0].id.clone()
+        s.memory.access.provider = "unknown"
+        assert !fleet_snapshot_bound(s,s.fleet[0])
+    }
+    let bot = s.fleet[0]
+    assert fleet_instructions(bot,.None,true,"linear",true).contains(fleet_tool_name("linear",true))
+    assert !fleet_instructions(bot,.None,true,"linear",true).contains(fleet_tool_name("linear"))
+}

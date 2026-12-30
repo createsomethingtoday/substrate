@@ -1,0 +1,20 @@
+namespace substrate
+
+test "Build118 asset and queue review prompt requires a scoped lookup" {
+    let p=wf_review_triage_prompt("reckjVma6Iid5A3jl")
+    assert p.contains("limit=1") && p.contains("asset_id and version_id")
+    assert wf_hub_tool_input_schema("template_review_get_asset").contains("version_id")
+}
+
+test "Build118 asset requires matching identities and never exposes version data" {
+    let raw=r#"{"structuredContent":{"ok":true,"data":{"context":{"assetId":"recAAA","versionId":"recBBB","asset":{"assetId":"recAAA","templateName":"Demo"},"version":{"versionId":"recBBB","assetId":"recAAA","rawFields":"private-version"}}}}}"#
+    let result=wf118_asset_from_context(raw,"recBBB","recAAA")
+    assert wf118_asset_matches(result,"recAAA","recBBB") && wf118_asset_matches(result,"recAAA","")
+    assert !wf118_asset_matches(result,"recAAA","recCCC") && !wf118_asset_matches(result,"recCCC","")
+    assert result.contains("Demo") && result.contains("version_history_included") && !result.contains("private-version")
+    assert wf118_asset_from_context(raw,"recCCC","recAAA").is_empty()
+    assert wf118_asset_from_context(raw,"recBBB","recCCC").is_empty()
+    for bad in [raw.replace("true","false"),raw.replace("\"assetId\":\"recAAA\",\"rawFields\"","\"assetId\":\"recCCC\",\"rawFields\""),raw.replace("\"ok\":true","\"ok\":false,\"ok\":true")] {
+        assert wf118_asset_from_context(bad,"recBBB","recAAA").is_empty()
+    }
+}

@@ -1,0 +1,51 @@
+namespace substrate
+
+fn activation_check_sample() -> ActivationCheck {
+    let hash = output_digest("synthetic activation check")
+    ActivationCheck {live:false,executable:hash.clone(),location:hash.clone(),inventory:hash.clone(),bot:hash,
+        began:"2026-12-24T00:00:00Z",ended:"2026-12-24T00:00:01Z",connected:true,account_reads:1,
+        signed_in:true,start_pressed:true,role_written:true,composer_focused:true,send_pressed:true,turns:1,
+        completed:true,exact:true,visible:true,clean_exit:true,removed:true,unchanged:true,verified:true}
+}
+
+test "activation rehearsal requires successful offline output and exact build binding" {
+    let r = activation_check_sample()
+    let raw = "${std.json.encode(r)}\n"
+    assert activation_check_ok(r)
+    assert activation_rehearsal_ok(r,raw,r.executable,r.location,r.inventory,r.bot)
+    let other = output_digest("different")
+    assert !activation_rehearsal_ok(r,raw,other,r.location,r.inventory,r.bot)
+    assert !activation_rehearsal_ok(r,raw,r.executable,other,r.inventory,r.bot)
+    assert !activation_rehearsal_ok(r,raw,r.executable,r.location,other,r.bot)
+    assert !activation_rehearsal_ok(r,raw,r.executable,r.location,r.inventory,other)
+    assert !activation_rehearsal_ok(r,raw.trim(),r.executable,r.location,r.inventory,r.bot)
+    r.live = true
+    assert !activation_rehearsal_ok(r,"${std.json.encode(r)}\n",r.executable,r.location,r.inventory,r.bot)
+}
+
+test "activation acceptance refuses incomplete duplicate retry and invisible output" {
+    let r = activation_check_sample()
+    r.account_reads = 2
+    assert !activation_check_ok(r)
+    r.account_reads = 1
+    r.turns = 2
+    assert !activation_check_ok(r)
+    r.turns = 1
+    r.retry_cause = .Service
+    assert !activation_check_ok(r)
+    r.retry_cause = .None
+    r.issue = .Tool
+    assert !activation_check_ok(r)
+    r.issue = .None
+    r.visible = false
+    assert !activation_check_ok(r)
+    r.visible = true
+    r.exact = false
+    assert !activation_check_ok(r)
+    r.exact = true
+    r.clean_exit = false
+    assert !activation_check_ok(r)
+    r.clean_exit = true
+    r.removed = false
+    assert !activation_check_ok(r)
+}

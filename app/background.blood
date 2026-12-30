@@ -1,0 +1,86 @@
+namespace substrate
+
+fn background_active(s:State) -> bool {
+    for t in s.parked {if t.bot.stage == .Sending {return true}}
+    false
+}
+
+// One nonblocking poll per dispatched turn per desktop step. A background tab
+// cannot initiate a turn or control a device. Bound reads use the same rules.
+fn background_poll(mut w:BotWorker,mut t:ParkedChat) needs {std.sys.Process,std.sys.Clock} {
+    let b = t.bot
+    if !tab_dispatched(b) || b.read_choice.is_some() || b.leaving || !b.opened ||
+        w.fixed || w.observe_only || !w.turn_written || w.session != b.session ||
+        b.at != .Some(w.owner) || w.route != b.route || w.wire.requests != b.requests {
+        if t.bot.think.active {t.bot.think_total_ms += think_stop(mut t.bot.think,std.sys.Clock.now())}
+        bot_failed(mut t.bot,.Unsupported)
+        return
+    }
+    let reasoning = t.bot.reasoning
+    bot_poll(mut w,mut t.bot,BotAccess {})
+    let now_ns = std.sys.Clock.now()
+    if t.bot.reasoning && !reasoning {
+        think_start(mut t.bot.think,now_ns)
+    } else if !t.bot.reasoning && reasoning {
+        t.bot.think_total_ms += think_stop(mut t.bot.think,now_ns)
+    } else if t.bot.stage != .Sending && t.bot.think.active {
+        t.bot.think_total_ms += think_stop(mut t.bot.think,now_ns)
+    }
+}
+
+fn background_step(mut held:Vec<BotWorker>,mut s:State,root:str) needs {std.sys.Fs,std.sys.Process,std.sys.Clock,std.sys.Env} {
+    if s.local || !s.fleet_chat_enabled || !s.daily_enabled {return}
+    for i in 0..s.parked.len() {
+        if s.parked[i].bot.stage != .Sending {continue}
+        let waiting = !s.parked[i].bot.read_request.is_empty()
+        let found = false
+        for j in 0..held.len() {
+            if held[j].session != s.parked[i].bot.session {continue}
+            found = true
+            let old_session=s.parked[i].bot.catalog.session_used
+            let old_week=s.parked[i].bot.catalog.week_used
+            background_poll(mut held[j],mut s.parked[i])
+            if !held[j].fixed && (s.parked[i].bot.stage==.Failed || old_session!=s.parked[i].bot.catalog.session_used || old_week!=s.parked[i].bot.catalog.week_used) {
+                profile_observe(mut s.profiles,s.parked[i].bot,s.observed_at)
+            }
+            creative_collect(mut held[j],mut s.parked[i].bot,root)
+            if s.autonomous && !s.parked[i].bot.read_request.is_empty() {
+                let t = s.parked[i]
+                if t.bot.at is .Some(at) && at.chat==0 && saved_owner(s,at.space,t.bot.key) &&
+                    fleet_binding(t.bot,t.memory,t.skill,s.fleet[at.space],t.bot.key) {
+                    harness_step(mut held[j],mut s.parked[i].bot,false)
+                } else {
+                    if s.parked[i].bot.think.active {s.parked[i].bot.think_total_ms += think_stop(mut s.parked[i].bot.think,std.sys.Clock.now())}
+                    bot_failed(mut s.parked[i].bot,.Unsupported)
+                }
+            }
+            if s.parked[i].bot.stage == .Failed {
+                let w = try {held.swap_remove(j)?} catch {_ => break}
+                if !bot_cleanup(move w) {s.parked[i].bot.issue = .Cleanup}
+            }
+            break
+        }
+        if !found {
+            if s.parked[i].bot.think.active {s.parked[i].bot.think_total_ms += think_stop(mut s.parked[i].bot.think,std.sys.Clock.now())}
+            bot_failed(mut s.parked[i].bot,.Transport)
+        }
+        if s.parked[i].bot.stage == .Sending {
+            if waiting != !s.parked[i].bot.read_request.is_empty() {s.refresh = true}
+            continue
+        }
+        s.refresh = true
+        s.parked[i].unread = true
+        let t = s.parked[i]
+        if t.bot.stage != .Completed || !t.memory.saving || t.memory.failed {continue}
+        let .Some(at) = t.bot.at else {s.parked[i].memory.failed = true;continue}
+        if !saved_owner(s,at.space,t.bot.key) || at.chat != 0 || !fleet_route(t.bot) ||
+            !fleet_binding(t.bot,t.memory,t.skill,s.fleet[at.space],t.bot.key) ||
+            t.bot.completions != t.memory.committed+1 {
+            s.parked[i].memory.failed = true
+            continue
+        }
+        let reading = saved_usage(t.bot,t.memory.prior.len()/2)
+        let reply = t.bot.clone()
+        memory_write(mut s.parked[i].memory,reply,root,reading)
+    }
+}

@@ -1,0 +1,11 @@
+namespace substrate
+test "cook mixed reading proof" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let base=std.sys.Fs.resolve(".")?
+        let out=std.sys.Fs.resolve(".blood/plan")?
+        assert trial_return(550,460,"${base}/fonts",out)
+        assert trial_portraits(550,460,base,out)
+        assert trial_scene(1120,740,"${base}/fonts",out)
+    }
+}

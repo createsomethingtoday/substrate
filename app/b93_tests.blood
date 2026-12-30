@@ -1,0 +1,63 @@
+namespace substrate
+
+// Prepare normal consultation jobs without starting a process. Slots stand in
+// for workers whose connection and thread setup finish on different polls.
+fn b93_wave(indices:Vec<u64>) -> Option<TeamBatch> {
+    let s=team_picker_ready_fixture()
+    let .Some(batch)=consultation_batch_for(s,indices,"Review this launch checklist.","trial") else {return .None}
+    for i in 0..batch.jobs.len() {
+        batch.jobs[i].slot=.Some(i)
+        batch.jobs[i].child.stage=.Ready
+        batch.jobs[i].child.opened=true
+        batch.jobs[i].child.account_checked=true
+    }
+    .Some(move batch)
+}
+
+test "b93 ready specialists wait for each startup phase and queue together once" {
+    let .Some(batch)=b93_wave([1,4,5]) else {assert false;return}
+    for stage in [BotStage.Connecting,.Checked,.Starting,.Opening] {
+        batch.jobs[2].child.opened=false
+        batch.jobs[2].child.stage=stage
+        team_release(mut batch)
+        for i in 0..2 {
+            assert batch.jobs[i].child.stage==.Ready
+            assert batch.jobs[i].child.submitted_task.is_none()
+            assert batch.jobs[i].child.revision==0
+        }
+    }
+    batch.jobs[2].child.stage=.Ready
+    batch.jobs[2].child.opened=true
+    team_release(mut batch)
+    for job in batch.jobs {
+        assert job.child.stage==.Queued && job.child.submitted_task.is_some()
+        assert job.child.requests==0 && job.child.revision==1
+        assert job.child.action_stamp==job.child.session
+    }
+    team_release(mut batch)
+    for job in batch.jobs {assert job.child.revision==1 && job.child.stage==.Queued}
+}
+
+test "b93 failed specialist cannot stall peers or be retried" {
+    let .Some(batch)=b93_wave([1,4,5]) else {assert false;return}
+    bot_failed(mut batch.jobs[1].child,.Transport)
+    team_release(mut batch)
+    assert batch.jobs[0].child.stage==.Queued && batch.jobs[2].child.stage==.Queued
+    assert batch.jobs[1].child.stage==.Failed && batch.jobs[1].child.submitted_task.is_none()
+}
+
+test "b93 lone specialist queues immediately" {
+    let .Some(batch)=b93_wave([1]) else {assert false;return}
+    team_release(mut batch)
+    assert batch.jobs.len()==1 && batch.jobs[0].child.stage==.Queued
+    assert batch.jobs[0].child.submitted_task.is_some()
+}
+
+test "b93 detached startup does not hold the active wave" {
+    let .Some(batch)=b93_wave([1,4,5]) else {assert false;return}
+    batch.jobs[2].slot=.None
+    batch.jobs[2].child.stage=.Opening
+    team_release(mut batch)
+    assert batch.jobs[0].child.stage==.Queued && batch.jobs[1].child.stage==.Queued
+    assert batch.jobs[2].child.stage==.Opening && batch.jobs[2].child.submitted_task.is_none()
+}

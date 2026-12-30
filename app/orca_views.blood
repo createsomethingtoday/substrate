@@ -1,0 +1,354 @@
+namespace substrate
+
+// Coordinator wiring views and actions for Build 117 Orca parity updates:
+// Quick Start ("Start a chat anywhere"), Send Task to Bot, Reopen Closed Chat,
+// and sidebar Needs You badges. All paths stage editable drafts only — never auto-send.
+
+fn orca_modal_blocked(s:State) -> bool {
+    s.local || !s.fleet_chat_enabled || s.fleet.is_empty() || s.software.open || s.spaces_open ||
+        s.onboarding.open || s.inbox.open || s.automations.open || s.migration.open || s.saved.open || s.compact.open ||
+        s.aside.shown || s.custom.open || s.console.open || s.palette.open || s.bot.picker.open ||
+        s.branch.mode != .Closed
+}
+
+// Preflight before any navigation that resets FleetMemory or switches away from setup.
+// Returns "" when safe, or a human-readable refusal reason.
+fn orca_can_stage(s:State) -> str {
+    if !s.fleet_chat_enabled || s.local || s.fleet.is_empty() {return "Workspace unavailable."}
+    if !s.fleet_session {
+        if !s.memory.draft.is_empty() {return "Finish or remove the current draft before replacing it."}
+        if s.memory.missing_thread {return "Resolve the missing chat context before switching."}
+        if s.memory.load || s.memory.erase || s.memory.confirm || s.memory.slack ||
+            s.memory.access.pending.is_some() || s.pins.pending.is_some() || s.recovery.confirm.is_some() {
+            return "Finish the current action before switching."
+        }
+    }
+    if restore_full(s) {return "Review or forget a previous workspace tab in Inbox to make room."}
+    let projected = s.parked.len() + (if s.fleet_session {1u64} else {0u64})
+    if projected >= 4 {return "All 4 chats are open. Close a chat before starting another."}
+    if s.fleet_session && (!tab_navigable(s) || !bot_target(s)) {return "Finish or stop the current chat turn before switching."}
+    ""
+}
+
+fn orca_restore_home_focus(s:State,mut cmds:ui.Cmds<Msg>) {
+    if s.fleet_session {
+        cmds.focus(if tab_uncertain(s.bot) {ui.key("root").child("tabs").child("inbox")} else {bot_field()})
+    } else if s.sidebar {
+        cmds.focus(ui.key("fleet").child("roster").child("row-search").child("search"))
+    } else {
+        cmds.focus(profile_control(s,"find"))
+    }
+}
+
+fn orca_stage_draft(mut s:State,bot_index:u64,draft:str,origin_label:str,mut cmds:ui.Cmds<Msg>) -> str {
+    let blocked = orca_can_stage(s)
+    if !blocked.is_empty() {return move blocked}
+    if bot_index >= s.fleet.len() || bot_index >= s.desk.spaces.len() || !fleet_role_available(s.fleet[bot_index]) {
+        return "Choose an available bot."
+    }
+    if draft.trim().is_empty() || draft.len() > MAX_INPUT || !task_text_shareable(draft) {
+        return "Remove credentials or shorten the draft before staging."
+    }
+    if s.fleet_session {
+        let stamp = s.service_token
+        tab_action(mut s,stamp,.Home,mut cmds)
+        if s.fleet_session {return "Unable to park the current chat right now."}
+    }
+    fleet_action(mut s,.Pick(bot_index),mut cmds)
+    fleet_action(mut s,.Tab(4),mut cmds)
+    s.memory.draft = draft.clone()
+    s.memory.draft_origin = origin_label.clone()
+    s.refresh = true
+    cmds.focus(ui.key("fleet").child("reader").child("chat-actions").child("continue"))
+    ""
+}
+
+fn orca_reopen_closed(mut s:State,stamp:u64,mut cmds:ui.Cmds<Msg>) {
+    if stamp != s.service_token || orca_modal_blocked(s) || s.task_dispatch.open || s.orca_sidebar.quick_start_open {return}
+    if !orca_can_stage(s).is_empty() {return}
+    // Find newest reopenable entry without destroying stack entries if navigation fails.
+    let chosen:Option<u64> = .None
+    let bot_index = 0u64
+    let i = s.closed_chats.entries.len()
+    while i > 0 {
+        i -= 1
+        if closed_chat_find_bot(s.closed_chats.entries[i],s.fleet) is .Some(idx) {
+            if idx < s.desk.spaces.len() {chosen = .Some(i);bot_index = idx;break}
+        }
+    }
+    let .Some(entry_pos) = chosen else {return}
+    let entry = s.closed_chats.entries[entry_pos].clone()
+    if s.fleet_session {
+        tab_action(mut s,s.service_token,.Home,mut cmds)
+        if s.fleet_session {return}
+    }
+    let _ = try s.closed_chats.entries.remove(entry_pos)
+    fleet_action(mut s,.Pick(bot_index),mut cmds)
+    fleet_action(mut s,.Tab(4),mut cmds)
+    let fb = s.fleet[bot_index]
+    if !entry.draft.is_empty() && entry.draft.len() <= MAX_INPUT && task_text_shareable(entry.draft) {
+        s.memory.draft = entry.draft.clone()
+        s.memory.draft_origin = "Reopened draft · Edit after connecting"
+        if entry.missing_thread {s.memory.missing_thread = true}
+    }
+    if !entry.saved_chat_id.is_empty() && s.memory.draft.is_empty() {
+        let owner = "fleet/${fb.id}"
+        memory_action(mut s,owner.clone(),.Browse)
+        s.memory.reopen_chat_id = entry.saved_chat_id.clone()
+    }
+    s.service_token += 1
+    s.refresh = true
+    cmds.focus(ui.key("fleet").child("reader").child("chat-actions").child("continue"))
+}
+
+fn orca_sidebar_action(mut s:State,stamp:u64,op:SidebarPrefOp,mut cmds:ui.Cmds<Msg>) {
+    if stamp != s.service_token || !s.fleet_chat_enabled || s.local {return}
+    if op is .OpenQuickStart {
+        if orca_modal_blocked(s) || s.task_dispatch.open || s.orca_sidebar.quick_start_open {return}
+        let blocked = orca_can_stage(s)
+        let origin:Option<u64> = if s.fleet_session {.Some(s.bot.session)} else {.None}
+        let default_bot = 0u64
+        if s.desk.active < s.fleet.len() && fleet_role_available(s.fleet[s.desk.active]) {
+            default_bot = s.desk.active
+        } else {
+            for i in 0..s.fleet.len() {
+                if fleet_role_available(s.fleet[i]) {default_bot = i;break}
+            }
+        }
+        sidebar_apply_pref(mut s.orca_sidebar,.OpenQuickStart)
+        s.orca_sidebar.quick_start_bot = default_bot
+        s.orca_sidebar.quick_start_origin = origin
+        if !blocked.is_empty() {s.orca_sidebar.quick_start_error = move blocked}
+        s.service_token += 1
+        s.refresh = true
+        cmds.focus(ui.key("quick-start").child("card").child("draft"))
+        return
+    }
+    if op is .CloseQuickStart {
+        if !s.orca_sidebar.quick_start_open {return}
+        let origin = s.orca_sidebar.quick_start_origin
+        sidebar_apply_pref(mut s.orca_sidebar,.CloseQuickStart)
+        s.service_token += 1
+        s.refresh = true
+        if !s.fleet_session && origin is .Some(sess) {
+            tab_action(mut s,s.service_token,.Switch(sess),mut cmds)
+            if s.fleet_session {return}
+        }
+        orca_restore_home_focus(s,mut cmds)
+        return
+    }
+    if (op is .QuickStartDraft(_) || op is .QuickStartPickBot(_)) && !s.orca_sidebar.quick_start_open {return}
+    if s.task_dispatch.open || (s.orca_sidebar.quick_start_open && !(op is .QuickStartDraft(_) || op is .QuickStartPickBot(_))) {return}
+    sidebar_apply_pref(mut s.orca_sidebar,op)
+    s.refresh = true
+}
+
+fn orca_quick_start_stage(mut s:State,stamp:u64,epoch:u64,mut cmds:ui.Cmds<Msg>) {
+    if stamp != s.service_token || epoch != s.orca_sidebar.quick_start_epoch || !s.orca_sidebar.quick_start_open {return}
+    let idx = s.orca_sidebar.quick_start_bot
+    let draft = s.orca_sidebar.quick_start_draft.clone()
+    let reason = quick_start_reason(draft,idx,s.fleet)
+    if !reason.is_empty() {
+        s.orca_sidebar.quick_start_error = move reason
+        s.refresh = true
+        return
+    }
+    let err = orca_stage_draft(mut s,idx,draft,"Quick Start draft · Edit after connecting",mut cmds)
+    if !err.is_empty() {
+        s.orca_sidebar.quick_start_error = move err
+        s.refresh = true
+        return
+    }
+    sidebar_apply_pref(mut s.orca_sidebar,.CloseQuickStart)
+    s.service_token += 1
+    s.refresh = true
+}
+
+fn orca_task_dispatch_action(mut s:State,stamp:u64,epoch:u64,op:TaskDispatchOp,mut cmds:ui.Cmds<Msg>) {
+    if stamp != s.service_token || epoch != s.task_dispatch.epoch || !s.fleet_chat_enabled || s.local {return}
+    if op is .Open {
+        if orca_modal_blocked(s) || s.orca_sidebar.quick_start_open || s.task_dispatch.open {return}
+        let blocked = orca_can_stage(s)
+        let default_bot = 0u64
+        if s.desk.active < s.fleet.len() && fleet_role_available(s.fleet[s.desk.active]) {
+            default_bot = s.desk.active
+        } else {
+            for i in 0..s.fleet.len() {
+                if fleet_role_available(s.fleet[i]) {default_bot = i;break}
+            }
+        }
+        let _ = task_dispatch_apply(mut s.task_dispatch,.Open,s.fleet)
+        s.task_dispatch.bot_index = default_bot
+        if !blocked.is_empty() {s.task_dispatch.error = move blocked}
+        s.service_token += 1
+        s.refresh = true
+        cmds.focus(ui.key("task-dispatch").child("card").child("ref-field"))
+        return
+    }
+    if !s.task_dispatch.open {return}
+    if op is .Close {
+        let _ = task_dispatch_apply(mut s.task_dispatch,.Close,s.fleet)
+        s.service_token += 1
+        s.refresh = true
+        orca_restore_home_focus(s,mut cmds)
+        return
+    }
+    if op is .Stage {
+        let .Some((bot_index,draft)) = task_dispatch_prepare(mut s.task_dispatch,s.fleet) else {
+            s.refresh = true
+            return
+        }
+        let err = orca_stage_draft(mut s,bot_index,draft,"Task draft · Edit after connecting",mut cmds)
+        if !err.is_empty() {
+            s.task_dispatch.error = move err
+            s.refresh = true
+            return
+        }
+        s.task_dispatch = TaskDispatchState {epoch:s.task_dispatch.epoch+1}
+        s.service_token += 1
+        s.refresh = true
+        return
+    }
+    let _ = task_dispatch_apply(mut s.task_dispatch,op,s.fleet)
+    s.refresh = true
+}
+
+fn fleet_sidebar_needs_badge(s:State,mut v:ui.View<Msg>,bot_index:u64) {
+    let count = bot_needs_you_count(s,bot_index)
+    if count > 0 {
+        let badge_style = surface(mut v,0xf6ded4,5.0)
+        let text_style = label_style(mut v,10.5,0xca3500,true)
+        v.row("needs-you",ui.Box {w:.Hug,style:badge_style,pad:ui.Insets.xy(6.0,2.0),align:.Center}) {mut v =>
+            v.text("count","${count}",text_style)
+        }
+        return
+    }
+    let unread = sidebar_unread_count(s,bot_index)
+    if unread > 0 {
+        let badge_style = surface(mut v,0xd6f0e4,5.0)
+        let text_style = label_style(mut v,10.5,0x0d543e,true)
+        v.row("unread-badge",ui.Box {w:.Hug,style:badge_style,pad:ui.Insets.xy(6.0,2.0),align:.Center}) {mut v =>
+            v.text("count","${unread}",text_style)
+        }
+    }
+}
+
+fn task_dispatch_view(s:State,mut v:ui.View<Msg>) {
+    let stamp = s.service_token
+    let epoch = s.task_dispatch.epoch
+    let small = v.height() < 560.0
+    let pad = std.num.max(18.0,(v.width()-560.0)*0.5)
+    let title = label_style(mut v,if small {18.0} else {20.0},INK,true)
+    let label = label_style(mut v,12.5,MUTED,true)
+    let meta = label_style(mut v,12.5,MUTED,false)
+    let err = label_style(mut v,13.0,ALERT,true)
+    let field = v.style(ui.Style {bg:.Some(rgb(OB_CARD_SURFACE)),border_w:1.0,border:.Some(rgb(LINE)),color:.Some(rgb(INK)),font:font(14.0,false),radius:8.0,pad:ui.Insets.xy(10.0,6.0),caret_ink:.Some(rgb(OB_PROGRESS_FG))})
+    let card = v.style(ui.Style {bg:.Some(rgb(PAPER)),radius:12.0,border_w:1.0,border:.Some(rgb(0xdcdde2)),shadow_dy:2.0,shadow_blur:8.0,shadow_alpha:0.05})
+    let primary = bot_primary(mut v)
+    let secondary = action_style(mut v,CHROME,INK,13.0,true)
+    let picked = v.style(ui.Style {bg:.Some(rgb(OB_PROGRESS_BG)),border_w:1.0,border:.Some(rgb(0xc7dafc)),color:.Some(rgb(OB_PROGRESS_FG)),font:font(12.5,true),radius:8.0,pad:ui.Insets.xy(10.0,6.0)})
+    let unpicked = action_style(mut v,OB_CARD_SURFACE,MUTED,12.5,false)
+    v.key(.Escape,ui.Mods {},.TaskDispatch(stamp,epoch,.Close))
+    v.key(.Enter,ui.Mods {cmd:true},.TaskDispatch(stamp,epoch,.Stage))
+    v.key(.Char(113u32),ui.Mods {cmd:true},.Quit)
+    v.col("task-dispatch",ui.Box {h:.Fill,pad:ui.Insets {left:pad,right:pad,top:if small {20.0} else {36.0},bottom:14.0},gap:10.0,style:surface(mut v,PAPER,0.0)}) {mut v =>
+        v.row("heading",ui.Box {align:.Center,gap:8.0}) {mut v =>
+            v.text("title","Send task to bot",title)
+            v.space()
+            v.button_styled("close","Cancel",secondary,.TaskDispatch(stamp,epoch,.Close))
+            v.describe(0u8,"Cancel Send task to bot. Escape.")
+        }
+        v.text_box("hint","Paste a GitHub issue/PR, GitLab issue/MR, Linear key/URL, or Jira ticket. Stages an editable draft only — nothing sends automatically.",.Fill,.Hug,meta)
+        v.scroll("card",ui.Box {w:.Fill,h:.Fill,gap:8.0,pad:ui.Insets.xy(14.0,12.0),style:card}) {mut v =>
+            v.text("ref-label","Task link or key",label)
+            v.field("ref-field","https://github.com/org/repo/issues/123 or CRE-2982",s.task_dispatch.raw_ref,ui.FieldSpec {style:field,h:.Fixed(34.0)},{move val => Msg.TaskDispatch(stamp,epoch,.SetReference(move val))})
+            if task_parse_ref(s.task_dispatch.raw_ref) is .Some(parsed) {
+                ob_status_pill(mut v,"parsed","Detected: ${task_provider_label(parsed.provider)} ${task_kind_label(parsed.kind)} · ${parsed.key}",OB_SUCCESS_FG,OB_SUCCESS_BG)
+            }
+            v.text("title-label","Optional title",label)
+            v.field("title-field","Short task title (optional)",s.task_dispatch.title,ui.FieldSpec {style:field,h:.Fixed(34.0)},{move val => Msg.TaskDispatch(stamp,epoch,.SetTitle(move val))})
+            v.text("note-label","Operator note (optional)",label)
+            v.field("note-field","What should this bot look at?",s.task_dispatch.note,ui.FieldSpec {style:field,h:.Fixed(34.0)},{move val => Msg.TaskDispatch(stamp,epoch,.SetNote(move val))})
+            v.text("bot-label","Target bot",label)
+            v.col("bots",ui.Box {w:.Fill,gap:4.0}) {mut v =>
+                for i in 0..std.num.min(s.fleet.len(),s.desk.spaces.len()) {
+                    let b = s.fleet[i]
+                    if !fleet_role_available(b) {continue}
+                    let chosen = s.task_dispatch.bot_index == i
+                    v.button_styled("bot-${i}",b.name,if chosen {picked} else {unpicked},.TaskDispatch(stamp,epoch,.PickBot(i)))
+                    v.describe(if chosen {ui.SELECTED} else {ui.SELECTABLE},"Select ${b.name} as target bot")
+                }
+            }
+        }
+        if !s.task_dispatch.error.is_empty() {
+            v.text_box("error",s.task_dispatch.error,.Fill,.Hug,err)
+        }
+        v.row("actions",ui.Box {align:.Center,gap:8.0}) {mut v =>
+            v.text("shortcut","⌘↵ to stage",meta)
+            v.space()
+            v.button_styled("stage","Stage in chat",primary,.TaskDispatch(stamp,epoch,.Stage))
+            v.describe(0u8,"Stage this task as an editable draft for the selected bot without sending. Command Return.")
+        }
+    }
+}
+
+fn quick_start_view(s:State,mut v:ui.View<Msg>) {
+    let stamp = s.service_token
+    let epoch = s.orca_sidebar.quick_start_epoch
+    let small = v.height() < 560.0
+    let pad = std.num.max(18.0,(v.width()-560.0)*0.5)
+    let title = label_style(mut v,if small {18.0} else {20.0},INK,true)
+    let label = label_style(mut v,12.5,MUTED,true)
+    let meta = label_style(mut v,12.5,MUTED,false)
+    let err = label_style(mut v,13.0,ALERT,true)
+    let field = v.style(ui.Style {bg:.Some(rgb(OB_CARD_SURFACE)),border_w:1.0,border:.Some(rgb(LINE)),color:.Some(rgb(INK)),font:font(14.0,false),radius:8.0,pad:ui.Insets.xy(10.0,6.0),caret_ink:.Some(rgb(OB_PROGRESS_FG))})
+    let card = v.style(ui.Style {bg:.Some(rgb(PAPER)),radius:12.0,border_w:1.0,border:.Some(rgb(0xdcdde2)),shadow_dy:2.0,shadow_blur:8.0,shadow_alpha:0.05})
+    let primary = bot_primary(mut v)
+    let secondary = action_style(mut v,CHROME,INK,13.0,true)
+    let picked = v.style(ui.Style {bg:.Some(rgb(OB_PROGRESS_BG)),border_w:1.0,border:.Some(rgb(0xc7dafc)),color:.Some(rgb(OB_PROGRESS_FG)),font:font(12.5,true),radius:8.0,pad:ui.Insets.xy(10.0,6.0)})
+    let unpicked = action_style(mut v,OB_CARD_SURFACE,MUTED,12.5,false)
+    let reason = quick_start_reason(s.orca_sidebar.quick_start_draft,s.orca_sidebar.quick_start_bot,s.fleet)
+    let ready = reason.is_empty() && s.orca_sidebar.quick_start_error.is_empty()
+    v.key(.Escape,ui.Mods {},.OrcaSidebar(stamp,.CloseQuickStart))
+    if ready {v.key(.Enter,ui.Mods {cmd:true},.QuickStartStage(stamp,epoch))}
+    v.key(.Char(113u32),ui.Mods {cmd:true},.Quit)
+    v.col("quick-start",ui.Box {h:.Fill,pad:ui.Insets {left:pad,right:pad,top:if small {20.0} else {36.0},bottom:14.0},gap:10.0,style:surface(mut v,PAPER,0.0)}) {mut v =>
+        v.row("heading",ui.Box {align:.Center,gap:8.0}) {mut v =>
+            v.text("title","Start a chat anywhere",title)
+            v.space()
+            v.button_styled("close","Cancel",secondary,.OrcaSidebar(stamp,.CloseQuickStart))
+            v.describe(0u8,"Close Start a chat anywhere. Escape.")
+        }
+        v.text_box("hint","Write your opening message and pick any bot without leaving your flow. Opens an editable draft before anything sends.",.Fill,.Hug,meta)
+        v.scroll("card",ui.Box {w:.Fill,h:.Fill,gap:8.0,pad:ui.Insets.xy(14.0,12.0),style:card}) {mut v =>
+            v.text("draft-label","Opening message",label)
+            v.field("draft","What do you want to work on?",s.orca_sidebar.quick_start_draft,ui.FieldSpec {style:field,h:.Fixed(40.0)},{move val => Msg.OrcaSidebar(stamp,.QuickStartDraft(move val))})
+            v.text("bot-label","Bot",label)
+            v.col("bots",ui.Box {w:.Fill,gap:4.0}) {mut v =>
+                for i in 0..std.num.min(s.fleet.len(),s.desk.spaces.len()) {
+                    let b = s.fleet[i]
+                    if !fleet_role_available(b) {continue}
+                    let chosen = s.orca_sidebar.quick_start_bot == i
+                    v.button_styled("bot-${i}",b.name,if chosen {picked} else {unpicked},.OrcaSidebar(stamp,.QuickStartPickBot(i)))
+                    v.describe(if chosen {ui.SELECTED} else {ui.SELECTABLE},"Start chat with ${b.name}")
+                }
+            }
+        }
+        if !s.orca_sidebar.quick_start_error.is_empty() {
+            v.text_box("error",s.orca_sidebar.quick_start_error,.Fill,.Hug,err)
+        } else if !reason.is_empty() {
+            v.text_box("reason",reason,.Fill,.Hug,meta)
+        }
+        v.row("actions",ui.Box {align:.Center,gap:8.0}) {mut v =>
+            if ready {v.text("shortcut","⌘↵ to stage",meta)}
+            v.space()
+            if ready {
+                v.button_styled("open","Open draft in chat",primary,.QuickStartStage(stamp,epoch))
+                v.describe(0u8,"Open the selected bot with this draft staged for review. Command Return.")
+            } else {
+                v.button_styled("open","Open draft in chat",secondary,.Locked)
+                v.describe(ui.DISABLED,if !s.orca_sidebar.quick_start_error.is_empty() {s.orca_sidebar.quick_start_error.clone()} else {reason.clone()})
+            }
+        }
+    }
+}

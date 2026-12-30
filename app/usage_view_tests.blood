@@ -1,0 +1,101 @@
+namespace substrate
+
+fn usage_fixture() -> State {
+    let s = markdown_fixture("The **handoff** is ready for review.")
+    let w = ChatWire {phase:.Streaming,thread:"fixture",turn:"turn",requests:1,accepted:true,started:true}
+    let _ = chat_wire_frame(mut w,r#"{"method":"thread/tokenUsage/updated","params":{"threadId":"fixture","turnId":"turn","tokenUsage":{"last":{"totalTokens":87214,"inputTokens":85914,"cachedInputTokens":64000,"outputTokens":1300,"reasoningOutputTokens":420},"total":{"totalTokens":531276},"modelContextWindow":256000}}}"#)
+    let _ = chat_wire_frame(mut w,r#"{"method":"account/rateLimits/updated","params":{"rateLimits":{"primary":{"usedPercent":28,"windowDurationMins":300},"secondary":{"usedPercent":12,"windowDurationMins":10080}}}}"#)
+    bot_progress(mut s.bot,w)
+    move s
+}
+
+test "chat usage native composer shows latest context without counting cumulative thread spend" {
+    let s = usage_fixture()
+    let scene = ui.Scene.open<Msg>(2048,910.0,600.0)
+    frame(mut scene,s)
+    let meter = bot_page().child("bot-input").child("buttons").child("usage").child("toggle")
+    assert native_label(scene,meter).contains("34%")
+}
+
+test "chat usage opens without sending and escape preserves the draft" {
+    let s = usage_fixture()
+    let cmds = ui.Cmds.new<Msg>()
+    s.bot.draft = "Keep me"
+    let at = current(s.desk)
+    let stamp = s.service_token
+    on(mut s,.Bot(at,stamp+1,.Usage),mut cmds)
+    assert !s.bot.usage_open
+    on(mut s,.Bot(at,stamp,.Usage),mut cmds)
+    assert s.bot.usage_open
+    let scene = ui.Scene.open<Msg>(2048,550.0,460.0)
+    frame(mut scene,s)
+    let input = bot_page().child("bot-input")
+    let detail = input.child("detail")
+    assert native_label(scene,detail.child("context").child("count")) == "87,214 of 256,000 tokens"
+    assert native_label(scene,detail.child("summary").child("remaining")) == "168,786 tokens left"
+    assert native_label(scene,detail.child("summary").child("thread")) == "Thread total  531,276"
+    assert native_label(scene,detail.child("quota").child("limits")).contains("28%")
+    assert inside_output(scene,input,usage_button()) && inside_output(scene,input,bot_field())
+    on(mut s,.Escape,mut cmds)
+    assert !s.bot.usage_open && !s.bot.leaving && s.bot.requests == 1 && s.bot.draft == "Keep me"
+}
+
+test "chat usage offscreen normal compact critical and no reading" {
+    provide {ui.WindowHost,std.sys.Host} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let s = usage_fixture()
+        assert capture(s,"plan/cook-usage",910,600)
+        s.bot.usage_open = true
+        assert capture(s,"plan/cook-usage-detail",910,600)
+        s.bot.usage.input = .Some(231660)
+        s.bot.usage.used = 232960
+        assert capture(s,"plan/cook-usage-high",550,460)
+        s.bot.usage = ChatUsage {}
+        s.bot.catalog = DailyCatalog {}
+        assert capture(s,"plan/cook-usage-empty",550,460)
+    }
+}
+
+test "chat usage pointer and keyboard open the same detail while Escape keeps streaming" {
+    for size in [(550.0f32,460.0f32),(910.0f32,600.0f32)] {
+        let (width,height) = size
+        let s = usage_fixture()
+        let scene = ui.Scene.open<Msg>(4096,width,height)
+        scene.prefer(.Instant)
+        frame(mut scene,s)
+        let .Some(r) = scene.rect_of(usage_button()) else {assert false;return}
+        event(mut scene,mut s,.Move {x:r.x+13.0,y:r.y+14.0})
+        let controls = bot_page().child("bot-input").child("buttons")
+        assert native_label(scene,controls.child("status")) == "87,214 of 256,000 tokens"
+        assert click(mut scene,mut s,usage_button())
+        assert s.bot.usage_open && scene.focused() == usage_button()
+        event(mut scene,mut s,.Key {key:.Enter})
+        assert !s.bot.usage_open && s.bot.requests == 1
+        s.bot.stage = .Sending
+        s.bot.draft = "Keep my draft"
+        scene.invalidate()
+        frame(mut scene,s)
+        event(mut scene,mut s,.Key {key:.Enter})
+        assert s.bot.usage_open && inside_output(scene,controls,controls.child("stop"))
+        event(mut scene,mut s,.Key {key:.Escape})
+        assert !s.bot.usage_open && s.bot.stage == .Sending
+        assert s.bot.draft == "Keep my draft" && s.bot.requests == 1
+    }
+}
+
+test "chat usage rounding never claims a full window with tokens left" {
+    let s = usage_fixture()
+    s.bot.usage = ChatUsage {used:999,window:1000}
+    s.bot.usage_open = true
+    let scene = ui.Scene.open<Msg>(2048,550.0,460.0)
+    frame(mut scene,s)
+    let card = bot_page().child("bot-input").child("detail")
+    assert native_label(scene,card.child("context").child("title")) == "Context nearly full"
+    assert native_label(scene,usage_button()) == "Context  >99%"
+    assert native_label(scene,card.child("summary").child("remaining")) == "1 token left"
+    s.bot.usage.used = 1000
+    scene.invalidate()
+    frame(mut scene,s)
+    assert native_label(scene,card.child("context").child("title")) == "Context full"
+    assert native_label(scene,usage_button()) == "Context  100%"
+}

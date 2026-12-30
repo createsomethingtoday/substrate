@@ -1,0 +1,42 @@
+namespace substrate
+
+fn named_social_fixture(prompt:str) -> State {
+    let s=team_router_fixture()
+    let .Some(context)=s.bot.fleet_context else {return s}
+    s.bot.draft=prompt.clone()
+    s.bot.submitted_task=.Some(thread_brief(s.bot,task_pin(context)))
+    move s
+}
+
+test "named social desk binds exact specialists despite names in the prompt body" {
+    for topic in ["Canon's Blood rewrite", "Flick, Nib and Loupe collaborating with Canon", "Loupe reviews Flick's visual and Nib's copy"] {
+        let s=named_social_fixture("Let's work with the team to create socials around ${topic}")
+        let .Some(batch)=consultation_plan(s) else {assert false;return}
+        assert batch.name=="Flick, Nib, Loupe" && batch.jobs.len()==3
+        assert batch.jobs[0].brief.contains("pitch one short visual")
+        assert batch.jobs[1].brief.contains("draft social copy")
+        assert batch.jobs[2].brief.contains("review technical claims")
+        for job in batch.jobs {
+            assert job.brief.contains(topic)
+            let .Some(c)=job.child.fleet_context else {assert false;return}
+            assert c.worker && !c.team && c.history.is_empty() && c.channels==CTX_MARK
+        }
+    }
+}
+
+test "named social desk rejects duplicate eligible names and preserves guardrails" {
+    let prompt="Let's work with the team to create socials about Canon and Flick Nib Loupe"
+    let s=named_social_fixture(prompt)
+    s.fleet.push(teammate_fixture("duplicate-flick","Flick","Motion specialist"))
+    assert consultation_plan(s).is_none()
+    let guarded=named_social_fixture("${prompt}; do not dispatch")
+    assert consultation_plan(guarded).is_none()
+    let secret=named_social_fixture("${prompt} api_key=example")
+    assert consultation_plan(secret).is_none()
+    let outside=named_social_fixture(prompt)
+    outside.space_index=1
+    assert consultation_plan(outside).is_none()
+    let explicit=named_social_fixture("Ask Flick and Nib to review the release")
+    let .Some(batch)=consultation_plan(explicit) else {assert false;return}
+    assert batch.name=="Flick, Nib" && batch.jobs.len()==2
+}

@@ -1,0 +1,217 @@
+namespace substrate
+
+test "live host failed account classification never opens a chat" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        for row in [("invalid-request",LiveSignal.InvalidRequest,BotIssue.Service),
+            ("internal",.Internal,.Service),("busy",.Busy,.Service),("notification",.Notification,.Service),
+            ("malformed",.Malformed,.BadReply),("wrong-id",.UnexpectedId,.BadReply),("signed-out",.None,.SignIn),
+            ("api-key",.None,.DifferentAccount),("workspace",.Internal,.Service),("requirements",.Internal,.Service)] {
+            let (scenario,signal,issue) = row
+            let r = live_simulate(scenario,exe)
+            let t = r.trace
+            assert r.source == .Simulation && r.reservation.is_empty() && !r.verified && live_trace_valid(t)
+            assert t.pressed && t.launched && t.ready_sent && t.account_reads == 1 && t.read_written
+            assert t.phase == .Account && t.signal == signal && t.issue == issue && t.outcome == .Provider
+            assert t.signed_out == (scenario == "signed-out")
+            assert !t.account_checked && !t.check_visible && !t.start_pressed && !t.send_reserved && !t.send_pressed
+            assert t.thread_requests == 0 && t.turn_requests == 0 && !t.turn_written && !t.completed && !t.exact_text
+            assert t.eof && t.clean_exit && t.reaped && t.cleaned_up && t.desk_unchanged
+            if scenario == "workspace" { assert t.detail == .WorkspaceRoutingTimedOut && t.reason == .None }
+            if scenario == "requirements" { assert t.reason == .CloudRequestFailed && live_summary(t) == live_reason_label(t.reason) }
+            if scenario == "internal" { assert t.detail == .AccountCheckFailed && live_summary(t).contains("internal error") }
+            let raw = std.json.encode(r)
+            for forbidden in ["synthetic","private","@","/Users/","SUBSTRATE_BLOOD_OK","cloud config:","threadId","accessToken","planType","email","-32603"] {
+                assert !raw.contains(forbidden)
+            }
+        }
+        let absent = live_simulate("existing",exe)
+        assert !absent.trace.launched && absent.trace.account_reads == 0 && !absent.verified
+    }
+}
+
+test "live host account changes or refreshes and opening errors prevent a prompt" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        for name in ["changed","refresh","open-error"] {
+            let r = live_simulate(name,exe)
+            let t = r.trace
+            assert live_trace_valid(t) && r.source == .Simulation && !r.verified && t.account_checked
+            assert !t.send_pressed && !t.send_reserved && t.turn_requests == 0 && !t.turn_written
+            assert !t.automatic_retry && !t.refresh_requested && t.tool_replies == 0
+            assert t.eof && t.clean_exit && t.reaped && t.cleaned_up && t.desk_unchanged
+            if name == "open-error" {
+                assert t.thread_requests == 1 && t.role_written && t.start_pressed && t.check_visible
+                assert t.phase == .Opening && t.issue == .Service && t.detail == .ChatOpeningFailed
+            } else {
+                assert t.phase == .Checked && t.thread_requests == 0 && !t.role_written
+                if name == "refresh" { assert t.issue == .SignIn && !t.signed_out }
+                else { assert t.issue == .AccountChanged }
+            }
+        }
+    }
+}
+
+test "live host late faults and wrong text cannot become verified" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        for row in [("turn-error",BotIssue.FailedTurn),("tool",.Tool),("after-tool",.Tool),
+            ("after-change",.AccountChanged),("late",.WrongThread),("partial",.BadReply),
+            ("bad-exit",.None),("wrong-reply",.None)] {
+            let (scenario,issue) = row
+            let r = live_simulate(scenario,exe)
+            let t = r.trace
+            assert !r.verified && live_trace_valid(t) && r.source == .Simulation
+            assert t.issue == issue && t.thread_requests == 1 && t.role_written && t.thread_opened
+            assert t.send_pressed && t.send_reserved && t.turn_requests == 1 && t.turn_written
+            assert t.tool_replies == 0 && !t.automatic_retry && !t.refresh_requested
+            assert !t.visible_in_chat && t.reaped && t.cleaned_up && t.desk_unchanged
+            assert !std.json.encode(r).contains("synthetic") && !std.json.encode(r).contains("WRONG_REPLY")
+            if scenario == "wrong-reply" { assert t.outcome == .UnexpectedText && t.completed && !t.exact_text }
+            if scenario == "bad-exit" { assert t.outcome == .UncleanExit && !t.clean_exit && t.completed && t.exact_text }
+            if scenario.starts_with("after-") { assert t.phase == .Complete && t.outcome == .Provider && !t.completed }
+        }
+    }
+}
+
+test "live host successful example and advisory require all native actions and accessibility readback" {
+    provide { std.sys.Host, ui.WindowHost } {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let exe = std.sys.Fs.resolve("substrate")?
+        for scenario in ["ok","advisory-ok"] {
+            let r = live_simulate(scenario,exe,scenario == "ok")
+            let t = r.trace
+            assert t.check_visible && t.start_pressed && t.composer_focused && t.send_pressed
+            assert t.turn_requests == 1 && t.turn_written && t.turn_accepted && t.turn_started && t.message_done
+            assert t.completed && t.exact_text && t.visible_in_chat && t.eof && t.clean_exit
+            assert t.warnings == (if scenario == "ok" { 0u64 } else { 1u64 })
+            assert t.advisory == (if scenario == "ok" { LiveAdvisory.None } else { .Warning })
+            assert t.signal == .None && t.reason == .None && t.issue == .None && t.phase == .Complete
+            assert r.source == .Simulation && r.reservation.is_empty() && r.verified && live_complete(t) && live_trace_valid(t)
+            assert !std.json.encode(r).contains("synthetic") && !std.json.encode(r).contains("SUBSTRATE_BLOOD_OK")
+        }
+        let failed = live_simulate("requirements",exe,true)
+        assert failed.trace.reason == .CloudRequestFailed && failed.trace.outcome == .Provider
+    }
+}
+
+test "live host coalesced and split prewritten account replies cannot authorize Start chat" {
+    provide { std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        for split in [true,false] {
+            let s = connect_regression_state()
+            let pool = Vec.new<BotWorker>()
+            defer bot_shutdown(move pool)
+            assert bot_child(mut pool,s.bot,live_peer_command(exe,"ok"),"")
+            pool[0].fixed = true
+            let init = r#"{"id":1,"result":{"userAgent":"synthetic"}}"#
+            let first = if split { "${init}\n${ACCOUNT_PEER_OK[0..7]}" } else { "${init}\n${ACCOUNT_PEER_OK}\n" }
+            bot_consume(mut pool[0],mut s.bot,std.bytes.of_str(first))
+            if split {
+                assert s.bot.stage == .Connecting && pool[0].read_written && !pool[0].after_read
+                let tail = "${ACCOUNT_PEER_OK[7..]}\n"
+                bot_consume(mut pool[0],mut s.bot,std.bytes.of_str(tail))
+            }
+            assert s.bot.stage == .Failed && !s.bot.account_checked && !s.bot.open_requested
+            assert !pool[0].role_written && !pool[0].turn_written && pool[0].wire.requests == 0
+        }
+    }
+}
+
+test "live host only an unused bound marker can enable a fixed turn" {
+    provide { std.sys.Host } {
+        let s = connect_regression_state()
+        let pool = Vec.new<BotWorker>()
+        defer bot_shutdown(move pool)
+        assert bot_child(mut pool,s.bot,live_peer_command(std.sys.Fs.resolve("substrate")?,"ok"),"")
+        pool[0].fixed = true
+        assert connect_pump_to(mut pool[0],mut s,.Checked)
+        bot_test_event(mut s,.StartChat)
+        assert !live_may_open(pool[0],s.bot,BotAccess {})
+        pool[0].allow_open = true
+        assert !live_may_open(pool[0],s.bot,BotAccess {desktop:true})
+        assert live_may_open(pool[0],s.bot,BotAccess {})
+        let deadline = std.sys.Clock.now()+3_000_000_000
+        while s.bot.stage != .Ready && std.sys.Clock.now() < deadline {
+            bot_pump(mut pool[0],mut s,BotAccess {})
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        assert s.bot.stage == .Ready && !pool[0].allow_open && pool[0].role_written
+        bot_test_send(mut s,BOT_CHECK_TEXT)
+        assert s.bot.stage == .Queued && !live_may_send(pool[0],s.bot,BotAccess {})
+        pool[0].allow_turn = true
+        assert live_may_send(pool[0],s.bot,BotAccess {})
+        assert !live_may_send(pool[0],s.bot,BotAccess {desktop:true})
+        for text in ["",PLAN_PROMPT,"${BOT_CHECK_TEXT}.","${BOT_CHECK_TEXT}\n"] {
+            s.bot.draft = text.clone()
+            assert !live_may_send(pool[0],s.bot,BotAccess {})
+        }
+        s.bot.draft = BOT_CHECK_TEXT
+        s.bot.key = "local/bobbin"
+        assert !live_may_send(pool[0],s.bot,BotAccess {})
+        s.bot.key = "local/kata"
+        pool[0].turn_written = true
+        assert !live_may_send(pool[0],s.bot,BotAccess {})
+        assert s.bot.requests == 0 && pool[0].wire.requests == 0
+    }
+}
+
+test "live host closed child input records the launch without claiming initialization" {
+    provide { std.sys.Host } {
+        let s = connect_regression_state()
+        let pool = Vec.new<BotWorker>()
+        defer bot_shutdown(move pool)
+        let exe = std.sys.Fs.resolve("substrate")?
+        assert bot_spawn(mut pool,s.bot,live_peer_command(exe,"ok"),"")
+        let pid = pool[0].child.pid()
+        pool[0].child.close_stdin()
+        let t = LiveTrace {pressed:true,cleaned_up:true,desk_unchanged:true}
+        assert !live_initialize(mut pool[0],mut t)
+        assert t.launched && !t.init_sent && t.outcome == .Setup && t.issue == .Transport
+        assert !live_initialize(mut pool[0],mut t)
+        t.reaped = bot_reap(mut pool) && reaped(pid)
+        assert t.reaped && live_trace_valid(t) && !live_complete(t)
+        assert t.account_reads == 0 && t.thread_requests == 0 && t.turn_requests == 0
+    }
+}
+
+test "live host loss of parent input before opening or dispatch cannot finish or orphan the peer" {
+    provide { std.sys.Host } {
+        for opened in [false,true] {
+            let child = live_test_peer("ok")?
+            defer child.abort()
+            let pid = child.pid()
+            live_test_account(mut child)?
+            let _ = qualification_frame(mut child)?
+            if opened {
+                live_test_send(mut child,3)?
+                let _ = qualification_frame(mut child)?
+            }
+            child.close_stdin()
+            let status = child.wait_within(3_000_000_000)?
+            assert status == .Some(.Code(2u8)) && reaped(pid)
+        }
+    }
+}
+
+test "live protocol accepts a final answer after a separate interim item and no private fields" {
+    let w = ChatWire {phase:.Streaming,thread:"t",turn:"v",accepted:true,started:true}
+    for raw in [
+        r#"{"method":"item/started","params":{"threadId":"t","turnId":"v","item":{"type":"agentMessage","id":"a","text":"","phase":"commentary"}}}"#,
+        r#"{"method":"item/completed","params":{"threadId":"t","turnId":"v","item":{"type":"agentMessage","id":"a","text":"Private fixture","phase":"commentary"}}}"#,
+        r#"{"method":"item/started","params":{"threadId":"t","turnId":"v","item":{"type":"agentMessage","id":"b","text":"","phase":null}}}"#,
+        r#"{"method":"item/completed","params":{"threadId":"t","turnId":"v","item":{"type":"agentMessage","id":"b","text":"SUBSTRATE_BLOOD_OK","phase":"final_answer"}}}"#,
+        r#"{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"v","status":"completed","error":null,"items":[{"type":"agentMessage","id":"a","text":"Private fixture","phase":"commentary"},{"type":"agentMessage","id":"b","text":"SUBSTRATE_BLOOD_OK","phase":"final_answer"}]}}}"#
+    ] {
+        assert chat_wire_frame(mut w,raw).is_empty()
+        assert !w.text.contains("Private") && w.phase != .Failed
+    }
+    assert w.phase == .Complete && w.text == PLAN_MATCH && w.message_done && w.interim.len() == 1
+}
+
+test "live protocol floating point code shapes fail strict correlation" {
+    for code in ["-32603.0","-326030e-1","-3.2603E4","-32603.000001"] {
+        let raw = "{\"id\":2,\"error\":{\"code\":${code},\"message\":\"workspace routing discovery timed out\"}}"
+        assert live_classify(.Account,raw) == .Malformed
+    }
+}

@@ -1,0 +1,18 @@
+namespace substrate
+
+// Keep slots 16 and 17 stable for OpenMono and its bold companion.
+const CHROME_REGULAR:u8 = ui.FACE_USER+2u8
+const CHROME_MEDIUM:u8 = ui.FACE_USER+3u8
+const CHROME_SEMIBOLD:u8 = ui.FACE_USER+4u8
+
+fn desktop_fonts(mut win:ui.Window,dir:str) -> bool needs {ui.WindowHost} {
+    win.font(ui.FACE_USER,"${dir}/OpenMono-Regular.ttf",0u8) &&
+    win.font(ui.FACE_USER+1u8,"${dir}/OpenMono-Bold.ttf",0u8) &&
+    win.font(CHROME_REGULAR,"${dir}/Geist-Regular.ttf",0u8) &&
+    win.font(CHROME_MEDIUM,"${dir}/Geist-Medium.ttf",0u8) &&
+    win.font(CHROME_SEMIBOLD,"${dir}/Geist-SemiBold.ttf",0u8)
+}
+
+fn medium_style(mut v:ui.View<Msg>,size:f32,color:u32) -> ui.StyleId {
+    v.style(ui.Style {font:ui.Font.sized(size,CHROME_MEDIUM),color:.Some(rgb(color))})
+}

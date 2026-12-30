@@ -1,0 +1,71 @@
+namespace substrate
+
+const IMAGE_TEST_START:str = r#"{"method":"item/started","params":{"threadId":"t","turnId":"v","item":{"type":"imageGeneration","id":"i","status":"in_progress","result":""}}}"#
+const IMAGE_TEST_DONE:str = r#"{"method":"item/completed","params":{"threadId":"t","turnId":"v","item":{"type":"imageGeneration","id":"i","status":"completed","result":"AQID","savedPath":"/untrusted"}}}"#
+const IMAGE_TEST_END:str = r#"{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"v","status":"completed","items":[]}}}"#
+
+fn image_test_wire() -> ChatWire {
+    ChatWire {creative:true,phase:.Streaming,thread:"t",turn:"v",accepted:true,started:true}
+}
+
+test "creative accepts commentary then inline image without a final message and resets" {
+    let w = image_test_wire()
+    for raw in [
+        r#"{"method":"item/started","params":{"threadId":"t","turnId":"v","item":{"type":"agentMessage","id":"m","phase":"commentary","text":""}}}"#,
+        r#"{"method":"item/completed","params":{"threadId":"t","turnId":"v","item":{"type":"agentMessage","id":"m","phase":"commentary","text":"Working"}}}"#,
+        IMAGE_TEST_START,IMAGE_TEST_DONE,
+        r#"{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"v","status":"completed","items":[{"type":"imageGeneration","id":"i","status":"completed","result":"AQID"}]}}}"#
+    ] {assert chat_wire_frame(mut w,raw).is_empty()}
+    assert w.phase==.Complete && w.image_result=="AQID" && w.text.is_empty()
+    assert chat_wire_send(mut w,"again").is_some()
+    assert w.image_result.is_empty() && w.image_item.is_empty()
+}
+
+test "creative requires opt in and a single completed matching image" {
+    let ordinary = image_test_wire()
+    ordinary.creative = false
+    chat_wire_frame(mut ordinary,IMAGE_TEST_START)
+    assert ordinary.phase==.Failed && ordinary.fault==.Tool
+    let missing = image_test_wire()
+    chat_wire_frame(mut missing,IMAGE_TEST_DONE)
+    assert missing.phase==.Failed
+    for bad in [
+        IMAGE_TEST_START,IMAGE_TEST_END,
+        r#"{"method":"item/completed","params":{"threadId":"t","turnId":"v","item":{"type":"imageGeneration","id":"j","status":"completed","result":"AQID"}}}"#,
+        r#"{"method":"item/completed","params":{"threadId":"t","turnId":"other","item":{"type":"imageGeneration","id":"i","status":"completed","result":"AQID"}}}"#,
+        r#"{"method":"item/completed","params":{"threadId":"other","turnId":"v","item":{"type":"imageGeneration","id":"i","status":"completed","result":"AQID"}}}"#,
+        r#"{"method":"item/completed","params":{"threadId":"t","turnId":"v","item":{"type":"imageGeneration","id":"i","status":"completed","fileId":"f","savedPath":"/bad"}}}"#,
+        r#"{"method":"item/completed","params":{"threadId":"t","turnId":"v","item":{"type":"imageGeneration","id":"i","status":"completed","result":"****"}}}"#
+    ] {
+        let w = image_test_wire()
+        chat_wire_frame(mut w,IMAGE_TEST_START)
+        chat_wire_frame(mut w,bad)
+        assert w.phase==.Failed && w.image_result.is_empty()
+    }
+}
+
+test "creative rejects repeated completion or conflicting turn snapshot" {
+    for bad in [IMAGE_TEST_DONE,
+        r#"{"method":"turn/completed","params":{"threadId":"t","turn":{"id":"v","status":"completed","items":[{"type":"imageGeneration","id":"i","status":"completed","result":"BAUG"}]}}}"#
+    ] {
+        let w = image_test_wire()
+        chat_wire_frame(mut w,IMAGE_TEST_START)
+        chat_wire_frame(mut w,IMAGE_TEST_DONE)
+        assert w.image_result=="AQID"
+        chat_wire_frame(mut w,bad)
+        assert w.phase==.Failed && w.image_result.is_empty()
+    }
+}
+
+test "creative expands only inline result frames" {
+    let w = image_test_wire()
+    let payload = std.text.repeat("AQID",17000)
+    chat_wire_frame(mut w,IMAGE_TEST_START)
+    chat_wire_frame(mut w,"{\"method\":\"item/completed\",\"params\":{\"threadId\":\"t\",\"turnId\":\"v\",\"item\":{\"type\":\"imageGeneration\",\"id\":\"i\",\"status\":\"completed\",\"result\":\"${payload}\"}}}")
+    chat_wire_frame(mut w,IMAGE_TEST_END)
+    assert w.phase==.Complete && w.image_result==payload
+    let other = image_test_wire()
+    chat_wire_frame(mut other,IMAGE_TEST_START)
+    chat_wire_frame(mut other,"{\"method\":\"warning\",\"params\":{\"message\":\"${payload}\"}}")
+    assert other.phase==.Failed
+}

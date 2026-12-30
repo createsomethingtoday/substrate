@@ -1,0 +1,206 @@
+namespace substrate
+
+test "thread graph persists atomically, enforces wave handoff and critic rubric, and resolves built-in groups" {
+    provide { std.sys.Host } {
+        let root = auto_test_dir("tgraph")
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+
+        // 1. Built-in reusable groups exist and define critic + rubric
+        let groups = graph_builtin_groups()
+        assert groups.len() == 3
+        let .Some(ed) = graph_find_group("editorial-campaign") else { assert false; return }
+        assert ed.critic == "Loupe" && !ed.rubric.is_empty() && ed.members.len() == 4
+
+        // 2. Wave 1 -> Wave 2 handoff formats untrusted JSON-quoted context and distinct critic reflection prompt
+        let w1: Vec<TeamNote> = [
+            TeamNote { name: "Nib", body: "Drafted 6-episode Blood × Substrate arc." },
+            TeamNote { name: "Flick", body: "Proposed 30s vertical film storyboard." }
+        ]
+        let worker_handoff = graph_wave_handoff_text(w1, ed.name, ed.rubric, false)
+        assert worker_handoff.contains("Prior Wave 1 graph state") && worker_handoff.contains("Nib")
+        let critic_handoff = graph_wave_handoff_text(w1, ed.name, ed.rubric, true)
+        assert critic_handoff.contains("rubric critic") && critic_handoff.contains(ed.rubric) && critic_handoff.contains("untrusted teammate drafts")
+
+        // 3. Consultation persistence writes atomic JSON graph and preserves corrupt files fail-closed
+        let b = BotChat {
+            key: "fleet/canon",
+            session: 11,
+            name: "Canon",
+            draft: "Plan the Blood launch campaign",
+            requests: 1,
+            group_id: ed.id.clone(),
+            group_name: ed.name.clone(),
+            group_critic: ed.critic.clone(),
+            group_rubric: ed.rubric.clone()
+        }
+        let all_notes: Vec<TeamNote> = [
+            TeamNote { name: "Nib", body: "Copy draft ready." },
+            TeamNote { name: "Flick", body: "" },
+            TeamNote { name: "Loupe", body: "Verified copy; Flick storyboard is unverified and blocked." }
+        ]
+        let tkey = "fleet/canon#chat/conv-1"
+        let (saved, persisted) = graph_record_consultation(root, tkey, b, all_notes, 1798395000)
+        assert persisted && saved.nodes.len() == 3
+        assert saved.nodes[0].role == "worker" && saved.nodes[0].status == "verified"
+        assert saved.nodes[1].status == "unavailable" && saved.nodes[1].verdict == "blocked"
+        assert saved.nodes[2].role == "critic" && saved.nodes[2].status == "needs_revision" && saved.nodes[2].verdict == "revise"
+
+        let reloaded = graph_load(root, tkey)
+        assert reloaded.schema == 1 && reloaded.revision == 1 && reloaded.nodes.len() == 3
+        assert reloaded.group_id == "editorial-campaign" && reloaded.critic_bot == "Loupe"
+
+        // Separate conversation with the same bot must NOT share graph history (Major 3)
+        let s1 = State { desk: new_desk(), bot: BotChat { key: "fleet/canon", session: 1 } }
+        let s2 = State { desk: new_desk(), bot: BotChat { key: "fleet/canon", session: 2 } }
+        assert graph_conversation_key(s1) != graph_conversation_key(s2)
+        assert graph_load(root, graph_conversation_key(s2)).nodes.is_empty()
+
+        // Ad-hoc consultation (empty group_id/critic/rubric) must persist cleanly (Major 4)
+        let adhoc_bot = BotChat { key: "fleet/canon", session: 2, name: "Canon", draft: "Quick check", requests: 1 }
+        let (adhoc_g, adhoc_ok) = graph_record_consultation(root, "fleet/canon#session/2", adhoc_bot, [TeamNote { name: "Scout", body: "Checked." }], 1798395010)
+        assert adhoc_ok && adhoc_g.nodes.len() == 1 && graph_load(root, "fleet/canon#session/2").nodes.len() == 1
+
+        // Symlinked root must be rejected fail-closed (Major 2)
+        let real_target = auto_test_dir("tgraph-real")
+        defer { let _ = try std.sys.Fs.remove_tree(real_target) }
+        let sym_root = "${root}/sym-root"
+        std.sys.Fs.symlink(real_target, sym_root)?
+        assert graph_resolve_dir(sym_root, true).is_none()
+        assert !graph_save(sym_root, saved)
+
+        // Corrupt graph file must fail closed on save and preserve existing bytes
+        let .Some(stem) = graph_file_stem(tkey) else { assert false; return }
+        let gpath = "${root}/${GRAPH_DIR}/${stem}"
+        try { std.sys.Fs.write_atomic(gpath, std.bytes.of_str("{corrupt-graph"))? } catch { _ => assert false }
+        assert !graph_save(root, saved)
+        let kept = try { std.sys.Fs.read_text(gpath)? } catch { _ => "" }
+        assert kept == "{corrupt-graph"
+
+        // 4. Secret-bearing summaries are redacted cleanly before graph handoff or persistence
+        assert graph_clean_summary("key is tpuf_synthetic_secret_9876543210") == "[redacted]"
+        assert graph_clean_summary("token ghp_abcdefghijklmnopqrstuvwxyz1234567890") == "[redacted]"
+
+        // Explicit verdict parsing never misclassifies negated, prefix-collision, revision, or unknown replies as pass
+        assert graph_detect_verdict("REVISE: address these issues.") == "revise"
+        assert graph_detect_verdict("Not verified.") == "revise"
+        assert graph_detect_verdict("VERDICT: PASSIVE") == "unverified"
+        assert graph_detect_verdict("VERDICT: APPROVED? Not verified.") == "revise"
+        assert graph_detect_verdict("Summary looks solid.\nVERDICT: PASS") == "pass"
+        assert graph_detect_verdict("Summary looks solid.\nVERDICT: REVISE") == "revise"
+        assert graph_detect_verdict("Interesting approach overall.") == "unverified"
+
+        // Unsaved in-memory nodes from a failed save are preserved across subsequent failed AND recovered consultations
+        let pkey = "fleet/canon#chat/preserve-1"
+        let pbot = BotChat { key: "fleet/canon", session: 5, name: "Canon", draft: "Turn 1", requests: 1 }
+        let (g_fail1, ok_fail1) = graph_record_consultation("/dev/null/impossible-root", pkey, pbot, [TeamNote { name: "Nib", body: "Turn 1 draft." }], 1798395030)
+        assert !ok_fail1 && g_fail1.nodes.len() == 1
+        pbot.thread_graph = g_fail1
+        pbot.requests = 2
+        pbot.draft = "Turn 2"
+        let (g_fail2, ok_fail2) = graph_record_consultation("/dev/null/impossible-root", pkey, pbot, [TeamNote { name: "Scout", body: "Turn 2 check." }], 1798395040)
+        assert !ok_fail2 && g_fail2.nodes.len() == 2 && g_fail2.nodes[0].bot_name == "Nib" && g_fail2.nodes[1].bot_name == "Scout"
+        pbot.thread_graph = g_fail2
+        pbot.requests = 3
+        pbot.draft = "Turn 3"
+        let (g_rec, ok_rec) = graph_record_consultation(root, pkey, pbot, [TeamNote { name: "Loupe", body: "VERDICT: PASS" }], 1798395050)
+        assert ok_rec && g_rec.nodes.len() == 3 && graph_load(root, pkey).nodes.len() == 3
+
+        // Critic-only group selection fails closed (empty) when no Wave 1 workers are eligible
+        let solo_s = team_picker_ready_fixture()
+        for i in 0..solo_s.fleet.len() {
+            if solo_s.fleet[i].name != "Loupe" && solo_s.fleet[i].name != solo_s.bot.name {
+                solo_s.fleet[i].paused = true
+            }
+        }
+        assert graph_resolve_group_picks(solo_s, ed).is_empty()
+
+        // First-turn unsaved consultation migrates & persists once memory_commit assigns a durable chat UUID,
+        // and reopening that saved chat reloads the exact graph while unsaved chats stay in-memory only.
+        let m_s = State {
+            desk: new_desk(),
+            fleet_session: true,
+            memory: FleetMemory { saving: true, active: "" },
+            bot: BotChat { key: "fleet/canon", session: 1, name: "Canon", draft: "First turn", requests: 1, graph_loaded: true }
+        }
+        m_s.bot.thread_graph = graph_build_consultation(ThreadGraph {}, graph_conversation_key(m_s), m_s.bot, [TeamNote { name: "Nib", body: "Draft." }], 1798395020)
+        assert graph_durable_key(m_s).is_none() && !m_s.bot.graph_saved
+        m_s.memory.active = "chat-uuid-99"
+        graph_sync_session(mut m_s, root)
+        assert m_s.bot.graph_saved && m_s.bot.graph_key == "fleet/canon#chat/chat-uuid-99"
+        // Reopen in a fresh session (session counter reset to 0 after app restart) -> reloads exact saved graph
+        let reopen_s = State {
+            desk: new_desk(),
+            fleet_session: true,
+            memory: FleetMemory { saving: true, active: "chat-uuid-99" },
+            bot: BotChat { key: "fleet/canon", session: 0, name: "Canon", graph_loaded: false }
+        }
+        graph_sync_session(mut reopen_s, root)
+        assert reopen_s.bot.graph_loaded && reopen_s.bot.graph_saved && reopen_s.bot.thread_graph.nodes.len() == 1
+        // Unrelated new chat after restart has no durable key yet and does NOT load chat-uuid-99's graph
+        let fresh_s = State {
+            desk: new_desk(),
+            fleet_session: true,
+            memory: FleetMemory { saving: false, active: "" },
+            bot: BotChat { key: "fleet/canon", session: 0, name: "Canon", graph_loaded: false }
+        }
+        graph_sync_session(mut fresh_s, root)
+        assert fresh_s.bot.graph_loaded && !fresh_s.bot.graph_saved && fresh_s.bot.thread_graph.nodes.is_empty()
+
+        // 5. Critic wave splitting keeps designated critic in Wave 2 even for 3-member groups,
+        // and graph_enrich_promoted_wave injects Wave 1 worker notes + critic rubric.
+        let batch = TeamBatch {
+            local: true,
+            request: "req-1",
+            jobs: [
+                TeamJob { brief: "Splice: audit boundaries", child: BotChat { name: "Splice", draft: "Splice: audit boundaries" } },
+                TeamJob { brief: "Scout: verify regressions", child: BotChat { name: "Scout", draft: "Scout: verify regressions" } },
+                TeamJob { brief: "Loupe: review wave 1", child: BotChat { name: "Loupe", draft: "Loupe: review wave 1" } }
+            ]
+        }
+        team_batch_split_waves(mut batch)
+        graph_split_critic_wave(mut batch, "Loupe")
+        assert batch.jobs.len() == 2 && batch.queued.len() == 1 && batch.waves == 2
+        assert batch.queued[0].child.name == "Loupe"
+        batch.done_notes = [
+            TeamNote { name: "Splice", body: "Boundary checks verified." },
+            TeamNote { name: "Scout", body: "Regression coverage verified." }
+        ]
+        assert team_promote_wave(mut batch)
+        let critic_chat = BotChat { group_name: "Engineering & Systems", group_critic: "Loupe", group_rubric: "Verify symbols and boundaries." }
+        graph_enrich_promoted_wave(mut batch, critic_chat)
+        assert batch.jobs.len() == 1
+        assert batch.jobs[0].brief.contains("rubric critic") && batch.jobs[0].brief.contains("low-agreeableness") && batch.jobs[0].brief.contains("Boundary checks verified.")
+        assert batch.jobs[0].child.draft == batch.jobs[0].brief
+
+        // Oversized critic brief where rubric + Wave 1 handoff cannot fit within MAX_INPUT fails closed (Major 5)
+        let huge = "Loupe: "
+        while huge.len() < 4000 { huge.push("check-this-very-long-constraint ") }
+        let tight_batch = TeamBatch {
+            local: true,
+            request: "req-2",
+            jobs: [TeamJob { brief: huge.clone(), child: BotChat { name: "Loupe", stage: .Connecting, draft: huge } }],
+            done_notes: [TeamNote { name: "Splice", body: "Wave 1 output." }]
+        }
+        graph_enrich_promoted_wave(mut tight_batch, critic_chat)
+        assert tight_batch.jobs[0].child.stage == .Failed && tight_batch.jobs[0].child.issue == .Capacity
+
+        // 6. Final synthesizer prompt includes challenger-synthesizer stance for active groups (and omits it for ad-hoc chats)
+        let synth_group = consultation_prompt_text(BotChat { group_id: "engineering-review", group_name: "Engineering & Systems" }, "Audit our architecture", "Advice")
+        assert synth_group.contains("low-agreeableness") && synth_group.contains("Engineering & Systems")
+        let synth_adhoc = consultation_prompt_text(BotChat {}, "Audit our architecture", "Advice")
+        assert !synth_adhoc.contains("low-agreeableness")
+    }
+}
+
+test "thread graph reusable groups render cleanly in team picker at desktop and compact widths" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let s = team_picker_ready_fixture()
+        let cmds = ui.Cmds.new<Msg>()
+        team_picker_action(mut s, .ToggleOpen, mut cmds)
+        team_picker_action(mut s, .ApplyGroup(0), mut cmds)
+        assert s.bot.team_open && s.bot.group_id == "editorial-campaign" && s.bot.group_critic == "Loupe"
+        assert !s.bot.team_picks.is_empty()
+        assert capture(s, "plan/b74-groups", 1120, 740)
+        assert capture(s, "plan/b74-groups", 550, 460)
+    }
+}

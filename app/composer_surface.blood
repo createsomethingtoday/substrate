@@ -1,0 +1,106 @@
+namespace substrate
+
+// Keep the native text route for IME, clipboard and accessibility. Layout, pointer
+// selection and caret ink share one set of grapheme-aligned visual rows.
+struct DraftViewport {
+    top:Option<u64> =.None
+    session:u64=0
+    revision:u64=0
+    room:f32=0.0
+    dragging:bool=false
+    focused:bool=false
+}
+enum DraftMotion { Scroll(u64,f32), Select(u64,u64,bool), Focus(bool), Release }
+
+fn draft_motion(mut s:State,op:DraftMotion) {
+    if op is .Scroll(top,room) {
+        s.viewport.top=.Some(top)
+        s.viewport.room=room
+        s.viewport.session=s.bot.session
+        s.viewport.revision=s.bot.revision
+    }
+    if op is .Select(anchor,caret,dragging) {
+        let f=composer_field(s)
+        f.select(anchor,caret)
+        f.rev+=1
+        s.composer=ComposerInput {field:move f,session:s.bot.session,revision:s.bot.revision,stamp:s.service_token}
+        s.viewport.dragging=dragging
+        s.viewport.focused=true
+        s.viewport.top=.None
+    }
+    if op is .Focus(focused) {s.viewport.focused=focused;if !focused {s.viewport.dragging=false}}
+    if op is .Release {s.viewport.dragging=false}
+    s.refresh=true
+}
+
+fn draft_project(text:str,offset:u64) -> u64 {ui.field_single_line(text[..offset]).len()}
+
+fn draft_x(mut v:ui.View<Msg>,text:str,row:DraftRow,font:ui.Font,pos:u64) -> f32 {
+    if pos<=row.start {return 0.0}
+    v.measure_text(text[row.start..std.num.min(pos,row.end)],font)
+}
+
+fn draft_route(mut v:ui.View<Msg>,s:State,rows:Vec<DraftRow>,font:ui.Font,room:f32,top:u64,count:u64,step:f32,sel:ui.doc.Selection,caret:u64,line:u64) -> Option<DraftMotion> {
+    let .Some(req)=v.input_request else {return .None}
+    if req.key!=bot_field().bits {return .None}
+    let e=req.event
+    let text=s.bot.draft
+    if e.kind is .Key {key,..} && (key is .Up || key is .Down) && !e.mods.cmd && !e.mods.opt && !e.mods.ctrl {
+        let target=if key is .Up {if line==0 {0u64} else {line-1}} else {std.num.min(line+1,rows.len()-1)}
+        let x=draft_x(mut v,text,rows[line],font,caret)
+        let hit=if target==line {if line==0 {0u64} else {text.len()}} else {draft_hit(mut v,text,rows[target],font,x)}
+        let at=draft_project(text,hit)
+        return .Some(.Select(if e.mods.shift {sel.anchor} else {at},at,false))
+    }
+    if e.kind is .Wheel {dy,..} && rows.len()>count && dy!=0.0 {
+        let delta=std.num.max(1u64,(std.f32.abs(dy)/step).to_u64())
+        let next=if dy>0.0 {std.num.min(rows.len()-count,top+delta)} else {top-std.num.min(top,delta)}
+        return .Some(.Scroll(next,room))
+    }
+    if e.kind is .Up {..} || e.kind is .Cancel {return .Some(.Release)}
+    if e.kind is .Down {button:.Left,..} || (e.kind is .Move && s.viewport.dragging) {
+        let row=top+std.num.min(count-1,(std.num.max(0.0f32,e.y-7.0)/step).to_u64())
+        let hit=draft_hit(mut v,text,rows[row],font,e.x-8.0)
+        let pos=draft_project(text,hit)
+        if e.kind is .Down {clicks,..} && clicks>=2 {
+            if clicks>=3 {return .Some(.Select(draft_project(text,rows[row].start),draft_project(text,rows[row].end),false))}
+            let flat=ui.field_single_line(text)
+            let (a,z)=ui.edit_run(flat,0,flat.len(),pos)
+            return .Some(.Select(a,z,false))
+        }
+        return .Some(.Select(if e.mods.shift || e.kind is .Move {sel.anchor} else {pos},pos,true))
+    }
+    .None
+}
+
+fn draft_strip(mut v:ui.View<Msg>,key:str,x:f32,w:f32,h:f32,color:u32) {
+    v.row(key,ui.Box {w:.Fill,h:.Fixed(h),align:.Center}) {mut v =>
+        v.spacer("left",.Fixed(x),.Fixed(1.0))
+        v.rect("ink",ui.Box {w:.Fixed(w),h:.Fixed(h-1.0),style:surface(mut v,color,0.5)})
+    }
+}
+
+
+fn draft_lines(mut v:ui.View<Msg>,s:State,rows:Vec<DraftRow>,font:ui.Font,top:u64,count:u64,step:f32,sel:ui.doc.Selection,caret:u64,line:u64) {
+    let text=s.bot.draft
+    let a=draft_native_offset(text,sel.start())
+    let z=draft_native_offset(text,sel.end())
+    let ink=v.style(ui.Style {font,color:.Some(rgb(INK))})
+    v.col("lines",ui.Box {w:.Fill,h:.Fill,pad:ui.Insets.xy(8.0,7.0),style:surface(mut v,PAPER,7.0)}) {mut v =>
+        for i in top..top+count {
+            let row=rows[i]
+            v.stack("line-${i}",ui.Box {w:.Fill,h:.Fixed(step)}) {mut v =>
+                if a<row.end && z>row.start {
+                    let left=draft_x(mut v,text,row,font,a)
+                    let right=draft_x(mut v,text,row,font,z)
+                    draft_strip(mut v,"selected",left,right-left,step,0xddeaff)
+                }
+                v.text_box("text",text[row.start..row.end],.Fill,.Fixed(step),ink)
+                if i==line && s.viewport.focused && sel.is_empty() {
+                    let x=draft_x(mut v,text,row,font,caret)
+                    draft_strip(mut v,"caret",x,1.5,step,LINK)
+                }
+            }
+        }
+    }
+}

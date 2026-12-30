@@ -1,0 +1,170 @@
+namespace substrate
+
+fn sample_output(mut s: State, index: u64) {
+    history_input(mut s,.Compare)
+    history_input(mut s,.PickResult(2,index))
+    history_input(mut s,.LongOutput(index))
+}
+
+fn visible_page(s: State) -> Option<OutputPage> {
+    let .Some(review) = s.history.comparison else { return .None }
+    let .Some(out) = review.output else { return .None }
+    out.reader.clone()
+}
+
+test "large output restart leaves original messages fragments notes draft and separate approval intact" {
+    provide { std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let pool = Vec.new<Worker>()
+        defer shutdown(move pool)
+        let (pid,seed) = std.sys.Fs.temp_seed("output-recovery")
+        let root = ".blood/output-recovery-${pid}-${seed}"
+        std.sys.Fs.create_dir_mode(root,448u32)?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let s = State { desk:new_desk(),local:true }
+        assert open_history_sample(mut s.desk)
+        let at = current(s.desk)
+        let key = s.desk.spaces[at.space].entry.key.clone()
+        s.desk.items.push(Item { owner:move key,chat:0,body:"Keep the other question open?",question:true })
+        draft(mut s.desk,"Preserve this note")
+        assert submit(mut s.desk) == .Note
+        draft(mut s.desk,"Leave this text unsent")
+        assert read_history(mut pool,mut s,exe) && s.history.missing == 6
+        history_input(mut s,.Compare)
+        history_input(mut s,.LongOutput(0))
+        assert s.history.comparison.is_none()
+        history_input(mut s,.Restore)
+        pump_once(mut pool,mut s,exe,root)
+        assert s.history.stage == .Restored
+        let file = "${root}/desk.json"
+        let before = std.sys.Fs.read_text(file)?
+        assert before == std.json.encode(s.desk)
+        for index in 0..3u64 {
+            sample_output(mut s,index)
+            assert output_location(s.history) == .Overview
+            let overview = s.history.token
+            history_input(mut s,.ReadOutput(index,true))
+            if index != 0 {
+                assert s.history.token == overview && output_location(s.history) == .Overview
+                history_input(mut s,.ReadOutput(index,false))
+            }
+            let .Some(page) = visible_page(s) else { assert false; return }
+            assert page.full == (index == 0) && page.count > 1 && page.text.len() <= OUTPUT_PAGE_BYTES
+            history_action(mut s,at,overview,.Back)
+            let cmds = ui.Cmds.new<Msg>()
+            on(mut s,.Draft("/task Do not send"),mut cmds)
+            on(mut s,.Send,mut cmds)
+            on(mut s,.Prompt("/codex Do not deliver"),mut cmds)
+            on(mut s,.Decide(fixture_vote(),true),mut cmds)
+            for event in [HistoryAction.Retry,.Restore,.Read,.Change,.Fields(index,true),.Timeline(index)] {
+                history_input(mut s,event)
+            }
+            pump_once(mut pool,mut s,exe,root)
+            assert visible_page(s).is_some() && !s.dirty && s.vote.is_none() && pool.is_empty()
+            assert live_count(s.desk) == 0 && pending_count(s.desk) == 0
+            assert std.json.encode(s.desk) == before && std.sys.Fs.read_text(file)? == before
+            let .Some(reopened) = load_desk(root) else { assert false; return }
+            s = State { desk:move reopened,local:true }
+            pump_once(mut pool,mut s,exe,root)
+            assert s.history.stage == .Closed && s.history.comparison.is_none() && pool.is_empty()
+            let chat = s.desk.spaces[at.space].chats[at.chat]
+            assert chat.draft == "Leave this text unsent" && chat.lines[0].body == "Preserve this note"
+            assert s.desk.items.len() == 1 && !s.desk.items[0].done && s.desk.items[0].answer.is_empty()
+            assert chat.turns.is_empty() && !matches_chat(chat,"all six chose") && matches_chat(chat,"time is blank")
+            let .Some(archive) = chat.archive else { assert false; return }
+            assert archive.entries.len() == 9 && archive.entries[1].middle[1].text.len() == 2
+            assert std.json.encode(s.desk) == before
+            assert read_history(mut pool,mut s,exe) && s.history.missing == 0
+            assert std.sys.Fs.read_text(file)? == before && pool.is_empty()
+        }
+    }
+}
+
+test "large output layer refuses stale or cross-page commands and never inherits another selected call" {
+    let s = restored_sample()
+    let at = current(s.desk)
+    let old = std.json.encode(s.desk)
+    history_input(mut s,.Compare)
+    let summary = s.history.token
+    history_input(mut s,.LongOutput(0))
+    assert s.history.token == summary
+    history_input(mut s,.Timeline(2))
+    history_input(mut s,.LongOutput(2))
+    assert viewing_update(s,2,3) && output_location(s.history) == .Closed
+    history_input(mut s,.Back)
+    history_input(mut s,.Fields(2,true))
+    history_input(mut s,.LongOutput(2))
+    assert comparing(s,2,true) && output_location(s.history) == .Closed
+    history_input(mut s,.Back)
+    history_input(mut s,.LongOutput(2))
+    let start = s.history.token
+    for a in [HistoryAction.PickResult(2,0),.LongOutput(0),.ReadOutput(2,true),.ReadOutput(0,false),
+              .SourcePage(2,true),.OutputStep(2,false,0,1),.Compare,.Moment(2,3,2)] {
+        history_input(mut s,a)
+        assert s.history.token == start && output_location(s.history) == .Overview
+    }
+    history_input(mut s,.ReadOutput(2,false))
+    let reading = s.history.token
+    for a in [HistoryAction.OutputStep(2,true,0,1),.OutputStep(1,false,0,1),.OutputStep(2,false,1,2),
+              .OutputStep(2,false,0,999999),.OutputStep(2,false,0,4),.ReadOutput(2,true)] {
+        history_input(mut s,a)
+        assert s.history.token == reading && output_location(s.history) == .Reading(false,0)
+    }
+    history_input(mut s,.OutputStep(2,false,0,1))
+    history_input(mut s,.OutputStep(2,false,1,0))
+    history_action(mut s,at,reading,.OutputStep(2,false,0,1))
+    assert output_location(s.history) == .Reading(false,0) && s.history.token != reading
+    history_input(mut s,.Back)
+    history_action(mut s,at,start,.ReadOutput(2,false))
+    assert output_location(s.history) == .Overview
+    history_input(mut s,.Back)
+    history_action(mut s,at,summary,.LongOutput(2))
+    assert output_location(s.history) == .Closed && comparing(s,2)
+    let late = s.history.token
+    history_input(mut s,.LongOutput(2))
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s,.Select(0),mut cmds)
+    history_action(mut s,at,late,.LongOutput(2))
+    assert s.history.stage == .Closed && s.history.comparison.is_none() && current(s.desk) != at
+    assert !old.contains("output truncated when saved") && s.desk.items.is_empty() && s.vote.is_none()
+}
+
+test "large output changed sources fail closed and retry restores only a fresh comparison" {
+    provide { std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let pool = Vec.new<Worker>()
+        defer shutdown(move pool)
+        let s = restored_sample()
+        let original = std.json.encode(s.desk)
+        history_input(mut s,.Compare)
+        for i in 0..4u64 {
+            let damaged = s.clone()
+            let .Some(review) = damaged.history.comparison.clone() else { assert false; return }
+            if i == 0 { review.rows[2].turn = "foreign" }
+            if i == 1 { review.rows[2].pair.saved.text[0] = "replacement" }
+            if i == 2 { review.rows[2].pair.observed.raw = "{}" }
+            if i == 3 { review.rows[2].source = 2 }
+            damaged.history.comparison = .Some(move review)
+            history_input(mut damaged,.LongOutput(2))
+            assert damaged.history.stage == .Failed && damaged.history.comparison.is_none()
+            assert std.json.encode(damaged.desk) == original
+        }
+        history_input(mut s,.PickResult(2,0))
+        history_input(mut s,.LongOutput(0))
+        history_input(mut s,.ReadOutput(0,true))
+        let .Some(page) = visible_page(s) else { assert false; return }
+        let stale = s.history.token
+        let at = current(s.desk)
+        s.history.reader.entries[1].middle[1].text[1] = "Changed after opening"
+        history_input(mut s,.OutputStep(0,true,page.index,0))
+        assert s.history.stage == .Failed && s.history.reader.issue == .Changed && s.history.comparison.is_none()
+        assert std.json.encode(s.desk) == original && !s.dirty
+        history_input(mut s,.Retry)
+        assert drain_processes(mut pool,mut s,exe)
+        assert s.history.stage == .Ready && s.history.missing == 0
+        sample_output(mut s,0)
+        history_action(mut s,at,stale,.Back)
+        assert output_location(s.history) == .Overview && pool.is_empty()
+        assert std.json.encode(s.desk) == original && s.vote.is_none()
+    }
+}

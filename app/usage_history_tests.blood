@@ -1,0 +1,168 @@
+namespace substrate
+
+fn history_meter_session(mut s:State) {
+    let cmds = ui.Cmds.new<Msg>()
+    fleet_begin(mut s,mut cmds)
+    bot_test_event(mut s,.Connect)
+    assert bot_target(s)
+    s.bot.opened = true
+    s.bot.lines = s.memory.prior.clone()
+}
+fn history_meter_turn(mut s:State,total:u64) {
+    let i = s.bot.lines.len()
+    s.bot.lines.push(Line {id:i+1,body:"Synthetic handoff"})
+    s.bot.lines.push(Line {id:i+2,parent:i+1,author:"Kata",body:"Ready"})
+    s.bot.requests += 1
+    s.bot.completions += 1
+    s.bot.stage = .Completed
+    s.bot.uncertain = false
+    if total > 0 {
+        let w = ChatWire {thread:"t",turn:"v",phase:.Complete,requests:s.bot.requests}
+        let _ = chat_wire_frame(mut w,"{\"method\":\"thread/tokenUsage/updated\",\"params\":{\"threadId\":\"t\",\"turnId\":\"v\",\"tokenUsage\":{\"last\":{\"totalTokens\":40},\"total\":{\"totalTokens\":${total}}}}}")
+        bot_progress(mut s.bot,w)
+    }
+}
+
+test "usage history restart resume late reading and temporary session" {
+    provide {std.sys.Host} {
+        let root = sub_scratch()?
+        defer {let _ = try std.sys.Fs.remove_tree(root)}
+        let s = fleet_picker_fixture()
+        let key = "fleet/kata"
+        s.fleet_tab = 4
+        history_meter_session(mut s)
+        history_meter_turn(mut s,900)
+        memory_commit(mut s,root)
+        assert !std.sys.Fs.exists("${root}/${archive_leaf(key)}")?
+        let cmds = ui.Cmds.new<Msg>()
+        fleet_exit(mut s,mut cmds)
+        memory_action(mut s,key,.Save)
+        memory_disk(mut s,root)
+        history_meter_session(mut s)
+        history_meter_turn(mut s,100)
+        memory_commit(mut s,root)
+        assert s.memory.committed == 1 && !s.memory.failed
+        history_meter_turn(mut s,245)
+        memory_commit(mut s,root)
+        memory_commit(mut s,root)
+        assert s.memory.archive.revision == 2
+        assert s.memory.archive.chats[0].meters.len() == 1 && s.memory.archive.chats[0].meters[0].total == 245
+        history_meter_turn(mut s,0)
+        memory_commit(mut s,root)
+        assert s.memory.archive.chats[0].meters[0].turn == 2
+        s.bot.usage_turn = 3
+        s.bot.usage.total = .Some(310)
+        memory_commit(mut s,root)
+        assert s.memory.archive.revision == 4
+        let next = fleet_picker_fixture()
+        next.fleet_tab = 4
+        memory_action(mut next,key,.Browse)
+        memory_disk(mut next,root)
+        let id = next.memory.archive.chats[0].id.clone()
+        memory_action(mut next,key,.Read(id.clone()))
+        memory_action(mut next,key,.Resume)
+        assert !next.memory.resume.contains("meters") && !next.memory.resume.contains("310")
+        history_meter_session(mut next)
+        history_meter_turn(mut next,90)
+        memory_commit(mut next,root)
+        let .Some(a) = archive_load(root,key) else {assert false;return}
+        assert a.chats.len() == 1 && a.chats[0].meters.len() == 2
+        let counts = UsageRollup {}
+        usage_add_chat(mut counts,a.chats[0])
+        assert counts.tokens == 400 && counts.covered == 4 && counts.turns == 4
+        fleet_exit(mut next,mut cmds)
+        memory_action(mut next,key,.Browse)
+        memory_disk(mut next,root)
+        memory_action(mut next,key,.Read(id))
+        memory_action(mut next,key,.Delete)
+        memory_action(mut next,key,.Confirm)
+        memory_disk(mut next,root)
+        on(mut next,.Fleet(.Totals),mut cmds)
+        for _ in next.fleet {usage_history_step(mut next,root)}
+        assert next.totals.rows.is_empty() && next.totals.all.tokens == 0 && next.totals.failed == 0
+    }
+}
+
+test "usage history dashboard aggregates saved chats and drills into the right bot" {
+    provide {std.sys.Host,ui.WindowHost} {
+        let root = sub_scratch()?
+        defer {let _ = try std.sys.Fs.remove_tree(root)}
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for pair in [("kata",32500u64),("canon",96000u64),("loupe",55000u64),("scout",0u64)] {
+            let (name,total) = pair
+            let a = archive_example()
+            if total > 0 {a.chats[0].meters = [UsageStamp {first:1,turn:1,total}]}
+            if name == "canon" {
+                let chat = a.chats[0].clone()
+                chat.id = output_digest("second")
+                chat.lines[0].body = "Review the next project brief"
+                chat.meters[0].total = 7000
+                a.chats.push(move chat)
+            }
+            assert archive_save(root,"fleet/${name}",mut a)
+        }
+        for size in [(550u64,460u64),(1120u64,740u64)] {
+            let (w,h) = size
+            let s = fleet_picker_fixture()
+            let scene = ui.Scene.open<Msg>(4096,w.to_f32(),h.to_f32())
+            scene.prefer(.Instant)
+            frame(mut scene,s)
+            let panel = ui.key("fleet").child("reader")
+            let open = ui.key("fleet").child("roster").child("row-usage").child("usage")
+            assert click(mut scene,mut s,open)
+            assert s.totals.loading
+            for _ in 0..s.fleet.len() {usage_history_step(mut s,root)}
+            assert !s.totals.loading && s.totals.failed == 0
+            assert s.totals.all.tokens == 190500 && s.totals.all.chats == 5 && s.totals.all.covered == 4
+            assert s.totals.rows[0].index == 3 && s.totals.rows[0].counts.tokens == 103000
+            scene.invalidate()
+            frame(mut scene,s)
+            let history = panel.child("history")
+            assert native_label(scene,history.child("summary").child("tokens")) == "190,500 tokens"
+            assert capture(s,"plan/cook-token-history",w,h)
+            assert click(mut scene,mut s,history.child("bot-3").child("chats"))
+            assert !s.totals.open && s.memory.load && s.desk.active == 3
+            memory_disk(mut s,root)
+            assert s.memory.owner == "fleet/canon" && s.memory.archive.chats.len() == 2
+            assert capture(s,"plan/cook-token-chats",w,h)
+            scene.invalidate()
+            frame(mut scene,s)
+            assert native_label(scene,panel.child("page-3-5-0").child("read-0")) == "Read · 1 turn"
+        }
+        std.sys.write_text("${root}/fleet-chats-kata.json","invalid")?
+        let s = fleet_picker_fixture()
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s,.Fleet(.Totals),mut cmds)
+        for _ in 0..s.fleet.len() {usage_history_step(mut s,root)}
+        assert s.totals.failed == 1 && s.totals.all.tokens == 158000
+        on(mut s,.Fleet(.Totals),mut cmds)
+        assert !s.totals.open && s.totals.rows.is_empty()
+    }
+}
+
+test "usage history desktop step reads one archive at a time and restores keyboard focus" {
+    provide {std.sys.Host,ui.WindowHost} {
+        let root = sub_scratch()?
+        defer {let _ = try std.sys.Fs.remove_tree(root)}
+        let s = fleet_picker_fixture()
+        let runner = ui.app.Runner.open_headless<ui.app.Main,Msg>(.Scale1x)
+        defer runner.close()
+        runner.set_idle_wait_ms(0)
+        let workers = Vec.new<Worker>()
+        defer shutdown(move workers)
+        let open = ui.key("fleet").child("roster").child("row-usage").child("usage")
+        let done = ui.key("fleet").child("reader").child("heading").child("done")
+        assert desktop_step(mut runner,mut workers,mut s,"",root)
+        assert host_press(mut runner,open)
+        for i in 0..s.fleet.len() {
+            assert desktop_step(mut runner,mut workers,mut s,"",root)
+            assert s.totals.cursor == i+1
+        }
+        assert !s.totals.loading && s.totals.all.chats == 0 && s.totals.failed == 0
+        assert desktop_step(mut runner,mut workers,mut s,"",root)
+        assert history_host_focused(mut runner,done)
+        assert host_press(mut runner,done)
+        assert desktop_step(mut runner,mut workers,mut s,"",root)
+        assert history_host_focused(mut runner,open) && !s.totals.open
+    }
+}

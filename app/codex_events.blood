@@ -1,0 +1,194 @@
+namespace substrate
+
+// Translate a restricted subset of app-server v2. Lifecycle messages establish
+// identity, while only admitted events can reach the provider-neutral journal.
+fn codex_tool_matches(c: CodexClient, v: std.json.Value) -> bool {
+    if !c.prompt.starts_with("task ") || rpc_text(v, "tool") != CODEX_TOOL { return false }
+    if !(rpc_field(v, "namespace") is .Null) || !(rpc_field(v, "supportedResultFormat") is .Null) { return false }
+    let args = rpc_field(v, "arguments")
+    let .Object { keys, .. } = args else { return false }
+    let title = rpc_text(args, "title")
+    keys.len() == 1 && title.len() <= 512 && single_line(title, 512) && title == c.prompt[5..c.prompt.len()].trim()
+}
+
+fn codex_tool_request(mut c: CodexClient, params: std.json.Value, id: str, mut out: CodexEffect) -> bool {
+    if id.is_empty() || c.call.is_empty() || !c.rpc_id.is_empty() || c.stopping || c.error_seen { return false }
+    if rpc_text(params, "callId") != c.call || !codex_tool_matches(c, params) { return false }
+    c.rpc_id = id.clone()
+    out.events.push(CodexEvent { kind: .Tool, text: c.title.clone() })
+    true
+}
+
+fn codex_text(mut c: CodexClient, delta: str, mut out: CodexEffect) -> bool {
+    if delta.is_empty() || c.message.is_empty() { return false }
+    let newline = c.messages.len() > 1 && c.partial.is_empty()
+    let text = if newline { "\n${delta}" } else { delta.clone() }
+    if c.output_bytes + text.len() > MAX_OUTPUT { return false }
+    c.output_bytes += text.len()
+    c.partial.push(delta)
+    out.events.push(CodexEvent { kind: .Delta, text: move text })
+    true
+}
+
+fn codex_item(mut c: CodexClient, item: std.json.Value, starting: bool, mut out: CodexEffect) -> bool {
+    let id = rpc_text(item, "id")
+    if id.len() > 160 || !single_line(id, 160) { return false }
+    let kind = rpc_text(item, "type")
+    if kind == "dynamicToolCall" {
+        if !codex_tool_matches(c, item) || !c.message.is_empty() || c.messages.contains(id) { return false }
+        let status = rpc_text(item, "status")
+        if starting {
+            if !c.call.is_empty() || status != "inProgress" { return false }
+            c.call = id.clone()
+            c.title = rpc_text(rpc_field(item, "arguments"), "title")
+            return true
+        }
+        let .Some(allowed) = c.vote else { return false }
+        if id != c.call || c.settled || rpc_field(item, "success").as_bool() != .Some(allowed) { return false }
+        if status != (if allowed { "completed" } else { "failed" }) { return false }
+        c.settled = true
+        return true
+    }
+    if kind != "agentMessage" || (!c.call.is_empty() && !c.settled) || id == c.call { return false }
+    let .Some(text) = rpc_field(item, "text").as_str() else { return false }
+    if starting {
+        if !c.message.is_empty() || c.messages.contains(id) || c.messages.len() >= 16 { return false }
+        c.messages.push(id.clone())
+        c.message = move id
+        c.partial = ""
+        return text.is_empty() || codex_text(mut c, text, mut out)
+    }
+    if c.message != id || !text.starts_with(c.partial) { return false }
+    // Completed messages may repeat all deltas or add a final suffix. Never
+    // append the prefix twice or silently replace text already displayed.
+    if text.len() > c.partial.len() {
+        let tail = text[c.partial.len()..text.len()].clone()
+        if !codex_text(mut c, tail, mut out) { return false }
+    }
+    c.message = ""
+    c.partial = ""
+    true
+}
+
+fn codex_usage(params: std.json.Value, mut out: CodexEffect) -> bool {
+    let usage = rpc_field(params, "tokenUsage")
+    let .Some(used) = rpc_field(rpc_field(usage, "last"), "totalTokens").as_u64() else { return false }
+    let limit = rpc_field(usage, "modelContextWindow")
+    if used == 0 { return true }
+    // A previous measurement can refer to another model's window. An unknown
+    // window is an explicit reset, whereas zero tokens supply no measurement.
+    let window = if limit is .Null { 0u64 } else {
+        let .Some(size) = limit.as_u64() else { return false }
+        size
+    }
+    if window == 0 { out.events.push(CodexEvent { kind: .UsageUnknown }) }
+    else { out.events.push(CodexEvent { kind: .Usage, context: .Some(ContextUse { used, window }) }) }
+    true
+}
+
+fn codex_complete(mut c: CodexClient, turn: std.json.Value, mut out: CodexEffect) -> bool {
+    if rpc_text(turn, "id") != c.turn { return false }
+    let status = rpc_text(turn, "status")
+    if c.stopping {
+        if status != "interrupted" || c.interrupted { return false }
+        c.interrupted = true
+        if !c.accepted { return true }
+        out.events.push(CodexEvent { kind: .Stopped })
+    } else if status == "failed" {
+        let error = rpc_field(turn, "error")
+        if c.exhausted || rpc_text(error, "codexErrorInfo") == "contextWindowExceeded" {
+            out.events.push(CodexEvent { kind: .ContextLimit })
+        } else {
+            out.events.push(CodexEvent { kind: .Fail, text: "The Codex fixture returned a turn error." })
+        }
+    } else {
+        if status != "completed" || c.error_seen || !c.message.is_empty() || c.output_bytes == 0 { return false }
+        if !(rpc_field(turn, "error") is .Null) || (!c.call.is_empty() && !c.settled) { return false }
+        if c.prompt.starts_with("task ") && !c.settled { return false }
+        out.events.push(CodexEvent { kind: .Done })
+    }
+    c.phase = .Finished
+    true
+}
+
+fn codex_notification(mut c: CodexClient, method: str, params: std.json.Value, id: str, mut out: CodexEffect) -> bool {
+    if method == "thread/started" && id.is_empty() {
+        if c.thread_started || (c.phase != .Thread && c.phase != .Ready && c.phase != .Turn) { return false }
+        if c.session is .Some(seed) {
+            if rpc_text(rpc_field(params, "thread"), "id") != seed.thread { return false }
+        }
+        c.thread_started = true
+        return codex_bind(mut c.thread, rpc_text(rpc_field(params, "thread"), "id"))
+    }
+    if c.thread.is_empty() || rpc_text(params, "threadId") != c.thread { return false }
+    if method == "turn/started" && id.is_empty() {
+        if c.turn_started || (c.phase != .Turn && c.phase != .Streaming) { return false }
+        let turn = rpc_field(params, "turn")
+        if rpc_text(turn, "status") != "inProgress" || !codex_bind(mut c.turn, rpc_text(turn, "id")) { return false }
+        if c.session is .Some(seed) { if c.turn != seed.turn { return false } }
+        c.turn_started = true
+        return true
+    }
+    if c.phase != .Streaming || c.turn.is_empty() { return false }
+    if method == "turn/completed" && id.is_empty() {
+        return codex_complete(mut c, rpc_field(params, "turn"), mut out)
+    }
+    if method == "serverRequest/resolved" && id.is_empty() {
+        if c.rpc_id.is_empty() || c.resolved || rpc_id(rpc_field(params, "requestId")) != c.rpc_id { return false }
+        c.resolved = true
+        // An unsolicited withdrawal while the card is open invalidates the run.
+        return c.stopping || c.vote.is_some()
+    }
+    if rpc_text(params, "turnId") != c.turn { return false }
+    // Between Stop and terminal confirmation only consume matching in-flight
+    // notifications. A stale request can no longer display a decision card.
+    if c.stopping { return id.is_empty() }
+    if !c.rpc_id.is_empty() && c.vote.is_none() {
+        c.error_seen = true
+        return false
+    }
+    if !id.is_empty() {
+        if method != "item/tool/call" { return false }
+        return codex_tool_request(mut c, params, id, mut out)
+    }
+    if c.error_seen { return false }
+    if method == "item/started" || method == "item/completed" {
+        return codex_item(mut c, rpc_field(params, "item"), method == "item/started", mut out)
+    }
+    if method == "item/agentMessage/delta" {
+        if c.message.is_empty() || rpc_text(params, "itemId") != c.message { return false }
+        return codex_text(mut c, rpc_text(params, "delta"), mut out)
+    }
+    if method == "thread/tokenUsage/updated" { return codex_usage(params, mut out) }
+    if method == "error" {
+        let .Some(retry) = rpc_field(params, "willRetry").as_bool() else { return false }
+        let error = rpc_field(params, "error")
+        if rpc_text(error, "message").is_empty() { return false }
+        if retry {
+            out.events.push(CodexEvent { kind: .Retry })
+        } else {
+            c.error_seen = true
+            c.exhausted = rpc_text(error, "codexErrorInfo") == "contextWindowExceeded"
+        }
+        return true
+    }
+    false
+}
+
+fn codex_receive(mut c: CodexClient, line: str) -> Option<CodexEffect> {
+    if c.phase == .Finished || c.frames >= 256 || line.is_empty() || line.len() >= WIRE_LIMIT { return .None }
+    let value = try { std.json.decode<std.json.Value>(line)? } catch { _ => return .None }
+    if !unique_object_tree(value) || !(value is .Object { .. }) { return .None }
+    let out = CodexEffect {}
+    c.frames += 1
+    if !rpc_has(value, "method") {
+        if !codex_ack(mut c, value, mut out) { return .None }
+    } else {
+        if rpc_has(value, "result") || rpc_has(value, "error") { return .None }
+        let id = rpc_id(rpc_field(value, "id"))
+        if id.is_empty() && rpc_has(value, "id") { return .None }
+        let params = rpc_field(value, "params")
+        if !codex_notification(mut c, rpc_text(value, "method"), params, id, mut out) { return .None }
+    }
+    .Some(move out)
+}

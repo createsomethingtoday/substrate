@@ -1,0 +1,17 @@
+namespace substrate
+
+test "Webflow counts complete answers without standalone markup" {
+    assert wf_eval_words("")==0
+    assert wf_eval_words(" \t\r\n ## ** --- | • · — > * + ")==0
+    assert wf_eval_words("**HOLD**\nA | re-check ticket A | readback A\n\n**Access:** none.")==9
+    assert wf_eval_words("123 11/30 WF-QA-2 don't Café 東京")==6
+    assert wf_eval_words("a\u{85}b\u{a0}c\u{1680}d\u{2002}e\u{2009}f\u{2028}g\u{2029}h\u{202f}i\u{205f}j\u{3000}k")==11
+}
+
+test "Webflow under 140 includes the final disclosure" {
+    let body=""
+    for i in 0..137 {body.push("fact ")}
+    assert wf_eval_words("${body}\n**Access:** none.")==139
+    assert wf_eval_words("${body}\n**Access:** none yet.")==140
+    assert wf_eval_words("${body}\n**Access:** no tools used.")==141
+}

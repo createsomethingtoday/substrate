@@ -1,0 +1,183 @@
+namespace substrate
+
+test "think timer starts once, measures live time and keeps the final time until reset" {
+    let t = ThinkTimer {}
+    assert !t.active && think_elapsed_ms(t, 9000000000) == 0
+    think_start(mut t, 1000000000)
+    assert t.active && t.started_ns == 1000000000
+    think_start(mut t, 3000000000)
+    assert t.started_ns == 1000000000
+    assert think_elapsed_ms(t, 1000000000) == 0
+    assert think_elapsed_ms(t, 1001999999) == 1
+    assert think_elapsed_ms(t, 5500000000) == 4500
+    assert think_stop(mut t, 6000000000) == 5000
+    assert !t.active && t.last_ms == 5000
+    assert think_elapsed_ms(t, 90000000000) == 5000
+    assert think_stop(mut t, 90000000000) == 5000
+    think_start(mut t, 100000000000)
+    assert t.active && t.last_ms == 0 && think_elapsed_ms(t, 102000000000) == 2000
+    think_reset(mut t)
+    assert !t.active && t.started_ns == 0 && t.last_ms == 0
+}
+
+test "think timer treats a backward clock as no elapsed time" {
+    let t = ThinkTimer {}
+    think_start(mut t, 5000000000)
+    assert think_elapsed_ms(t, 4999999999) == 0
+    assert think_elapsed_ms(t, 0) == 0
+    assert think_live_label(t, 0) == "Thinking…"
+    assert think_stop(mut t, 1000000000) == 0
+    assert !t.active && t.last_ms == 0
+}
+
+test "brief durations cover seconds and minutes" {
+    assert format_duration_brief(0) == "<1s"
+    assert format_duration_brief(500) == "<1s"
+    assert format_duration_brief(999) == "<1s"
+    assert format_duration_brief(1000) == "1s"
+    assert format_duration_brief(4500) == "4s"
+    assert format_duration_brief(59999) == "59s"
+    assert format_duration_brief(60000) == "1m"
+    assert format_duration_brief(60999) == "1m"
+    assert format_duration_brief(75000) == "1m 15s"
+    assert format_duration_brief(120000) == "2m"
+}
+
+test "thinking labels show live and completed time" {
+    let t = ThinkTimer {}
+    assert think_live_label(t, 1000000000) == ""
+    think_start(mut t, 1000000000)
+    assert think_live_label(t, 1999999999) == "Thinking…"
+    assert think_live_label(t, 2000000000) == "Thinking · 1s"
+    assert think_live_label(t, 76000000000) == "Thinking · 1m 15s"
+    let ms = think_stop(mut t, 43000000000)
+    assert think_live_label(t, 43000000000) == ""
+    assert think_done_label(ms) == "Thought for 42s"
+    assert think_done_label(0) == ""
+    assert think_done_label(500) == "Thought for <1s"
+    assert think_done_label(120000) == "Thought for 2m"
+}
+
+test "each tool kind has a plain description" {
+    assert describe_running_command("", "git status") == ""
+    assert describe_running_command("ctx_search", "private query") == "Searching local CTX index"
+    assert describe_running_command("turbopuffer_search", "private query") == "Searching repository index"
+    assert describe_running_command("save_memory", "private rule") == "Reviewing workspace rule"
+    assert describe_running_command("mac_screen", "main") == "Capturing main display"
+    assert describe_running_command("mac_pointer", "click 10 20") == "Preparing screen click"
+    assert describe_running_command("mac_pointer", "move 10 20") == "Preparing pointer move"
+    assert describe_running_command("ask_teammate", "private brief") == "Consulting specialist team"
+    assert describe_running_command("browser_open", "https://example.test") == "Running tool"
+    assert describe_running_command("unlisted_connector", "x") == "Running tool"
+}
+
+test "shell commands are described by their program and subcommand" {
+    for pair in [
+        ["pwd", "Checking working directory"],
+        ["uname -s", "Checking macOS system info"],
+        ["sw_vers", "Checking macOS system info"],
+        ["date", "Checking local time"],
+        ["  git   status  ", "Checking Git status"],
+        ["git diff --stat", "Inspecting Git diff"],
+        ["git log -3", "Reading Git history"],
+        ["git branch -a", "Checking Git branches"],
+        ["git fetch", "Running Git command"],
+        ["git", "Running Git command"],
+        ["blood test -k clarity", "Running Blood tests"],
+        ["blood check", "Type-checking Blood package"],
+        ["blood build", "Building Blood binary"],
+        ["blood lint", "Linting Blood package"],
+        ["blood map", "Running Blood CLI"],
+        ["pnpm test", "Running test suite"],
+        ["npm test", "Running test suite"],
+        ["vitest run", "Running test suite"],
+        ["pnpm check", "Running type check"],
+        ["tsc --noEmit", "Running type check"],
+        ["pnpm build", "Building project"],
+        ["npm run build", "Building project"],
+        ["ls -la", "Listing workspace files"],
+        ["find . -name a", "Listing workspace files"],
+        ["tree", "Listing workspace files"],
+        ["rg needle", "Searching files"],
+        ["grep -r needle .", "Searching files"],
+        ["cat notes.txt", "Reading local file"],
+        ["head -5 notes.txt", "Reading local file"],
+        ["tail notes.txt", "Reading local file"],
+        ["sed -n 1p notes.txt", "Reading local file"],
+        ["wc -l notes.txt", "Reading local file"],
+        ["curl https://example.test", "Querying remote service"],
+        ["gh pr list", "Querying remote service"],
+        ["cd app && git status", "Checking Git status"],
+        ["env LC_ALL=C ls", "Listing workspace files"],
+        ["python3 script.py", "Running shell command"],
+        ["cd app", "Running shell command"],
+        ["", "Running shell command"],
+    ] {
+        assert describe_running_command("mac_command", pair[0]) == pair[1]
+    }
+}
+
+test "compound or file-changing commands get only the general description" {
+    for command in [
+        "git status; rm -rf build",
+        "git status && rm -rf build",
+        "ls | xargs rm",
+        "cat a > b",
+        "cd app && ls && rm a",
+        r#"cat $(secret-tool)"#,
+        "ls `whoami`",
+        "git status \nrm a",
+        "find . -delete",
+        "find . -exec rm a",
+        "sed -i s/a/b/ notes.txt",
+    ] {
+        assert describe_running_command("mac_command", command) == "Running shell command"
+    }
+    assert describe_running_command("mac_command", "git branch -D topic") == "Running Git command"
+    assert describe_running_command("mac_command", "git branch topic") == "Running Git command"
+}
+
+test "descriptions never repeat sensitive or untrusted command text" {
+    for command in [
+        "curl -H 'Authorization: Bearer EXAMPLEONLY' https://example.test",
+        "API_KEY=EXAMPLEONLY curl https://example.test",
+        "echo sk-live-EXAMPLEONLY",
+        "git log --grep=ghp_EXAMPLEONLY",
+        "rg password=EXAMPLEONLY .",
+        "cat EXAMPLEONLY.pem",
+        "EXAMPLEONLY --token xoxb-EXAMPLEONLY",
+    ] {
+        let label = describe_running_command("mac_command", command)
+        assert !label.contains("EXAMPLEONLY") && label.len() <= 48 && harness_shareable(label)
+    }
+    assert describe_running_command("sk-live-EXAMPLEONLY", "x") == "Running tool"
+    let long = "ls "
+    for _ in 0..600u64 { long.push("a") }
+    assert describe_running_command("mac_command", long) == "Running shell command"
+}
+
+test "activity status prefers a running tool, then thinking, then the chat status" {
+    let think = ThinkTimer {}
+    think_start(mut think, 1000000000)
+    let b = BotChat {stage:.Sending,reasoning:true}
+    assert bot_activity_status(b, think, 5000000000) == "Thinking · 4s"
+    b.host_kind = "mac_command"
+    b.host_input = "git status"
+    assert bot_activity_status(b, think, 5000000000) == "Checking Git status"
+    b.read_request = "request"
+    assert bot_activity_status(b, think, 5000000000) == "Thinking · 4s"
+    b.reasoning = false
+    assert bot_activity_status(b, think, 5000000000) == bot_status(b)
+    b.read_choice = .Some(true)
+    assert bot_activity_status(b, think, 5000000000) == "Checking Git status"
+    b.read_choice = .None
+    b.auto_working = true
+    assert bot_activity_status(b, think, 5000000000) == "Checking Git status"
+    b.recovering_stream = true
+    assert bot_activity_status(b, think, 5000000000) == bot_status(b)
+    b.recovering_stream = false
+    b.stage = .Completed
+    assert bot_activity_status(b, think, 5000000000) == bot_status(b)
+    let idle = BotChat {stage:.Sending,reasoning:true}
+    assert bot_activity_status(idle, ThinkTimer {}, 5000000000) == bot_status(idle)
+}

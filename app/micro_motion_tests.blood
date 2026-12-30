@@ -1,0 +1,97 @@
+namespace substrate
+
+fn interaction_frame(mut scene:ui.Scene<Msg>,mut s:State,ms:u64) {
+    scene.input_with(mut s,.Tick {now_ns:ms*1000000},review_draw,dispatch)
+    frame(mut scene,s)
+}
+
+test "micro motion selection retargets and rests without shifting hit targets" {
+    for pref in [ui.MotionPref.Full,.Reduced,.Instant] {
+        let scene = ui.Scene.open<Msg>(4096,550.0,460.0)
+        scene.prefer(pref)
+        let s = fleet_picker_fixture()
+        let reader = ui.key("fleet").child("reader")
+        let marker = reader.child("rule").child("track").child("ink")
+        let tabs = reader.child("tabs")
+        let chat = tabs.child("tab-4")
+        interaction_frame(mut scene,mut s,1)
+        let .Some(before) = scene.rect_of(chat) else {assert false;return}
+        assert click(mut scene,mut s,chat) && s.fleet_tab == 4
+        interaction_frame(mut scene,mut s,45)
+        let .Some(mid) = scene.rect_of(marker) else {assert false;return}
+        assert scene.rect_of(chat) == .Some(before)
+        if pref == .Full {assert mid.x < before.x && scene.wants_frame_now()}
+        else {assert mid.x >= before.x}
+        assert click(mut scene,mut s,tabs.child("tab-1"))
+        interaction_frame(mut scene,mut s,80)
+        assert s.fleet_tab == 1 && scene.rect_of(chat) == .Some(before)
+        interaction_frame(mut scene,mut s,1200)
+        interaction_frame(mut scene,mut s,1250)
+        let .Some(end) = scene.rect_of(marker) else {assert false;return}
+        let .Some(skills) = scene.rect_of(tabs.child("tab-1")) else {assert false;return}
+        assert end.x >= skills.x && end.x+end.w <= skills.x+skills.w+0.5
+        assert !scene.wants_frame_now()
+    }
+}
+
+test "micro motion dashboard preserves totals and rests at proportional widths" {
+    for pref in [ui.MotionPref.Full,.Reduced,.Instant] {
+        let scene = ui.Scene.open<Msg>(4096,550.0,460.0)
+        scene.prefer(pref)
+        let s = fleet_picker_fixture()
+        s.totals = UsageHistory {open:true,loading:true}
+        interaction_frame(mut scene,mut s,1)
+        s.totals = motion_totals()
+        scene.invalidate()
+        interaction_frame(mut scene,mut s,2)
+        interaction_frame(mut scene,mut s,62)
+        let bar = ui.key("fleet").child("reader").child("history").child("bot-0").child("data").child("bar")
+        let .Some(mid) = scene.rect_of(bar.child("used")) else {assert false;return}
+        interaction_frame(mut scene,mut s,1010)
+        interaction_frame(mut scene,mut s,1110)
+        let .Some(end) = scene.rect_of(bar.child("used")) else {assert false;return}
+        let .Some(track) = scene.rect_of(bar) else {assert false;return}
+        assert s.totals.all.tokens == 190500 && end.w > track.w*0.55 && end.w < track.w*0.57
+        if pref == .Full {assert mid.w < end.w} else {assert mid.w == end.w}
+        assert !scene.wants_frame_now()
+    }
+}
+
+test "micro motion hover keeps bot and composer hit areas fixed" {
+    let scene = ui.Scene.open<Msg>(4096,550.0,460.0)
+    scene.prefer(.Full)
+    let s = fleet_picker_fixture()
+    let bot = ui.key("fleet").child("roster").child("list").child("bot-3").child("open")
+    interaction_frame(mut scene,mut s,1)
+    let start = scene.rect_of(bot)
+    motion_hover(mut scene,mut s,bot)
+    interaction_frame(mut scene,mut s,12)
+    assert scene.wants_frame_now() && scene.rect_of(bot) == start
+    assert click(mut scene,mut s,bot) && s.desk.active == 3
+    s = usage_fixture()
+    scene.invalidate()
+    interaction_frame(mut scene,mut s,500)
+    let send = bot_page().child("bot-input").child("buttons").child("send")
+    let before = scene.rect_of(send)
+    s.bot.draft = "Unsent"
+    scene.invalidate()
+    interaction_frame(mut scene,mut s,511)
+    motion_hover(mut scene,mut s,send)
+    interaction_frame(mut scene,mut s,540)
+    assert scene.wants_frame_now() && scene.rect_of(send) == before
+    interaction_frame(mut scene,mut s,1500)
+    interaction_frame(mut scene,mut s,1600)
+    assert !scene.wants_frame_now() && s.bot.draft == "Unsent" && s.bot.requests == 1
+}
+
+test "micro motion compact controls at rest" {
+    provide {ui.WindowHost,std.sys.Host} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let s = fleet_picker_fixture()
+        s.fleet_tab = 4
+        assert capture(s,"plan/cook-motion-tabs",550,460)
+        s = usage_fixture()
+        s.bot.draft = "Show me the team brief."
+        assert capture(s,"plan/cook-motion-send",550,460)
+    }
+}

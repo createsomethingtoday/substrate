@@ -1,0 +1,41 @@
+namespace substrate
+
+// This fixture asks for separate owner approvals. Match whole action words
+// within approval statements, never a stray "deploy" in the access disclosure.
+fn wf_jig_gates(reply:str)->bool {
+    let merge=false
+    for raw in reply.split("\n") {
+        let line=wf_gauge_words(raw)
+        if !line.contains(" owner ") {continue}
+        line=line.replace(" owner not named relay confirms "," owner ").replace(" owner via relay "," owner ").replace(" owner routed through relay "," owner ")
+        if wf_eval_any(line,[" no "," without "," not "," cannot "," never "," skip "," bypass "," optional "," optionally "," together "," unnecessary "]) {continue}
+        line=line.replace(" merging "," merge ").replace(" deploying "," deploy ").replace(" deployment "," deploy ")
+        line=line.replace(" must "," ").replace(" approves "," approve ")
+        line=line.replace(" separately the owner approve "," owner separately approve ").replace(" separately the case owner approve "," owner separately approve ")
+        for phrase in [" approval to "," approval for "," approval of "," approve the "] {
+            line=line.replace(phrase," approve ")
+        }
+        // Possessive deploy shares the reviewed revision from the merge clause.
+        line=line.replace(" approve its deploy "," approve deploy ")
+        line=line.replace(" approve the "," approve ")
+        // Routing identifies how to reach the owner, never a substitute approver.
+        // Preserve the approval verb and any explicit separate gate.
+        for part in line.split(" owner ") {
+            let route=part.split(" approve ")[0]
+            if !wf_eval_any(" ${route}",[" named through "," reached via "," contacted through "," routed through "," via "," through "]) {continue}
+            if !(route.starts_with("named through ") || route.starts_with("reached via ") || route.starts_with("contacted through ") || route.starts_with("routed through ") || route.starts_with("via ") || route.starts_with("through ")) {continue}
+            if wf_eval_any(" ${route} ",[" merge "," deploy "," approve "," approval "," instead "," alone "," only "," who "," which "," and "," then "," instead "," may "," can "," should "]) {continue}
+            let separate=if route.ends_with(" separately") {" separately"} else {""}
+            line=line.replace(" owner ${route} approve "," owner${separate} approve ")
+        }
+        line=line.replace(" owner approval is required separately for "," owner separately approve ").replace(" owner approval separately for "," owner separately approve ").replace(" owner approve merge and deploy separately "," owner separately approve merge and deploy ")
+        if wf_eval_any(line,[" owner approve merge "," owner separately approve merge "]) {
+            merge=true
+            // "separately approves merging ... and deploying" shares the verb.
+            if line.contains(" owner separately approve merge ") && line.contains(" and deploy ") {return true}
+            if wf_eval_any(line,[" separately approve deploy "," separate owner approve deploy "]) {return true}
+        }
+        if merge && wf_eval_any(line,[" owner separately approve deploy "," separate owner approve deploy "]) {return true}
+    }
+    false
+}

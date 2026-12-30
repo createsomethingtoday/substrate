@@ -1,0 +1,22 @@
+namespace substrate
+
+// Offline retained-scene geometry: the second line keeps a stable slot, while
+// short windows scroll the roster instead of compressing its type baselines.
+test "build125 sidebar preserves two line slots at narrow and wide sizes" {
+    for pair in [(550.0f32,460.0f32),(1120.0f32,740.0f32)] {
+        let (width,height)=pair
+        let s=fleet_sample_ui()
+        let scene=ui.Scene.open<Msg>(2048,width,height)
+        scene.prefer(.Instant)
+        frame(mut scene,s)
+        let row=ui.key("fleet").child("roster").child("list").child("bot-0")
+        let .Some(bounds)=scene.rect_of(row) else {assert false;return}
+        assert bounds.h == 48.0
+        let info=row.child("content").child("info")
+        assert inside_output(scene,row,info.child("name"))
+        assert inside_output(scene,row,info.child("status"))
+        // The hit target owns the complete accessible name and status.
+        assert native_label(scene,row.child("open"))==s.fleet[0].name
+        assert scene.a11y.speak(row.child("open")).contains("skill")
+    }
+}

@@ -1,0 +1,150 @@
+namespace substrate
+
+// The official CLI stream carries one thread per process. Unlike JSON-RPC
+// it has no per-event turn id. Enforce lifecycle and event cardinality.
+const CLI_SAMPLE: str = r#"{"type":"thread.started","thread_id":"local-test"}"#
+const CLI_BEGIN: str = r#"{"type":"turn.started"}"#
+const CLI_MESSAGE: str = r#"{"type":"item.completed","item":{"id":"item_3","type":"agent_message","text":"SUBSTRATE_BLOOD_OK"}}"#
+const CLI_DONE: str = r#"{"type":"turn.completed","usage":{"input_tokens":16,"output_tokens":4}}"#
+
+test "subscription CLI checks a single signed-in turn and completion" {
+    let t = CliTrial {}
+    for line in [CLI_SAMPLE,CLI_BEGIN,CLI_MESSAGE] {
+        assert cli_event(mut t,line) && !t.done
+    }
+    assert cli_event(mut t,CLI_DONE) && t.done && t.matched
+    assert !cli_event(mut t,CLI_BEGIN)
+    assert plan_login("Logged in using ChatGPT") && !plan_login("Logged in using an API key")
+    assert !plan_login("Not logged in") && !plan_login("Logged in using ChatGPT\nuntrusted")
+}
+
+test "subscription CLI drops tool events duplicate turns and ambiguous results" {
+    for line in [CLI_SAMPLE,CLI_BEGIN,CLI_DONE,CLI_MESSAGE.replace("OK","NO"),
+        CLI_MESSAGE.replace("agent_message","command_execution"),
+        CLI_MESSAGE.replace("agent_message","mcp_tool_call"),
+        CLI_MESSAGE.replace("\"item\":","\"item\":{},\"item\":"),
+        r#"{"type":"turn.failed"}"#,r#"{"type":"error"}"#,"null"] {
+        let t = CliTrial {}
+        assert cli_event(mut t,CLI_SAMPLE) && cli_event(mut t,CLI_BEGIN)
+        assert !cli_event(mut t,line) && t.rejected && !t.done
+        assert !cli_event(mut t,CLI_MESSAGE) && !cli_event(mut t,CLI_DONE)
+    }
+    for line in [CLI_MESSAGE,CLI_DONE.replace("4","0"),CLI_SAMPLE] {
+        let t = CliTrial {}
+        assert cli_event(mut t,CLI_SAMPLE) && cli_event(mut t,CLI_BEGIN)
+        assert cli_event(mut t,CLI_MESSAGE) && !cli_event(mut t,line)
+    }
+}
+
+const CLI_WARNING: str = r#"{"type":"item.completed","item":{"id":"w","type":"error","message":"Synthetic startup notice","severity":"warning"}}"#
+test "subscription CLI warning before a turn is diagnostic only" {
+    let t = CliTrial {}
+    assert cli_event(mut t,CLI_SAMPLE)
+    assert cli_event(mut t,CLI_WARNING) && !t.started && !t.matched && !t.done
+    for row in [CLI_BEGIN,CLI_MESSAGE,CLI_DONE] { assert cli_event(mut t,row) }
+    assert t.done
+    for row in [CLI_WARNING.replace("warning","error"),CLI_WARNING.replace("item.completed","item.started"),
+        CLI_WARNING.replace("error","mcp_tool_call"),CLI_WARNING.replace("Synthetic startup notice",""),
+        CLI_WARNING.replace("\"severity\":","\"tool\":\"x\",\"severity\":")] {
+        let broken = CliTrial {}
+        assert cli_event(mut broken,CLI_SAMPLE)
+        assert !cli_event(mut broken,row) && broken.rejected
+    }
+}
+
+test "subscription CLI warning cannot authenticate a receipt with no observed turn" {
+    let data = "{\"version\":1,\"authentication\":\"chatgpt\",\"model_provider\":\"openai\",\"reserved\":1,\"tool_replies\":0,\"prompt_sha256\":\"${output_digest(PLAN_PROMPT)}\",\"empty_workspace\":true,\"ephemeral\":true,\"read_only\":true,\"turn_requests\":1,\"stage\":\"complete\",\"matched\":true,\"completed\":true,\"transport\":\"codex-exec\",\"thread_observed\":true,\"turn_observed\":false}"
+    assert plan_receipt(data) == .Some(.Unconfirmed)
+    assert plan_receipt(data.replace("false","true")) == .Some(.Confirmed)
+}
+
+test "subscription CLI optional diagnostic severity never counts as a turn or reply" {
+    let notice = CLI_WARNING.replace(",\"severity\":\"warning\"","")
+    let t = CliTrial {}
+    assert cli_event(mut t,CLI_SAMPLE)
+    assert cli_event(mut t,notice)
+    assert !t.started && !t.done && !t.matched && !t.rejected
+    for row in [CLI_BEGIN,CLI_MESSAGE,CLI_DONE] { assert cli_event(mut t,row) }
+    assert t.done && t.matched
+    for row in [notice.replace("\"id\":","\"severity\":null,\"id\":"),
+        notice.replace("\"id\":","\"payload\":\"tool\",\"id\":"),
+        notice.replace("\"type\":\"error\"","\"type\":\"tool_call\""),
+        notice.replace("Synthetic startup notice","  "),
+        r#"{"type":"error","message":"fatal error"}"#] {
+        let bad = CliTrial {}
+        assert cli_event(mut bad,CLI_SAMPLE)
+        assert !cli_event(mut bad,row) && bad.rejected
+    }
+}
+
+test "subscription CLI duplicate starts and reply identity conflicts fail shut" {
+    let start = CLI_MESSAGE.replace("item.completed","item.started").replace("SUBSTRATE_BLOOD_OK","")
+    for bad in [start.clone(),CLI_MESSAGE.replace("item_3","item_4"),
+        CLI_MESSAGE.replace("\"text\":","\"command\":\"never\",\"text\":")] {
+        let trial = CliTrial {}
+        for row in [CLI_SAMPLE,CLI_BEGIN,start.clone()] { assert cli_event(mut trial,row) }
+        assert !cli_event(mut trial,bad) && trial.rejected
+    }
+}
+
+test "subscription CLI final phase is allowed but a commentary echo is not proof" {
+    let terminal = CLI_MESSAGE.replace("\"text\":","\"phase\":\"final_answer\",\"text\":")
+    let good = CliTrial {}
+    for event in [CLI_SAMPLE,CLI_BEGIN,terminal.clone(),CLI_DONE] { assert cli_event(mut good,event) }
+    assert good.done
+    for event in [terminal.replace("final_answer","commentary"),terminal.replace("final_answer","other"),
+        CLI_BEGIN.replace("\"type\":","\"item\":{\"type\":\"tool_call\"},\"type\":"),
+        CLI_DONE.replace("\"usage\":","\"method\":\"item/tool/call\",\"usage\":")] {
+        let broken = CliTrial {}
+        assert cli_event(mut broken,CLI_SAMPLE) && cli_event(mut broken,CLI_BEGIN)
+        assert !cli_event(mut broken,event)
+    }
+}
+
+test "subscription CLI diagnostic is counted and must be a completed item" {
+    let t = CliTrial {}
+    assert cli_event(mut t,CLI_SAMPLE)
+    assert cli_event(mut t,CLI_WARNING) && t.warnings == 1 && !t.started
+    assert !cli_event(mut t,CLI_DONE) && !t.done
+}
+
+test "subscription CLI reply updates can grow only one exact message prefix" {
+    let start = CLI_MESSAGE.replace("item.completed","item.started").replace(PLAN_MATCH,"")
+    let progress = CLI_MESSAGE.replace("item.completed","item.updated").replace(PLAN_MATCH,"SUBSTRATE")
+    let trial = CliTrial {}
+    for line in [CLI_SAMPLE,CLI_BEGIN,start.clone(),progress.clone(),CLI_MESSAGE,CLI_DONE] {
+        assert cli_event(mut trial,line)
+    }
+    assert trial.matched && trial.done
+    for row in [progress.replace("SUBSTRATE","SUB"),progress.replace("SUBSTRATE","unrelated"),
+        progress.replace("item_3","item_4"),progress.replace("agent_message","mcp_tool_call")] {
+        let bad = CliTrial {}
+        for line in [CLI_SAMPLE,CLI_BEGIN,start.clone(),progress.clone()] { assert cli_event(mut bad,line) }
+        assert !cli_event(mut bad,row) && bad.rejected
+    }
+    let orphan = CliTrial {}
+    assert cli_event(mut orphan,CLI_SAMPLE) && cli_event(mut orphan,CLI_BEGIN)
+    assert !cli_event(mut orphan,progress)
+}
+
+test "subscription CLI refuses actions hidden beside events or in usage" {
+    let action = "\"item\":{\"type\":\"tool_call\"},\"type\":"
+    let first = CliTrial {}
+    assert !cli_event(mut first,CLI_SAMPLE.replace("\"type\":",action))
+    let turn = CliTrial {}
+    assert cli_event(mut turn,CLI_SAMPLE)
+    assert !cli_event(mut turn,CLI_BEGIN.replace("\"type\":",action))
+    let reply = CliTrial {}
+    assert cli_event(mut reply,CLI_SAMPLE) && cli_event(mut reply,CLI_BEGIN)
+    assert !cli_event(mut reply,CLI_MESSAGE.replace("\"item\":","\"params\":{},\"item\":"))
+    for row in [CLI_DONE.replace("\"type\":",action),CLI_DONE.replace("\"input_tokens\":","\"command\":"),
+        CLI_DONE.replace("\"input_tokens\":16","\"input_tokens\":false")] {
+        let trial = CliTrial {}
+        for event in [CLI_SAMPLE,CLI_BEGIN,CLI_MESSAGE] { assert cli_event(mut trial,event) }
+        assert !cli_event(mut trial,row) && trial.rejected && !trial.done
+    }
+    let full = CLI_DONE.replace("\"input_tokens\":","\"cached_input_tokens\":0,\"cache_write_input_tokens\":0,\"reasoning_output_tokens\":0,\"input_tokens\":")
+    let valid = CliTrial {}
+    for event in [CLI_SAMPLE,CLI_BEGIN,CLI_MESSAGE,full] { assert cli_event(mut valid,event) }
+    assert valid.done && valid.matched
+}

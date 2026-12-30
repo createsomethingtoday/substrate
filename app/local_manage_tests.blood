@@ -1,0 +1,39 @@
+namespace substrate
+
+test "local bot resume opens review without changing stored status" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for size in [(550u64,460u64),(1120u64,740u64)] {
+            let (w,h)=size
+            let root=sub_scratch()?
+            defer {let _=try std.sys.Fs.remove_tree(root)}
+            let s=fleet_picker_fixture()
+            let i=s.fleet.len()
+            let original=CustomBot {id:"custom-${output_digest("original")}",name:"Swift",role:"Review daily notes.",paused:true}
+            assert custom_save(root,CustomFile {},CustomFile {revision:1,bots:[original.clone()]})
+            fleet_enable(mut s,root)
+            s.autonomous=true
+            s.sidebar=false
+            s.desk.active=i
+            s.fleet_tab=4
+            let scene=ui.Scene.open<Msg>(4096,w.to_f32(),h.to_f32())
+            scene.prefer(.Instant)
+            let edit=ui.key("fleet").child("reader").child("identity").child("edit-bot")
+            let actions=ui.key("custom").child("actions")
+            frame(mut scene,s)
+            let review=ui.key("fleet").child("reader").child("chat-actions").child("review-resume")
+            assert capture(s,"plan/local-paused",w,h)
+            assert click(mut scene,mut s,review)
+            assert scene.focused()==actions.child("save")
+            assert s.custom.open && !s.custom.paused && !s.custom.pending && s.fleet[i].paused
+            assert native_label(scene,actions.child("save"))=="Save and resume"
+            assert click(mut scene,mut s,actions.child("cancel"))
+            assert s.fleet[i].paused && !s.custom.open && s.bot.requests==0
+            assert click(mut scene,mut s,review)
+            assert scene.focused()==actions.child("save")
+            assert click(mut scene,mut s,actions.child("save"))
+            custom_commit(mut s,root)
+            assert !s.fleet[i].paused && s.bot.requests==0
+        }
+    }
+}

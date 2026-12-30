@@ -1,0 +1,48 @@
+namespace substrate
+
+// Authored before implementation; execution is reserved for the serial slot.
+test "service catalogue keeps subscription Codex first and separate" {
+    let services = chat_services()
+    assert services.len() == 2 && services[0] == .Codex && services[1] == .Claude
+    assert service_title(.Codex) == "Codex" && service_title(.Claude) == "Claude Code"
+    assert service_transport(.Codex) == "codex-app-server" && service_agent(.Claude) == "claude"
+}
+
+test "provider handles validate namespace and preserve distinct native identities" {
+    let .Some(a) = chat_handle(.Codex, "same", .None) else { assert false; return }
+    let .Some(b) = chat_handle(.Claude, "same", .None) else { assert false; return }
+    assert !same_handle_root(a, b)
+    assert chat_handle(.Codex, "same", .Some("cursor")).is_none()
+    assert provider_handle("bad/name", "agent", "same", .None).is_none()
+    assert provider_handle("transport", "agent", " padded ", .None).is_none()
+    assert provider_handle("transport", "future", "same", .Some("cursor")).is_some()
+}
+
+test "account mode reader accepts only correlated unambiguous responses" {
+    assert codex_plan_state(r#"{"id":7,"result":{"account":null,"requiresOpenaiAuth":true}}"#, 7) == .Some(.SignedOut)
+    assert codex_plan_state(r#"{"id":7,"result":{"account":{"type":"chatgpt","email":"synthetic@example.invalid","planType":"plus"},"requiresOpenaiAuth":true}}"#, 7) == .Some(.ChatGPT)
+    assert codex_plan_state(r#"{"id":7,"result":{"account":{"type":"apiKey"},"requiresOpenaiAuth":false}}"#, 7) == .Some(.DifferentAuth)
+    for raw in ["{", "null", r#"{"id":8,"result":{"account":null,"requiresOpenaiAuth":true}}"#,
+        r#"{"id":7,"id":7,"result":{"account":null,"requiresOpenaiAuth":true}}"#,
+        r#"{"id":7,"result":{"account":null}}"#,
+        r#"{"id":7,"error":{},"result":{"account":null,"requiresOpenaiAuth":true}}"#,
+        r#"{"id":7,"method":"account/read","result":{"account":null,"requiresOpenaiAuth":true}}"#,
+        r#"{"id":7,"result":{"account":{"type":"unknown"},"requiresOpenaiAuth":true}}"#,
+        r#"{"id":7,"result":{"account":{"type":"chatgpt","email":"","planType":"plus"},"requiresOpenaiAuth":true}}"#] {
+        assert codex_plan_state(raw, 7).is_none()
+    }
+}
+
+test "mixed entry regression opaque handles use Orca UTF16 limits" {
+    assert chat_handle(.Codex,std.text.repeat("é",512),.None).is_some()
+    assert chat_handle(.Codex,std.text.repeat("é",513),.None).is_none()
+    assert chat_handle(.Claude,"a",.Some(std.text.repeat("🌿",256))).is_some()
+    assert chat_handle(.Claude,"a",.Some(std.text.repeat("🌿",257))).is_none()
+    assert provider_handle("bridge","future","id",.Some(std.text.repeat("🌿",2048))).is_some()
+    assert provider_handle("bridge","future","id",.Some(std.text.repeat("🌿",2049))).is_none()
+}
+
+test "mixed entry regression an unauthenticated custom provider cannot present as ChatGPT" {
+    let account = r#"{"id":2,"result":{"account":{"type":"chatgpt","email":"unit@example.invalid","planType":"plus"},"requiresOpenaiAuth":false}}"#
+    assert codex_plan_state(account,2).is_none()
+}

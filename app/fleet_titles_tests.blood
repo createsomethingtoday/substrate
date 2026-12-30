@@ -1,0 +1,71 @@
+namespace substrate
+
+fn titles_linear_fixture() -> str {
+    r#"{"data":{"viewer":{"assignedIssues":{"nodes":[{"identifier":"CRE-1","title":"Ship\nclean\tUI","description":"PRIVATE","url":"https://private.invalid"},{"identifier":"CRE-2","title":"Review"}]}}}}"#
+}
+fn titles_notion_fixture() -> str {
+    r#"{"object":"list","results":[{"object":"page","id":"PRIVATE","url":"https://private.invalid","properties":{"Name":{"type":"title","title":[{"plain_text":"Plan "},{"plain_text":"today"}]},"Secret":{"type":"rich_text","rich_text":[{"plain_text":"PRIVATE"}]}}}],"has_more":true,"next_cursor":"PRIVATE"}"#
+}
+
+test "fleet titles commands fix first page read requests and clean environment" {
+    for provider in ["linear","notion"] {
+        let cmd = titles_command(provider)
+        assert cmd.program == "/usr/bin/curl" && cmd.cwd == "/" && cmd.timeout_ns == FLEET_SLACK_LIMIT
+        assert cmd.env == .Some(["HOME=/var/empty","PATH=/usr/bin:/bin","LC_ALL=C"])
+        assert cmd.args[0] == "-q" && cmd.args[1] == "--config" && cmd.args[2] == "-"
+        assert cmd.args.contains("POST") && cmd.args.contains("131072")
+        assert cmd.args.contains("=https") && cmd.args.contains("--max-redirs")
+        assert !cmd.args.contains("--location") && !cmd.args.contains("--retry")
+        assert cmd.args.contains("\n%{http_code}")
+        if provider == "linear" {
+            assert cmd.args[cmd.args.len()-1] == "https://api.linear.app/graphql"
+            assert cmd.args.contains(r#"{"query":"{ viewer { assignedIssues(first: 10) { nodes { id identifier title } } } }"}"#)
+        } else {
+            assert cmd.args[cmd.args.len()-1] == "https://api.notion.com/v1/search"
+            assert cmd.args.contains("Notion-Version: 2026-12-01")
+            assert cmd.args.contains(r#"{"page_size":10,"filter":{"property":"object","value":"page"}}"#)
+        }
+    }
+    for provider in ["slack","unknown",""] {
+        assert titles_command(provider).args == ["-q","--config","-","--version"]
+    }
+}
+
+test "fleet titles retain only sanitized issue labels and page titles offline" {
+    assert titles_response("linear","${titles_linear_fixture()}\n200") == .Some("CRE-1 · Ship clean UI\nCRE-2 · Review")
+    assert titles_response("notion","${titles_notion_fixture()}\n200") == .Some("Plan today")
+    for pair in [("linear",titles_linear_fixture()),("notion",titles_notion_fixture())] {
+        let (provider,body) = pair
+        for suffix in ["","\n201","\n301","\n401","\n200\n"] {
+            assert titles_response(provider,"${body}${suffix}").is_none()
+        }
+        for bad in ["{}","[]","null","not json",std.text.repeat("x",131073)] {
+            assert titles_response(provider,"${bad}\n200").is_none()
+        }
+        assert titles_response("unknown","${body}\n200").is_none()
+    }
+}
+
+test "fleet titles reject errors duplicate keys malformed rows empty and oversized output" {
+    let linear = titles_linear_fixture()
+    for bad in [linear.replace("Ship\\nclean\\tUI",""),linear.replace("CRE-1","bad id"),
+        linear.replace("Ship\\nclean\\tUI","unsafe\\u001b[31m"),
+        linear.replace("Ship\\nclean\\tUI",std.text.repeat("x",2000)),
+        linear.replace("\"data\":","\"errors\":[],\"data\":"),
+        linear.replace("\"title\":\"Review\"","\"title\":\"Review\",\"title\":\"Other\""),
+        r#"{"data":{"viewer":{"assignedIssues":{"nodes":[]}}}}"#] {
+        assert titles_response("linear","${bad}\n200").is_none()
+    }
+    let notion = titles_notion_fixture()
+    for bad in [notion.replace("\"object\":\"page\"","\"object\":\"data_source\""),
+        notion.replace("\"plain_text\":\"Plan \"","\"plain_text\":null"),
+        notion.replace("\"type\":\"title\"","\"type\":\"rich_text\""),
+        notion.replace("Plan ","\\u202e"),
+        r#"{"object":"list","results":[]}"#] {
+        assert titles_response("notion","${bad}\n200").is_none()
+    }
+    let row = r#"{"identifier":"CRE-1","title":"Title"}"#
+    let rows = row.clone()
+    for i in 0..10 {rows.push(",${row}")}
+    assert titles_response("linear","{\"data\":{\"viewer\":{\"assignedIssues\":{\"nodes\":[${rows}]}}}}\n200").is_none()
+}

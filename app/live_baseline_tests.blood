@@ -1,0 +1,49 @@
+namespace substrate
+
+// Copy this file alone into the frozen predecessor's private comparison
+// directory. All of these public commands are synthetic or read-only.
+fn live_baseline(scenario: str) -> std.sys.Output needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    let cmd = std.sys.command(std.sys.Fs.resolve("substrate")?)
+    cmd.args = ["--live-result"]
+    if !scenario.is_empty() { cmd.args = ["--live-sample",scenario.clone()] }
+    cmd.cwd = "/"
+    cmd.env = .Some([SUB_PATH])
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    cmd.timeout_ns = 12_000_000_000
+    std.sys.Process.run_status(cmd)?
+}
+
+test "live baseline classify account failures before role or message" {
+    provide { std.sys.Host } {
+        for row in [("internal","Internal"),("invalid-request","InvalidRequest"),("notification","Notification")] {
+            let (name,category) = row
+            let r = live_baseline(name)?
+            assert !r.timed_out && r.status == .Code(1u8)
+            assert r.stdout.contains("Simulation") && r.stdout.contains(category) && r.stdout.contains("Account")
+            assert r.stdout.contains("\"account_reads\":1") && r.stdout.contains("\"thread_requests\":0")
+            assert r.stdout.contains("\"turn_requests\":0") && r.stdout.contains("\"verified\":false")
+            assert r.stderr.is_empty() && !r.stdout.contains("private") && !r.stdout.contains("@") && !r.stdout.contains("/Users/")
+        }
+    }
+}
+
+test "live baseline exact example traverses all three actions in the native desk" {
+    provide { std.sys.Host } {
+        let r = live_baseline("ok")?
+        assert !r.timed_out && r.status == .Code(0u8)
+        assert r.stdout.contains("Simulation") && r.stdout.contains("\"verified\":true")
+        assert r.stdout.contains("\"account_reads\":1") && r.stdout.contains("\"thread_requests\":1")
+        assert r.stdout.contains("\"turn_requests\":1") && r.stdout.contains("\"visible_in_chat\":true")
+        assert r.stdout.contains("\"exact_text\":true") && r.stdout.contains("\"tool_replies\":0")
+        assert !r.stdout.contains("example.invalid") && r.stderr.is_empty()
+    }
+}
+
+test "live baseline readback cannot start a missing connection" {
+    provide { std.sys.Host } {
+        let r = live_baseline("")?
+        assert !r.timed_out && r.status == .Code(2u8)
+        assert r.stdout.contains("No live chat check is available") && r.stderr.is_empty()
+    }
+}

@@ -1,0 +1,190 @@
+namespace substrate
+
+fn old_archive_snapshot(d: Desk, full: bool) -> str {
+    let old = d.clone()
+    let at = current(old)
+    old.format = 5
+    if full {
+        let a = Archive { thread: archive_thread(at) }
+        for n in 1..10u64 {
+            let e = history_sample(a.thread,n)
+            e.middle.clear()
+            a.entries.push(move e)
+        }
+        old.spaces[at.space].chats[at.chat].archive = .Some(move a)
+    }
+    let plain = changed_wire(std.json.encode(old),",\"middle\":[]","")
+    changed_wire(plain,",\"text_only\":false","")
+}
+
+test "structured recovery rejects changed item identity order inputs and output before publishing" {
+    let d = new_desk()
+    assert open_history_sample(mut d)
+    let at = current(d)
+    let c = d.spaces[at.space].chats[at.chat]
+    let thread = history_thread(c)
+    let correct = launch_read(thread)
+    let original = std.json.encode(d)
+    for n in 0..11u64 {
+        let rows = correct.clone()
+        match n {
+            0 => rows[4].middle[1].input_json = "{\"scan\":2}"
+            1 => rows[4].middle[1].id = rows[4].middle[3].id.clone()
+            2 => rows[4].middle[1].kind = .Completed
+            3 => rows[4].middle[1].tool = "substrate_add_item"
+            4 => rows[4].middle[3].text[0] = "/task No item"
+            5 => rows[6].middle.swap(1,3)
+            6 => rows[1].middle[1].text.swap(0,1)
+            7 => rows[1].middle[1].duration_ms = .Some(100u64)
+            8 => rows[1].middle[1].scope = "other"
+            9 => rows[1].middle.clear()
+            _ => rows[0].middle.push(correct[4].middle[1].clone())
+        }
+        assert history_gap(c,at,thread,rows).is_none()
+        let s = State { desk: d.clone(), history: HistoryPanel { at,stage:.Saving,missing:6,
+            reader: HistoryReader { thread: thread.clone(), phase:.Done, entries: rows.clone() } } }
+        provide { std.sys.MemFs } { apply_history(mut s,STORE_DIR) }
+        assert s.history.stage == .Failed && s.history.reader.issue == .Changed && s.history.reader.entries.is_empty()
+        assert std.json.encode(s.desk) == original && s.desk.items.is_empty() && s.vote.is_none()
+        let forged = d.clone()
+        forged.spaces[at.space].chats[at.chat].archive = .Some(Archive { thread: thread.clone(),entries: move rows })
+        assert !valid_desk(forged)
+    }
+}
+
+test "structured recovery leaves text-only format five intact until an explicit update" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir(STORE_DIR)?
+        let d = new_desk()
+        assert open_history_sample(mut d)
+        let at = current(d)
+        draft(mut d,"Do not send")
+        for complete in [false,true] {
+            let raw = old_archive_snapshot(d,complete)
+            assert !raw.contains("\"middle\"") && !raw.contains("\"text_only\"")
+            std.sys.write_text(STORE_FILE, raw)?
+            let .Some(back) = load_desk() else { assert false; return }
+            assert back.format == 6 && valid_desk(back)
+            let c = back.spaces[at.space].chats[at.chat]
+            assert c.draft == "Do not send" && c.turns.is_empty()
+            assert conversation_lines(c).len() == (if complete { 18u64 } else { 6u64 })
+            assert !matches_chat(c,"scan") && std.sys.Fs.read_text(STORE_FILE)? == raw
+            let thread = history_thread(c)
+            let reader = HistoryReader { thread:thread.clone(), phase:.Done, entries:launch_read(thread) }
+            let s = State { desk:back.clone(), local:true, history: HistoryPanel { at,stage:.Reading,reader:move reader } }
+            preview_history(mut s)
+            assert s.history.stage == .Ready && s.history.missing == (if complete { 3u64 } else { 6u64 })
+            assert std.json.encode(s.desk) == std.json.encode(back) && std.sys.Fs.read_text(STORE_FILE)? == raw
+            assert save_desk(back)
+            let .Some(resaved) = load_desk() else { assert false; return }
+            assert std.json.encode(resaved) == std.json.encode(back)
+            let next = std.sys.Fs.read_text(STORE_FILE)?
+            history_action(mut s,at,0,.Restore)
+            let retry = s.clone()
+            apply_history(mut s,"missing")
+            assert s.history.stage == .Failed && std.sys.Fs.read_text(STORE_FILE)? == next
+            assert std.json.encode(s.desk) == std.json.encode(back)
+            apply_history(mut retry,STORE_DIR)
+            assert retry.history.stage == .Restored && retry.desk.items.is_empty()
+            let .Some(final_desk) = load_desk() else { assert false; return }
+            let after = final_desk.spaces[at.space].chats[at.chat]
+            assert after.draft == "Do not send" && after.turns.is_empty()
+            assert history_gap(after,at,thread,launch_read(thread)) == .Some(0u64)
+        }
+    }
+}
+
+test "structured recovery verifies raw archive fields and rejects injected data without editing the saved copy" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir(STORE_DIR)?
+        let d = new_desk()
+        assert open_history_sample(mut d)
+        let at = current(d)
+        let thread = archive_thread(at)
+        let old = old_archive_snapshot(d,true)
+        d.spaces[at.space].chats[at.chat].archive = .Some(Archive {thread:thread.clone(),entries:launch_read(thread)})
+        assert save_desk(d)
+        let raw = std.sys.Fs.read_text(STORE_FILE)?
+        assert raw.contains("first scan") && raw.contains("proof_check")
+        for pair in [
+            ("\"format\":6","\"format\":5"), ("first scan","last scan"),
+            ("\"input_json\":","\"input_json\":\"{}\",\"input_json\":"),
+            ("\"duration_ms\":null","\"call\":true"), ("\"text_only\":false","\"text_only\":true"),
+            ("\"text_only\":false","\"text_only\":false,\"resume\":true"),
+            ("\"middle\":[","\"execute\":true,\"middle\":["),
+            ("\"proof_check\"","\"items.add\""), ("sides","pages"),
+            ("\"tool\":","\"approve\":true,\"tool\":")
+        ] {
+            let (needle,change) = pair
+            let bad = changed_wire(raw,needle,change)
+            assert bad != raw
+            std.sys.write_text(STORE_FILE,bad)?
+            assert load_desk().is_none() && std.sys.Fs.read_text(STORE_FILE)? == bad
+        }
+        for extra in ["\"middle\":[],","\"approval\":true,"] {
+            let bad = changed_wire(old,"\"started\":","${extra}\"started\":")
+            assert old != bad
+            std.sys.write_text(STORE_FILE,bad)?
+            assert load_desk().is_none() && std.sys.Fs.read_text(STORE_FILE)? == bad
+        }
+        std.sys.write_text(STORE_FILE,raw)?
+        let .Some(valid) = load_desk() else { assert false; return }
+        assert std.json.encode(valid) == raw && valid.items.is_empty() && approval_count(valid) == 0
+    }
+}
+
+test "structured recovery preserves each result and all text without adding tools to the journal" {
+    provide { std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let s = State { desk:new_desk() }
+        let pool = Vec.new<Worker>()
+        defer shutdown(move pool)
+        assert open_history_sample(mut s.desk)
+        let at = current(s.desk)
+        let source = std.json.encode(s.desk)
+        assert read_history(mut pool,mut s,exe,"oversize")
+        let first = s.history.token
+        let expected = std.json.encode(s.history.reader.entries)
+        history_action(mut s,at,first,.Back)
+        assert std.json.encode(s.desk) == source && !matches_chat(s.desk.spaces[at.space].chats[at.chat],"workshop list")
+        assert read_history(mut pool,mut s,exe)
+        let token = s.history.token
+        assert std.json.encode(s.history.reader.entries) == expected
+        history_action(mut s,at,first,.Restore)
+        assert s.history.stage == .Ready
+        history_action(mut s,at,token,.Restore)
+        pump_once(mut pool,mut s,exe)
+        let c = s.desk.spaces[at.space].chats[at.chat]
+        let .Some(a) = c.archive else { assert false; return }
+        assert std.json.encode(a.entries) == expected && s.history.stage == .Restored
+        let lines = conversation_lines(c)
+        assert lines.len() == 28 && lines[3].body == "I’ll check the workshop list."
+        assert lines[4].body.contains("Spring workshop") && lines[4].body.contains("All six")
+        assert lines[12].body.contains("/task Check the printed proof") && lines[12].author == "Proof check · Failed"
+        assert lines[14].body.contains("sides") && lines[14].author == "Proof check · Completed"
+        assert lines[20].body == "Is there another way in?" && lines[20].author.is_empty()
+        assert lines[22].body == "Please include seating, too." && lines[22].author.is_empty()
+        for i in 0..lines.len() {
+            let item = historical_result(c,lines[i].id)
+            assert item.is_some() == (i == 4 || i == 12 || i == 14)
+        }
+        for room in [300.0f32, 580.0f32, 780.0f32] {
+            let end = lines.len()
+            let page = 0u64
+            while end > 0 {
+                let slice = history_slice(lines,page,room,640.0,16.0)
+                assert slice.end == end && slice.start < end && lines[slice.start].parent == 0
+                page += 1
+                end = slice.start
+            }
+        }
+        assert matches_chat(c,"proof check") && matches_chat(c,"studio_roster") && matches_chat(c,"first scan")
+        assert c.turns.is_empty() && c.lines.is_empty() && c.pending == 0 && c.draft.is_empty() && c.opening.is_none()
+        assert s.desk.items.is_empty() && s.vote.is_none() && live_count(s.desk) == 0 && pool.is_empty()
+        assert history_snapshot(c).is_empty()
+        close_history(mut s)
+        let stored = std.json.encode(s.desk)
+        assert read_history(mut pool,mut s,exe) && s.history.missing == 0 && std.json.encode(s.desk) == stored
+        assert std.json.encode(s.history.reader.entries) == expected
+    }
+}

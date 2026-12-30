@@ -1,0 +1,129 @@
+namespace substrate
+
+struct UpdateJob {
+    child:std.sys.IoChild
+    op:str
+    since:u64
+    bytes:Vec<u8>=[]
+    eof:bool=false
+}
+
+fn update_program(exe:str,home:str)->Option<str> needs {std.sys.Fs} {
+    if !home.starts_with("/") || exe!="${home}/Applications/Substrate Blood.app/Contents/MacOS/SubstrateBlood" {return .None}
+    try {
+        let path="${home}/Applications/Substrate Blood.app/Contents/MacOS/substrate-update"
+        if std.sys.Fs.resolve(exe)?!=exe || std.sys.Fs.resolve(path)?!=path {return .None}
+        let meta=std.sys.Fs.lstat(path)?
+        if !(meta.kind is .File) || (meta.mode & 73u16)==0 || (meta.mode & 18u16)!=0 {return .None}
+        let raw=std.sys.Fs.read_regular_bounded_nofollow(path,8388608)?
+        if std.enc.hex_str_in(std.crypto.sha256(raw.view_of()),.Lower)!=UPDATE_HELPER_SHA {return .None}
+        .Some(move path)
+    } catch {_=>.None}
+}
+
+fn update_command(program:str,home:str,args:Vec<str>)->std.sys.Command {
+    let cmd=std.sys.command(program)
+    cmd.env=.Some(["HOME=${home}","PATH=/usr/bin:/bin:/usr/sbin:/sbin","LC_ALL=C"])
+    cmd.cwd="/"
+    cmd.args=args.clone()
+    move cmd
+}
+
+fn update_release_child(move child:std.sys.IoChild)->bool needs {std.sys.Process} {
+    match move child.detach() {
+        .Ok(pid)=>pid!=0
+        .Err(std.sys.IoDetachError {child:bad,error:_})=>{bad.abort();false}
+    }
+}
+
+fn update_stop(move jobs:Vec<UpdateJob>) needs {std.sys.Process} {
+    for job in move jobs {
+        if job.op=="check" {job.child.abort()}
+        // Let a channel write complete its atomic rename and release its lock.
+        else {let _=update_release_child(move job.child)}
+    }
+}
+
+fn update_build_line(bytes:[u8])->u64 {
+    if bytes.len()<2 || bytes.len()>21 {return 0}
+    try {
+        let text=Vec.new<u8>()
+        for b in bytes {text.push(b)}
+        let line=std.text.from_utf8(text)?
+        let number=std.num.parse_u64(line.trim())?
+        if line=="${number}\n" {number} else {0u64}
+    } catch {_=>0u64}
+}
+
+// None means still pending. A zero result is a failed check or channel write.
+fn update_job_result(mut job:UpdateJob,now:u64)->Option<u64> needs {std.sys.Process} {
+    if now<job.since || now-job.since>660_000_000_000 {return .Some(0u64)}
+    if job.op=="check" && !job.eof {
+        let bytes=std.bytes.Bytes.new()
+        let n=try {job.child.read_stdout_within(mut bytes,0)?} catch {
+            std.sys.IoError {kind:.TimedOut,..}=>return .None
+            _=>return .Some(0u64)
+        }
+        if n>21-job.bytes.len() {return .Some(0u64)}
+        if n>0 {
+            for b in bytes.view_of() {job.bytes.push(b)}
+            return .None
+        }
+        job.eof=true
+    }
+    let exit=try {job.child.try_wait()?} catch {_=>return .Some(0u64)}
+    if exit.is_none() {return .None}
+    if exit!=.Some(.Code(0u8)) {return .Some(0u64)}
+    if job.op=="check" {.Some(update_build_line(job.bytes.view_of()))} else {.Some(1u64)}
+}
+
+fn update_poll(mut jobs:Vec<UpdateJob>,mut s:State,exe:str,home:str) needs {std.sys.Process,std.sys.Fs,std.sys.Clock} {
+    if !jobs.is_empty() {
+        let .Some(result)=update_job_result(mut jobs[0],std.sys.Clock.now()) else {return}
+        let job=try {jobs.swap_remove(0)?} catch {_=>return}
+        job.child.abort()
+        update_result(mut s,job.op,result!=0,if job.op=="check" {result} else {0u64})
+        return
+    }
+    let op=s.software.request.clone()
+    if op.is_empty() {return}
+    s.software.request=""
+    let channel=if op=="check" {s.software.channel.clone()} else {op.clone()}
+    if channel!="stable" && channel!="beta" {update_result(mut s,op,false,0);return}
+    let .Some(program)=update_program(exe,home) else {update_result(mut s,op,false,0);return}
+    let checking=op=="check"
+    let cmd=update_command(program,home,[if checking {"desktop-check"} else {"channel"},channel])
+    let options=std.sys.SpawnOptions {stdin:.Null,stdout:if checking {.Capture} else {.Null},stderr:.Null,own_group:true,reset_sigpipe:true}
+    let child=try {std.sys.spawn_io(cmd,options)?} catch {_=>{update_result(mut s,op,false,0);return}}
+    jobs.push(UpdateJob {child:move child,op,since:std.sys.Clock.now()})
+}
+
+// Called only on a normal desktop shutdown. The helper independently checks
+// that the desktop has exited and verifies the channel and exact build again.
+fn update_on_exit(s:State,exe:str,home:str)->bool needs {std.sys.Process,std.sys.Fs} {
+    let channel=s.software.channel.clone()
+    if s.software.queued==0 || (channel!="stable" && channel!="beta") {return false}
+    let .Some(program)=update_program(exe,home) else {return false}
+    let cmd=update_command(program,home,["desktop-apply",channel,"${s.software.queued}"])
+    let options=std.sys.SpawnOptions {stdin:.Null,stdout:.Null,stderr:.Null,own_group:false,detached:true,reset_sigpipe:true}
+    let child=try {std.sys.spawn_io(cmd,options)?} catch {_=>return false}
+    update_release_child(move child)
+}
+
+test "update child requires one canonical line and a clean exit" {
+    provide {std.sys.Host} {
+        for bad in ["","0\n","0100\n","-1\n","100","100\n101\n","100 \n","18446744073709551616\n"] {
+            assert update_build_line(std.bytes.of_str(bad))==0
+        }
+        let cmd=update_command("/bin/echo","/private/tmp",["100"])
+        let child=std.sys.spawn_io(cmd,std.sys.SpawnOptions {stdin:.Null,stdout:.Capture,stderr:.Null,own_group:true,reset_sigpipe:true})?
+        let job=UpdateJob {child:move child,op:"check",since:std.sys.Clock.now()}
+        defer job.child.abort()
+        let result:Option<u64>=.None
+        while result.is_none() && std.sys.Clock.now()-job.since<5_000_000_000 {
+            result=update_job_result(mut job,std.sys.Clock.now())
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        assert result==.Some(100u64)
+    }
+}

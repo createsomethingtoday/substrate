@@ -1,0 +1,121 @@
+namespace substrate
+
+fn fleet_slack_fixture() -> FleetBot {
+    FleetBot {id:"fixture-bot-1",folder:"fixture",name:"Fixture",agent:"codex",avatar:"fixture",soul:"Fixture",
+        skills:[],connectors:["Slack"],paused:false}
+}
+
+test "fleet slack check is an explicit bot specific grant with exact connector label" {
+    let bot = fleet_slack_fixture()
+    assert fleet_slack_eligible(bot)
+    assert fleet_slack_variable(bot) == "SUBSTRATE_SLACK_TOKEN_fixture_bot_1"
+    bot.paused = true
+    assert !fleet_slack_eligible(bot)
+    bot.paused = false
+    bot.connectors = []
+    assert !fleet_slack_eligible(bot)
+    for label in ["GitHub","MCP · Slack","Slack injected"] {
+        bot.connectors = [label.clone()]
+        assert !fleet_slack_eligible(bot)
+    }
+    bot.connectors = ["Slack (2)"]
+    assert fleet_slack_eligible(bot)
+    bot.connectors = ["Slack"]
+    for id in ["","fixture_bot_1","../private","bot\nsecret","bot quote\"","café"] {
+        bot.id = id.clone()
+        assert !fleet_slack_eligible(bot) && fleet_slack_variable(bot).is_empty()
+    }
+    bot.id = "fixture-bot-2"
+    assert fleet_slack_variable(bot) != "SUBSTRATE_SLACK_TOKEN_fixture_bot_1"
+}
+
+test "fleet slack command has one fixed TLS destination and no credential channel in argv or env" {
+    let cmd = fleet_slack_command()
+    assert cmd.program == "/usr/bin/curl" && cmd.cwd == "/"
+    assert cmd.args == ["-q","--config","-","--silent","--fail","--proto","=https","--proto-redir","=https",
+        "--tlsv1.2","--proxy","","--noproxy","*","--connect-timeout","3","--max-time","6",
+        "--max-filesize","16384","--max-redirs","0","--request","POST","--write-out","\n%{http_code}",
+        "https://slack.com/api/auth.test"]
+    assert cmd.env == .Some(["HOME=/var/empty","PATH=/usr/bin:/bin","LC_ALL=C"])
+    assert cmd.timeout_ns == FLEET_SLACK_LIMIT
+}
+
+test "fleet slack token grammar rejects config injection and unrelated credentials offline" {
+    assert fleet_slack_token_valid("xoxb-synthetic-fixture-123456")
+    assert !fleet_slack_token_valid("xoxp-synthetic-fixture-123456")
+    for token in ["","xoxb-short","ghp-synthetic-fixture-123456","xoxb-fixture\nurl=evil-123456",
+        "xoxb-fixture\"-1234567890","xoxb-fixture\\-1234567890","xoxb-fixture 1234567890"] {
+        assert !fleet_slack_token_valid(token)
+    }
+    assert !fleet_slack_token_valid(std.text.repeat("xoxb-long",100))
+}
+
+test "fleet slack response exposes only validated team and user identifiers offline" {
+    let raw = r#"{"ok":true,"team_id":"T12345","user_id":"U67890","team":"Private name","url":"https://private.invalid","access_token":"never expose"}"#
+    assert fleet_slack_response("${raw}\n200") == .Some("T12345 · U67890")
+    assert fleet_slack_response(raw).is_none()
+    for suffix in ["\n301","\n401","\n200\n"] {assert fleet_slack_response("${raw}${suffix}").is_none()}
+    for bad in [raw.replace("true","false"),raw.replace("true","\"true\""),raw.replace("T12345","T12345\nsecret"),
+        raw.replace("U67890","user@example.invalid"),raw.replace("T12345",""),"{}","not json"] {
+        assert fleet_slack_response("${bad}\n200").is_none()
+    }
+    assert fleet_slack_response("${std.text.repeat("x",17000)}\n200").is_none()
+}
+
+test "fleet slack network denied Blood peer verifies grant pipe and cancels on switch" {
+    provide {std.sys.Host} {
+        let s = fleet_picker_fixture()
+        s.fleet[0].connectors = ["Slack"]
+        s.fleet_tab = 2
+        let pool = Vec.new<SlackProbe>()
+        defer {for p in move pool {slack_close(move p)}}
+        for cancel in [false,true] {
+            let cmd = diagnostic_command(std.sys.Fs.resolve("substrate")?,"identity")
+            cmd.args[3] = "--slack-fixture"
+            assert cmd.program == SUB_SANDBOX && cmd.args[1].contains("(deny network*)")
+            memory_action(mut s,"fleet/kata",.Slack)
+            assert s.memory.slack
+            assert slack_pipe(mut pool,s.fleet[0],"xoxb-synthetic-fixture-123456",cmd)
+            if cancel {s.fleet_tab = 4}
+            let until = std.sys.Clock.now()+3000000000
+            while !pool.is_empty() && std.sys.Clock.now() < until {
+                slack_step(mut pool,mut s)
+                std.sys.Clock.sleep(std.time.millis(8))
+            }
+            assert pool.is_empty() && !s.memory.slack
+            if cancel {assert s.memory.status.is_empty()}
+            else {assert s.memory.verified == "T123 · U456"}
+            assert s.bot.at.is_none() && s.bot.requests == 0
+        }
+    }
+}
+
+test "fleet slack list requires verification and shows only public channel names" {
+    provide {std.sys.Host,ui.WindowHost} {
+        let raw = r#"{"ok":true,"channels":[{"id":"C123","name":"design","is_private":false,"is_channel":true,"is_archived":false,"topic":{"value":"hidden"},"purpose":{"value":"hidden"}}]}"#
+        let .Some(result) = slack_channels("${raw}\n200") else {assert false;return}
+        assert result == "Public channels · First page\n#design"
+        assert slack_channels("${raw}\n302").is_none()
+        for bad in [raw.replace("false","true"),raw.replace("C123","D123"),raw.replace("design","bad name"),raw.replace("is_private","unknown")] {
+            assert slack_channels("${bad}\n200").is_none()
+        }
+        let cmd = fleet_slack_command(true)
+        assert cmd.args[cmd.args.len()-1] == "https://slack.com/api/users.conversations?types=public_channel&exclude_archived=true&limit=20"
+        assert cmd.args.contains("GET") && !cmd.args.contains("POST")
+        let s = fleet_picker_fixture()
+        s.fleet[0].connectors = ["Slack"]
+        s.fleet_tab = 2
+        memory_action(mut s,"fleet/kata",.Channels)
+        assert !s.memory.slack
+        s.memory.verified = "T123 · U456"
+        memory_action(mut s,"fleet/kata",.Channels)
+        assert s.memory.slack && s.memory.listing
+        s.memory.slack = false
+        s.memory.status = result.clone()
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        assert capture(s,"plan/cook-memory-channels",1120,740)
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s,.Fleet(.Pick(1)),mut cmds)
+        assert s.memory.status.is_empty() && s.memory.verified.is_empty()
+    }
+}

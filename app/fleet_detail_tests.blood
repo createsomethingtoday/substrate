@@ -1,0 +1,71 @@
+namespace substrate
+
+test "fleet detail commands preserve stdin credential TLS and fixed request bounds" {
+    let id = "01234567-89ab-4cde-8f01-23456789abcd"
+    for provider in ["linear","notion","slack"] {
+        let selected = if provider == "slack" {"C123ABC"} else {id}
+        let cmd = detail_command(provider,selected)
+        assert cmd.program == "/usr/bin/curl" && cmd.cwd == "/"
+        assert cmd.env == profile_command(provider).env && cmd.timeout_ns == FLEET_SLACK_LIMIT
+        assert cmd.args[0] == "-q" && cmd.args[1] == "--config" && cmd.args[2] == "-"
+        assert cmd.args.contains("131072") && cmd.args.contains("\n%{http_code}")
+        assert cmd.args.contains("--proxy") && cmd.args.contains("--noproxy")
+        assert !cmd.args.contains("--location") && !cmd.args.contains("--retry")
+        if provider == "linear" {
+            assert cmd.args.contains(r#"{"query":"{ issue(id: \"01234567-89ab-4cde-8f01-23456789abcd\") { id description } }"}"#)
+            assert cmd.args[cmd.args.len()-1] == "https://api.linear.app/graphql"
+        } else if provider == "notion" {
+            assert cmd.args[cmd.args.len()-1] == "https://api.notion.com/v1/blocks/${id}/children?page_size=10"
+        } else {
+            assert cmd.args[cmd.args.len()-1] == "https://slack.com/api/conversations.history?channel=C123ABC&limit=5"
+        }
+    }
+    for provider in ["linear","notion","slack","unknown"] {
+        for bad in ["","../secret","C123&limit=99","D123","G123","${id}\n","${id}\""] {
+            assert detail_command(provider,bad).args == profile_command("unknown").args
+            assert detail_response(provider,bad,"{}\n200").is_none()
+        }
+    }
+}
+
+test "fleet detail synthetic parsers retain only selected plain text" {
+    let id = "01234567-89ab-4cde-8f01-23456789abcd"
+    let linear = r#"{"data":{"issue":{"id":"01234567-89ab-4cde-8f01-23456789abcd","description":"Issue body","title":"Hidden"}}}"#
+    assert detail_response("linear",id,"${linear}\n200") == .Some("Issue body")
+    assert detail_response("linear",id,"${linear.replace("Issue body","")}\n200") == .Some("")
+    assert detail_response("linear",id,"${linear.replace(id,"11234567-89ab-4cde-8f01-23456789abcd")}\n200").is_none()
+    let notion = r#"{"object":"list","results":[{"object":"block","id":"01234567-89ab-4cde-8f01-23456789abcd","type":"paragraph","paragraph":{"rich_text":[{"type":"text","plain_text":"Page body","text":{"content":"Hidden"}},{"type":"mention","plain_text":"Hidden mention"}],"children":[{"text":"Hidden child"}]}}],"has_more":true}"#
+    assert detail_response("notion",id,"${notion}\n200") == .Some("Page body")
+    let slack = r#"{"ok":true,"messages":[{"type":"message","text":"Channel body","attachments":[{"text":"Hidden"}]},{"type":"message","subtype":"bot_message","text":"Hidden bot"},{"type":"channel_join","text":"Hidden event"}],"has_more":true}"#
+    assert detail_response("slack","C123","${slack}\n200") == .Some("Channel body")
+    for pair in [("linear",linear.clone()),("notion",notion.clone()),("slack",slack.clone())] {
+        let (provider,body) = pair
+        let selected = if provider == "slack" {"C123"} else {id}
+        for suffix in ["","\n201","\n301","\n401","\n200\n"] {assert detail_response(provider,selected,"${body}${suffix}").is_none()}
+        for bad in ["{}","[]","null","broken",std.text.repeat("x",131073),"{\"error\":\"secret\"}","{\"ok\":true,\"ok\":true}"] {
+            assert detail_response(provider,selected,"${bad}\n200").is_none()
+        }
+    }
+    assert detail_response("linear",id,"${linear.replace("Issue body",std.text.repeat("x",5001))}\n200").is_none()
+    assert detail_response("linear",id,"${linear.replace("Issue body","bad\\u001btext")}\n200").is_none()
+    assert detail_response("linear",id,"${linear.replace("Issue body","bad\\u202etext")}\n200").is_none()
+    assert detail_response("linear",id,r#"{"data":{"issue":{"id":"01234567-89ab-4cde-8f01-23456789abcd","description":"partial"}},"errors":[]}
+200"#).is_none()
+    assert detail_response("slack","C123",r#"{"ok":false,"messages":[]}
+200"#).is_none()
+}
+
+test "fleet detail rejects excessive provider items malformed text and byte limits" {
+    let id = "01234567-89ab-4cde-8f01-23456789abcd"
+    let message = r#"{"type":"message","text":"a"}"#
+    let block = r#"{"object":"block","id":"01234567-89ab-4cde-8f01-23456789abcd","type":"paragraph","paragraph":{"rich_text":[{"type":"text","plain_text":"a"}]}}"#
+    assert detail_response("slack","C123","{\"ok\":true,\"messages\":[${std.text.repeat("${message},",5)}${message}]}\n200").is_none()
+    assert detail_response("notion",id,"{\"object\":\"list\",\"results\":[${std.text.repeat("${block},",10)}${block}]}\n200").is_none()
+    for bad in ["null","1","{}","true"] {
+        assert detail_response("slack","C123","{\"ok\":true,\"messages\":[{\"type\":\"message\",\"text\":${bad}}]}\n200").is_none()
+    }
+    assert detail_text_valid(std.text.repeat("x",5000))
+    assert !detail_text_valid(std.text.repeat("é",2501))
+    assert !detail_text_valid("bad\rtext")
+    assert detail_text_valid("line one\nline two\ttext")
+}

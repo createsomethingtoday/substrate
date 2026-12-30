@@ -1,0 +1,102 @@
+namespace substrate
+
+test "reply reflow keeps the answer visible when sources open wide" {
+    provide {std.sys.Host,ui.WindowHost} {reply_reflow_case(1120,740,"wide",false)?}
+}
+test "reply reflow keeps the answer visible when sources open compact" {
+    provide {std.sys.Host,ui.WindowHost} {reply_reflow_case(550,460,"compact",false)?}
+}
+test "reply reflow follows a completed answer through a live resize" {
+    provide {std.sys.Host,ui.WindowHost} {reply_reflow_case(1120,740,"resize",true)?}
+}
+fn reply_reflow_case(w:u64,h:u64,label:str,resize:bool) needs {std.sys.Host,ui.WindowHost} fails {std.sys.IoError} {
+    std.sys.Fs.make_dir_all(".blood/plan")?
+    let s=team_picker_ready_fixture()
+    s.instant_ink=true
+    s.bot.stage=.Completed
+    s.bot.requests=1
+    s.bot.completions=1
+    s.bot.draft=""
+    s.bot.reveal.pending=true
+    s.bot.settled_line=2
+    let prompt=""
+    for i in 1..23u64 {prompt.push("Sample ${i} tests whether the latest answer stays visible in a lengthy conversation. ")}
+    let reply="docs/THREE_TIER_FRAMEWORK.md"
+    prompt.push("Return only this path: ${reply}")
+    s.bot.lines=[Line {id:1,body:prompt},Line {id:2,parent:1,author:"Canon",body:reply}]
+    let src=SuggestionSource {kind:"local_ctx",label:"CTX",citation:"framework-review",excerpt:"The previous review used docs/THREE_TIER_FRAMEWORK.md to document the relationship between Database, Automation, and Judgment. Review that decision before revising the framework."}
+    s.bot.suggestions=BotSuggestionState {session:s.bot.session,turn:1,items:[SuggestedPrompt {text:"Does this reply conflict with any decisions in CTX?",why:"Searched Local CTX for “docs/THREE_TIER_FRAMEWORK.md”.",sources:[src]}]}
+    let win=ui.Window.open(w.to_f32(),h.to_f32(),"Reflow",.Light,.Headless {scale:.Scale1x})
+    defer win.close()
+    assert win.font(ui.FACE_USER,std.sys.Fs.resolve("fonts/OpenMono-Regular.ttf")?,0u8)
+    assert win.font(ui.FACE_USER+1u8,std.sys.Fs.resolve("fonts/OpenMono-Bold.ttf")?,0u8)
+    let scene=ui.Scene.open<Msg>(4096,w.to_f32(),h.to_f32())
+    scene.prefer(.Instant)
+    s.portraits=cook_workspace_faces(s,mut win)
+    let initial=scene.step_host_with(s,mut win,review_draw)
+    if reveal_latest_reply(mut s.bot,mut scene) {initial=scene.step_host_with(s,mut win,review_draw)}
+    let _=win.flush_offscreen(scene.slab.v.decl.bytes.view_of(),initial,false)
+    let list=bot_page().child(transcript_scroll_key(s.bot,2))
+    let answer=list.child("reply-2").child("answer")
+    assert team_scroll_text_visible(scene,list,answer)
+    let suggestion=bot_page().child("bot-input").child("suggestion")
+    if resize {
+        assert click(mut scene,mut s,suggestion.child("bar").child("use"))
+        assert !s.bot.draft.is_empty() && s.bot.requests==1
+        assert !reveal_latest_reply(mut s.bot,mut scene)
+        s.bot.draft=""
+        scene.invalidate()
+        let restored=scene.step_host_with(s,mut win,review_draw)
+        let _=win.flush_offscreen(scene.slab.v.decl.bytes.view_of(),restored,false)
+        let _=reveal_latest_reply(mut s.bot,mut scene)
+        scene.input_with(mut s,.Resize {width:550.0,height:460.0},review_draw,dispatch)
+    } else {
+        assert click(mut scene,mut s,suggestion.child("bar").child("why"))
+        assert s.bot.suggestions.why_open
+    }
+    let width=if resize {550u64} else {w}
+    let height=if resize {460u64} else {h}
+    let next=ui.Window.open(width.to_f32(),height.to_f32(),"Reflow result",.Light,.Headless {scale:.Scale1x})
+    defer next.close()
+    assert next.font(ui.FACE_USER,std.sys.Fs.resolve("fonts/OpenMono-Regular.ttf")?,0u8)
+    assert next.font(ui.FACE_USER+1u8,std.sys.Fs.resolve("fonts/OpenMono-Bold.ttf")?,0u8)
+    s.portraits=cook_workspace_faces(s,mut next)
+    scene.invalidate()
+    let shown=scene.step_host_with(s,mut next,review_draw)
+    if reveal_latest_reply(mut s.bot,mut scene) {shown=scene.step_host_with(s,mut next,review_draw)}
+    let _=next.flush_offscreen(scene.slab.v.decl.bytes.view_of(),shown,false)
+    assert team_scroll_save(next,".blood/plan/reflow-${label}.png",width,height)
+    assert team_scroll_text_visible(scene,list,answer)
+    let .Some(view)=scene.rect_of(list) else {assert false;return}
+    let .Some(bar)=scene.rect_of(list.child("actions-2")) else {assert false;return}
+    assert bar.y+bar.h<=view.y+view.h
+    if !resize {assert scene.rect_of(suggestion.child(suggestion_source_scroll_key(s.bot,width.to_f32(),height.to_f32()))).is_some()}
+    if label=="compact" {
+        let panel=suggestion.child(suggestion_source_scroll_key(s.bot,width.to_f32(),height.to_f32()))
+        let .Some(rect)=scene.rect_of(panel) else {assert false;return}
+        let saved=scene.scroll_of(list)
+        scene.input_with(mut s,.Wheel {x:rect.x+45.0,y:rect.y+30.0,dy:200.0},review_draw,dispatch)
+        let more=scene.step_host_with(s,mut next,review_draw)
+        let _=next.flush_offscreen(scene.slab.v.decl.bytes.view_of(),more,false)
+        assert scene.scroll_of(panel)>0.0 && scene.scroll_of(list)==saved
+        assert team_scroll_text_visible(scene,panel,panel.child("actions").child("insert"))
+        assert team_scroll_save(next,".blood/plan/reflow-sources.png",width,height)
+    }
+    if resize {
+        for pass in 0..2 {
+            let rw=if pass==0 {1120.0f32} else {550.0f32}
+            let rh=if pass==0 {740.0f32} else {460.0f32}
+            event(mut scene,mut s,.Resize {width:rw,height:rh})
+            if reveal_latest_reply(mut s.bot,mut scene) {frame(mut scene,s)}
+            assert team_scroll_text_visible(scene,list,answer)
+        }
+        let .Some(small)=scene.rect_of(list) else {assert false;return}
+        event(mut scene,mut s,.Wheel {x:small.x+50.0,y:small.y+45.0,dy:-75.0})
+        let manual=scene.scroll_of(list)
+        assert manual!=s.bot.reveal.offset
+        assert !reveal_latest_reply(mut s.bot,mut scene)
+        assert click(mut scene,mut s,suggestion.child("bar").child("why"))
+        assert !reveal_latest_reply(mut s.bot,mut scene)
+        assert scene.scroll_of(list)==manual
+    }
+}

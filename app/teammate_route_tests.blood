@@ -1,0 +1,41 @@
+namespace substrate
+
+fn teammate_fixture(id:str,name:str,role:str) -> FleetBot {
+    FleetBot {id:id.clone(),folder:"fixture",name:name.clone(),agent:"codex",avatar:"fixture",soul:role.clone(),skills:[],connectors:[],paused:false}
+}
+
+test "teammate routing selects explicit named peer and excludes self paused and invalid roles" {
+    let owner = teammate_fixture("owner","Owner","General assistant")
+    let peer = teammate_fixture("artist","Artist","Visual specialist")
+    let .Some(pick) = teammate_pick([owner.clone(),peer.clone()],"fleet/owner","Ask Artist for help") else {assert false;return}
+    assert pick.index==1 && pick.skill.is_none()
+    assert teammate_pick([owner.clone()],"fleet/owner","Ask Owner for help").is_none()
+    peer.paused=true
+    assert teammate_pick([peer.clone()],"fleet/owner","Ask Artist for help").is_none()
+    peer.paused=false;peer.agent="other"
+    assert teammate_pick([peer.clone()],"fleet/owner","Ask Artist for help").is_none()
+    peer.agent="codex";peer.soul=""
+    assert teammate_pick([peer],"fleet/owner","Ask Artist for help").is_none()
+}
+
+test "teammate routing requires distinctive overlap and selects reviewed skill" {
+    let bot = teammate_fixture("visual","Visual","General assistant")
+    bot.skills=[FleetSkill {path:"skills/watercolor-landscape/SKILL.md",body:"Paint watercolor landscape compositions",nested:false}]
+    let .Some(pick) = teammate_pick([bot.clone()],"fleet/owner","Compose watercolor landscape") else {assert false;return}
+    assert pick.index==0 && pick.skill==.Some(0)
+    assert teammate_pick([bot.clone()],"fleet/owner","Please review this skill").is_none()
+    assert teammate_pick([bot.clone()],"fleet/owner","watercolor").is_none()
+    bot.skills[0].body=""
+    assert teammate_pick([bot],"fleet/owner","Compose watercolor landscape").is_none()
+}
+
+test "teammate routing abstains on ties weak substrings and invalid bounds" {
+    let first = teammate_fixture("first","First","Watercolor landscape specialist")
+    let second = teammate_fixture("second","Second","Watercolor landscape specialist")
+    assert teammate_pick([first.clone(),second],"fleet/owner","watercolor landscape").is_none()
+    assert teammate_pick([first.clone()],"fleet/owner","watercolors landscapes").is_none()
+    assert teammate_pick([first.clone()],"bad","Ask First").is_none()
+    assert teammate_pick([first.clone()],"fleet/owner",std.text.repeat("x",4097)).is_none()
+    let .Some(pick) = teammate_pick([first],"fleet/owner","watercolor landscape") else {assert false;return}
+    assert pick.skill.is_none()
+}

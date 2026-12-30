@@ -1,0 +1,156 @@
+namespace substrate
+
+test "import Orca package uses namespaced definition and keeps automation inert" {
+    let .Some(p) = import_preview(import_example()) else { assert false; return }
+    assert p.bot.name == "Finch" && p.bot.agent == "codex" && !p.activated
+    assert p.bot.skills == ["copy-review"] && p.bot.memory == ["voice"]
+    assert p.bot.schedules == ["Morning review"] && p.bot.connectors == ["slack"]
+    assert !std.json.encode(p).contains("Review the supplied draft")
+    assert !std.json.encode(p).contains("Prefer plain language")
+}
+
+test "import review binds all bytes and refuses duplicate or damaged copies" {
+    provide {std.sys.Host} {
+        let root = sub_scratch()?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let store = "${root}/store"
+        let .Some(p) = import_read("@example") else { assert false; return }
+        assert !import_store(import_example("Changed"),p.sha256,store)
+        assert !std.sys.Fs.exists(store)?
+        assert import_stage("@example",p.sha256,store)
+        assert !import_stage("@example",p.sha256,store)
+        assert import_saved(p.sha256,store).is_some()
+        assert import_saved("../danger",store).is_none()
+        let path = "${store}/${p.sha256}.package"
+        std.sys.Fs.write(path,std.bytes.of_str("truncated"))?
+        assert import_saved(p.sha256,store).is_none()
+        assert !import_stage("@example",p.sha256,store)
+        assert sub_artifact(path)? == "truncated"
+    }
+}
+
+test "import offscreen click stages only after preview and exposes completion" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for size in [(550u64,460u64),(880u64,540u64),(1120u64,740u64)] {
+            let root = sub_scratch()?
+            defer { let _ = try std.sys.Fs.remove_tree(root) }
+            let (w,h) = size
+            let .Some(info) = import_read("@example") else { assert false; return }
+            let role = import_excerpt("@example",info.sha256)
+            assert role.contains("Review the supplied draft")
+            let s = State {desk:new_desk(),package_preview:.Some(move info),package_role:move role}
+            let scene = ui.Scene.open<Msg>(1024,w.to_f32(),h.to_f32())
+            scene.prefer(.Instant)
+            frame(mut scene,s)
+            let stage = ui.key("package").child("controls").child("stage")
+            assert !s.package_pending && !s.package_saved
+            assert capture(s,"plan/import-preview",w,h)
+            event(mut scene,mut s,.Key {key:.Tab})
+            assert scene.focused() == stage
+            assert click(mut scene,mut s,stage) && s.package_pending
+            assert scene.focused() == ui.key("package").child("controls").child("close")
+            import_commit(mut s,"@example",root)
+            assert s.package_saved && !s.package_pending
+            frame(mut scene,s)
+            assert capture(s,"plan/import-staged",w,h)
+            let duplicate = State {desk:new_desk(),package_preview:import_read("@example"),package_role:s.package_role.clone(),package_pending:true}
+            import_commit(mut duplicate,"@example",root)
+            assert !duplicate.package_saved && !duplicate.notice.is_empty()
+            assert capture(duplicate,"plan/import-refused",w,h,true)
+        }
+    }
+}
+
+test "import a selected archive without extracting or accepting source changes" {
+    provide { std.sys.Host } {
+        let root = sub_scratch()?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let path = "${root}/example.tgz"
+        let store = "${root}/staged"
+        let bytes = import_example()
+        std.sys.Fs.write(path,bytes)?
+        let .Some(info) = import_read(path) else { assert false; return }
+        let hash = info.sha256.clone()
+        assert import_excerpt(path,hash).contains("Review the supplied draft")
+        let s = State {desk:new_desk(),package_preview:.Some(move info),package_pending:true}
+        std.sys.Fs.write(path,import_example("Different"))?
+        import_commit(mut s,path,store)
+        assert !s.package_saved && !s.package_pending && !s.notice.is_empty()
+        assert !std.sys.Fs.exists(store)?
+        assert !import_excerpt(path,hash).contains("Different")
+        std.sys.Fs.write(path,bytes)?
+        assert import_stage(path,hash,store)
+        assert std.sys.Fs.list(store)?.len() == 1
+        assert inv_identical(path,"${store}/${hash}.package")
+        assert import_saved(hash,store).is_some()
+        assert !std.sys.Fs.exists("${root}/SOUL.md")?
+    }
+}
+
+test "import rejects undeclared missing hidden and reordered content even with fresh hashes" {
+    let .Some(entries) = import_archive(import_example()) else { assert false; return }
+    for n in 0..6u64 {
+        let files:Vec<ImportFile> = []
+        for i in 1..entries.len() {
+            let f = entries[i]
+            if n == 0 && f.path.starts_with("memory/") { continue }
+            if n == 1 && f.path.starts_with("skills/") { continue }
+            let text = if n == 2 && f.path == IMPORT_BOT { f.text.replace("Finch","Other") } else { f.text.clone() }
+            files.push(ImportFile {path:f.path.clone(),text:move text})
+        }
+        if n == 3 { files.push(ImportFile {path:"skills/copy-review/.env",text:"hidden"}) }
+        if n == 4 { files.push(ImportFile {path:"skills/other/SKILL.md",text:"undeclared"}) }
+        if n == 5 { files.push(ImportFile {path:"skills/copy-review/A.md",text:"out of order"}) }
+        assert import_preview(import_pack(files)).is_none()
+    }
+}
+
+test "import refuses Unicode package paths safely" {
+    assert !import_transport_path("skills/test/café.md")
+    assert !import_transport_name("café")
+}
+
+test "import refuses links as package destination and source" {
+    provide {std.sys.Host} {
+        let root = sub_scratch()?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let dir = "${root}/target"
+        std.sys.Fs.create_dir_mode(dir,448u32)?
+        std.sys.Fs.symlink(dir,"${root}/alias")?
+        let .Some(p) = import_read("@example") else { assert false; return }
+        assert !import_stage("@example",p.sha256,"${root}/alias")
+        assert std.sys.Fs.list(dir)?.len() == 0
+        std.sys.Fs.write("${root}/file",import_example())?
+        std.sys.Fs.symlink("${root}/file","${root}/source")?
+        assert import_read("${root}/source").is_none()
+        assert !import_stage("${root}/source",p.sha256,dir)
+        std.sys.Fs.symlink("${root}/file","${dir}/${p.sha256}.package")?
+        assert import_saved(p.sha256,dir).is_none()
+        assert !import_stage("@example",p.sha256,dir)
+    }
+}
+
+// Frozen independent Cloud vector from Orca bot-package-archive.test.ts.
+test "import matches Orca Cloud digest and normalized SOUL" {
+    let identity = import_transport_identity("# Crafted\r\nShips on Fridays.\r\n")
+    assert identity == "a4c5460042db2a9ae9c1bd5b162064112e02f539c14796d1c7b9451f96b52b83"
+    let rows:Vec<str> = [
+        import_transport_row("SOUL.md","soul",identity),
+        import_transport_row(IMPORT_BOT,"manifest",output_digest("{}")),
+        import_transport_row("skills/notes/SKILL.md","skill:notes","a1af8e8f451990ae82d10f2792bc39fceb1f78bac7712e2da44f6b3363091472")
+    ]
+    let body = std.text.join(rows,",")
+    assert output_digest("[${body}]") == "fd68e847c6e36d4d82b19e37f745b76b349ead260de0cd56fd65562b21f2c26e"
+}
+
+test "import handles multiple stored blocks and bounds displayed instructions" {
+    let role = ""
+    for _ in 0u64..9000 { role.push("Example role. ") }
+    let bytes = import_example(role)
+    let .Some(p) = import_preview(bytes) else { assert false; return }
+    assert import_role(bytes,p.sha256).len() <= 323
+    let hidden = import_example("Hidden\u{202e}message")
+    let .Some(h) = import_preview(hidden) else { assert false; return }
+    assert !import_role(hidden,h.sha256).contains("message")
+}

@@ -1,0 +1,47 @@
+namespace substrate
+
+test "Hub comments failure identifies evidence gap without echoing the upstream payload" {
+    let hold=wf_hub_parse_hold_result(r#"{"isError":true,"content":[{"type":"text","text":"403 forbidden bearer private-case-88"}]}"#)
+    assert !hold.verified && hold.note.contains("template_review_list_comments")
+    assert hold.note.contains("access") && !hold.note.contains("private-case-88")
+}
+
+test "Read-only Hub failure labels never relay provider text or untrusted tool names" {
+    let name="template_review_get_version"
+    for (detail,label) in [
+        ("Proxy tool is unknown or not visible for this session.","[route]"),
+        ("Request blocked by policy=access","[access]"),
+        ("Rate limit exceeded","[limit]"),
+        ("Invalid arguments","[arguments]"),
+        ("Request timed out","[availability]"),
+        ("VERSION_NOT_FOUND","[lookup]"),
+        ("Unclassified downstream fault","[upstream]")
+    ] {
+        let raw=r#"{"isError":true,"content":[{"type":"text","text":"DETAIL Bearer private-opaque-id"}]}"#.replace("DETAIL",detail)
+        let fault=try {std.json.decode<std.json.Value>(raw)?} catch {_=>std.json.Value.Null}
+        let note=wf_hub_diagnostic(name,fault)
+        assert note.starts_with(name) && note.contains(label) && note.contains("template_review_get_review_context")
+        assert !note.contains("private-opaque-id") && !note.contains(detail)
+        assert !wf_hub_diagnostic("private-name",fault).contains("private-name")
+    }
+}
+
+test "Webflow compact reads are discoverable and preserve required inputs" {
+    assert wf_hub_tool_input_schema("template_review_get_version").contains("compact")
+    assert wf_hub_tool_input_schema("template_review_get_asset").contains("summary")
+    let validator=wf_hub_tool_input_schema("template_review_run_published_site_validation")
+    assert validator.contains("summary") && validator.contains("max_pages") && validator.contains("published_url")
+}
+
+test "Review proxy recognizes nested failures but leaves successful records alone" {
+    for raw in [
+        r#"{"structuredContent":{"ok":false,"error":{"status":403,"message":"private-id"}}}"#,
+        r#"{"content":[{"type":"text","text":"{\"ok\":false,\"error\":{\"status\":403,\"message\":\"private-id\"}}"}]}"#
+    ] {
+        let result=try {std.json.decode<std.json.Value>(raw)?} catch {_=>std.json.Value.Null}
+        let .Some(note)=wf_hub_result_failure("template_review_get_asset",result) else {assert false;return}
+        assert note.contains("[access]") && !note.contains("private-id")
+    }
+    let ok=try {std.json.decode<std.json.Value>(r#"{"structuredContent":{"ok":true,"data":{"message":"forbidden"}}}"#)?} catch {_=>std.json.Value.Null}
+    assert wf_hub_result_failure("template_review_get_asset",ok).is_none()
+}

@@ -1,0 +1,125 @@
+namespace substrate
+
+test "devour service readiness requires loopback and selected port" {
+    assert devour_service_listening("listening on http://127.0.0.1:54891",54891)
+    assert !devour_service_listening("listening on 0.0.0.0:54891",54891)
+    assert !devour_service_listening("listening on 127.0.0.1:54892",54891)
+    assert !devour_service_listening("starting 127.0.0.1:54891",54891)
+}
+
+test "devour service commands replace inherited environment" {
+    let cmd=devour_service_command("/app/substrate",["--devour-relay","54891","--watch"],"/private/session","/private/session/devour-outbox")
+    assert cmd.cwd=="/private/session"
+    let .Some(env)=cmd.env else {assert false;return}
+    assert env.len()==6
+    assert env[4]=="SUBSTRATE_DEVOUR_DIR=/private/session/devour-outbox"
+    assert env[5]=="SUBSTRATE_DEVOUR_DESKTOP=1"
+}
+
+test "devour service remains stopped without opt in" {
+    provide {std.sys.Host} {
+        let jobs:Vec<DevourProcess>=[]
+        let p=DevourPanel {}
+        devour_service_step(mut jobs,mut p,"/missing/app","/private/missing")
+        assert jobs.is_empty()
+        assert !p.active && !p.wanted && p.outbox.is_empty()
+        devour_service_stop(move jobs)
+    }
+}
+
+test "devour service missing helper fails closed with a recovery message" {
+    provide {std.sys.Host} {
+        let jobs:Vec<DevourProcess>=[]
+        let p=DevourPanel {wanted:true}
+        devour_service_step(mut jobs,mut p,"/private/missing-substrate-build/app","/private/session")
+        assert jobs.is_empty()
+        assert !p.wanted && !p.active && p.outbox.is_empty()
+        assert p.problem.contains("Reinstall")
+        devour_service_stop(move jobs)
+    }
+}
+
+test "devour service disabling clears telemetry activation" {
+    provide {std.sys.Host} {
+        let jobs:Vec<DevourProcess>=[]
+        let p=DevourPanel {startup_attempt:2,startup_port:54891,active:true,outbox:"/private/session/devour-outbox"}
+        devour_service_step(mut jobs,mut p,"/missing/app","/private/session")
+        assert !p.active && !p.wanted && p.outbox.is_empty()
+        assert p.startup_attempt==0 && p.startup_port==0
+        devour_service_stop(move jobs)
+    }
+}
+
+test "devour service readiness rejects extra ports and diagnostic prose" {
+    assert !devour_service_listening("listening on http://127.0.0.1:548910",54891)
+    assert !devour_service_listening("error: not listening on http://127.0.0.1:54891",54891)
+    assert !devour_service_listening("listening on http://0.0.0.0:54891",54891)
+    assert devour_service_listening("initializing\nlistening on http://127.0.0.1:54891\n",54891)
+}
+
+
+test "devour early helper exit keeps opt in for bounded startup recovery" {
+    provide {std.sys.Host} {
+        let child=try {std.sys.spawn_io(devour_service_command("/usr/bin/false",[],"/private/tmp"),std.sys.SpawnOptions {stdin:.Pipe,stdout:.Capture,stderr:.Null,own_group:true,reset_sigpipe:true})?} catch {_=>{assert false;return}}
+        child.close_stdin()
+        let _=try child.wait_within(1000)
+        let jobs:Vec<DevourProcess>=[DevourProcess {child:move child,port:54891,since:0}]
+        let p=DevourPanel {wanted:true}
+        devour_service_step(mut jobs,mut p,"/missing/app","/private/tmp")
+        assert p.wanted
+        assert !p.active && p.outbox.is_empty()
+        assert jobs.is_empty()
+        devour_service_stop(move jobs)
+    }
+}
+
+
+test "devour startup recovery is bounded and never replays a ready session" {
+    provide {std.sys.Host} {
+        for ready in [false,true] {
+            let child=try {std.sys.spawn_io(devour_service_command("/usr/bin/false",[],"/private/tmp"),std.sys.SpawnOptions {stdin:.Pipe,stdout:.Capture,stderr:.Null,own_group:true,reset_sigpipe:true})?} catch {_=>{assert false;return}}
+            child.close_stdin()
+            let _=try child.wait_within(1000)
+            let jobs:Vec<DevourProcess>=[DevourProcess {child:move child,port:54891,since:0,ready}]
+            let p=DevourPanel {wanted:true,startup_attempt:if ready {1} else {3}}
+            devour_service_step(mut jobs,mut p,"/missing/app","/private/tmp")
+            assert !p.wanted && !p.active && p.outbox.is_empty()
+            assert !p.problem.is_empty()
+            assert jobs.is_empty()
+            devour_service_stop(move jobs)
+        }
+    }
+}
+
+test "devour occupied loopback port retries before launching a single relay" {
+    provide {std.sys.Host} {
+        if std.sys.Env.var("SUBSTRATE_DEVOUR_PEER")!=.Some("1") {return}
+        let exe=std.sys.Fs.resolve("substrate")?
+        let owner=DevourSession {}
+        defer devour_session_end(move owner)
+        let first=DevourPanel {desktop:true,wanted:true}
+        let start=std.sys.Clock.now()
+        while !first.active && std.sys.Clock.now()-start<12_000_000_000 {
+            devour_desktop_step(mut owner,mut first,exe)
+            assert first.problem.is_empty()
+            std.sys.Clock.sleep(std.time.millis(25))
+        }
+        assert first.active
+        // Force the second attempt onto the first session's actual bound port.
+        let session=DevourSession {root:devour_private_root()}
+        defer devour_session_end(move session)
+        assert !session.root.is_empty()
+        let previous=49152u64+(first.startup_port-49152+16384-7919)%16384
+        let p=DevourPanel {desktop:true,wanted:true,startup_attempt:1,startup_port:previous}
+        devour_desktop_step(mut session,mut p,exe)
+        assert p.startup_port==first.startup_port && !p.active && session.jobs.len()==1
+        while !p.active && std.sys.Clock.now()-start<22_000_000_000 {
+            devour_desktop_step(mut session,mut p,exe)
+            assert p.problem.is_empty()
+            std.sys.Clock.sleep(std.time.millis(25))
+        }
+        assert p.active && p.startup_attempt==3 && p.startup_port!=first.startup_port
+        assert session.jobs.len()==2 && session.jobs[0].ready && session.jobs[1].relay
+        assert p.delivered==0 && p.pending==0 && first.delivered==0
+    }
+}

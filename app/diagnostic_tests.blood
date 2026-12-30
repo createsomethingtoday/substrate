@@ -1,0 +1,122 @@
+namespace substrate
+
+// Exercise the public command from a non-project cwd. No client installation,
+// sign-in, profile, saved receipt or arbitrary request is available to the peer.
+fn diagnostic_cli_sample(name: str, expect: u8 = 1u8) -> str needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.Malformed } {
+    let cmd = std.sys.command(std.sys.Fs.resolve("substrate")?)
+    cmd.args = ["--diagnostic-sample",name.clone()]
+    cmd.cwd = "/"
+    cmd.env = .Some([])
+    cmd.timeout_ns = 9_000_000_000
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let out = std.sys.Process.run_status(cmd)?
+    if out.status != .Code(expect) || out.timed_out || !out.stderr.is_empty() || out.stdout.len() > 512 {
+        fail std.Malformed { at: 0 }
+    }
+    out.stdout.trim().clone()
+}
+
+test "diagnostics distinguish stream errors and failed turns after the same observed turn" {
+    provide { std.sys.Host } {
+        let top = diagnostic_cli_sample("stream-error")?
+        let turn = diagnostic_cli_sample("turn-failed")?
+        assert top != turn
+        let a = std.json.decode<Diagnostic>(top)?
+        let b = std.json.decode<Diagnostic>(turn)?
+        assert a.code == "stream_error" && b.code == "turn_failed"
+        for record in [a,b] {
+            assert record.source == .Synthetic && record.stage == .TurnStarted
+            assert record.requests == 1 && record.advisory_count == .Some(1u64)
+            assert !record.verified && !record.automatic_retry && record.tool_replies == 0
+        }
+        assert !top.contains("PRIVATE_DIAGNOSTIC_SENTINEL") && !turn.contains("PRIVATE_DIAGNOSTIC_SENTINEL")
+    }
+}
+
+test "diagnostic first failure survives late success and EOF" {
+    let stream = SubStream {requests:1}
+    let start = "${CLI_SAMPLE}\n${CLI_BEGIN}\n"
+    let stop = r#"{"type":"error","message":"PRIVATE_DIAGNOSTIC_SENTINEL"}"#
+    assert sub_chunk(mut stream,std.bytes.of_str("${start}${stop}\n")) == .Some(.StreamError)
+    assert sub_finish(stream) == .StreamError
+    assert sub_chunk(mut stream,std.bytes.of_str("${CLI_MESSAGE}\n${CLI_DONE}\n")) == .Some(.StreamError)
+    assert !stream.trial.matched && stream.pending.is_empty()
+    assert diagnostic_sample(stream,.Complete).code == "stream_error"
+}
+
+test "diagnostic samples stop at the last observed stage without leaking fixture data" {
+    provide { std.sys.Host } {
+        for entry in [("failed-after-match",ReplyStage.TextMatched,"turn_failed"),
+            ("bad-error",.TurnStarted,"malformed_event"),("warning-only",.ThreadOpened,"incomplete_turn"),
+            ("late-reply",.TurnStarted,"stream_error"),("cancelled",.TurnStarted,"cancelled"),
+            ("timeout",.TurnStarted,"deadline_exceeded"),("tool",.TurnStarted,"tool_blocked"),
+            ("cut",.TurnStarted,"truncated_frame"),("extra",.CompletionObserved,"unexpected_event"),
+            ("nonzero",.CompletionObserved,"unclean_exit"),("ok",.CompletionObserved,"verified_reply"),
+            ("delayed",.CompletionObserved,"verified_reply")] {
+            let (name,stage,code) = entry
+            let complete = code == "verified_reply"
+            let raw = diagnostic_cli_sample(name,if complete { 0u8 } else { 1u8 })?
+            let record = std.json.decode<Diagnostic>(raw)?
+            assert raw == std.json.encode(record) && record.schema == 1
+            assert record.source == .Synthetic && record.stage == stage && record.code == code
+            assert record.verified == complete && record.clean_exit_observed == (complete || name == "cut" || name == "warning-only")
+            assert record.requests == 1 && record.advisory_count == .Some(1u64)
+            assert record.tool_replies == 0 && !record.automatic_retry
+            for token in ["PRIVATE_DIAGNOSTIC_SENTINEL","fixture-private-ID","synthetic-item","mcp_tool_call",
+                "Fixture café","SUBSTRATE_BLOOD_OK","thread_id","authentication","prompt_sha256",PLAN_PROMPT] {
+                assert !raw.contains(token)
+            }
+            assert !sub_decode("invalid",raw,"invalid").is_some()
+        }
+        for invalid in ["unknown","../../","--receipt"] { assert diagnostic_cli_sample(invalid,2u8)?.is_empty() }
+    }
+}
+
+test "diagnostic error envelopes reject duplicate keys tools and ambiguous details" {
+    let begin = "${CLI_SAMPLE}\n${CLI_BEGIN}\n"
+    for invalid in [r#"{"type":"error","message":"x","message":"y"}"#,
+        r#"{"type":"error","message":"x","type":"turn.failed"}"#,
+        r#"{"type":"error","message":7}"#,r#"{"type":"error","message":"  "}"#,
+        r#"{"type":"turn.failed","error":{"message":"x","message":"y"}}"#,
+        r#"{"type":"turn.failed","error":{"message":"x","tool":"inert"}}"#,
+        r#"{"type":"turn.failed","error":{"message":false}}"#,
+        r#"{"type":"turn.failed","error":{"message":" "}}"#,
+        r#"{"type":"turn.failed","error":{"message":"x"},"method":"inert"}"#] {
+        let stream = SubStream {requests:1}
+        assert sub_chunk(mut stream,std.bytes.of_str("${begin}${invalid}\n")) == .Some(.Malformed)
+        assert sub_finish(stream) == .Malformed && stream.pending.is_empty()
+        assert !diagnostic_sample(stream,.Complete).verified
+    }
+    let too_early = SubStream {requests:1}
+    let failure = r#"{"type":"turn.failed","error":{"message":"failure"}}"#
+    assert sub_chunk(mut too_early,std.bytes.of_str("${CLI_SAMPLE}\n${failure}\n")) == .Some(.Unexpected)
+    assert diagnostic_sample(too_early,.Unexpected).stage == .ThreadOpened
+}
+
+test "diagnostic stream errors are independent of UTF8 or frame boundaries" {
+    let stream = SubStream {requests:1}
+    let failed = r#"{"type":"error","message":"PRIVATE_DIAGNOSTIC_SENTINEL café 中"}"#
+    let bytes = std.bytes.of_str("${CLI_SAMPLE}\n${CLI_BEGIN}\n${failed}")
+    for byte in bytes { assert sub_chunk(mut stream,[byte]).is_none() }
+    assert sub_chunk(mut stream,b"\n") == .Some(.StreamError)
+    let other = SubStream {requests:1}
+    assert sub_chunk(mut other,std.bytes.of_str("${CLI_SAMPLE}\n${CLI_BEGIN}\n${failed}\n${CLI_MESSAGE}\n${CLI_DONE}\n")) == .Some(.StreamError)
+    let report = std.json.encode(diagnostic_sample(stream,.StreamError))
+    assert report == std.json.encode(diagnostic_sample(other,.StreamError))
+    assert !report.contains("PRIVATE_DIAGNOSTIC_SENTINEL") && stream.pending.is_empty() && other.pending.is_empty()
+}
+
+test "diagnostic cancellation stops the child and closes the attempt to further transfers" {
+    provide { std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let stream = SubStream {}
+        assert sub_transfer(diagnostic_command(exe,"delayed"),mut stream,5_000_000_000,true) == .Cancelled
+        assert sub_transfer(diagnostic_command(exe,"ok"),mut stream,5_000_000_000) == .Write
+        assert sub_chunk(mut stream,std.bytes.of_str("${CLI_MESSAGE}\n${CLI_DONE}\n")) == .Some(.Cancelled)
+        assert sub_finish(stream) == .Cancelled && stream.requests == 1 && !stream.trial.matched
+        let report = diagnostic_sample(stream,.Complete)
+        assert !report.verified && report.code == "cancelled" && report.stage == .TurnStarted
+    }
+}

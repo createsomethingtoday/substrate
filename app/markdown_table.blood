@@ -1,0 +1,97 @@
+namespace substrate
+
+// Delimiters are ASCII, so every slice boundary remains a UTF-8 boundary.
+// Refuse oversized/ambiguous rows rather than consuming partial source.
+fn md_table_cell(raw:str) -> str {
+    let text = ""
+    let start = 0u64
+    let at = 0u64
+    while at+1 < raw.len() {
+        if raw.byte(at)==92 {
+            if raw.byte(at+1)==124 {
+                text.push(raw[start..at])
+                text.push("|")
+                at += 2
+                start = at
+            } else {at += 2}
+        } else {at += 1}
+    }
+    text.push(raw[start..raw.len()])
+    text.trim().clone()
+}
+
+fn md_table_row(raw:str) -> Vec<str> {
+    if raw.len()>8192 || raw.starts_with("    ") || raw.starts_with("\t") {return []}
+    let line = raw.trim()
+    let cells:Vec<str> = []
+    let start = 0u64
+    let at = 0u64
+    let pipes = 0u64
+    let ticks = 0u64
+    let trailing = false
+    while at < line.len() {
+        let c = line.byte(at)
+        if c==92 && at+1<line.len() {at += 2;continue}
+        if c==96 {
+            let end = at
+            while end<line.len() && line.byte(end)==96 {end += 1}
+            let count = end-at
+            if ticks==0 {ticks=count} else if ticks==count {ticks=0}
+            at=end
+            continue
+        }
+        if c==124 && ticks==0 {
+            pipes += 1
+            if !(at==0 && start==0) {cells.push(md_table_cell(line[start..at]))}
+            if cells.len()>16 {return []}
+            start=at+1
+            trailing=start==line.len()
+        }
+        at += 1
+    }
+    if ticks!=0 || pipes==0 {return []}
+    if !trailing {cells.push(md_table_cell(line[start..line.len()]))}
+    if cells.is_empty() || cells.len()>16 {return []}
+    move cells
+}
+
+fn md_table_delimiter(cells:Vec<str>) -> bool {
+    if cells.is_empty() {return false}
+    for cell in cells {
+        let start = if cell.starts_with(":") {1u64} else {0u64}
+        let end = cell.len()
+        if end>start && cell.ends_with(":") {end -= 1}
+        if end<start+3 {return false}
+        for i in start..end {if cell.byte(i)!=45 {return false}}
+    }
+    true
+}
+
+struct MdTable {cells:Vec<Vec<str>> = [], text:str = "", lines:u64 = 0}
+fn md_table(lines:Vec<str>,start:u64,streaming:bool = false) -> MdTable {
+    if start+1>=lines.len() || !lines[start].contains("|") || !lines[start+1].contains("---") || md_line(lines[start]).kind!=.Paragraph {return MdTable {}}
+    let header = md_table_row(lines[start])
+    if header.is_empty() {return MdTable {}}
+    let delimiter = md_table_row(lines[start+1])
+    if delimiter.len()!=header.len() || !md_table_delimiter(delimiter) {return MdTable {}}
+    let table = MdTable {cells:[header.clone()],text:"${lines[start]}\n${lines[start+1]}",lines:2}
+    let at = start+2
+    while at<lines.len() && !lines[at].trim().is_empty() {
+        // Fences and ordinary blocks terminate a table without being consumed.
+        if !md_fence_token(lines[at]).is_empty() || md_line(lines[at]).kind!=.Paragraph || !lines[at].contains("|") {break}
+        let row = md_table_row(lines[at])
+        // A provider can split a row at any byte boundary. Keep completed
+        // rows in the grid, but never repair a malformed settled reply.
+        if streaming && at+1==lines.len() && row.len()<header.len() {
+            if row.is_empty() {break}
+            while row.len()<header.len() {row.push("")}
+        }
+        if row.len()!=header.len() || table.cells.len()>=64 {return MdTable {}}
+        table.cells.push(move row)
+        table.text.push("\n")
+        table.text.push(lines[at])
+        table.lines += 1
+        at += 1
+    }
+    move table
+}

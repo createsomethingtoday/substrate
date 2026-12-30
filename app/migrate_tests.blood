@@ -1,0 +1,716 @@
+namespace substrate
+
+// Native Blood unit and end-to-end tests for Orca.dev and OpenBot migration:
+// - Read-only SQLite + workspace scanning and secret redaction
+// - .orca archive and OpenBot JSON bundle custom scanning
+// - Conflict resolution (.Skip vs .Rename), atomic apply, paused-default automations, and exact rollback
+// - CLI --migrate-preview / --migrate-apply / --migrate-rollback lifecycle
+// - Migration Studio UI state machine & command palette integration
+
+fn migrate_test_prepare(tag: str) -> str needs { std.sys.Fs } {
+    let rel = ".blood/test-migrate-${tag}"
+    let _ = try std.sys.Fs.remove_tree(rel)
+    try {
+        std.sys.Fs.make_dir_all(rel)?
+        std.sys.Fs.resolve(rel)?
+    } catch { _ => move rel }
+}
+
+fn migrate_test_sqlite_exec(db_path: str, sql: str) -> bool needs { std.sys.Process } {
+    try {
+        let cmd = std.sys.command("/usr/bin/sqlite3")
+        cmd.args = ["-batch", "-init", "/dev/null", db_path.clone(), sql.clone()]
+        cmd.stdout = .Capture
+        cmd.stderr = .Capture
+        cmd.timeout_ns = 5000000000
+        let out = std.sys.Process.run(cmd)?
+        !out.timed_out && out.status == .Code(0u8)
+    } catch { _ => false }
+}
+
+test "migrate orca sqlite scan redacts secrets and normalizes schedules" {
+    provide { std.sys.Host } {
+        let base = migrate_test_prepare("orca-scan")
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+
+        let support = "${base}/support"
+        let profile_dir = "${support}/profiles/local-default"
+        let bots = "${base}/bots"
+        let folio = "${bots}/folio"
+        std.sys.Fs.make_dir_all(profile_dir)?
+        std.sys.Fs.make_dir_all("${folio}/skills/audit")?
+        std.sys.Fs.make_dir_all("${folio}/.orca")?
+
+        let profile_db = "${profile_dir}/profile-state.db"
+        let profile_sql = r#"CREATE TABLE profile_state_documents (domain TEXT PRIMARY KEY, payload TEXT);
+INSERT INTO profile_state_documents (domain, payload) VALUES ('bots', '[{"id":"bot-folio","name":"Folio","folder":"folio","agent":"claude","purpose":"Audit workspace artifacts.","slack":{"connected":true}}]');
+INSERT INTO profile_state_documents (domain, payload) VALUES ('automations', '[{"id":"auto-folio-daily","name":"Folio Daily Audit","rrule":"RRULE:FREQ=DAILY;BYHOUR=9;BYMINUTE=0","timezone":"America/New_York","prompt":"Audit latest workspace changes.","bot":{"botId":"bot-folio"}}]');"#
+        assert migrate_test_sqlite_exec(profile_db, profile_sql)
+
+        let orch_db = "${support}/orchestration.db"
+        let orch_sql = r#"CREATE TABLE bot_groups (id TEXT PRIMARY KEY, record TEXT);
+INSERT INTO bot_groups (id, record) VALUES ('grp-core', '{"name":"Core Desk","members":["bot-folio","bot-canon"]}');"#
+        assert migrate_test_sqlite_exec(orch_db, orch_sql)
+
+        std.sys.Fs.write_atomic("${folio}/bot.json", std.bytes.of_str(r#"{"id":"bot-folio","name":"Folio","folder":"folio","agent":"claude","purpose":"Audit workspace artifacts."}"#))?
+        std.sys.Fs.write_atomic("${folio}/SOUL.md", std.bytes.of_str("# Folio\nAudit local workspace drafts with strict read-only hygiene.\n"))?
+        std.sys.Fs.write_atomic("${folio}/MEMORY.md", std.bytes.of_str("# Memory\n- Always verify read-only scans before mutating local workspace state.\n"))?
+        std.sys.Fs.write_atomic("${folio}/skills/audit/SKILL.md", std.bytes.of_str("# Audit Skill\nReview files cleanly without copying credentials.\n"))?
+        std.sys.Fs.write_atomic(
+            "${folio}/.orca/bot-tools.json",
+            std.bytes.of_str(r#"{"servers":[{"name":"audit-mcp","transport":"http","url":"https://user:pass@mcp.example.com/mcp?token=abc","credential":"sk-super-secret-value"}]}"#)
+        )?
+
+        let plan = migrate_scan_orca(support, bots)
+        assert plan.source == .Orca
+        assert plan.redacted_secrets >= 1
+
+        let found_bot = false
+        let found_auto = false
+        let found_group = false
+        let found_mem = false
+        let found_mcp = false
+
+        for item in plan.items {
+            if item.kind == .Bot && item.target_name == "Folio" {
+                found_bot = true
+                assert item.agent_hint == "claude"
+                assert item.skills_count == 1
+                assert item.memory_count == 1
+                assert item.role_excerpt.contains("read-only hygiene")
+            }
+            if item.kind == .Automation && item.name == "Folio Daily Audit" {
+                found_auto = true
+                assert item.paused_default
+                assert item.timezone == "America/Chicago"
+                assert schedule_valid(item.schedule, item.timezone)
+                assert item.bot_ref == "Folio"
+            }
+            if item.kind == .Group && item.name == "Core Desk" {
+                found_group = true
+                assert item.detail.contains("2 members")
+            }
+            if item.kind == .Memory && item.detail.contains("Always verify read-only scans") {
+                found_mem = true
+            }
+            if item.kind == .Connector && item.target_name == "audit-mcp" {
+                found_mcp = true
+                assert item.reconnect_required
+                assert item.transport == "http"
+                assert item.endpoint == "https://mcp.example.com/mcp"
+                assert item.redacted_fields.contains("credential")
+                assert item.redacted_fields.contains("endpoint")
+            }
+        }
+
+        assert found_bot && found_auto && found_group && found_mem && found_mcp
+
+        let encoded = std.json.encode(plan)
+        assert !encoded.contains("sk-super-secret-value")
+        assert !encoded.contains("user:pass")
+        assert !encoded.contains("token=abc")
+    }
+}
+
+test "migrate openbot sqlite and workspace scan strips env and headers" {
+    provide { std.sys.Host } {
+        let base = migrate_test_prepare("openbot-scan")
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+
+        let support = "${base}/support"
+        let workspace = "${base}/workspace"
+        let agent_dir = "${workspace}/Agents/agent-1"
+        std.sys.Fs.make_dir_all(support)?
+        std.sys.Fs.make_dir_all("${agent_dir}/.agents/skills/triage")?
+
+        let db_path = "${support}/openbot.db"
+        let db_sql = r#"CREATE TABLE projection_agents (id TEXT PRIMARY KEY, agent_json TEXT);
+CREATE TABLE projection_agent_routines (id TEXT PRIMARY KEY, agent_id TEXT, name TEXT, prompt TEXT, schedule TEXT, timezone TEXT, enabled INTEGER);
+CREATE TABLE projection_mcp_servers (mcp_server_id TEXT PRIMARY KEY, name TEXT, transport TEXT, enabled INTEGER, command TEXT, url TEXT, env_json TEXT, headers_json TEXT);
+CREATE TABLE projection_channels (id TEXT PRIMARY KEY, name TEXT);
+INSERT INTO projection_agents (id, agent_json) VALUES ('agent-1', '{"name":"TriageBot","provider":"anthropic","model":"claude-sonnet"}');
+INSERT INTO projection_agent_routines (id, agent_id, name, prompt, schedule, timezone, enabled) VALUES ('routine-1', 'agent-1', 'Morning Triage', 'Review open workspace tasks.', '@weekdays', 'America/Chicago', 1);
+INSERT INTO projection_mcp_servers (mcp_server_id, name, transport, enabled, command, url, env_json, headers_json) VALUES ('mcp-ops', 'Ops MCP', 'http', 1, '', 'https://ops.example.com/mcp', '{"OPENAI_API_KEY":"sk-live-secret"}', '{"Authorization":"Bearer secret-token"}');
+INSERT INTO projection_channels (id, name) VALUES ('ch-ops', 'release-ops');"#
+        assert migrate_test_sqlite_exec(db_path, db_sql)
+
+        std.sys.Fs.write_atomic("${agent_dir}/SOUL.md", std.bytes.of_str("Triage incoming workspace issues and keep summaries concise.\n"))?
+        std.sys.Fs.write_atomic("${agent_dir}/.agents/skills/triage/SKILL.md", std.bytes.of_str("# Triage\nPrioritize urgent work items.\n"))?
+        std.sys.Fs.write_atomic("${workspace}/RULES.md", std.bytes.of_str("# Workspace Rules\n- Never publish drafts without explicit operator sign-off.\n"))?
+
+        let plan = migrate_scan_openbot(support, workspace)
+        assert plan.source == .OpenBot
+        assert plan.redacted_secrets >= 2
+
+        let found_agent = false
+        let found_routine = false
+        let found_mcp = false
+        let found_channel = false
+        let found_rule = false
+
+        for item in plan.items {
+            if item.kind == .Bot && item.target_name == "TriageBot" {
+                found_agent = true
+                assert item.agent_hint == "claude"
+                assert item.skills_count == 1
+                assert item.role_excerpt.contains("Triage incoming workspace issues")
+            }
+            if item.kind == .Automation && item.name == "Morning Triage" {
+                found_routine = true
+                assert item.paused_default
+                assert item.schedule == "0 9 * * 1-5"
+                assert item.bot_ref == "TriageBot"
+            }
+            if item.kind == .Connector && item.target_name == "Ops MCP" {
+                found_mcp = true
+                assert item.reconnect_required
+                assert item.redacted_fields.contains("OPENAI_API_KEY")
+                assert item.redacted_fields.contains("Authorization")
+            }
+            if item.kind == .Group && item.name == "release-ops" {
+                found_channel = true
+            }
+            if item.kind == .Memory && item.detail.contains("explicit operator sign-off") {
+                found_rule = true
+            }
+        }
+
+        assert found_agent && found_routine && found_mcp && found_channel && found_rule
+
+        let encoded = std.json.encode(plan)
+        assert !encoded.contains("sk-live-secret")
+        assert !encoded.contains("Bearer secret-token")
+    }
+}
+
+test "migrate orca archive and openbot json bundle custom scan" {
+    provide { std.sys.Host } {
+        let base = migrate_test_prepare("archive-bundle")
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+
+        // 1. Built-in verified .orca archive example (@example -> Finch)
+        let .Some(arc_plan) = migrate_scan_orca_archive("@example") else { assert false; return }
+        assert arc_plan.source == .OrcaArchive
+        let arc_bot = false
+        let arc_auto = false
+        let arc_conn = false
+        let arc_mem = false
+        for item in arc_plan.items {
+            if item.kind == .Bot && item.target_name == "Finch" {
+                arc_bot = true
+                assert item.skills_count == 1 && item.memory_count == 1
+            }
+            if item.kind == .Automation && item.name == "Morning review" {
+                arc_auto = true
+                assert item.paused_default
+                assert schedule_valid(item.schedule, item.timezone)
+            }
+            if item.kind == .Connector && item.target_name == "slack" {
+                arc_conn = true
+                assert item.reconnect_required
+            }
+            if item.kind == .Memory && item.detail.contains("Prefer plain language.") {
+                arc_mem = true
+            }
+        }
+        assert arc_bot && arc_auto && arc_conn && arc_mem
+
+        // 2. OpenBot JSON export file routed via migrate_scan_custom
+        let bundle_path = "${base}/openbot-export.json"
+        let bundle_json = r#"{
+  "api_key": "top-secret-bundle-key",
+  "agents": [
+    {
+      "id": "ob-harbor",
+      "name": "Harbor",
+      "provider": "openai",
+      "description": "Coordinate release readiness checklists.",
+      "token": "agent-secret-token"
+    }
+  ],
+  "routines": [
+    {
+      "id": "rel-daily",
+      "agentId": "ob-harbor",
+      "name": "Release Check",
+      "schedule": "daily",
+      "timezone": "UTC",
+      "prompt": "Summarize release readiness for today."
+    }
+  ],
+  "mcpServers": [
+    {
+      "id": "deploy-mcp",
+      "name": "Deploy MCP",
+      "transport": "http",
+      "url": "https://deploy.example.com/mcp?api_key=query-secret-val",
+      "headers": {
+        "Authorization": "Bearer bundle-secret-hdr"
+      }
+    }
+  ],
+  "rules": [
+    "Keep every release reversible with a verified receipt.",
+    "Never embed sk-live-rule-leak inside shared workspace rules."
+  ]
+}"#
+        std.sys.Fs.write_atomic(bundle_path, std.bytes.of_str(bundle_json))?
+
+        let .Some(bplan) = migrate_scan_custom(bundle_path, base) else { assert false; return }
+        assert bplan.source == .OpenBotBundle
+        assert bplan.redacted_secrets >= 3
+
+        let b_bot = false
+        let b_auto = false
+        let b_conn = false
+        let b_rule = false
+        for item in bplan.items {
+            if item.kind == .Bot && item.target_name == "Harbor" {
+                b_bot = true
+                assert item.redacted_fields.contains("token")
+            }
+            if item.kind == .Automation && item.name == "Release Check" {
+                b_auto = true
+                assert item.paused_default
+                assert item.schedule == "0 9 * * *"
+                assert item.timezone == "UTC"
+                assert item.bot_ref == "Harbor"
+            }
+            if item.kind == .Connector && item.target_name == "Deploy MCP" {
+                b_conn = true
+                assert item.reconnect_required
+                assert item.endpoint == "https://deploy.example.com/mcp"
+                assert item.redacted_fields.contains("Authorization")
+            }
+            if item.kind == .Memory && item.detail.contains("verified receipt") {
+                b_rule = true
+            }
+        }
+        assert b_bot && b_auto && b_conn && b_rule
+
+        let encoded = std.json.encode(bplan)
+        assert !encoded.contains("top-secret-bundle-key")
+        assert !encoded.contains("agent-secret-token")
+        assert !encoded.contains("query-secret-val")
+        assert !encoded.contains("bundle-secret-hdr")
+        assert !encoded.contains("sk-live-rule-leak")
+    }
+}
+
+test "migrate conflict resolution atomic apply and clean rollback" {
+    provide { std.sys.Host } {
+        let base = migrate_test_prepare("apply-rollback")
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+
+        let store = "${base}/store"
+        let seed_bot_id = "custom-${output_digest("seed-canon")}"
+        let seed_bot = CustomBot {
+            id: seed_bot_id.clone(),
+            name: "Canon",
+            role: "Pre-existing workspace specialist.",
+            paused: false,
+        }
+        assert custom_save(store, CustomFile {}, CustomFile { revision: 1, bots: [seed_bot.clone()] })
+
+        let seed_manifest = "${base}/seed-autos.json"
+        let seed_job = AutomationJob {
+            id: "existing-job",
+            name: "Existing Job",
+            bot_id: seed_bot_id.clone(),
+            bot_name: "Canon",
+            enabled: false,
+            schedule: "0 10 * * 1-5",
+            timezone: "America/Chicago",
+            prompt: "Keep pre-existing automation intact.",
+            results_to: "chat",
+            execution_mode: "codex",
+        }
+        std.sys.Fs.write_atomic(
+            seed_manifest,
+            std.bytes.of_str("${std.json.encode(AutomationManifest { schema: 1, jobs: [seed_job] })}\n")
+        )?
+        assert auto_import_manifest(store, seed_manifest, 1798350000) == .Some((1u64, 0u64))
+
+        let seed_mem = WorkspaceMemory {}
+        assert workspace_memory_save(mut seed_mem, store, "Keep pre-existing rule intact.", "Operator") == .Some(1u64)
+
+        let fleet: Vec<FleetBot> = [
+            FleetBot {
+                id: seed_bot_id.clone(),
+                folder: "",
+                name: "Canon",
+                agent: "codex",
+                avatar: "",
+                soul: seed_bot.role.clone(),
+                skills: [],
+                connectors: [],
+                paused: false,
+            }
+        ]
+        let autos = auto_load_registry(store)
+        let mem = workspace_memory_load(store)
+
+        let raw_plan = MigratePlan {
+            source: .Orca,
+            source_label: "Orca.dev",
+            source_path: "${base}/orca-src",
+            items: [
+                MigrateItem {
+                    id: "orca-canon",
+                    source: .Orca,
+                    kind: .Bot,
+                    name: "Canon",
+                    role_excerpt: "Imported Canon specialist.",
+                    agent_hint: "codex",
+                    selected: true,
+                },
+                MigrateItem {
+                    id: "orca-atlas",
+                    source: .Orca,
+                    kind: .Bot,
+                    name: "Atlas",
+                    role_excerpt: "Imported Atlas specialist.",
+                    agent_hint: "claude",
+                    selected: true,
+                },
+                MigrateItem {
+                    id: "daily-brief",
+                    source: .Orca,
+                    kind: .Automation,
+                    name: "Daily Brief",
+                    schedule: "0 9 * * 1-5",
+                    timezone: "America/Chicago",
+                    prompt: "Draft the daily brief for the workspace.",
+                    bot_ref: "Atlas",
+                    paused_default: true,
+                    selected: true,
+                },
+                MigrateItem {
+                    id: "orca-rule-1",
+                    source: .Orca,
+                    kind: .Memory,
+                    name: "Review migrated automations",
+                    detail: "Always review migrated automations before enabling.",
+                    selected: true,
+                },
+                MigrateItem {
+                    id: "orca-conn-1",
+                    source: .Orca,
+                    kind: .Connector,
+                    name: "Atlas · Slack",
+                    target_name: "Slack",
+                    transport: "oauth",
+                    reconnect_required: true,
+                    selected: true,
+                },
+            ],
+            redacted_secrets: 1,
+            oauth_reconnects: 1,
+        }
+
+        // .Skip leaves colliding Canon unselected
+        let skip_plan = migrate_annotate_plan(raw_plan, fleet, autos, mem, .Skip)
+        assert skip_plan.items[0].conflict == .Collision
+        assert !skip_plan.items[0].selected
+        assert skip_plan.items[1].conflict == .New && skip_plan.items[1].selected
+
+        // .Rename selects colliding Canon under a non-colliding name (Canon-orca)
+        let rename_plan = migrate_annotate_plan(raw_plan, fleet, autos, mem, .Rename)
+        assert rename_plan.items[0].conflict == .Collision
+        assert rename_plan.items[0].selected
+        assert rename_plan.items[0].target_name == "Canon-orca"
+        assert rename_plan.items[0].target_name != "Canon"
+
+        let now_s = 1798350100i64
+        let .Some(receipt) = migrate_apply_plan(rename_plan, .Rename, store, fleet, now_s) else { assert false; return }
+        assert !receipt.sha256.is_empty() && sub_digest(receipt.sha256)
+        assert receipt.bots_added == 2
+        assert receipt.automations_added == 1
+        assert receipt.memory_added == 1
+        assert receipt.connectors_flagged == 1
+        assert receipt.bot_ids.len() == 2
+        assert receipt.automation_ids.len() == 1
+        assert receipt.memory_notes.len() == 1
+
+        // Verify disk automations-v1.json has imported job disabled (paused by default) + pre-existing job intact
+        let auto_file_raw = std.sys.Fs.read_text("${store}/${AUTO_DIR}/${AUTO_FILE}")?
+        assert auto_file_raw.contains("existing-job")
+        assert auto_file_raw.contains(receipt.automation_ids[0])
+        let .Some(reg_after) = auto_load_registry_exact(store) else { assert false; return }
+        assert reg_after.jobs.len() == 2
+        let saw_existing_job = false
+        let saw_imported_job = false
+        for j in reg_after.jobs {
+            if j.id == "existing-job" { saw_existing_job = true }
+            if j.id == receipt.automation_ids[0] {
+                saw_imported_job = true
+                assert !j.enabled && j.next_run_s == 0
+            }
+        }
+        assert saw_existing_job && saw_imported_job
+
+        // Verify pre-existing bot and rule remain intact alongside migrated items
+        let .Some(bots_after) = custom_load(store) else { assert false; return }
+        assert bots_after.bots.len() == 3
+        let saw_seed_bot = false
+        let saw_renamed_bot = false
+        let saw_atlas_bot = false
+        for b in bots_after.bots {
+            if b.id == seed_bot_id && b.name == "Canon" { saw_seed_bot = true }
+            if b.name == "Canon-orca" { saw_renamed_bot = true }
+            if b.name == "Atlas" { saw_atlas_bot = true }
+        }
+        assert saw_seed_bot && saw_renamed_bot && saw_atlas_bot
+
+        let .Some(mem_after) = workspace_memory_load_exact(store) else { assert false; return }
+        assert mem_after.notes.len() == 2
+
+        // Exact rollback removes migrated items and preserves 100% of pre-existing state
+        let .Some(rolled) = migrate_rollback_receipt(store, receipt.receipt_id, now_s + 10) else { assert false; return }
+        assert rolled.rolled_back && rolled.rolled_back_at_s == now_s + 10
+
+        let .Some(bots_rolled) = custom_load(store) else { assert false; return }
+        assert bots_rolled.bots.len() == 1
+        assert bots_rolled.bots[0].id == seed_bot_id && bots_rolled.bots[0].name == "Canon"
+
+        let .Some(reg_rolled) = auto_load_registry_exact(store) else { assert false; return }
+        assert reg_rolled.jobs.len() == 1 && reg_rolled.jobs[0].id == "existing-job"
+
+        let .Some(mem_rolled) = workspace_memory_load_exact(store) else { assert false; return }
+        assert mem_rolled.notes.len() == 1 && mem_rolled.notes[0].text == "Keep pre-existing rule intact."
+
+        let .Some(rstore) = migrate_receipts_load_exact(store) else { assert false; return }
+        assert rstore.receipts.len() == 1 && rstore.receipts[0].rolled_back
+
+        // Second rollback of the same receipt fails closed with .None
+        assert migrate_rollback_receipt(store, receipt.receipt_id, now_s + 20).is_none()
+    }
+}
+
+test "migrate cli scan preview apply rollback end to end" {
+    provide { std.sys.Host } {
+        let base = migrate_test_prepare("cli-e2e")
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+
+        let store = "${base}/store"
+        let bundle_path = "${base}/cli-openbot.json"
+        let bundle_json = r#"{
+  "agents": [
+    {"id": "ob-beacon", "name": "Beacon", "provider": "codex", "description": "Monitor daily workspace health."}
+  ],
+  "routines": [
+    {"id": "beacon-nightly", "agentId": "ob-beacon", "name": "Nightly Sync", "schedule": "0 8 * * 1-5", "timezone": "UTC", "prompt": "Summarize nightly checks."}
+  ],
+  "mcpServers": [
+    {"id": "beacon-mcp", "name": "Status MCP", "transport": "http", "url": "https://status.example.com/mcp", "headers": {"Authorization": "Bearer cli-secret-token"}}
+  ],
+  "rules": [
+    "Keep CLI migrations atomic and reversible."
+  ]
+}"#
+        std.sys.Fs.write_atomic(bundle_path, std.bytes.of_str(bundle_json))?
+
+        // 1. Preview (read-only: zero mutations to store)
+        let rc_preview = migrate_cli(
+            ["--migrate-preview", "--source", bundle_path.clone(), "--store", store.clone(), "--json"],
+            base,
+            store
+        )
+        assert rc_preview == 0u8
+        let .Some(pre_bots) = custom_load(store) else { assert false; return }
+        assert pre_bots.bots.is_empty()
+        assert auto_load_registry(store).jobs.is_empty()
+        assert migrate_receipts_load(store).receipts.is_empty()
+
+        // 2. Apply
+        let rc_apply = migrate_cli(
+            ["--migrate-apply", "--source", bundle_path.clone(), "--store", store.clone(), "--json"],
+            base,
+            store
+        )
+        assert rc_apply == 0u8
+
+        let .Some(post_bots) = custom_load(store) else { assert false; return }
+        assert post_bots.bots.len() == 1 && post_bots.bots[0].name == "Beacon"
+
+        let .Some(post_autos) = auto_load_registry_exact(store) else { assert false; return }
+        assert post_autos.jobs.len() == 1 && !post_autos.jobs[0].enabled
+
+        let .Some(post_mem) = workspace_memory_load_exact(store) else { assert false; return }
+        assert post_mem.notes.len() == 1
+
+        let .Some(post_receipts) = migrate_receipts_load_exact(store) else { assert false; return }
+        assert post_receipts.receipts.len() == 1
+        let rid = post_receipts.receipts[0].receipt_id.clone()
+        assert !post_receipts.receipts[0].rolled_back
+        assert post_receipts.receipts[0].bots_added == 1
+        assert post_receipts.receipts[0].automations_added == 1
+        assert post_receipts.receipts[0].memory_added == 1
+        assert post_receipts.receipts[0].connectors_flagged == 1
+        assert post_receipts.receipts[0].redacted_secrets >= 1
+
+        // 3. Rollback
+        let rc_rollback = migrate_cli(
+            ["--migrate-rollback", rid.clone(), "--store", store.clone(), "--json"],
+            base,
+            store
+        )
+        assert rc_rollback == 0u8
+
+        let .Some(rolled_bots) = custom_load(store) else { assert false; return }
+        assert rolled_bots.bots.is_empty()
+        let .Some(rolled_autos) = auto_load_registry_exact(store) else { assert false; return }
+        assert rolled_autos.jobs.is_empty()
+        let .Some(rolled_mem) = workspace_memory_load_exact(store) else { assert false; return }
+        assert rolled_mem.notes.is_empty()
+        let .Some(rolled_receipts) = migrate_receipts_load_exact(store) else { assert false; return }
+        assert rolled_receipts.receipts.len() == 1 && rolled_receipts.receipts[0].rolled_back
+
+        // Second rollback fails with exit code 3
+        let rc_repeat = migrate_cli(
+            ["--migrate-rollback", rid, "--store", store.clone(), "--json"],
+            base,
+            store
+        )
+        assert rc_repeat == 3u8
+    }
+}
+
+test "migrate ui state machine and palette integration" {
+    let s = fleet_picker_fixture()
+    let cmds = ui.Cmds.new<Msg>()
+
+    // Open command palette and launch Migration Studio via Jump.Migrate
+    assert palette_available(s)
+    palette_action(mut s, s.service_token, s.palette.epoch, .Open, mut cmds)
+    assert s.palette.open
+
+    let mig_idx: Option<u64> = .None
+    for i in 0..s.palette.rows.len() {
+        if s.palette.rows[i].target == .Migrate {
+            mig_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = mig_idx else { assert false; return }
+    palette_action(mut s, s.service_token, s.palette.epoch, .Choose(idx, .Migrate), mut cmds)
+    assert !s.palette.open
+    assert s.migration.open
+    assert s.migration.stage == .Discover
+    assert s.migration.pending_scan
+    assert !palette_available(s)
+
+    // Seed a review plan containing a colliding bot, an automation, a rule, and a connector
+    let colliding_name = s.fleet[0].name.clone()
+    s.migration.plan = MigratePlan {
+        source: .Orca,
+        source_label: "Orca.dev",
+        source_path: "/tmp/orca-fixture",
+        items: [
+            MigrateItem {
+                id: "ui-bot-collide",
+                source: .Orca,
+                kind: .Bot,
+                name: colliding_name.clone(),
+                role_excerpt: "Colliding specialist.",
+                selected: true,
+            },
+            MigrateItem {
+                id: "ui-auto-1",
+                source: .Orca,
+                kind: .Automation,
+                name: "Morning Check",
+                schedule: "0 9 * * 1-5",
+                timezone: "America/Chicago",
+                paused_default: true,
+                selected: true,
+            },
+            MigrateItem {
+                id: "ui-mem-1",
+                source: .Orca,
+                kind: .Memory,
+                name: "Safety rule",
+                detail: "Keep workspace rules concise.",
+                selected: true,
+            },
+            MigrateItem {
+                id: "ui-conn-1",
+                source: .Orca,
+                kind: .Connector,
+                name: "Slack",
+                target_name: "Slack",
+                transport: "oauth",
+                reconnect_required: true,
+                selected: true,
+            },
+        ],
+    }
+    s.migration.history = [
+        MigrateReceipt {
+            schema: 1,
+            receipt_id: "mig-ui-test-001",
+            source: .Orca,
+            source_label: "Orca.dev",
+            bots_added: 1,
+        }
+    ]
+
+    // Stage switching
+    migrate_action(mut s, s.service_token, .Stage(.CustomPath), mut cmds)
+    assert s.migration.stage == .CustomPath
+    migrate_action(mut s, s.service_token, .CustomPreset(1u64), mut cmds)
+    assert s.migration.custom_path == "~/Library/Application Support/OpenBot"
+    migrate_action(mut s, s.service_token, .Stage(.Review), mut cmds)
+    assert s.migration.stage == .Review
+
+    // Policy switching (.Skip vs .Rename)
+    migrate_action(mut s, s.service_token, .SetPolicy(.Skip), mut cmds)
+    assert s.migration.policy == .Skip
+    assert s.migration.plan.items[0].conflict == .Collision
+    assert !s.migration.plan.items[0].selected
+
+    migrate_action(mut s, s.service_token, .SetPolicy(.Rename), mut cmds)
+    assert s.migration.policy == .Rename
+    assert s.migration.plan.items[0].conflict == .Collision
+    assert s.migration.plan.items[0].selected
+    assert s.migration.plan.items[0].target_name != colliding_name
+
+    // Filter toggling
+    migrate_action(mut s, s.service_token, .Filter(.Automations), mut cmds)
+    assert s.migration.filter == .Automations && s.migration.cursor == 1
+    migrate_action(mut s, s.service_token, .Filter(.Connectors), mut cmds)
+    assert s.migration.filter == .Connectors && s.migration.cursor == 3
+    migrate_action(mut s, s.service_token, .Filter(.All), mut cmds)
+    assert s.migration.filter == .All
+
+    // Item toggle & bulk selection helpers
+    let before_sel = s.migration.plan.items[1].selected
+    migrate_action(mut s, s.service_token, .ToggleItem(1), mut cmds)
+    assert s.migration.plan.items[1].selected == !before_sel
+    migrate_action(mut s, s.service_token, .ToggleItem(1), mut cmds)
+    assert s.migration.plan.items[1].selected == before_sel
+    migrate_action(mut s, s.service_token, .ClearSelection, mut cmds)
+    assert !s.migration.plan.items[0].selected && !s.migration.plan.items[1].selected
+    migrate_action(mut s, s.service_token, .SelectAllNew, mut cmds)
+    assert s.migration.plan.items[0].selected && s.migration.plan.items[1].selected
+
+    // Receipt stage & two-step rollback confirm
+    migrate_action(mut s, s.service_token, .Stage(.Receipt), mut cmds)
+    assert s.migration.stage == .Receipt
+    assert s.migration.receipt.is_some()
+    assert !s.migration.rollback_confirm
+
+    migrate_action(mut s, s.service_token, .ConfirmRollback(true), mut cmds)
+    assert s.migration.rollback_confirm
+    migrate_action(mut s, s.service_token, .Rollback("mig-ui-test-001"), mut cmds)
+    assert !s.migration.rollback_confirm
+    assert s.migration.pending_rollback == "mig-ui-test-001"
+
+    // Clean close
+    let token_before = s.service_token
+    migrate_action(mut s, s.service_token, .Close, mut cmds)
+    assert !s.migration.open
+    assert !s.migration.rollback_confirm
+    assert s.service_token == token_before + 1
+    assert palette_available(s)
+}

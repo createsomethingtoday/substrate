@@ -1,0 +1,49 @@
+namespace substrate
+
+const TABLE_EXAMPLE:str = "| Component | Purpose |\n|---|---|\n| Webflow App Preflight | App bundle checks for developers |\n| Runtime validation | Designer app behavior and mutation checks |\n| Receipt validation | Verifies evidence from completed Preflight runs |\n| Source map validation | Detects incomplete or missing source maps |\n| Review ZIP verification | Checks whether the submitted ZIP was included in Preflight |\n| `webflow-app-review-remediation` | Agent skill for addressing app review issues |"
+
+test "table layout renders Preflight rows without losing copy source" {
+    provide {ui.WindowHost,std.sys.Host} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let s = markdown_fixture(TABLE_EXAMPLE)
+        s.bot.lines[0].body = "What’s in the monorepo related to Preflight?"
+        assert capture(s,"plan/table",550,460)
+        assert capture(s,"plan/table-end",550,460,true)
+        let full = markdown_fixture("I found references to **Webflow App Preflight** in the engineering history.\n\n### Preflight-related components\n\n${TABLE_EXAMPLE}\n\n### Related infrastructure\n\n- Validator gateway at `/tools`")
+        full.bot.lines[0].body = s.bot.lines[0].body.clone()
+        assert capture(full,"plan/table",1120,740)
+        let scene = ui.Scene.open<Msg>(4096,1120.0,740.0)
+        frame(mut scene,s)
+        let answer = bot_page().child("bot-lines-${s.bot.session}-2").child("reply-2").child("answer")
+        let table = answer.child("item-0")
+        assert scene.rect_of(table.child("row-0")).is_some()
+        assert scene.rect_of(table.child("row-6")).is_some()
+        assert reply_text(s,reply_target(s,s.bot.lines[1])) == .Some(TABLE_EXAMPLE)
+    }
+}
+
+test "table layout keeps completed rows while streaming and preserves malformed final text" {
+    let raw = "| Item | Status |\n|---|---|\n| One | Ready |\n| Two"
+    let blocks = md_blocks(raw,true)
+    assert blocks[0].kind==.Table && blocks[0].cells[2][0]=="Two" && blocks[0].cells[2][1]==""
+    assert md_blocks(raw)[0].kind==.Paragraph && md_blocks(raw)[0].text==raw
+}
+
+test "table layout compact multicolumn stays readable" {
+    provide {ui.WindowHost,std.sys.Host} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let s = markdown_fixture("Name | Status | Owner | Check\n---|---|---|---\nGateway | **Ready** | Canon | `test:routes`\nWorker | Pending | Loupe | Validate")
+        assert capture(s,"plan/table-stack",550,460)
+    }
+}
+
+test "table layout stays stable between stream batches with reduced motion" {
+    let raw = "| Item | Status |\n|---|---|\n| One | Ready |\n| Two"
+    let s = markdown_fixture(raw)
+    s.instant_ink = true
+    s.bot.stage = .Sending
+    let scene = ui.Scene.open<Msg>(4096,1120.0,740.0)
+    frame(mut scene,s)
+    let table = bot_page().child("bot-lines-${s.bot.session}-2").child("reply-2").child("answer").child("item-0")
+    assert scene.rect_of(table.child("row-1")).is_some()
+}

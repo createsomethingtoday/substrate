@@ -1,0 +1,64 @@
+namespace substrate
+
+test "Devour diagnostics is explicit session only and preserves chat content" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for (w,h) in [(550u64,460u64),(1120u64,740u64)] {
+            let s=conversation_sample()
+            let draft=s.bot.draft.clone()
+            let requests=s.bot.requests
+            let scene=ui.Scene.open<Msg>(8192,w.to_f32(),h.to_f32())
+            scene.prefer(.Instant)
+            frame(mut scene,s)
+            event(mut scene,mut s,.Key {key:.Char(112u32),mods:ui.Mods {cmd:true,shift:true}})
+            event(mut scene,mut s,.Commit {text:"Devour"})
+            assert s.palette.rows.len()==1 && s.palette.rows[0].target==.Devour
+            event(mut scene,mut s,.Key {key:.Enter})
+            frame(mut scene,s)
+            let card=ui.key("commands").child("card")
+            let toggle=card.child("control").child("toggle")
+            assert s.palette.open && s.palette.devour && !s.devour.wanted && !s.devour.active
+            assert capture(s,"plan/devour-off",w,h)
+            assert native_label(scene,card.child("control").child("status"))=="Off"
+            event(mut scene,mut s,.Key {key:.Enter,mods:ui.Mods {cmd:true}})
+            assert s.devour.wanted && !s.devour.active
+            assert native_label(scene,card.child("control").child("status"))=="Starting"
+            s.devour.active=true
+            s.devour.delivered=4
+            s.devour.completed=3
+            s.devour.last="completed"
+            scene.invalidate()
+            frame(mut scene,s)
+            assert capture(s,"plan/devour-on",w,h)
+            assert native_label(scene,card.child("control").child("status"))=="On · Idle"
+            assert click(mut scene,mut s,toggle)
+            assert !s.devour.wanted && s.devour.active && s.devour.delivered==4
+            assert native_label(scene,card.child("control").child("status"))=="Stopping"
+            s.devour.active=false
+            s.devour.problem="Devour stopped unexpectedly. Turn it on again to retry."
+            scene.invalidate()
+            frame(mut scene,s)
+            assert native_label(scene,card.child("control").child("status"))=="Needs attention"
+            assert capture(s,"plan/devour-error",w,h)
+            event(mut scene,mut s,.Key {key:.Escape})
+            assert !s.palette.open && !s.devour.wanted
+            assert s.bot.draft==draft && s.bot.requests==requests
+        }
+    }
+}
+
+test "Devour diagnostics errors remain visible and stale controls cannot enable it" {
+    let s=conversation_sample()
+    let cmds=ui.Cmds.new<Msg>()
+    on(mut s,palette_msg(s,.DevourWanted(true)),mut cmds)
+    assert !s.devour.wanted
+    on(mut s,palette_msg(s,.Open),mut cmds)
+    on(mut s,palette_msg(s,.Query("Devour")),mut cmds)
+    on(mut s,palette_msg(s,.Run),mut cmds)
+    let stale=palette_msg(s,.DevourWanted(true))
+    on(mut s,palette_msg(s,.Cancel),mut cmds)
+    on(mut s,stale,mut cmds)
+    assert !s.devour.wanted
+    assert devour_status(DevourPanel {problem:"Local event log unavailable"})=="Needs attention"
+    assert devour_status(DevourPanel {wanted:true,active:true,pending:2})=="On · Delivering"
+}

@@ -1,0 +1,165 @@
+namespace substrate
+
+@derive(Copy, Eq) enum HistoryStage { Closed, Queued, Reading, Ready, Failed, Saving, Restored }
+@derive(Copy, Eq) enum HistoryAction { Sample, Read, Retry, Change, Back, Earlier(u64), Later(u64), Inspect(u64,u64), DetailPage(u64,u64), Restore,
+    Compare, PickResult(u64,u64), Fields(u64,bool), SourcePage(u64,bool),
+    Timeline(u64), Moment(u64,u64,u64),
+    Media(u64), MediaSide(u64,MediaTab,MediaTab),
+    LongOutput(u64), ReadOutput(u64,bool), OutputStep(u64,bool,u64,u64) }
+fn history_start(offset: u64, step: u64) -> u64 { (offset / step) * step }
+
+// Ephemeral. In particular the desktop cannot reload a pending confirmation
+// or re-launch a list request from disk.
+struct HistoryPanel {
+    at: Visit = Visit { space: 0, chat: 0 }
+    token: u64 = 0
+    stage: HistoryStage = .Closed
+    mode: str = "normal"
+    reader: HistoryReader = HistoryReader {}
+    missing: u64 = 0
+    offset: u64 = 0
+    list_key: u64 = 0
+    detail: Option<u64> = .None
+    item_offset: u64 = 0
+    upgrading: bool = false
+    comparison: Option<ResultComparison> = .None
+    upload: Vec<HistoryEntry> = []
+    sent: u64 = 0
+}
+
+fn history_active(s: State) -> bool {
+    let stage = s.history.stage
+    stage == .Queued || stage == .Reading || stage == .Saving
+}
+
+fn close_history(mut s: State) {
+    if s.history.stage == .Closed { return }
+    s.history = HistoryPanel { token: s.history.token + 1 }
+    s.refresh = true
+}
+
+fn fail_history(mut s: State, issue: HistoryIssue) {
+    // An outgoing inspector can still have Back queued. Its controls must
+    // expire before the failed read offers recovery under the same chat.
+    if s.history.comparison.is_some() { s.history.token += 1 }
+    let _ = history_failure(mut s.history.reader,issue)
+    s.history.stage = .Failed
+    s.history.upload.clear()
+    s.history.missing = 0
+    s.history.detail = .None
+    s.history.comparison = .None
+    s.refresh = true
+}
+
+fn queue_history(mut s: State, mode: str = "normal") -> bool {
+    let at = current(s.desk)
+    let c = s.desk.spaces[at.space].chats[at.chat]
+    if s.form.visible || s.review.is_some() || s.log.is_some() || s.vote.is_some() ||
+       !has_thread(c) || active_chat(c) || c.pending > 0 || history_active(s) { return false }
+    s.history = HistoryPanel { at, token: s.history.token+1, stage: .Queued, mode: mode.clone(),
+        reader: HistoryReader { thread: history_thread(c) } }
+    s.refresh = true
+    true
+}
+
+fn history_action(mut s: State, at: Visit, token: u64, action: HistoryAction) {
+    if at != current(s.desk) || token != s.history.token || s.form.visible || s.review.is_some() || s.log.is_some() { return }
+    let phase = s.history.stage
+    if phase == .Closed {
+        if action == .Read { let _ = queue_history(mut s); return }
+        if action != .Sample { return }
+        let c = s.desk.spaces[at.space].chats[at.chat]
+        if c.draft.trim() != "/codex" || active_chat(c) || c.pending != 0 { return }
+        if !open_history_sample(mut s.desk) { s.notice = "Chat limit reached in this workspace."; return }
+        remember(mut s,at)
+        reset_search(mut s)
+        s.page = 0
+        s.dirty = true
+        return
+    }
+    if s.history.at != at { return }
+    if s.history.comparison.is_some() {
+        comparison_action(mut s,at,action)
+        return
+    }
+    if s.history.detail is .Some(index) {
+        // The inspector is read-only. In particular a stale Restore cannot
+        // be accepted until the user returns to the visible list.
+        if action == .Back {
+            s.history.detail = .None
+            s.history.item_offset = 0
+        } else if action is .DetailPage(row,offset) {
+            if row != index || phase != .Ready || index >= s.history.reader.entries.len() { return }
+            let total = s.history.reader.entries[index].middle.len()+2
+            if offset < total && offset % 3 == 0 { s.history.item_offset = offset }
+        }
+        return
+    }
+    if action == .Compare {
+        open_comparison(mut s,at)
+        return
+    }
+    if action == .Back { close_history(mut s); return }
+    if action == .Retry && phase == .Failed { let _ = queue_history(mut s); return }
+    if phase != .Ready { return }
+    let count = s.history.reader.entries.len()
+    if action is .Inspect(i,step) {
+        if (step != 2 && step != 3) || i >= count || s.history.reader.entries[i].middle.is_empty() { return }
+        if history_start(s.history.offset,step) != history_start(i,step) { return }
+        s.history.offset = i
+        s.history.detail = .Some(i)
+        s.history.item_offset = 0
+    } else if action == .Change && s.desk.spaces[at.space].chats[at.chat].archive.is_some() {
+        let _ = queue_history(mut s,"changed")
+    } else if action is .Earlier(step) {
+        if step != 2 && step != 3 { return }
+        let first = history_start(s.history.offset,step)
+        if first >= step { s.history.offset = first - step; s.history.list_key += 1 }
+    } else if action is .Later(step) {
+        if step != 2 && step != 3 { return }
+        let next = history_start(s.history.offset,step) + step
+        if next < count { s.history.offset = next; s.history.list_key += 1 }
+    } else if action == .Restore && s.history.missing > 0 {
+        s.history.stage = .Saving
+    }
+}
+
+fn preview_history(mut s: State) {
+    let at = s.history.at
+    if at != current(s.desk) { close_history(mut s); return }
+    let r = s.history.reader
+    if r.phase != .Done { fail_history(mut s,.Shape); return }
+    let .Some(gap) = history_gap(s.desk.spaces[at.space].chats[at.chat],at,r.thread,r.entries)
+        else { fail_history(mut s,.Changed); return }
+    s.history.stage = .Ready
+    s.history.missing = gap
+    if s.desk.spaces[at.space].chats[at.chat].archive is .Some(a) {
+        s.history.upgrading = a.text_only
+    }
+    s.history.upload.clear()
+    s.refresh = true
+}
+
+// Commit the exact page set only after the operator sees and accepts it.
+// Failed writes retain the old archive in memory and on disk.
+fn apply_history(mut s: State, root: str) needs { std.sys.Fs } {
+    if s.history.stage != .Saving { return }
+    let at = s.history.at
+    if at != current(s.desk) { close_history(mut s); return }
+    let r = s.history.reader
+    let c = s.desk.spaces[at.space].chats[at.chat]
+    let .Some(gap) = history_gap(c,at,r.thread,r.entries) else { fail_history(mut s,.Changed); return }
+    if r.phase != .Done || gap == 0 || gap != s.history.missing { fail_history(mut s,.Changed); return }
+    let next = s.desk.clone()
+    let a = Archive { thread: r.thread.clone() }
+    for i in 0..ARCHIVE_COUNT { a.entries.push(r.entries[i].clone()) }
+    next.spaces[at.space].chats[at.chat].archive = .Some(move a)
+    if !valid_desk(next) { fail_history(mut s,.Changed); return }
+    if s.local && !save_desk(next,root) { fail_history(mut s,.Storage); return }
+    s.desk = move next
+    s.save_failed = false
+    s.dirty = false
+    s.history.stage = .Restored
+    s.page = 0
+    s.refresh = true
+}

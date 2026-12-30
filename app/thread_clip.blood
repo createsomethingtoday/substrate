@@ -1,0 +1,105 @@
+namespace substrate
+
+// The clipboard carries a local reference. Only the latest snapshot resolves.
+struct ThreadClip {data:str="",origin:str="",reftext:str="",title:str=""}
+
+fn valid_clip_target(s:State,t:ReplyTarget) -> bool {
+    if !t.bot || !bot_visible(s) || current(s.desk)!=t.visit || t.stamp!=s.service_token || s.bot.leaving || s.aside.shown || s.compact.open {return false}
+    if t.kind==.Thread {
+        return !s.bot.lines.is_empty() && s.bot.lines[s.bot.lines.len()-1].id==t.id && reply_text(s,t).is_some()
+    }
+    for l in s.bot.lines {if l.id==t.id && l.author.is_empty() {return true}}
+    false
+}
+
+fn prepare_clip(mut s:State,t:ReplyTarget) -> Option<str> {
+    if t.kind==.Copy {return reply_text(s,t)}
+    if !valid_clip_target(s,t) {return .None}
+    if t.kind==.Prompt {
+        for l in s.bot.lines {if l.id==t.id {return .Some(l.body.clone())}}
+        return .None
+    }
+    let lines:Vec<FleetResumeLine>=[]
+    for l in s.bot.lines {lines.push(FleetResumeLine {author:l.author.clone(),body:l.body.clone()})}
+    let data=std.json.encode(lines)
+    if !fleet_resume_valid(data) || !fleet_resume_fits(data) {
+        s.bot.clip_note="Thread too large or incomplete. Copy individual messages instead."
+        s.refresh=true
+        return .None
+    }
+    let origin=session_label(s,s.bot)
+    let title="${origin} · ${lines.len()} messages"
+    let token="[Substrate thread ${output_digest(data)}]"
+    s.thread_clip=ThreadClip {data,origin,reftext:token.clone(),title}
+    .Some(token)
+}
+
+fn thread_paste(mut s:State,value:str) -> bool {
+    s.bot.clip_note=""
+    let clip=s.thread_clip
+    if !value.contains("[Substrate thread ") {return false}
+    let parts=value.split("[Substrate thread ")
+    if parts.len()!=2 {return false}
+    let tail=parts[1].split("]")
+    if tail.len()<2 || !sub_digest(tail[0]) {return false}
+    let token="[Substrate thread ${tail[0]}]"
+    if token!=clip.reftext {s.bot.clip_note="Thread unavailable. Copy it again in this window.";return true}
+    if value!=token && value.replace(token,"")!=s.bot.draft {s.bot.clip_note="Paste the thread separately from your message.";return true}
+    if !s.fleet_session || !fleet_route(s.bot) || quick_chat(s.bot) || (s.bot.stage!=.Ready && s.bot.stage!=.Completed) ||
+        (s.bot.requests==0 && s.bot.fleet_context is .Some(c) && !c.history.is_empty()) {
+        s.bot.clip_note="Paste into a ready Codex chat after any saved history is sent."
+        return true
+    }
+    if !s.bot.attachment.data.is_empty() {s.bot.clip_note="Remove the attached thread first.";return true}
+    s.bot.missing_thread=false
+    s.bot.attachment=clip.clone()
+    s.bot.inspecting=false
+    s.bot.oversized=false
+    true
+}
+
+fn thread_brief(b:BotChat,pin:str) -> TaskBrief {
+    let brief=TaskBrief {original:b.draft.clone(),source_pin:pin.clone()}
+    if !b.attachment.data.is_empty() {brief.project_context.push(output_digest(b.attachment.data))}
+    move brief
+}
+
+fn clip_origin_index(s:State,origin:str) -> Option<u64> {
+    if origin.is_empty() {return .None}
+    for i in 0..std.num.min(s.fleet.len(),s.desk.spaces.len()) {
+        let name = s.fleet[i].name
+        if origin == name || origin.starts_with("${name} ") {return .Some(i)}
+    }
+    .None
+}
+
+fn thread_chip(s:State,mut v:ui.View<Msg>,b:BotChat,at:Visit,stamp:u64,settle:f32 = 1.0) {
+    if !b.clip_note.is_empty() {
+        v.row("clip-note-row",ui.Box {w:.Fill,justify:.End,pad:ui.Insets.xy(2.0,0.0)}) {mut v =>
+            v.row("pill",ui.Box {pad:ui.Insets.xy(7.0,2.0),style:v.style(ui.Style {bg:.Some(rgb(CHROME)),radius:5.0,border_w:1.0,border:.Some(rgb(0xe4e4e7))})}) {mut v =>
+                v.text("clip-note",b.clip_note,label_style(mut v,11.0,MUTED,true))
+            }
+        }
+    }
+    if b.missing_thread {
+        v.row("missing",ui.Box {align:.Center,gap:6.0}) {mut v =>
+            v.text_box("warning","Reattach the missing thread or continue without it.",.Fill,.Hug,label_style(mut v,12.5,ALERT,false))
+            v.button_styled("dismiss","Remove",action_style(mut v,CHROME,INK,12.5,true),.Bot(at,stamp,.PickContext(b.picker_epoch,.Dismiss)))
+        }
+    }
+    if b.attachment.data.is_empty() {return}
+    let lift = (1.0-std.num.clamp(settle,0.0,1.0))*3.0
+    let pill = v.style(ui.Style {bg:.Some(motion_mix(0xdbeafe,CHROME,settle)),hover_bg:.Some(rgb(WASH)),
+        pressed_bg:.Some(rgb(ACTIVE)),color:.Some(rgb(LINK)),font:font(13.0,true),radius:7.0,pad:ui.Insets.xy(10.0,6.0)})
+    v.row("attached-thread",ui.Box {align:.Center,gap:6.0}) {mut v =>
+        v.row("portrait",ui.Box {w:.Fixed(22.0),h:.Fixed(26.0),pad:ui.Insets {top:lift}}) {mut v =>
+            v.decorative()
+            if clip_origin_index(s,b.attachment.origin) is .Some(idx) {fleet_face(s,mut v,idx,22.0)}
+            else {chat_badge(mut v,22.0)}
+        }
+        let title=fit(mut v,b.attachment.title,165.0,13.0,true)
+        v.button_styled("review",if b.inspecting {"Hide thread"} else {"Review · ${title}"},pill,.Bot(at,stamp,.InspectThread))
+        v.space()
+        icon_button(mut v,"remove","Remove thread","xmark",26.0,false,.Bot(at,stamp,.RemoveThread))
+    }
+}

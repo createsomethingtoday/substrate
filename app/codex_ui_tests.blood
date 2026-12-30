@@ -1,0 +1,52 @@
+namespace substrate
+
+test "the Codex composer exposes offline scenarios at minimum width and preserves drafts" {
+    let s = State { desk: new_desk() }
+    new_chat(mut s.desk)
+    let scene = ui.Scene.open<Msg>(1024, 550.0, 460.0)
+    frame(mut scene, s)
+    let composer = ui.key("root").child("workspace").child("page").child("composer")
+    assert click(mut scene, mut s, composer.child("controls").child("codex"))
+    let examples = composer.child("codex-examples")
+    let end = 0.0f32
+    for key in ["text", "request", "retry", "limit", "slow"] {
+        let .Some(rect) = scene.rect_of(examples.child(key)) else { assert false; return }
+        assert rect.x > end && rect.x + rect.w < 547.0 && rect.y + rect.h < 410.0
+        end = rect.x + rect.w
+    }
+    assert click(mut scene, mut s, examples.child("request"))
+    assert scene.focused() == composer_id(current(s.desk))
+    let expected = "/codex task Review the launch checklist"
+    assert s.desk.spaces[0].chats[2].draft == expected
+    assert live_count(s.desk) == 0 && s.desk.items.is_empty()
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s, .Example("/run fail"), mut cmds)
+    assert s.desk.spaces[0].chats[2].draft == expected
+    event(mut scene, mut s, .Key { key: .Enter })
+    assert running(s.desk.spaces[0].chats[2])
+    assert s.desk.spaces[0].chats[2].turns[0].provider == .Codex
+    event(mut scene, mut s, .Key { key: .Char(46u32), mods: ui.Mods { cmd: true } })
+    assert s.desk.spaces[0].chats[2].turns[0].events[1].kind == .StopRequest
+    assert scene.rect_of(composer.child("controls").child("stop-run_0_2_1")).is_none()
+    assert s.desk.items.is_empty()
+}
+
+test "Escape clears search first and cancels only the visible turn when composing" {
+    let s = State { desk: new_desk() }
+    new_chat(mut s.desk)
+    assert start_turn(mut s.desk, "slow Hold", .Codex) == .Started
+    let scene = ui.Scene.open<Msg>(1024, 550.0, 460.0)
+    frame(mut scene, s)
+    event(mut scene, mut s, .Key { key: .Char(102u32), mods: ui.Mods { cmd: true } })
+    event(mut scene, mut s, .Commit { text: "Kata" })
+    assert !s.query.is_empty()
+    event(mut scene, mut s, .Key { key: .Escape })
+    assert s.query.is_empty() && s.desk.spaces[0].chats[2].turns[0].events.len() == 1
+    assert click(mut scene, mut s, composer_id(current(s.desk)))
+    event(mut scene, mut s, .Commit { text: "Keep my draft" })
+    event(mut scene, mut s, .Key { key: .Escape })
+    let c = s.desk.spaces[0].chats[2]
+    assert c.draft == "Keep my draft"
+    assert c.turns[0].events.len() == 2 && c.turns[0].events[1].kind == .StopRequest
+    assert valid_desk(s.desk)
+}

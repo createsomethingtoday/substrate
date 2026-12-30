@@ -1,0 +1,51 @@
+namespace substrate
+
+// Local activation is a distinct consent step. No provider action is bound here.
+fn activation_view(s: State, mut v: ui.View<Msg>) {
+    let small = v.width() < 680.0 || v.height() < 540.0
+    let pad = if small { 16.0 } else { 32.0 }
+    let body = label_style(mut v,14.0,BODY,false)
+    let quiet = label_style(mut v,12.5,MUTED,false)
+    let heading = label_style(mut v,if small { 22.0 } else { 28.0 },INK,true)
+    let label = label_style(mut v,14.0,INK,true)
+    let primary = bot_primary(mut v)
+    let secondary = action_style(mut v,WASH,INK,13.0,true)
+    v.key(.Escape,ui.Mods {},.Quit)
+    v.key(.Char(113u32),ui.Mods {cmd:true},.Quit)
+    v.col("activation-review",ui.Box {w:.Fill,h:.Fill,pad:ui.Insets.xy(pad,pad),gap:12.0,
+        style:surface(mut v,PAPER,0.0)}) { mut v =>
+        v.text("eyebrow","Substrate   /   Local activation",quiet)
+        v.text_box("title","Review before activating",.Fill,.Hug,heading)
+        v.text_box("summary","This saves a local bot on this Mac. No account will connect.",.Fill,.Hug,body)
+        separator(mut v,"rule",false)
+        v.scroll("details",ui.Box {w:.Fill,h:.Fill,gap:10.0}) { mut v =>
+            if s.activation is .Some(bot) {
+                v.text("name-label","Bot name",quiet)
+                v.text_box("name",bot.name,.Fill,.Hug,label)
+                v.text("role-label","Full role",label)
+                v.text_box("role",bot.role,.Fill,.Hug,body)
+                v.text("digest-label","Package SHA-256",label)
+                v.text_box("digest",bot.hash,.Fill,.Hug,quiet)
+            } else {
+                v.text_box("missing","No staged bot is available. Close this review and stage a bot again.",.Fill,.Hug,body)
+            }
+        }
+        v.text_box("provider","Choose Check sign-in to connect to Codex on this Mac. Start chat shares the role with OpenAI.",.Fill,.Hug,body)
+        v.text_box("boundaries","Skills, memory, schedules and connectors are off. No private history is imported or shared.",.Fill,.Hug,quiet)
+        if !s.notice.is_empty() {
+            v.text_box("error",s.notice,.Fill,.Hug,label_style(mut v,12.5,ALERT,true))
+        }
+        v.row("actions",ui.Box {align:.Center,gap:10.0}) { mut v =>
+            // Cancel is first in keyboard order; Return alone never grants consent.
+            v.button_styled("cancel",if s.activation.is_some() { "Cancel" } else { "Close" },secondary,.Quit)
+            v.describe(0u8,"Close without activating this bot (Escape)")
+            v.space()
+            if s.activation_pending {
+                v.text("pending","Activating locally…",quiet)
+            } else if s.activation.is_some() {
+                v.button_styled("activate","Activate locally",primary,.ActivateBot)
+                v.describe(0u8,"Activate only the reviewed local bot. This does not connect to Codex or send a message.")
+            }
+        }
+    }
+}

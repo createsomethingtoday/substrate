@@ -1,0 +1,68 @@
+namespace substrate
+
+test "devour team stall threshold recovery and single terminal outcome" {
+    let d=DevourTeam {id:1,changed:10,emitted:10}
+    assert devour_team_observe(mut d,30_000_000_009,.Connecting,0,0)==.None
+    assert devour_team_observe(mut d,30_000_000_010,.Connecting,0,0)==.Some(.Stalled)
+    assert devour_team_observe(mut d,60_000_000_010,.Connecting,0,0)==.None
+    assert devour_team_observe(mut d,60_000_000_011,.Sending,1,20)==.Some(.Resumed)
+    assert !d.stalled
+    assert devour_team_observe(mut d,60_000_000_012,.Completed,1,20)==.Some(.Completed)
+    assert devour_team_observe(mut d,90_000_000_012,.Completed,1,20)==.None
+}
+
+test "devour team progress is rate limited and activity resets stall timer" {
+    let d=DevourTeam {id:2,changed:1,emitted:1}
+    assert devour_team_observe(mut d,100,.Sending,1,1)==.None
+    assert d.changed==100
+    assert devour_team_observe(mut d,1_000_000_001,.Sending,2,2)==.Some(.Progress)
+    assert devour_team_observe(mut d,1_000_000_002,.Sending,3,3)==.None
+    assert devour_team_observe(mut d,31_000_000_001,.Sending,3,3)==.None
+    assert devour_team_observe(mut d,31_000_000_002,.Sending,3,3)==.Some(.Stalled)
+}
+
+test "devour team disabled tracker terminal failure cancellation and clock regression" {
+    let off=DevourTeam {}
+    assert devour_team_observe(mut off,90_000_000_000,.Sending,1,10)==.None
+    let failed=DevourTeam {id:3,changed:100}
+    assert devour_team_observe(mut failed,10,.Sending,0,0)==.None
+    assert devour_team_observe(mut failed,20,.Failed,0,0)==.Some(.Failed)
+    let cancelled=DevourTeam {id:4}
+    assert devour_team_observe(mut cancelled,20,.Cancelled,0,0)==.Some(.Cancelled)
+}
+
+test "devour team synthetic lifecycle emits through actual adapter only on explicit opt in" {
+    provide {std.sys.Host} {
+        if std.sys.Env.var("SUBSTRATE_DEVOUR_TEST")!=.Some("1") {return}
+        assert devour_enabled()
+        let d=DevourTeam {}
+        devour_team_start(mut d)
+        assert d.id>0
+        devour_team_launch(mut d,true)
+        d.emitted=std.sys.Clock.now()-1_000_000_001
+        devour_team_poll(mut d,BotChat {stage:.Sending,revision:1})
+        // Controlled monotonic timestamps exercise stall and recovery without sleeping.
+        d.changed=std.sys.Clock.now()-30_000_000_001
+        devour_team_poll(mut d,BotChat {stage:.Sending,revision:1})
+        assert d.stalled
+        devour_team_poll(mut d,BotChat {stage:.Sending,revision:2})
+        assert !d.stalled
+        devour_team_poll(mut d,BotChat {stage:.Completed,revision:1})
+        assert d.terminal
+        let failed=DevourTeam {}
+        devour_team_start(mut failed,d.id)
+        assert failed.id>d.id
+        devour_team_launch(mut failed,false)
+        assert failed.terminal
+        let worker_failed=DevourTeam {}
+        devour_team_start(mut worker_failed,failed.id)
+        devour_team_launch(mut worker_failed,true)
+        devour_team_poll(mut worker_failed,BotChat {stage:.Failed})
+        assert worker_failed.terminal
+        let cancelled=DevourTeam {}
+        devour_team_start(mut cancelled,worker_failed.id)
+        devour_team_launch(mut cancelled,true)
+        devour_team_cancel(mut cancelled)
+        assert cancelled.terminal
+    }
+}

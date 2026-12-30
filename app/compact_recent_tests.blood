@@ -1,0 +1,75 @@
+namespace substrate
+
+test "context budget recent native selection stays local and editable" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let s = compact_fixture()
+        s.bot.lines[3].body = std.text.repeat("界",3000)
+        compact_event(mut s,.Open)
+        let scene = ui.Scene.open<Msg>(4096,550.0,460.0)
+        frame(mut scene,s)
+        let root = ui.key("compact")
+        assert capture(s,"plan/cook-recent-empty",550,460)
+        assert click(mut scene,mut s,root.child("top").child("recent"))
+        assert s.compact.pairs == 1 && s.compact.chosen[2] && !s.compact.chosen[0]
+        assert scene.focused() == root.child("actions").child("reset")
+        assert s.compact.chat.stage == .Closed && s.bot.requests == 3 && !s.compact.note.is_empty()
+        assert capture(s,"plan/cook-recent-selected",550,460)
+        assert capture(s,"plan/cook-recent-selected",910,600)
+        assert click(mut scene,mut s,root.child("actions").child("reset"))
+        assert s.compact.pairs == 0 && s.compact.bytes == 0
+        assert scene.focused() == root.child("top").child("recent")
+        event(mut scene,mut s,.Key {key:.Escape})
+        assert !s.compact.open && s.bot.draft == "Show me the next step."
+    }
+}
+
+test "context budget recent exact encoded fit overflow and manual override" {
+    let s = compact_fixture()
+    s.bot.lines[5].body = "東京\n\"x\""
+    compact_event(mut s,.Open)
+    let room = CARRY_LIMIT-s.compact.sizes[2]
+    compact_event(mut s,.Cancel)
+    s.bot.lines[5].body.push(std.text.repeat("a",room))
+    compact_event(mut s,.Open)
+    compact_event(mut s,.Recent)
+    assert s.compact.pairs == 1 && s.compact.chosen[2] && s.compact.bytes == CARRY_LIMIT
+    let .Some(raw) = compact_history(s.compact) else {assert false;return}
+    assert raw.len() == CARRY_LIMIT
+    compact_event(mut s,.Cancel)
+    s.bot.lines[5].body.push("x")
+    compact_event(mut s,.Open)
+    compact_event(mut s,.Recent)
+    assert s.compact.pairs == 0 && s.compact.bytes == 0 && s.compact.note.contains("latest")
+    compact_event(mut s,.Toggle(0))
+    compact_event(mut s,.Recent)
+    assert s.compact.chosen[0] && s.compact.pairs == 1 && s.compact.note.is_empty()
+}
+
+test "context budget recent full chat reserves a reply and preserves chronology" {
+    let s = compact_fixture()
+    for i in 3..32u64 {history_meter_turn(mut s,0)}
+    compact_event(mut s,.Open)
+    compact_event(mut s,.Recent)
+    assert s.compact.pairs == 31 && !s.compact.chosen[0] && s.compact.chosen[31]
+    assert s.compact.note.contains("new reply")
+    let .Some(raw) = compact_history(s.compact) else {assert false;return}
+    assert raw.len() == s.compact.bytes && compact_lines(s.compact)[0].body == s.bot.lines[2].body
+}
+
+test "context budget recent saved branch keeps maximal suffix without touching original" {
+    let s = fleet_picker_fixture()
+    let c = fleet_resume_example()
+    let key = "fleet/kata"
+    s.fleet_tab = 6
+    s.memory = FleetMemory {archive:FleetArchive {chats:[c.clone()]},owner:key.clone(),selected:c.id.clone()}
+    compact_event(mut s,.Saved(key.clone(),c.id.clone()))
+    compact_event(mut s,.Recent)
+    let n = s.compact.pairs
+    assert n > 1 && n < 16 && s.compact.bytes <= CARRY_LIMIT
+    assert s.compact.bytes+s.compact.sizes[15-n]-1 > CARRY_LIMIT
+    compact_event(mut s,.Stage)
+    assert s.memory.fork_from == c.id && s.memory.prior.len() == 2*n
+    assert s.memory.prior[0].body == c.lines[32-2*n].body && s.memory.prior[2*n-1].body == c.lines[31].body
+    assert std.json.encode(s.memory.archive.chats[0]) == std.json.encode(c)
+}

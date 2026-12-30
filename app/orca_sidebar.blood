@@ -1,0 +1,352 @@
+namespace substrate
+
+const SIDEBAR_MAX_PINS:u64 = 24
+const NEEDS_YOU_BG:u32 = 0xfff1e2
+const NEEDS_YOU_FG:u32 = 0xb84a0b
+
+@derive(Eq, std.Json)
+struct SidebarPrefsFile {
+    revision:u64 = 0
+    unified_sidebar:bool = false
+    pinned_collapsed:bool = false
+    pinned_bots:Vec<str> = []
+    inbox_default_unread:bool = true
+    inbox_initialized:bool = false
+}
+
+enum SidebarPrefOp {
+    ToggleUnified, TogglePinnedCollapsed, PinBot(str), UnpinBot(str), MovePinUp(str), MovePinDown(str),
+    OpenQuickStart, CloseQuickStart, QuickStartDraft(str), QuickStartPickBot(u64), RememberInboxFilter(InboxFilter)
+}
+
+struct OrcaSidebarState {
+    prefs:SidebarPrefsFile = SidebarPrefsFile {}
+    loaded:bool = false
+    load_failed:bool = false
+    dirty:bool = false
+    save_failed:bool = false
+    quick_start_open:bool = false
+    quick_start_epoch:u64 = 0
+    quick_start_draft:str = ""
+    quick_start_bot:u64 = 0
+    quick_start_error:str = ""
+    quick_start_origin:Option<u64> = .None
+    inbox_sticky_session:Option<u64> = .None
+}
+
+fn bot_is_pinned(prefs:SidebarPrefsFile,bot_id:str) -> bool {
+    prefs.pinned_bots.contains(bot_id)
+}
+
+fn sidebar_pin_index(prefs:SidebarPrefsFile,id:str) -> Option<u64> {
+    for i in 0..prefs.pinned_bots.len() {
+        if prefs.pinned_bots[i] == id {return .Some(i)}
+    }
+    .None
+}
+
+// Only durable changes schedule a write. Quick Start never dispatches a turn.
+fn sidebar_apply_pref(mut st:OrcaSidebarState,op:SidebarPrefOp) {
+    match op {
+        .ToggleUnified => {st.prefs.unified_sidebar = !st.prefs.unified_sidebar}
+        .TogglePinnedCollapsed => {st.prefs.pinned_collapsed = !st.prefs.pinned_collapsed}
+        .PinBot(id) => {
+            if !inv_leaf(id) || st.prefs.pinned_bots.len() >= SIDEBAR_MAX_PINS || bot_is_pinned(st.prefs,id) {return}
+            st.prefs.pinned_bots.push(id.clone())
+        }
+        .UnpinBot(id) => {
+            let .Some(i) = sidebar_pin_index(st.prefs,id) else {return}
+            let _ = try st.prefs.pinned_bots.remove(i)
+        }
+        .MovePinUp(id) => {
+            let .Some(i) = sidebar_pin_index(st.prefs,id) else {return}
+            if i == 0 {return}
+            st.prefs.pinned_bots.swap(i-1,i)
+        }
+        .MovePinDown(id) => {
+            let .Some(i) = sidebar_pin_index(st.prefs,id) else {return}
+            if i+1 >= st.prefs.pinned_bots.len() {return}
+            st.prefs.pinned_bots.swap(i,i+1)
+        }
+        .RememberInboxFilter(f) => {
+            st.inbox_sticky_session = .None
+            if f != .Unread && f != .All {return}
+            let unread = f == .Unread
+            if st.prefs.inbox_initialized && st.prefs.inbox_default_unread == unread {return}
+            st.prefs.inbox_initialized = true
+            st.prefs.inbox_default_unread = unread
+        }
+        .OpenQuickStart => {
+            if !st.quick_start_open {
+                st.quick_start_open = true
+                st.quick_start_epoch += 1
+                st.quick_start_error = ""
+            }
+            return
+        }
+        .CloseQuickStart => {
+            if st.quick_start_open {st.quick_start_epoch += 1}
+            st.quick_start_open = false
+            st.quick_start_draft = ""
+            st.quick_start_bot = 0
+            st.quick_start_error = ""
+            st.quick_start_origin = .None
+            return
+        }
+        .QuickStartDraft(draft) => {
+            if !st.quick_start_open {return}
+            st.quick_start_draft = draft.clone()
+            st.quick_start_error = ""
+            return
+        }
+        .QuickStartPickBot(i) => {
+            if !st.quick_start_open {return}
+            st.quick_start_bot = i
+            st.quick_start_error = ""
+            return
+        }
+    }
+    st.dirty = true
+    if st.loaded && !st.load_failed {st.save_failed = false}
+}
+
+fn sidebar_matches_name(name:str,needle:str) -> bool {
+    needle.is_empty() || std.text.ascii_lower_str(name).contains(needle)
+}
+
+// Preserve original fleet indices even when the display order changes.
+fn sidebar_ordered_bots(fleet:Vec<FleetBot>,prefs:SidebarPrefsFile,query:str) -> (Vec<u64>,Vec<u64>) {
+    let needle = std.text.ascii_lower_str(query.trim())
+    let pinned:Vec<u64> = []
+    let regular:Vec<u64> = []
+    let seen = Set.new<str>()
+    for id in prefs.pinned_bots {
+        if seen.contains(id) {continue}
+        for i in 0..fleet.len() {
+            if fleet[i].id != id {continue}
+            seen.insert(id.clone())
+            if sidebar_matches_name(fleet[i].name,needle) {pinned.push(i)}
+            break
+        }
+    }
+    for i in 0..fleet.len() {
+        if seen.contains(fleet[i].id) {continue}
+        seen.insert(fleet[i].id.clone())
+        if sidebar_matches_name(fleet[i].name,needle) {regular.push(i)}
+    }
+    (move pinned,move regular)
+}
+
+// Partition an already-filtered match list (preserving local-role search and
+// newest-first ordering) into pinned (in pin order) and regular indices.
+fn sidebar_ordered_bots_from(fleet:Vec<FleetBot>,matches:Vec<u64>,prefs:SidebarPrefsFile) -> (Vec<u64>,Vec<u64>) {
+    let pinned:Vec<u64> = []
+    let regular:Vec<u64> = []
+    let seen = Set.new<u64>()
+    for id in prefs.pinned_bots {
+        for idx in matches {
+            if idx < fleet.len() && fleet[idx].id == id && !seen.contains(idx) {
+                seen.insert(idx)
+                pinned.push(idx)
+                break
+            }
+        }
+    }
+    for idx in matches {
+        if idx < fleet.len() && !seen.contains(idx) {
+            seen.insert(idx)
+            regular.push(idx)
+        }
+    }
+    (move pinned,move regular)
+}
+
+fn pinned_visible_count(fleet:Vec<FleetBot>,prefs:SidebarPrefsFile) -> u64 {
+    let (pinned,_) = sidebar_ordered_bots(fleet,prefs,"")
+    pinned.len()
+}
+
+fn sidebar_active_attention(s:State) -> bool {
+    (!s.bot.auto_working && !s.bot.read_request.is_empty()) || s.memory.failed ||
+        s.bot.stage == .Failed || s.bot.stage == .Cancelled
+}
+
+fn bot_needs_you_count(s:State,bot_index:u64) -> u64 {
+    if bot_index >= s.fleet.len() {return 0}
+    let count = 0u64
+    if s.fleet_session && s.bot.at is .Some(at) && at.space == bot_index && sidebar_active_attention(s) {count += 1}
+    for t in s.parked {
+        if t.bot.at is .Some(at) && at.space == bot_index && inbox_group(t) == .Attention {count += 1}
+    }
+    for item in s.automations.attention.items {
+        if item.bot_id == s.fleet[bot_index].id {count += 1}
+    }
+    count
+}
+
+fn sidebar_unread_count(s:State,bot_index:u64) -> u64 {
+    if bot_index >= s.fleet.len() {return 0}
+    let count = 0u64
+    for t in s.parked {
+        if t.unread && t.bot.at is .Some(at) && at.space == bot_index {count += 1}
+    }
+    count
+}
+
+@derive(Copy,Eq)
+enum UnifiedRowKind { PinnedBot(u64), ActiveThread(u64), Bot(u64) }
+
+struct UnifiedRow {
+    kind:UnifiedRowKind
+    title:str
+    subtitle:str
+    needs_you:u64 = 0
+    unread:bool = false
+    active:bool = false
+}
+
+fn sidebar_bot_row(s:State,i:u64,pinned:bool) -> UnifiedRow {
+    let kind = if pinned {UnifiedRowKind.PinnedBot(i)} else {UnifiedRowKind.Bot(i)}
+    let (_,status) = rail_session(s,i)
+    let subtitle = if s.fleet[i].paused {"Paused"} else {status.clone()}
+    UnifiedRow {kind,title:s.fleet[i].name.clone(),subtitle:move subtitle,
+        needs_you:bot_needs_you_count(s,i),unread:sidebar_unread_count(s,i)>0,
+        active:!s.fleet_session && !s.totals.open && s.desk.active == i}
+}
+
+// Thread targets are session IDs, bot targets are fleet indices. Never expose
+// the draft or transcript in the projection, even for same-bot conversations.
+fn unified_sidebar_rows(s:State,prefs:SidebarPrefsFile,query:str) -> Vec<UnifiedRow> {
+    let rows:Vec<UnifiedRow> = []
+    let needle = std.text.ascii_lower_str(query.trim())
+    let sessions:Vec<u64> = []
+    if s.fleet_session && s.bot.session != 0 {
+        let title = session_label(s,s.bot)
+        sessions.push(s.bot.session)
+        if sidebar_matches_name(title,needle) {
+            let attention = sidebar_active_attention(s)
+            let status = if attention {"Needs you"} else if s.bot.stage == .Sending {"Working"} else {"Current chat"}
+            rows.push(UnifiedRow {kind:.ActiveThread(s.bot.session),title:move title,subtitle:move status,
+                needs_you:if attention {1u64} else {0u64},active:true})
+        }
+    }
+    for t in s.parked {
+        if t.bot.session == 0 || sessions.contains(t.bot.session) {continue}
+        sessions.push(t.bot.session)
+        let title = session_label(s,t.bot)
+        if !sidebar_matches_name(title,needle) {continue}
+        let status = tab_activity(t)
+        rows.push(UnifiedRow {kind:.ActiveThread(t.bot.session),title:move title,
+            subtitle:if status.is_empty() {"Open chat"} else {status.clone()},
+            needs_you:if inbox_group(t) == .Attention {1u64} else {0u64},unread:t.unread})
+    }
+    let (pinned,regular) = sidebar_ordered_bots(s.fleet,prefs,query)
+    if !prefs.pinned_collapsed {
+        for i in pinned {rows.push(sidebar_bot_row(s,i,true))}
+    }
+    for i in regular {rows.push(sidebar_bot_row(s,i,false))}
+    move rows
+}
+
+// The caller may stage a ready draft in chat setup. Send remains an explicit action.
+fn quick_start_ready(draft:str,bot_index:u64,fleet:Vec<FleetBot>) -> bool {
+    bot_index < fleet.len() && draft.len() <= MAX_INPUT && !draft.trim().is_empty() &&
+        task_text_shareable(draft) && fleet_role_available(fleet[bot_index])
+}
+
+fn quick_start_reason(draft:str,bot_index:u64,fleet:Vec<FleetBot>) -> str {
+    if bot_index >= fleet.len() || !fleet_role_available(fleet[bot_index]) {return "Choose an available bot."}
+    if draft.trim().is_empty() {return "Write an opening message to stage."}
+    if draft.len() > MAX_INPUT {return "Keep the message under 4,096 bytes."}
+    if !task_text_shareable(draft) {return "Remove credentials or secret-bearing links before staging."}
+    ""
+}
+
+fn inbox_initial_filter(prefs:SidebarPrefsFile,unread_total:u64,attention_total:u64 = 0) -> InboxFilter {
+    if attention_total > 0 {return .Attention}
+    let unread = if prefs.inbox_initialized {prefs.inbox_default_unread} else {unread_total > 0}
+    if unread {.Unread} else {.All}
+}
+
+fn inbox_row_visible_sticky(t:ParkedChat,filter:InboxFilter,sticky_session:Option<u64>) -> bool {
+    inbox_matches(t,filter) || (filter == .Unread && sticky_session == .Some(t.bot.session))
+}
+
+// The caller supplies STORE_DIR. A missing file is a fresh profile. A malformed
+// or redirected file must never be replaced by defaults.
+const SIDEBAR_PREFS_LEAF:str = "orca-sidebar-v1.json"
+const SIDEBAR_PREFS_BYTES:u64 = 8192
+
+fn sidebar_prefs_valid(file:SidebarPrefsFile) -> bool {
+    if file.pinned_bots.len() > SIDEBAR_MAX_PINS {return false}
+    let seen:Vec<str> = []
+    for id in file.pinned_bots {
+        if !inv_leaf(id) || seen.contains(id) {return false}
+        seen.push(id.clone())
+    }
+    true
+}
+
+fn sidebar_prefs_load(root:str) -> Option<SidebarPrefsFile> needs {std.sys.Fs} {
+    try {
+        if !std.sys.Fs.exists(root)? {
+            let linked = try {let _ = std.sys.Fs.lstat(root)?;true} catch {_ => false}
+            if linked {return .None}
+            return .Some(SidebarPrefsFile {})
+        }
+        if !archive_directory(root) {return .None}
+        let leaf_state = store_leaf_state(root,SIDEBAR_PREFS_LEAF)
+        if leaf_state < 0 {return .None}
+        if leaf_state == 0 {return .Some(SidebarPrefsFile {})}
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow("${root}/${SIDEBAR_PREFS_LEAF}",SIDEBAR_PREFS_BYTES)?
+        let raw = bytes.to_str()?
+        let file = std.json.decode<SidebarPrefsFile>(raw)?
+        if file.revision == 0 || !sidebar_prefs_valid(file) || raw != "${std.json.encode(file)}\n" {return .None}
+        .Some(move file)
+    } catch {_ => .None}
+}
+
+// Compare the previous revision under the writer lock. Accept exactly one step.
+fn sidebar_prefs_save(root:str,old_rev:u64,next:SidebarPrefsFile) -> bool needs {std.sys.Fs} {
+    if old_rev == 18446744073709551615u64 || next.revision != old_rev+1 || !sidebar_prefs_valid(next) {return false}
+    let raw = "${std.json.encode(next)}\n"
+    if raw.len() > SIDEBAR_PREFS_BYTES {return false}
+    try {
+        if !std.sys.Fs.exists(root)? {std.sys.Fs.create_dir_mode(root,448u32)?}
+        if !archive_directory(root) {return false}
+        let lock = "${root}/${SIDEBAR_PREFS_LEAF}.lock"
+        std.sys.Fs.create_dir_mode(lock,448u32)?
+        defer {let _ = try std.sys.Fs.remove_tree(lock)}
+        let .Some(current) = sidebar_prefs_load(root) else {return false}
+        if current.revision != old_rev {return false}
+        std.sys.Fs.write_atomic("${root}/${SIDEBAR_PREFS_LEAF}",std.bytes.of_str(raw))?
+        sidebar_prefs_load(root) == .Some(next.clone())
+    } catch {_ => false}
+}
+
+fn sidebar_prefs_restore(mut st:OrcaSidebarState,root:str) needs {std.sys.Fs} {
+    if st.loaded {return}
+    let .Some(file) = sidebar_prefs_load(root) else {
+        st.loaded = false
+        st.load_failed = true
+        st.save_failed = true
+        return
+    }
+    st.prefs = move file
+    st.loaded = true
+    st.load_failed = false
+    st.dirty = false
+    st.save_failed = false
+}
+
+fn sidebar_prefs_commit(mut st:OrcaSidebarState,root:str) needs {std.sys.Fs} {
+    if !st.dirty {return}
+    st.save_failed = true
+    if !st.loaded || st.prefs.revision == 18446744073709551615u64 {return}
+    let next = st.prefs.clone()
+    next.revision += 1
+    if !sidebar_prefs_save(root,st.prefs.revision,next) {return}
+    st.prefs = move next
+    st.dirty = false
+    st.save_failed = false
+}

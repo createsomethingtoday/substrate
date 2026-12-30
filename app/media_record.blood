@@ -1,0 +1,112 @@
+namespace substrate
+
+// No URL, path, binary data, raw JSON or execution capability can live in
+// this view. Keep the tag even when the plain transcript would lose it.
+@derive(Copy, Eq) enum PieceKind { Text, Image, Audio }
+@derive(Copy, Eq) enum PieceList { Absent, Null, Empty, Present }
+@derive(Copy, Eq) enum MediaProof { SameText, SameLayout, Missing, Changed }
+@derive(Copy, Eq) enum MediaTab { Saved, Later, Text }
+
+struct MediaPiece {
+    kind: PieceKind
+    text: str = ""
+}
+
+struct MediaList {
+    state: PieceList
+    items: Vec<MediaPiece> = []
+}
+
+struct MediaReview {
+    saved: MediaList
+    later: MediaList
+    proof: MediaProof
+    tab: MediaTab = .Saved
+}
+
+const MEDIA_RECORD_BYTES: u64 = 65536
+const MEDIA_PARTS: u64 = 12
+const MEDIA_REFERENCE_BYTES: u64 = 8192
+
+fn media_pieces(v: std.json.Value) -> Option<MediaList> {
+    if !rpc_has(v,"contentItems") { return .Some(MediaList { state:.Absent }) }
+    let content = rpc_field(v,"contentItems")
+    if content is .Null { return .Some(MediaList { state:.Null }) }
+    let .List { items } = content else { return .None }
+    if items.len() > MEDIA_PARTS { return .None }
+    if items.len() == 0 { return .Some(MediaList { state:.Empty }) }
+    let result = MediaList { state:.Present }
+    let bytes = 0u64
+    for i in 0..items.len() {
+        let part = items[i]
+        if !history_object_size(part,2) { return .None }
+        let tag = rpc_text(part,"type")
+        if tag == "inputText" {
+            let .Some(text) = rpc_field(part,"text").as_str() else { return .None }
+            bytes += text.len()
+            if text.len() > 1024 || bytes > MAX_INPUT { return .None }
+            result.items.push(MediaPiece { kind:.Text,text:move text })
+        } else {
+            if tag != "inputImage" && tag != "inputAudio" { return .None }
+            let image = tag == "inputImage"
+            let key = if image { "imageUrl" } else { "audioUrl" }
+            // An opaque string is sufficient. Never parse, fetch or retain it.
+            let .Some(reference) = rpc_field(part,key).as_str() else { return .None }
+            if reference.len() > MEDIA_REFERENCE_BYTES || reference.trim().is_empty() { return .None }
+            result.items.push(MediaPiece { kind:if image { .Image } else { .Audio } })
+        }
+    }
+    .Some(move result)
+}
+
+fn media_projection(list: MediaList) -> Option<str> {
+    if list.state != .Present { return .None }
+    let text = ""
+    for i in 0..list.items.len() {
+        if i > 0 { text.push("\n") }
+        let part = list.items[i]
+        match part.kind {
+            .Image => text.push("[image]")
+            .Audio => text.push("[audio]")
+            .Text => text.push(part.text)
+        }
+    }
+    .Some(move text)
+}
+
+fn media_verdict(saved: MediaList, later: MediaList) -> MediaProof {
+    if later.state != .Present { return .Missing }
+    if saved.state != .Present || saved.items.len() != later.items.len() { return .Changed }
+    let media = false
+    for i in 0..saved.items.len() {
+        let a = saved.items[i]
+        let b = later.items[i]
+        if a.kind != b.kind || a.text != b.text { return .Changed }
+        if a.kind != .Text { media = true }
+    }
+    if media { .SameLayout } else { .SameText }
+}
+
+fn media_source(v: std.json.Value, prior: HistoryPart, later: bool) -> Option<MediaList> {
+    let .Some(head) = terminal_header(v,prior.id,later) else { return .None }
+    if head.kind != prior.kind || head.tool != prior.tool || head.scope != prior.scope ||
+        head.duration_ms != prior.duration_ms { return .None }
+    let expected = try { std.json.decode<std.json.Value>(prior.input_json)? } catch { _ => return .None }
+    if !sparse_json_equal(expected,rpc_field(v,"arguments")) { return .None }
+    let .Some(content) = media_pieces(v) else { return .None }
+    if !later && content.state != .Present { return .None }
+    .Some(move content)
+}
+
+fn read_media(thread: str, row: ComparedResult, raw: str) -> Option<MediaReview> {
+    if raw.len() > MEDIA_RECORD_BYTES || !wire_identifier(thread) || !wire_identifier(row.turn) { return .None }
+    let root = try { std.json.decode<std.json.Value>(raw)? } catch { _ => return .None }
+    if !unique_object_tree(root) || !history_object_size(root,4) || rpc_text(root,"threadId") != thread ||
+        rpc_text(root,"turnId") != row.turn { return .None }
+    let prior = row.pair.saved
+    if !history_tool(prior) || !wire_identifier(prior.id) { return .None }
+    let .Some(saved) = media_source(rpc_field(root,"saved"),prior,false) else { return .None }
+    let .Some(later) = media_source(rpc_field(root,"later"),prior,true) else { return .None }
+    let proof = media_verdict(saved,later)
+    .Some(MediaReview { saved:move saved,later:move later,proof })
+}

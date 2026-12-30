@@ -1,0 +1,56 @@
+namespace substrate
+
+test "worker UI reviews one fixed task without altering the main draft" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for size in [(550u64,460u64),(910u64,600u64)] {
+            let (w,h) = size
+            let s = parallel_fixture()
+            let scene = ui.Scene.open<Msg>(4096,w.to_f32(),h.to_f32())
+            scene.prefer(.Instant)
+            let root = ui.key("aside")
+            let transcript = root.child("transcript")
+            let buttons = root.child("buttons")
+            parallel_act(mut s,.Show)
+            frame(mut scene,s)
+            assert worker_available(s)
+            assert native_label(scene,transcript.child("heading")) == "Quick ask"
+            assert click(mut scene,mut s,transcript.child("delegate"))
+            assert s.aside.worker && s.aside.task == "Main draft"
+            assert native_label(scene,transcript.child("brief").child("task")) == s.aside.task
+            assert native_label(scene,transcript.child("scope")).contains("original draft")
+            assert click(mut scene,mut s,buttons.child("clear"))
+            assert !s.aside.worker && s.aside.shown && s.bot.draft == "Main draft"
+            parallel_act(mut s,.Delegate)
+            assert s.aside.worker && s.aside.chat.stage == .Closed
+            assert capture(s,"plan/cook-worker-review-${w}",w,h)
+            scene.invalidate()
+            frame(mut scene,s)
+            assert click(mut scene,mut s,buttons.child("check"))
+            assert s.aside.chat.stage == .Connecting
+            s.aside.chat.account_checked = true
+            s.aside.chat.stage = .Checked
+            s.aside.chat.catalog = worker_routing_catalog()
+            worker_select(mut s.aside)
+            scene.invalidate()
+            frame(mut scene,s)
+            assert scene.rect_of(transcript.child("instructions")).is_some()
+            assert capture(s,"plan/cook-worker-instructions-${w}",w,h)
+            assert click(mut scene,mut s,buttons.child("start"))
+            assert s.aside.chat.stage == .Starting && s.aside.chat.requests == 0
+            s.aside.chat.stage = .Ready
+            s.aside.chat.opened = true
+            s.aside.chat.draft = s.aside.task.clone()
+            scene.invalidate()
+            frame(mut scene,s)
+            assert aside_focus(s.aside.chat) == buttons.child("send")
+            assert scene.rect_of(root.child("draft")).is_none()
+            assert native_label(scene,buttons.child("send")) == "Delegate"
+            assert capture(s,"plan/cook-worker-ready-${w}",w,h)
+            assert click(mut scene,mut s,buttons.child("send"))
+            assert s.aside.chat.stage == .Queued && aside_title(s.aside) == "Working…"
+            assert click(mut scene,mut s,root.child("top").child("back"))
+            assert !s.aside.shown && s.bot.draft == "Main draft" && s.bot.stage == .Sending
+        }
+    }
+}

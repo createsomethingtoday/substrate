@@ -1,0 +1,96 @@
+namespace substrate
+
+struct WfGrantPanel {open:bool=false,service:str="",request:str="",note:str=""}
+
+fn wf_panel_action(mut s:State,m:SpaceProfile,owner:str,service:str,verb:str,stamp:u64) {
+    if stamp!=s.claude_generation || owner!=m.id || s.studio_space.chat.phase!=.Idle || s.studio_space.busy {return}
+    let p=s.studio_space.grants
+    if !p.open {
+        let routes=wf_services(m)
+        if verb!="open" || routes.is_empty() {return}
+        s.studio_space.grants=WfGrantPanel {open:true,service:routes[0].clone()}
+    } else if verb=="close" {s.studio_space.grants=WfGrantPanel {}}
+    else if verb=="select" && wf_allowed(m,service) {s.studio_space.grants=WfGrantPanel {open:true,service:service.clone()}}
+    else {
+        if p.service!=service || wf_vault_address(m,service).is_none() || (!wf_manage_allowed(verb,true) && !wf_manage_allowed(verb,false)) {return}
+        s.studio_space.grants.request=verb.clone()
+        s.studio_space.grants.note="Waiting for Keychain or provider response…"
+        s.studio_space.busy=true
+    }
+    s.claude_generation+=1
+    s.refresh=true
+}
+
+fn wf_panel_tick(mut s:State,mut jobs:Vec<HostJob>,exe:str)->bool needs {std.sys.Process,std.sys.Clock} {
+    let p=s.studio_space.grants
+    let note="Result unavailable. Check status before retrying."
+    if jobs.is_empty() {
+        if s.space_index<s.spaces.len() && s.studio_space.member is .Some(i) && i<s.spaces[s.space_index].members.len() {
+            let m=s.spaces[s.space_index].members[i]
+            let cmd=std.sys.command(exe)
+            cmd.args=["--webflow-grant-panel",m.id.clone(),p.service.clone(),p.request.clone()]
+            cmd.cwd="/var/empty"
+            cmd.env=.Some(["HOME=${s.space_home}","PATH=/usr/bin:/bin","LC_ALL=en_US.UTF-8"])
+            if claude_start(mut jobs,cmd,m.id,"") {return false}
+        }
+    } else {
+        let .Some(raw)=claude_poll(mut jobs[0],false) else {return false}
+        host_stop(mut jobs)
+        if !raw.trim().is_empty() {note=raw.trim().clone()}
+    }
+    s.studio_space.grants.note=move note
+    s.studio_space.grants.request=""
+    s.studio_space.busy=false
+    true
+}
+
+fn wf_panel(mut v:ui.View<Msg>,s:State,m:SpaceProfile) {
+    let p=s.studio_space.grants
+    let stamp=s.claude_generation
+    let paper=surface(mut v,PAPER,0.0)
+    let secondary=action_style(mut v,CHROME,INK,13.0,true)
+    let primary=action_style(mut v,ACTIVE,LINK,13.0,true)
+    let quiet=label_style(mut v,13.0,MUTED,false)
+    let body=label_style(mut v,15.0,INK,false)
+    let title=label_style(mut v,18.0,INK,true)
+    v.key(.Escape,ui.Mods {},.Escape)
+    v.col("grants",ui.Box {w:.Fill,h:.Fill,pad:ui.Insets.xy(22.0,16.0),gap:16.0,style:paper}) {mut v =>
+        v.row("head",ui.Box {align:.Center,pad:ui.Insets {left:62.0}}) {mut v =>
+            v.text("heading","Profile access",title)
+            v.space()
+            if !s.studio_space.busy {v.button_styled("back","Back to chat",secondary,.SpaceOp("webflow",.Grant(m.id.clone(),"","close",stamp)))}
+        }
+        separator(mut v,"rule",false)
+        v.scroll("services",ui.Box {w:.Fill,h:.Fill,gap:14.0}) {mut v =>
+            v.row("profile",ui.Box {align:.Center,gap:10.0}) {mut v =>
+                space_avatar(mut v,s.webflow_art,m,"webflow")
+                v.text_box("who",m.name,.Fill,.Hug,title)
+            }
+            if !s.studio_space.busy {
+                v.row("routes",ui.Box {gap:6.0}) {mut v =>
+                    for route in wf_services(m) {
+                        v.button_styled(route,wf_provider_name(route),if route==p.service {primary} else {secondary},.SpaceOp("webflow",.Grant(m.id.clone(),route.clone(),"select",stamp)))
+                    }
+                }
+            }
+            v.text_box("scope","${wf_provider_name(p.service)} · ${wf_capability(p.service)}",.Fill,.Hug,body)
+            if p.service=="templates" {v.text_box("hub","Managed through the template review hub.",.Fill,.Hug,quiet)}
+            else {
+                v.text_box("info","Credentials stay in this profile’s Mac Keychain entry. Add and Replace verify access before saving.",.Fill,.Hug,quiet)
+                if !s.studio_space.busy {
+                    v.row("checks",ui.Box {gap:8.0}) {mut v =>
+                        v.button_styled("status","Local status",secondary,.SpaceOp("webflow",.Grant(m.id.clone(),p.service.clone(),"status",stamp)))
+                        v.button_styled("check","Check access",primary,.SpaceOp("webflow",.Grant(m.id.clone(),p.service.clone(),"check",stamp)))
+                    }
+                    v.row("changes",ui.Box {gap:8.0}) {mut v =>
+                        for pair in [("add","Add"),("replace","Replace"),("remove","Remove from Mac")] {
+                            let (op,label)=pair
+                            v.button_styled(op,label,secondary,.SpaceOp("webflow",.Grant(m.id.clone(),p.service.clone(),op.clone(),stamp)))
+                        }
+                    }
+                }
+                if !p.note.is_empty() {v.text_box("result",p.note,.Fill,.Hug,body)}
+            }
+        }
+    }
+}

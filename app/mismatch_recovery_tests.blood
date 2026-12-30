@@ -1,0 +1,23 @@
+namespace substrate
+
+test "late usage from a finished turn cannot kill the next reply or change its usage" {
+    let w = ChatWire {phase:.Complete,thread:"t",turn:"old"}
+    assert chat_wire_send(mut w,"Next question").is_some()
+    let frame = r#"{"method":"thread/tokenUsage/updated","params":{"threadId":"t","turnId":"old","tokenUsage":{"last":{"totalTokens":50}}}}"#
+    chat_wire_frame(mut w,frame)
+    assert w.phase==.Sending && w.usage.used==0
+    chat_wire_frame(mut w,frame.replace("\"t\"","\"other\""))
+    assert w.phase==.Failed && w.fault==.Mismatch
+}
+
+test "unmatched update offers local question recovery without repeating a send" {
+    provide {std.sys.Host,ui.WindowHost} {
+        let s = failed_question()
+        s.bot.issue = .WrongThread
+        assert recovery_text(s)=="What changed in the Webflow validator?"
+        assert capture(s,"plan/unmatched",550,460)
+        bot_test_event(mut s,.RecoverDraft)
+        bot_test_event(mut s,.ConfirmDraft)
+        assert !s.fleet_session && s.memory.draft=="What changed in the Webflow validator?"
+    }
+}

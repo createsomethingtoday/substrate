@@ -1,0 +1,31 @@
+namespace substrate
+
+fn direct_eligible(s:State) -> bool {
+    s.autonomous && s.fleet_chat_enabled && !s.local && !s.fleet_session && s.service.is_none() &&
+        s.fleet_tab==4 && s.desk.active<s.fleet.len() && !s.fleet[s.desk.active].paused &&
+        s.fleet_skill.is_none() && !s.memory.share && !s.memory.detail && !s.memory.quick &&
+        s.memory.resume.is_empty() && s.memory.snapshot_provider!=CREATIVE && profile_ready(s)
+}
+
+fn direct_pending(b:BotChat) -> bool {
+    b.direct_open && (b.stage==.Connecting || (b.stage==.Checked && !b.catalog.failed) || bot_starting(b))
+}
+
+// Consume the original intent once. A failed discovery or incompatible
+// preference leaves the normal interactive picker in control.
+fn direct_advance(mut s:State) {
+    if !s.bot.direct_open {return}
+    if s.bot.stage==.Connecting || bot_starting(s.bot) {return}
+    if s.bot.stage!=.Checked || s.bot.catalog.failed || !s.autonomous || !s.fleet_session ||
+        !bot_visible(s) || !bot_target(s) || s.bot.leaving || s.bot.choosing ||
+        profile_route(s,s.bot.key)!=.Some(s.bot.profile.clone()) {
+        s.bot.direct_open=false
+        s.refresh=true
+        return
+    }
+    if !s.bot.catalog.ready {return}
+    let cmds=ui.Cmds.new<Msg>()
+    bot_action(mut s,current(s.desk),s.service_token,.StartChat,mut cmds)
+    if s.bot.stage!=.Starting {s.bot.direct_open=false}
+    s.refresh=true
+}

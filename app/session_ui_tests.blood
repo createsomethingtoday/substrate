@@ -1,0 +1,106 @@
+namespace substrate
+
+test "session composer previews wait and recovers a lost reply without sending anything else" {
+    provide { std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let pool = Vec.new<Worker>()
+        defer shutdown(move pool)
+        let s = State { desk: new_desk() }
+        new_chat(mut s.desk)
+        let at = current(s.desk)
+        assert run_dialogue(mut pool, mut s, exe, .Codex, "April brief")
+        let scene = ui.Scene.open<Msg>(1024, 550.0, 460.0)
+        frame(mut scene, s)
+        let page = ui.key("root").child("workspace").child("page")
+        let composer = page.child("composer")
+        let scenarios = composer.child("continuity")
+        assert click(mut scene, mut s, composer.child("controls").child("codex"))
+        let edge = 0.0f32
+        for key in ["recall", "wait", "busy", "lost"] {
+            let .Some(rect) = scene.rect_of(scenarios.child(key)) else { assert false; return }
+            assert rect.x > edge && rect.x + rect.w < 548.0 && rect.y + rect.h < 410.0
+            edge = rect.x + rect.w
+        }
+        assert click(mut scene, mut s, scenarios.child("busy"))
+        assert scene.focused() == composer_id(at) && live_count(s.desk) == 0
+        assert s.desk.spaces[at.space].chats[at.chat].trial == .Busy
+        event(mut scene, mut s, .Key { key: .Enter })
+        assert await_writer(mut pool, mut s, exe)
+        scene.invalidate()
+        frame(mut scene, s)
+        let card = page.child("waiting")
+        assert scene.rect_of(card.child("heading").child("cancel-open_0_2_1")).is_some()
+        assert scene.rect_of(composer_id(at)).is_none() && scene.rect_of(page.child("context").child("log")).is_none()
+        event(mut scene, mut s, .Key { key: .Escape })
+        assert drain_processes(mut pool, mut s, exe)
+        assert scene.rect_of(composer_id(at)).is_some() && scene.rect_of(composer.child("unsent")).is_some()
+        assert s.desk.spaces[at.space].chats[at.chat].draft == "/codex recall"
+        draft(mut s.desk, "/codex ")
+        scene.invalidate()
+        frame(mut scene, s)
+        assert click(mut scene, mut s, scenarios.child("lost"))
+        assert click(mut scene, mut s, composer.child("controls").child("send"))
+        assert drain_processes(mut pool, mut s, exe)
+        scene.invalidate()
+        frame(mut scene, s)
+        let review = page.child("recovery-run_0_2_3")
+        assert scene.rect_of(review.child("continue")).is_some()
+        let before = std.json.encode(s.desk)
+        assert click(mut scene, mut s, review.child("inspect"))
+        assert s.log.is_some() && scene.rect_of(review.child("continue")).is_none()
+        event(mut scene, mut s, .Key { key: .Escape })
+        assert s.log.is_none() && std.json.encode(s.desk) == before
+        assert click(mut scene, mut s, review.child("continue"))
+        assert scene.rect_of(review.child("inspect")).is_none()
+        assert recovery_target(s.desk.spaces[at.space].chats[at.chat]).is_none()
+        assert scene.focused() == composer_id(at) && live_count(s.desk) == 0
+        assert s.desk.items.is_empty() && s.desk.spaces[at.space].chats[at.chat].turns.len() == 2
+        assert valid_desk(s.desk)
+    }
+}
+
+test "session native accessibility cancellation reaps only its worker and saves an unsent draft" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let (pid, seed) = std.sys.Fs.temp_seed("session-host")
+        let root = ".blood/session-host-${pid}-${seed}"
+        std.sys.Fs.create_dir_mode(root, 448u32)?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let path = std.sys.Fs.resolve("substrate")?
+        let pool = Vec.new<Worker>()
+        defer shutdown(move pool)
+        let runner = ui.app.Runner.open_headless<ui.app.Main, Msg>(.Scale1x)
+        defer runner.close()
+        runner.set_idle_wait_ms(0)
+        let s = State { desk: new_desk() }
+        new_chat(mut s.desk)
+        let at = current(s.desk)
+        assert run_dialogue(mut pool, mut s, path, .Codex, "Delivery plan")
+        s.local = true
+        assert desktop_step(mut runner, mut pool, mut s, path, root)
+        let page = ui.key("root").child("workspace").child("page")
+        let composer = page.child("composer")
+        for id in [composer.child("controls").child("codex"), composer.child("continuity").child("busy"), composer.child("controls").child("send")] {
+            assert host_press(mut runner, id)
+            assert desktop_step(mut runner, mut pool, mut s, path, root)
+            assert desktop_step(mut runner, mut pool, mut s, path, root)
+        }
+        for _ in 0..130u64 {
+            assert desktop_step(mut runner, mut pool, mut s, path, root)
+            if pool.len() == 1 && pool[0].rpc.refusals >= 2 { break }
+            std.sys.Clock.sleep(std.time.millis(15))
+        }
+        assert pool.len() == 1 && pool[0].rpc.refusals >= 2 && !s.save_failed
+        let child = pool[0].child.pid()
+        let .Some(queued) = load_desk(root) else { assert false; return }
+        assert queued.spaces[at.space].chats[at.chat].unsent == .Restart
+        let cancel = page.child("waiting").child("heading").child("cancel-open_0_2_1")
+        assert desktop_step(mut runner, mut pool, mut s, path, root)
+        assert host_press(mut runner, cancel)
+        assert desktop_step(mut runner, mut pool, mut s, path, root)
+        assert pool.is_empty() && reaped(child) && !s.save_failed
+        let .Some(disk) = load_desk(root) else { assert false; return }
+        let c = disk.spaces[at.space].chats[at.chat]
+        assert c.unsent == .Cancelled && c.draft == "/codex recall" && c.turns.len() == 1
+        assert std.json.encode(disk) == std.json.encode(s.desk) && live_count(disk) == 0
+    }
+}

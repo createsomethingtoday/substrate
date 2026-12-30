@@ -1,0 +1,109 @@
+namespace substrate
+
+test "tool motion leaves transcript and stop available during automatic access" {
+    provide {ui.WindowHost,std.sys.Host} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let s = conversation_sample()
+        s.autonomous = true
+        s.bot.stage = .Sending
+        s.bot.read_request = "internal"
+        s.bot.host_kind = "ctx_search"
+        s.bot.host_input = "Private fixture"
+        let scene = ui.Scene.open<Msg>(4096,900.0,620.0)
+        scene.prefer(.Instant)
+        frame(mut scene,s)
+        let page = bot_page()
+        let stop = page.child("bot-input").child("buttons").child("stop")
+        assert inside_output(scene,page,stop)
+        assert scene.rect_of(page.child("bot-lines-${s.bot.session}-2")).is_some()
+        assert click(mut scene,mut s,stop)
+        assert s.bot.stage == .Stopping
+    }
+}
+
+test "tool motion labels are bounded, animate without shifting stop and expire per turn" {
+    provide {ui.WindowHost,std.sys.Host} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let s = parallel_fixture()
+        s.autonomous = true
+        s.bot.read_request = "private key"
+        s.bot.host_kind = "ctx_search"
+        s.bot.host_input = "never in UI"
+        let scene = ui.Scene.open<Msg>(4096,550.0,460.0)
+        scene.prefer(.Instant)
+        let page = bot_page()
+        let badge = page.child("tool-activity")
+        let label = badge.child("tool-working")
+        let target = page.child("bot-input").child("buttons").child("stop")
+        tool_motion_step(mut s,1100)
+        frame(mut scene,s)
+        assert native_label(scene,label)=="Searching CTX…"
+        let .Some(start) = scene.rect_of(target) else {assert false;return}
+        let dot = badge.child("wave").child("dot-0")
+        let .Some(low) = scene.rect_of(dot) else {assert false;return}
+        tool_motion_step(mut s,1400)
+        scene.invalidate()
+        frame(mut scene,s)
+        let .Some(high) = scene.rect_of(dot) else {assert false;return}
+        assert high.h>low.h
+        assert capture(s,"plan/tool-search",550,460)
+        s.instant_ink = true
+        scene.invalidate()
+        frame(mut scene,s)
+        let .Some(still) = scene.rect_of(dot) else {assert false;return}
+        assert still.h == low.h
+        s.instant_ink = false
+        s.bot.read_request = ""
+        s.bot.beat = ToolBeat {name:"CTX",turn:s.bot.requests,at:1500,shared:true}
+        tool_motion_step(mut s,1700)
+        scene.invalidate()
+        frame(mut scene,s)
+        let .Some(end) = scene.rect_of(target) else {assert false;return}
+        assert start.x==end.x && start.y==end.y
+        assert native_label(scene,label)=="CTX · Result sent to Codex"
+        s.bot.beat.shared = false
+        scene.invalidate()
+        frame(mut scene,s)
+        assert native_label(scene,label)=="CTX · Declined"
+        assert !tool_recent(s.bot,3700)
+        s.bot.requests += 1
+        assert !tool_recent(s.bot,1750)
+        tool_motion_step(mut s,1800)
+        assert s.tool_ms==0
+        assert tool_title("mac_screen","host")=="Screen capture" && tool_title("mac_pointer","host")=="Pointer"
+        assert tool_title("mac_command","host")=="Mac command"
+        assert tool_title("","unknown secret")=="Tool"
+        for p in ["slack","notion","google","linear","stripe","cloudflare","resend","runway","composio"] {
+            assert tool_title("",p).contains("snapshot")
+        }
+    }
+}
+
+test "tool motion appears on delegated tasks and busy connectors" {
+    provide {ui.WindowHost,std.sys.Host} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let s = parallel_fixture()
+        s.autonomous = true
+        parallel_act(mut s,.Show)
+        parallel_act(mut s,.Delegate)
+        s.aside.chat.stage = .Sending
+        s.aside.chat.opened = true
+        s.aside.chat.read_request = "fixture"
+        s.aside.chat.host_kind = "ctx_search"
+        tool_motion_step(mut s,1500)
+        let scene = ui.Scene.open<Msg>(4096,550.0,460.0)
+        scene.prefer(.Instant)
+        frame(mut scene,s)
+        assert native_label(scene,ui.key("aside").child("tool-activity").child("tool-working"))=="Searching CTX…"
+        assert capture(s,"plan/tool-worker",550,460)
+        let uiState = fleet_picker_fixture()
+        uiState.fleet_tab = 2
+        uiState.memory.slack = true
+        tool_motion_step(mut uiState,1500)
+        assert uiState.tool_ms==1500 && connector_busy(uiState)
+        assert capture(uiState,"plan/tool-connector",550,460)
+        uiState.memory.slack = false
+        tool_motion_step(mut uiState,1650)
+        assert uiState.tool_ms==0
+    }
+}

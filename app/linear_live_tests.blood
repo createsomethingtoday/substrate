@@ -1,0 +1,122 @@
+namespace substrate
+
+fn linear_live_fixture() -> State {
+    let s = fleet_picker_fixture()
+    s.autonomous = true
+    s.ctx_default = true
+    s.fleet[0].connectors = ["Linear"]
+    s.fleet_tab = 2
+    s.memory.snapshot_provider = "linear"
+    s.memory.access.owner = s.fleet[0].id.clone()
+    s.memory.access.provider = "linear"
+    s.memory.access.token_binding = output_digest("synthetic verified account")
+    s.memory.verified = "01234567-89ab-4cde-8f01-23456789abcd"
+    move s
+}
+
+test "Linear live cannot serialize a credential binding as a tool result" {
+    let t = FleetTool {provider:"linear-live",channels:"private-binding",output:"QA-42 · Review navigation"}
+    assert !fleet_tool_result(t).contains("private-binding")
+    assert fleet_tool_result(t).contains("QA-42")
+}
+
+test "Linear live revoked slot or changed account invalidates the tool" {
+    let s = linear_live_fixture()
+    let key = s.desk.spaces[0].entry.key.clone()
+    memory_action(mut s,key,.LiveLinear)
+    assert linear_live_bound(s.memory,s.fleet[0])
+    s.memory.access.linear_slot = 2
+    assert !snapshot_bound(s.memory,s.fleet[0])
+    s.memory.access.linear_slot = 1
+    s.memory.verified = "11234567-89ab-4cde-8f01-23456789abcd"
+    assert !snapshot_bound(s.memory,s.fleet[0])
+    s.memory.verified = "01234567-89ab-4cde-8f01-23456789abcd"
+    s.memory.access.token_binding = output_digest("rotated")
+    assert !snapshot_bound(s.memory,s.fleet[0])
+}
+
+test "Linear live provider pipe shares fresh titles or declines unsafe content without a prompt" {
+    provide {std.sys.Host} {
+        if std.sys.Env.var("SUBSTRATE_HOST_PEER")!=.Some("1") {return}
+        let raw = r#"{"data":{"viewer":{"assignedIssues":{"nodes":[{"identifier":"QA-42","title":"Review navigation","description":"hidden","id":"private"}]}}}}"#
+        let parsed = titles_response("linear","${raw}\n200",true) ?? ""
+        assert parsed=="QA-42 · Review navigation"
+        for result in [parsed,"","QA-43 · password=synthetic","QA-44 · lin_api_synthetic_fixture_123456789"] {
+            let s = linear_live_fixture()
+            let key = s.desk.spaces[0].entry.key.clone()
+            memory_action(mut s,key,.LiveLinear)
+            let pool = Vec.new<BotWorker>()
+            defer bot_shutdown(move pool)
+            let cmds = ui.Cmds.new<Msg>()
+            on(mut s,.Fleet(.Continue),mut cmds)
+            bot_test_event(mut s,.Connect)
+            assert bot_target(s)
+            let ok = result.contains("QA-42")
+            let peer = bot_fixture_command(std.sys.Fs.resolve(".blood/host-candidate")?,if ok {"live-linear"} else {"live-linear-deny"})
+            assert peer.program==SUB_SANDBOX && peer.args[1].contains("(deny network*)")
+            assert bot_child(mut pool,s.bot,peer,"")
+            assert daily_wait(mut pool[0],mut s,.Checked)
+            bot_test_event(mut s,.StartChat)
+            assert daily_wait(mut pool[0],mut s,.Ready)
+            bot_test_send(mut s,"Review my titles")
+            assert fleet_wait_request(mut pool[0],mut s)
+            harness_step(mut pool[0],mut s.bot,true)
+            assert !harness_permits(s.bot,true) && pool[0].linear_jobs.is_empty()
+            assert linear_live_current(pool[0],s.bot,s.memory,s.fleet[0],s.fleet_skill)
+            pool[0].linear_request = s.bot.read_request.clone()
+            linear_live_finish(mut pool[0],mut s.bot,s.memory,s.fleet[0],s.fleet_skill,result)
+            assert s.bot.read_request.is_empty() && s.bot.beat.shared==ok
+            assert daily_wait(mut pool[0],mut s,.Completed)
+            assert s.bot.requests==1 && pool[0].wire.tool.done && pool[0].wire.tool.declined!=ok
+        }
+    }
+}
+
+test "Linear live empty assignments differ from unavailable or malformed results" {
+    let empty = r#"{"data":{"viewer":{"assignedIssues":{"nodes":[]}}}}"#
+    assert titles_response("linear","${empty}\n200").is_none()
+    assert titles_response("linear","${empty}\n200",true)==.Some("No assigned Linear issues.")
+    assert titles_response("linear","${empty}\n403",true).is_none()
+    assert titles_response("linear","{}\n200",true).is_none()
+}
+
+test "Linear live parked chat keeps the original grant while the desk is elsewhere" {
+    provide {std.sys.Host} {
+        if std.sys.Env.var("SUBSTRATE_HOST_PEER")!=.Some("1") {return}
+        let s = linear_live_fixture()
+        let key = s.desk.spaces[0].entry.key.clone()
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s,.Fleet(.Memory(key,.LiveLinear)),mut cmds)
+        on(mut s,.Fleet(.Continue),mut cmds)
+        bot_test_event(mut s,.Connect)
+        let primary = Vec.new<BotWorker>()
+        let held = Vec.new<BotWorker>()
+        defer bot_shutdown(move primary)
+        defer bot_shutdown(move held)
+        let peer = bot_fixture_command(std.sys.Fs.resolve(".blood/host-candidate")?,"live-linear")
+        assert peer.program==SUB_SANDBOX && peer.args[1].contains("(deny network*)")
+        assert bot_child(mut primary,s.bot,peer,"")
+        assert daily_wait(mut primary[0],mut s,.Checked)
+        bot_test_event(mut s,.StartChat)
+        assert daily_wait(mut primary[0],mut s,.Ready)
+        bot_test_send(mut s,"Review my titles")
+        assert daily_wait(mut primary[0],mut s,.Sending)
+        on(mut s,.Tabs(s.service_token,.Home),mut cmds)
+        tab_route(mut primary,mut held,mut s)
+        assert held.len()==1 && s.parked.len()==1
+        let deadline = std.sys.Clock.now()+5000000000
+        while s.parked[0].bot.stage==.Sending && std.sys.Clock.now()<deadline {
+            background_step(mut held,mut s,"")
+            assert !s.fleet_session && s.parked[0].bot.read_choice.is_none()
+            if !s.parked[0].bot.read_request.is_empty() {
+                let memory = s.parked[0].memory.clone()
+                let skill = s.parked[0].skill
+                held[0].linear_request = s.parked[0].bot.read_request.clone()
+                assert !linear_live_current(held[0],s.parked[0].bot,s.memory,s.fleet[0],skill)
+                linear_live_finish(mut held[0],mut s.parked[0].bot,memory,s.fleet[0],skill,"QA-42 · Review navigation")
+            }
+            std.sys.Clock.sleep(std.time.millis(8))
+        }
+        assert s.parked[0].bot.stage==.Completed && held[0].wire.tool.done && !held[0].wire.tool.declined
+    }
+}

@@ -1,0 +1,176 @@
+namespace substrate
+
+// Bounded, offline subset for generated schemas only. No network resolvers,
+// compiled schema code or dependencies. "format" is an annotation here.
+fn schema_unambiguous(v: std.json.Value, depth: u64 = 0) -> bool {
+    if depth > 80 { return false }
+    if v is .Object { keys,values } {
+        if keys.len() > 4096 { return false }
+        for i in 0..keys.len() {
+            for j in 0..i { if keys[i] == keys[j] { return false } }
+            if !schema_unambiguous(values[i],depth+1) { return false }
+        }
+    }
+    if v is .List { items } {
+        for item in std.buf.view_of(items) { if !schema_unambiguous(item,depth+1) { return false } }
+    }
+    true
+}
+
+fn schema_load(path: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    try {
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path,16777216)?
+        let doc = std.json.decode_bytes<std.json.Value>(bytes.view_of())?
+        if !schema_unambiguous(doc) { return .None }
+        .Some(move doc)
+    } catch { _ => .None }
+}
+
+fn schema_kind(kind: str, value: std.json.Value) -> bool {
+    match kind {
+        "object" => value.is_object()
+        "array" => value.is_array()
+        "string" => value.is_str()
+        "boolean" => value.is_bool()
+        "null" => value.is_null()
+        "number" => value.is_number()
+        "integer" => value.as_i64().is_some() || value.as_u64().is_some()
+        _ => false
+    }
+}
+
+fn schema_types(kinds: std.json.Value, value: std.json.Value) -> bool {
+    if kinds is .List { items } {
+        for kind in std.buf.view_of(items) {
+            if kind.as_str() is .Some(name) { if schema_kind(name,value) { return true } }
+        }
+        return false
+    }
+    let .Some(name) = kinds.as_str() else { return false }
+    schema_kind(name,value)
+}
+
+fn schema_ref(doc: std.json.Value, parts: [str], pos: u64, value: std.json.Value,
+    root: std.json.Value, depth: u64) -> bool {
+    if pos == parts.len() { return schema_accept(doc,value,root,depth+1) }
+    if parts[pos].is_empty() || parts[pos].contains("~") { return false }
+    let .Some(child) = doc.get_view(parts[pos]) else { return false }
+    schema_ref(child,parts,pos+1,value,root,depth)
+}
+
+fn schema_accept(s: std.json.Value, v: std.json.Value, root: std.json.Value, depth: u64 = 0) -> bool {
+    if depth > 64 { return false }
+    if s is .Bool { value } { return value }
+    let .Object { keys, .. } = s else { return false }
+    for key in std.buf.view_of(keys) {
+        match key {
+            r"$schema" | r"$id" | r"$ref" | "title" | "description" | "default" | "definitions" | r"$defs" |
+            "type" | "enum" | "const" | "anyOf" | "oneOf" | "allOf" | "properties" | "required" |
+            "additionalProperties" | "items" | "minimum" | "maximum" | "format" | "examples" |
+            "deprecated" | "readOnly" | "writeOnly" | r"$comment" => {}
+            _ => return false
+        }
+    }
+    if s.get_view("type") is .Some(kinds) { if !schema_types(kinds,v) { return false } }
+    if rpc_has(s,r"$ref") {
+        let reference = rpc_text(s,r"$ref")
+        if !reference.starts_with("#/") { return false }
+        let parts = reference.split("/")
+        if parts.len() > 16 || !schema_ref(root,parts,1,v,root,depth) { return false }
+    }
+    if rpc_has(s,"const") && rpc_field(s,"const").encode() != v.encode() { return false }
+    if s.get_view("enum") is .Some(options) {
+        let .List { items } = options else { return false }
+        let found = false
+        for entry in std.buf.view_of(items) { if entry.encode() == v.encode() { found = true; break } }
+        if !found { return false }
+    }
+    if v.as_f64() is .Some(number) {
+        if s.get_view("minimum") is .Some(low) {
+            let .Some(limit) = low.as_f64() else { return false }
+            if number < limit { return false }
+        }
+        if s.get_view("maximum") is .Some(high) {
+            let .Some(limit) = high.as_f64() else { return false }
+            if number > limit { return false }
+        }
+    }
+    if v is .Object { keys: names, values } {
+        if s.get_view("required") is .Some(required) {
+            let .List { items } = required else { return false }
+            for item in std.buf.view_of(items) {
+                let .Some(name) = item.as_str() else { return false }
+                if !rpc_has(v,name) { return false }
+            }
+        }
+        for i in 0..names.len() {
+            if s.get_view("properties") is .Some(props) {
+                if props.get_view(names[i]) is .Some(property) {
+                    if !schema_accept(property,values[i],root,depth+1) { return false }
+                    continue
+                }
+            }
+            if s.get_view("additionalProperties") is .Some(extra) {
+                if !schema_accept(extra,values[i],root,depth+1) { return false }
+            }
+        }
+    }
+    if v is .List { items } {
+        if items.len() > 1024 { return false }
+        if s.get_view("items") is .Some(shape) {
+            for item in std.buf.view_of(items) { if !schema_accept(shape,item,root,depth+1) { return false } }
+        }
+    }
+    for keyword in ["anyOf","oneOf","allOf"] {
+        if s.get_view(keyword) is .Some(choices) {
+            let .List { items } = choices else { return false }
+            if items.len() == 0 || items.len() > 1024 { return false }
+            let accepted = 0u64
+            for branch in std.buf.view_of(items) {
+                if schema_accept(branch,v,root,depth+1) {
+                    accepted += 1
+                    if keyword == "anyOf" { break }
+                    if keyword == "oneOf" && accepted > 1 { return false }
+                } else if keyword == "allOf" { return false }
+            }
+            if accepted == 0 { return false }
+        }
+    }
+    true
+}
+
+fn schema_history(item: std.json.Value) -> std.json.Value {
+    try { std.json.decode<std.json.Value>("{\"data\":[{\"id\":\"synthetic-turn\",\"startedAt\":1700000002,\"status\":\"completed\",\"itemsView\":\"full\",\"items\":[${std.json.encode(item)}]}],\"nextCursor\":null}")? } catch { _ => .Null }
+}
+
+fn schema_check(root: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(schema) = schema_load("${root}/v2/ThreadTurnsListResponse.json") else {
+        std.sys.Stdio.eprintln("Cannot load the local history schema.")
+        return 1u8
+    }
+    for args in [r#"{"project":"sample"}"#,r#"{"questions":[{"question":"Pick one?"}]}"#,r#"{"command":"/task sample","options":{"retry":false}}"#,r#"[1,"two"]"#,"true","null"] {
+        let text = "{\"type\":\"dynamicToolCall\",\"id\":\"synthetic-call\",\"tool\":\"get_status\",\"arguments\":${args},\"status\":\"completed\",\"success\":true,\"contentItems\":[{\"type\":\"inputText\",\"text\":\"Synthetic\"}]}"
+        let item = try { std.json.decode<std.json.Value>(text)? } catch { _ => return 1 }
+        if !schema_accept(schema,schema_history(item),schema) { return 1 }
+        for field in ["arguments","status","tool","id"] {
+            let .Object { keys, values } = item else { return 1 }
+            let parts = ""
+            for i in 0..keys.len() {
+                if keys[i] != field {
+                    if !parts.is_empty() { parts.push(",") }
+                    parts.push("${std.json.encode(keys[i])}:${std.json.encode(values[i])}")
+                }
+            }
+            let missing = try { std.json.decode<std.json.Value>("{${parts}}")? } catch { _ => return 1 }
+            if schema_accept(schema,schema_history(missing),schema) { return 1 }
+        }
+    }
+    for name in ["roster","scan-1","scan-2"] {
+        let sample = try { std.sys.Fs.read_text("fixtures/mixed-history/${name}.json")? } catch { _ => return 1 }
+        let pair = try { std.json.decode<std.json.Value>(sample)? } catch { _ => return 1 }
+        if !unique_object_tree(pair) || !schema_accept(schema,schema_history(rpc_field(pair,"saved")),schema) { return 1 }
+    }
+    if !schema_examples(schema) || !schema_accounts(root) { return 1u8 }
+    std.sys.Stdio.eprintln("Synthetic history, mixed media, nonempty inputs and subscription shapes match the offline schema subset.")
+    schema_wire_check(root)
+}

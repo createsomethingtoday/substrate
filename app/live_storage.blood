@@ -1,0 +1,156 @@
+namespace substrate
+
+const LIVE_REHEARSAL: str = "live-rehearsal.json"
+const LIVE_RECORD: str = "evidence/native/live-check"
+const LIVE_LIMIT_NS: u64 = 90_000_000_000
+const LIVE_CA: str = "/private/etc/ssl/cert.pem"
+
+@derive(std.Json)
+struct LiveBinding {
+    schema: u64 = 1
+    scope: str = "kata-existing-chatgpt-one-ephemeral-text"
+    version: str = SUB_CLI
+    source_sha256: str
+    executable_sha256: str
+    samples_sha256: str
+    folder_sha256: str
+    protocol_sha256: str
+    system_ca_sha256: str
+    qualified: str
+    example: LiveTrace
+}
+@derive(std.Json)
+struct LiveReservation {
+    schema: u64 = 1
+    binding: str
+    reserved: str
+    maximum_reads: u64 = 1
+    maximum_threads: u64 = 1
+    maximum_turns: u64 = 1
+    automatic_retry: bool = false
+}
+
+struct LiveHistory {
+    kind: AccountRecordKind = .Missing
+    when: str = ""
+    trace: LiveTrace = LiveTrace {}
+}
+
+fn live_protocol_digest() -> str {
+    let role = bot_opening("local/kata")
+    let turn = bot_expected_wire("ephemeral")
+    output_digest("${PLAN_INIT}\n${CODEX_READY}\n${PLAN_ACCOUNT}\n${role}\n${turn}\n${PLAN_MATCH}\n")
+}
+
+fn live_binding_ok(p: LiveBinding, raw: str, digest: str) -> bool {
+    raw.len() <= 4096 && raw == "${std.json.encode(p)}\n" && sub_digest(digest) && output_digest(raw) == digest &&
+        p.schema == 1 && p.scope == "kata-existing-chatgpt-one-ephemeral-text" && p.version == SUB_CLI &&
+        live_contract() && p.protocol_sha256 == live_protocol_digest() && sub_digest(p.source_sha256) &&
+        sub_digest(p.samples_sha256) && sub_digest(p.executable_sha256) && sub_digest(p.folder_sha256) &&
+        sub_digest(p.system_ca_sha256) && !account_time(p.qualified).is_empty() && live_complete(p.example) &&
+        p.example.warnings == 0 && live_trace_valid(p.example)
+}
+
+fn live_reserve_at(root: str, raw: str) -> bool needs { std.sys.Fs } {
+    let folder = "${root}/live-check"
+    try {
+        if !(std.sys.Fs.lstat(root)?.kind is .Dir) || raw.is_empty() || raw.len() > 4096 ||
+            std.sys.Fs.exists(folder)? { return false }
+        // Exclusive creation decides a race. A crash after this point consumes
+        // the action even when there was no opportunity to store a receipt.
+        std.sys.Fs.create_dir_mode(folder,448u32)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(root))?
+        sub_write_once(folder,"reservation.json",raw)
+    } catch { _ => false }
+}
+
+fn live_marker(guard: str) -> str {
+    "${guard}  ${live_protocol_digest()}\n"
+}
+
+fn live_pending_at(root: str, guard: str, marked: bool) -> bool needs { std.sys.Fs } {
+    try {
+        let folder = "${root}/live-check"
+        if !sub_digest(guard) || !(std.sys.Fs.lstat(root)?.kind is .Dir) ||
+            !(std.sys.Fs.lstat(folder)?.kind is .Dir) ||
+            std.sys.Fs.list(folder)?.len() != (if marked { 2u64 } else { 1u64 }) ||
+            output_digest(sub_artifact("${folder}/reservation.json")?) != guard { return false }
+        !marked || sub_artifact("${folder}/send-once.sha256")? == live_marker(guard)
+    } catch { _ => false }
+}
+
+fn live_mark_at(root: str, guard: str) -> bool needs { std.sys.Fs } {
+    live_pending_at(root,guard,false) &&
+        sub_write_once("${root}/live-check","send-once.sha256",live_marker(guard)) &&
+        live_pending_at(root,guard,true)
+}
+
+fn live_decode(p: LiveBinding, proof: str, guard: str, marker: str, result: str) -> LiveHistory {
+    let invalid = LiveHistory {kind:.Invalid}
+    if guard.len() > 4096 || result.len() > 4096 || !live_binding_ok(p,proof,output_digest(proof)) { return invalid }
+    try {
+        let g = std.json.decode<LiveReservation>(guard)?
+        let r = std.json.decode<LiveReceipt>(result)?
+        if guard != "${std.json.encode(g)}\n" || g.schema != 1 || g.binding != output_digest(proof) ||
+            g.maximum_reads != 1 || g.maximum_threads != 1 || g.maximum_turns != 1 || g.automatic_retry ||
+            !account_in_window(p.qualified,g.reserved,ACCOUNT_FRESH_NS) ||
+            result != "${std.json.encode(r)}\n" || r.schema != 1 || r.source != .ExistingSignIn ||
+            r.reservation != output_digest(guard) || !account_in_window(g.reserved,r.began,20_000_000_000) ||
+            !account_in_window(r.began,r.ended,120_000_000_000) || !live_trace_valid(r.trace) ||
+            r.verified != live_complete(r.trace) || (r.trace.send_reserved && marker != live_marker(r.reservation)) ||
+            (!r.trace.send_reserved && !marker.is_empty()) { return invalid }
+        LiveHistory {kind:.Saved,when:account_time(r.ended),trace:r.trace.clone()}
+    } catch { _ => invalid }
+}
+
+fn live_store_at(root: str, sources: str, binary: str, location: str, samples: str) -> LiveHistory needs { std.sys.Fs } {
+    let invalid = LiveHistory {kind:.Invalid}
+    try {
+        if !(std.sys.Fs.lstat(root)?.kind is .Dir) { return invalid }
+        let folder = "${root}/live-check"
+        let present = false
+        for entry in std.sys.Fs.list(root)? { if entry.name == "live-check" { present = true } }
+        if !present { return LiveHistory {} }
+        if !(std.sys.Fs.lstat(folder)?.kind is .Dir) { return invalid }
+        let count = std.sys.Fs.list(folder)?.len()
+        if count != 3 && count != 4 { return invalid }
+        let proof = sub_artifact("${root}/${LIVE_REHEARSAL}")?
+        let p = std.json.decode<LiveBinding>(proof)?
+        if p.source_sha256 != sources || p.executable_sha256 != binary || p.folder_sha256 != location ||
+            p.samples_sha256 != samples { return invalid }
+        let guard = sub_artifact("${folder}/reservation.json")?
+        let result = sub_artifact("${folder}/result.json")?
+        if sub_artifact("${folder}/result.sha256",65)? != "${output_digest(result)}\n" { return invalid }
+        let marker = if count == 4 { sub_artifact("${folder}/send-once.sha256")? } else { "" }
+        if count == 4 && marker.is_empty() { return invalid }
+        live_decode(p,proof,guard,marker,result)
+    } catch { _ => invalid }
+}
+
+// Read-only history deliberately needs neither the old Codex install nor a
+// current sign-in. It never reopens a connection, even for incomplete records.
+fn live_saved() -> LiveHistory needs { std.sys.Fs } {
+    if !account_roots() { return LiveHistory {} }
+    try {
+        let present = false
+        for entry in std.sys.Fs.list(EVIDENCE_ROOT)? { if entry.name == "live-check" { present = true } }
+        if !present { return LiveHistory {} }
+        let manifest = sub_artifact("${EVIDENCE_ROOT}/sources.sha256",SUB_MANIFEST_MAX)?
+        if inv_manifest(inv_files(false)?)? != manifest { return LiveHistory {kind:.Invalid} }
+        let samples = sub_artifact("${EVIDENCE_ROOT}/live-samples.sha256")?
+        live_store_at(EVIDENCE_ROOT,output_digest(manifest),account_native_digest()?,
+            output_digest(std.sys.Fs.resolve(".")?),output_digest(samples))
+    } catch { _ => LiveHistory {kind:.Invalid} }
+}
+
+fn live_report() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let h = live_saved()
+    try {
+        if h.kind == .Missing { up_print("No live chat check is available. No new request.")?; return 2u8 }
+        if h.kind != .Saved { up_print("Incomplete or inconsistent live check. Do not resend.")?; return 2u8 }
+        up_print("Saved Codex check · ${h.when} · ${live_summary(h.trace)}")?
+        up_print(live_delivery(h.trace))?
+        up_print(std.json.encode(h.trace))?
+        if live_complete(h.trace) { 0u8 } else { 1u8 }
+    } catch { _ => 2u8 }
+}

@@ -1,0 +1,141 @@
+namespace substrate
+
+const WRITER_BUDGET_NS: u64 = 300_000_000_000
+
+// The first refusal has one immediate reacquisition. Subsequent delays
+// double from one second, bounded by both the cap and the original deadline.
+fn writer_delay(refusals: u64) -> u64 {
+    if refusals <= 1 { return 0 }
+    if refusals == 2 { return 1_000_000_000 }
+    if refusals == 3 { return 2_000_000_000 }
+    if refusals == 4 { return 4_000_000_000 }
+    if refusals == 5 { return 8_000_000_000 }
+    15_000_000_000
+}
+
+fn elapsed(now: u64, since: u64, wall: i64, wall_since: i64, budget: u64) -> bool {
+    if now >= since && now - since >= budget { return true }
+    wall_since > 0 && wall >= wall_since && wall - wall_since >= budget.to_i64()
+}
+
+fn current_acquisition(w: Worker, c: Chat) -> bool {
+    if w.epoch == 0 {
+        if !running(c) { return false }
+        let t = c.turns[c.turns.len()-1]
+        return t.provider == .Codex && t.link.is_none() && t.events[0].run == w.run
+    }
+    c.opening.is_some() && c.epoch == w.epoch && queued_prompt(c) == w.rpc.prompt &&
+        run_id(w.at, c.lines.len() + 1) == w.run
+}
+
+// Dispatch is the only boundary where a resumed draft becomes a local turn.
+// Persist the reservation before any turn/start write. A lost reply leaves
+// an uncertain turn for review instead of a second copy in the composer.
+fn reserve_dispatch(mut w: Worker, mut s: State, root: str) -> bool needs { std.sys.Fs } {
+    if w.rpc.phase != .Ready { return false }
+    let .Some(seed) = w.rpc.session else { return false }
+    let at = w.at
+    let c = s.desk.spaces[at.space].chats[at.chat]
+    if !current_acquisition(w, c) || seed.thread != w.rpc.thread || seed.resume != (w.epoch > 0) { return false }
+    let next = s.desk.clone()
+    let number = 1u64
+    if seed.resume {
+        if history_thread(c) != seed.thread || recovery_target(c).is_some() { return false }
+        if latest_link(c) is .Some(prev) {
+            let .Some(link) = c.turns[prev].link else { return false }
+            number = link.number + 1
+        } else if c.archive.is_some() {
+            number = ARCHIVE_COUNT + 1
+        } else { return false }
+        next.spaces[at.space].chats[at.chat].opening = .None
+        append_turn(mut next, at, w.rpc.prompt, .Codex)
+    }
+    let .Some(k) = live_turn(next, at, w.run) else { return false }
+    let t = next.spaces[at.space].chats[at.chat].turns[k]
+    if t.events.len() != 1 || t.link.is_some() || t.events[0].text != w.rpc.prompt { return false }
+    next.spaces[at.space].chats[at.chat].turns[k].link =
+        .Some(SessionLink { thread: seed.thread.clone(), number, refusals: w.rpc.refusals })
+    if !valid_desk(next) { return false }
+    if s.local && !save_desk(next, root) {
+        w.save_refused = true
+        s.save_failed = true
+        // Follow-ups are still drafts. A first turn is already in the
+        // journal. Offer its prompt again unless the user has typed ahead.
+        if !seed.resume && c.draft.is_empty() {
+            s.desk.spaces[at.space].chats[at.chat].draft = "/codex ${w.rpc.prompt}"
+        }
+        return false
+    }
+    s.desk = move next
+    s.dirty = true
+    w.epoch = 0
+    true
+}
+
+fn accept_turn_id(mut d: Desk, at: Visit, run: str, turn: str) -> bool {
+    let .Some(k) = live_turn(d, at, run) else { return false }
+    let .Some(link) = d.spaces[at.space].chats[at.chat].turns[k].link else { return false }
+    if !link.turn.is_empty() || turn != "turn_${run}" { return false }
+    let updated = link.clone()
+    updated.turn = turn.clone()
+    d.spaces[at.space].chats[at.chat].turns[k].link = .Some(move updated)
+    true
+}
+
+fn poll_acquisition(mut w: Worker, mut s: State, now: u64, wall: i64, root: str) -> TurnEnd needs { std.sys.Process, std.sys.Fs } {
+    let at = w.at
+    let c = s.desk.spaces[at.space].chats[at.chat]
+    if !current_acquisition(w, c) { return .Cancelled }
+    if w.epoch == 0 && c.turns[c.turns.len()-1].events.len() != 1 { return .Unconfirmed }
+    if elapsed(now, w.began, wall, w.wall_began, WRITER_BUDGET_NS) { return .TimedOut }
+    if w.rpc.phase == .Backoff {
+        if read_step(mut w, mut s.desk) != .Idle || w.eof || !w.buffer.is_empty() { return .Invalid }
+        if !elapsed(now, w.activity, wall, w.wall_activity, writer_delay(w.rpc.refusals)) { return .Active }
+        let .Some(request) = resume_retry(mut w.rpc) else { return .Invalid }
+        if !send_line(mut w.child, request) { return .Failed }
+        w.activity = now
+        w.wall_activity = wall
+        return .Active
+    }
+    if elapsed(now, w.activity, wall, w.wall_activity, STREAM_IDLE_NS) { return .TimedOut }
+    let read = read_step(mut w, mut s.desk)
+    if read == .Invalid || w.eof { return .Invalid }
+    if read == .Idle { return .Active }
+    w.activity = now
+    w.wall_activity = wall
+    if w.rpc.phase == .Backoff {
+        let .Some(opening) = s.desk.spaces[at.space].chats[at.chat].opening else { return .Invalid }
+        let pending = opening.clone()
+        pending.refusals = w.rpc.refusals
+        s.desk.spaces[at.space].chats[at.chat].opening = .Some(move pending)
+        s.dirty = true
+        return .Active
+    }
+    if w.rpc.phase != .Ready { return .Active }
+    if !w.buffer.is_empty() { return .Invalid }
+    let gone = try { w.child.try_wait()? } catch { _ => return .Failed }
+    if gone.is_some() || !reserve_dispatch(mut w, mut s, root) { return .Failed }
+    let .Some(request) = dispatch_wire(mut w.rpc) else { return .Invalid }
+    if !send_line(mut w.child, request) { return .Uncertain }
+    .Active
+}
+
+fn finish_worker(w: Worker, mut s: State, reason: TurnEnd) {
+    let at = w.at
+    let c = s.desk.spaces[at.space].chats[at.chat]
+    if w.epoch > 0 {
+        if !current_acquisition(w, c) { return }
+        let notice = if w.save_refused { Unsent.Save }
+            else if reason == .TimedOut && w.rpc.refusals > 0 { Unsent.Busy } else { Unsent.Refused }
+        leave_unsent(mut s.desk.spaces[at.space].chats[at.chat], notice)
+        s.dirty = true
+        return
+    }
+    let .Some(k) = live_turn(s.desk, at, w.run) else { return }
+    let t = c.turns[k]
+    let end = reason
+    if t.link is .Some(link) {
+        if link.turn.is_empty() { end = .Uncertain }
+    }
+    if end_run(mut s.desk, at, w.run, end) { s.dirty = true }
+}

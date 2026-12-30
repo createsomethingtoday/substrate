@@ -1,0 +1,53 @@
+namespace substrate
+
+// The caller resolves the exact current profile and handles consent. Never
+// return response content, labels or tokens to the caller, even on failure.
+fn wf_verify_eligible(m:SpaceProfile,service:str,token:str) -> bool {
+    if !wf_allowed(m,service) || !profile_uuid(m.id) || !vault_token_valid(token) {return false}
+    if service=="cloudflare" || service=="composio" {return !ext_header(service,token).is_empty()}
+    (service=="github" || service=="zendesk" || service=="runlayer") &&
+        token.len()>=20 && token.len()<=4096 && wf_hub_header_safe(token)
+}
+
+fn wf_discovery_count(result:std.json.Value,service:str) -> Option<u64> {
+    if service!="runlayer" && service!="zendesk" {return .None}
+    if !wf_hub_envelope_ok(result) || rpc_has(result,"errors") || rpc_has(result,"error") {return .None}
+    let .List {items}=rpc_field(result,"tools") else {return .None}
+    if items.len()>1024 {return .None}
+    let seen:Vec<str>=[]
+    for tool in std.buf.view_of(items) {
+        let name=rpc_text(tool,"name")
+        if name.trim().is_empty() || seen.contains(name) || !(rpc_field(tool,"inputSchema") is .Object {..}) {return .None}
+        seen.push(name.clone())
+    }
+    if service=="zendesk" && !seen.contains("zendesk_get_ticket") {return .None}
+    .Some(items.len())
+}
+
+fn wf_verify_discovery(service:str,raw:str) -> bool {
+    if raw.is_empty() || raw.len()>1048576 {return false}
+    let doc=try {std.json.decode<std.json.Value>(raw)?} catch {_=>return false}
+    if !unique_object_tree(doc) || rpc_text(doc,"jsonrpc")!="2.0" || rpc_field(doc,"id").encode()!="1" ||
+        !wf_hub_envelope_ok(doc) || rpc_has(doc,"error") || rpc_has(doc,"errors") {return false}
+    let .Some(count)=wf_discovery_count(rpc_field(doc,"result"),service) else {return false}
+    count>0
+}
+
+fn wf_verify_candidate(m:SpaceProfile,service:str,token:str) -> bool
+    needs {std.sys.Fs,std.sys.Process,std.sys.Clock} {
+    if !wf_verify_eligible(m,service,token) {return false}
+    if service=="github" {return wf_github_candidate(m,token)}
+    if service=="zendesk" || service=="runlayer" {
+        return wf_verify_discovery(service,wf_remote_request(m,service,"",token,true))
+    }
+    if !wf_grant_assigned(m,service) {return false}
+    // Cloudflare requires both an active token and actual account-list
+    // access. Composio has only a listing capability, not identity proof.
+    if service=="cloudflare" {
+        let bot=FleetBot {id:m.id.clone(),folder:m.folder.clone(),name:m.name.clone(),agent:"claude",
+            avatar:"",soul:"",skills:[],connectors:m.connectors.clone(),paused:false}
+        if !wf_grant_verify(bot,service,token) {return false}
+    }
+    let .Some(names)=mcp_remote_read(service,token) else {return false}
+    !names.is_empty() && names.len()<=1610 && !names.contains(token) && harness_shareable(names)
+}

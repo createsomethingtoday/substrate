@@ -1,0 +1,118 @@
+namespace substrate
+
+// Candidate credentials stay in the worker. The scene receives only a verified
+// display value and a request number, never a credential or a Keychain handle.
+fn rotation_decide(mut s:State,key:str,op:GrantAction) {
+    if !grant_valid(s,key,s.memory.access.owner) {return}
+    if op is .Discard(id) && id == s.rotation_generation &&
+        (s.memory.access.pending == .Some(.Browser) || s.memory.access.pending == .Some(.Review) || s.memory.access.pending == .Some(.Reconnect)) {
+        s.memory.access.new_slot = false
+        s.memory.access.pending = .None
+        s.memory.access.previous_id = ""
+        s.memory.access.previous_binding = ""
+        s.memory.access.candidate_id = ""
+        s.memory.access.note = "Cancelled. Saved token unchanged."
+    }
+    if op is .Apply(id) && id == s.rotation_generation && s.memory.access.pending == .Some(.Review) &&
+        !s.memory.access.candidate_id.is_empty() {s.memory.access.pending = .Some(op)}
+}
+
+fn rotation_begin(mut pool:Vec<SlackProbe>,s:State,old:str,candidate:str,cmd:std.sys.Command) -> str
+    needs {std.sys.Clock,std.sys.Process} {
+    let key = s.memory.access.provider
+    if s.rotation_generation == 0 || !grant_valid(s,key,s.memory.access.owner) ||
+        s.memory.access.pending != .Some(.Reconnect) || old.is_empty() || !pool.is_empty() {return "Check the selected account."}
+    if !s.memory.access.previous_binding.is_empty() && s.memory.access.previous_binding != output_digest(old) {
+        return "Saved token changed. Check the account again."
+    }
+    if old == candidate {return "This token is already saved."}
+    if !profile_token_valid(key,candidate) {return "Unsupported token format. Nothing was sent."}
+    if !profile_pipe(mut pool,s.fleet[s.desk.active],key,candidate,cmd,false) {return "Could not start verification."}
+    pool[0].rotation = s.rotation_generation
+    pool[0].prior_digest = output_digest(old)
+    pool[0].pending_secret = candidate.clone()
+    pool[0].account_slot = s.memory.access.pending_slot
+    ""
+}
+
+fn rotation_matches(s:State,p:SlackProbe,now:u64) -> bool {
+    grant_valid(s,p.provider,p.owner) && s.memory.snapshot_provider == p.provider &&
+        s.memory.access.snapshot_slot == p.account_slot && s.memory.access.pending_slot == p.account_slot &&
+        p.rotation != 0 && p.rotation == s.rotation_generation && !p.listing && p.detail_id.is_empty() &&
+        rotation_credential(s.memory.access,p) &&
+        now >= p.start && now-p.start < 60000000000
+}
+
+fn rotation_ready(s:State,p:SlackProbe,now:u64) -> bool {
+    rotation_matches(s,p,now) && s.memory.access.pending == .Some(.Apply(p.rotation)) &&
+        !p.candidate_id.is_empty() && p.candidate_id == s.memory.access.candidate_id
+}
+
+fn rotation_finish(mut s:State,verified:str,binding:str,saved:bool) {
+    if !saved {
+        s.memory.access.note = "Could not replace the token. Check Keychain and verify the current account again."
+        return
+    }
+    grant_reset_snapshot(mut s.memory)
+    s.memory.verified = verified.clone()
+    s.memory.access.token_binding = binding.clone()
+    s.memory.access.note = "Reconnected. The previous token was not revoked."
+}
+
+// true keeps the worker for another tick. Only explicit Apply may write.
+fn rotation_step(mut pool:Vec<SlackProbe>,mut s:State,op:GrantAction) -> bool
+    needs {std.sys.Process,std.sys.Clock,FleetKeychain,std.Unsafe} {
+    let now = std.sys.Clock.now()
+    if pool.is_empty() || !rotation_matches(s,pool[0],now) {
+        s.memory.access.note = "Verification expired. Check the account again."
+        return false
+    }
+    if op == .Reconnect {
+        let .Some(result) = slack_poll(mut pool[0]) else {return true}
+        if result.is_empty() {
+            s.memory.access.note = "Verification failed. Saved token unchanged."
+            return false
+        }
+        pool[0].data.clear()
+        pool[0].candidate_id = result.clone()
+        pool[0].start = now
+        s.memory.access.candidate_id = result.clone()
+        s.memory.access.pending = .Some(.Review)
+        s.refresh = true
+        return true
+    }
+    if op == .Review {return true}
+    if rotation_ready(s,pool[0],now) {
+        let p = pool[0]
+        let saved = if s.memory.access.new_slot {vault_slot_add(p.owner,p.provider,p.account_slot,p.pending_secret)}
+            else {vault_slot_replace(p.owner,p.provider,p.account_slot,p.prior_digest,p.pending_secret)}
+        rotation_finish(mut s,p.candidate_id,output_digest(p.pending_secret),saved)
+        if saved && !p.drive_client_hash.is_empty() {
+            s.memory.access.drive_expiry = p.drive_expiry
+            s.memory.access.note = "Account connected. Credentials saved in this bot’s Keychain slot."
+        }
+    }
+    false
+}
+
+fn rotation_review(s:State,mut v:ui.View<Msg>,owner:str,provider:str,caption:ui.StyleId,action:ui.StyleId,primary:ui.StyleId) {
+    let id = s.rotation_generation
+    let a = s.memory.access
+    if a.pending == .Some(.Review) {
+        let previous = a.previous_id
+        let capability = provider == "resend" || provider == "runway" || provider == "composio"
+        let warning = if a.new_slot {"Save access for this bot on this Mac?"} else if capability {"Access verified. This service does not confirm the account identity."}
+            else if previous.is_empty() {"Previous identity unavailable. Confirm the replacement carefully."}
+            else if previous != a.candidate_id {"Different verified ID. Previous ID · ${previous}"}
+            else {"Matches the previously verified ID."}
+        v.text_box("candidate",if a.new_slot {"Account ID · ${a.candidate_id}"} else {"Replacement · ${a.candidate_id}"},.Fill,.Hug,caption)
+        v.text_box("comparison",warning,.Fill,.Hug,caption)
+        v.text_box("scope-replace",if a.new_slot {"Access renews on use. Review expires in one minute."} else {"Replace only this slot on this Mac? Review expires after one minute."},.Fill,.Hug,caption)
+        v.row("decision",ui.Box {gap:6.0}) {mut v =>
+            v.button_styled("keep",if a.new_slot {"Cancel"} else {"Keep current"},action,.Fleet(.Memory(owner.clone(),.Grant(provider.clone(),.Discard(id)))))
+            v.button_styled("apply",if a.new_slot {"Save account"} else {"Replace token"},primary,.Fleet(.Memory(owner.clone(),.Grant(provider.clone(),.Apply(id)))))
+        }
+    } else {
+        v.button_styled("stop","Cancel verification",action,.Fleet(.Memory(owner.clone(),.Grant(provider.clone(),.Discard(id)))))
+    }
+}

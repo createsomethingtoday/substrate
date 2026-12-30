@@ -1,0 +1,88 @@
+namespace substrate
+
+test "context picker opens selects subset preserves draft and records accepted context" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for (w,h) in [(550u64,460u64),(1380u64,800u64)] {
+            let s=picker_fixture()
+            let old=s.bot.draft.clone()
+            let source=s.parked[0].bot.lines.clone()
+            s.parked[0].bot.lines.push(Line {id:3,body:"Who reviews the launch?"})
+            s.parked[0].bot.lines.push(Line {id:4,parent:3,author:"Canon",body:"Loupe reviews delivery. Scout checks the audience."})
+            let scene=ui.Scene.open<Msg>(8192,w.to_f32(),h.to_f32())
+            scene.prefer(.Instant)
+            frame(mut scene,s)
+            let input=bot_page().child("bot-input")
+            assert click(mut scene,mut s,input.child("buttons").child("context"))
+            assert s.bot.picker.open && !bot_can_send(s.bot)
+            assert capture(s,"plan/context-browse",w,h)
+            assert scene.focused()==picker_field()
+            let root=bot_page().child("split").child("inspect").child("picker")
+            assert click(mut scene,mut s,root.child("results").child("source-false-0").child("choose"))
+            assert click(mut scene,mut s,root.child("scope").child("latest"))
+            assert capture(s,"plan/context-select",w,h)
+            assert click(mut scene,mut s,root.child("footer").child("attach"))
+            assert scene.focused()==bot_field() && s.bot.draft==old
+            assert s.bot.attachment.data.contains("Loupe reviews") && !s.bot.attachment.data.contains(source[0].body)
+            assert capture(s,"plan/context-attached",w,h)
+            record_context(mut s.bot,5)
+            s.bot.requests+=1
+            assert !s.bot.receipts[0].accepted
+            confirm_context(mut s.bot)
+            assert s.bot.receipts[0].accepted
+        }
+    }
+}
+
+test "context picker missing and stale sources cannot silently send" {
+    let s=picker_fixture()
+    let cmds=ui.Cmds.new<Msg>()
+    let before=s.bot.draft.clone()
+    s.bot.missing_thread=true
+    assert !bot_can_send(s.bot)
+    picker_action(mut s,.Open,mut cmds)
+    picker_action(mut s,.Choose(false,0),mut cmds)
+    s.parked[0].bot.lines[1].body="changed"
+    picker_action(mut s,.Attach,mut cmds)
+    assert s.bot.attachment.data.is_empty() && s.bot.missing_thread && !s.bot.picker.note.is_empty()
+    picker_action(mut s,.Cancel,mut cmds)
+    picker_action(mut s,.Dismiss,mut cmds)
+    assert bot_can_send(s.bot) && s.bot.draft==before
+}
+
+test "context picker saved archive stays local until send and escape restores focus" {
+    provide {std.sys.Host,ui.WindowHost} {
+        let root=sub_scratch()?
+        defer {let _=try std.sys.Fs.remove_tree(root)}
+        let s=picker_fixture()
+        let at=current(s.desk)
+        let draft=s.bot.draft.clone()
+        let archive=archive_example()
+        let key="fleet/${s.fleet[0].id}"
+        assert archive_save(root,key,mut archive)
+        let scene=ui.Scene.open<Msg>(4096,550.0,460.0)
+        scene.prefer(.Instant)
+        frame(mut scene,s)
+        event(mut scene,mut s,.Key {key:.Char(107u32),mods:ui.Mods {cmd:true}})
+        assert scene.focused()==picker_field()
+        event(mut scene,mut s,.Commit {text:"Question"})
+        event(mut scene,mut s,.Key {key:.Enter})
+        assert s.bot.picker.saved.run
+        for i in 0..s.fleet.len()+1 {picker_saved_tick(mut s,root)}
+        assert s.bot.picker.saved.results.len()==1 && current(s.desk)==at
+        event(mut scene,mut s,.Key {key:.Escape})
+        assert scene.focused()==bot_field() && !s.bot.picker.open && !s.bot.leaving
+        assert s.bot.draft==draft && s.bot.attachment.data.is_empty()
+    }
+}
+
+test "context picker blocks side worker while a draft relies on context" {
+    let s=parallel_fixture()
+    parallel_act(mut s,.Show)
+    assert worker_available(s)
+    s.bot.missing_thread=true
+    assert !worker_available(s)
+    s.bot.missing_thread=false
+    s.bot.attachment.data="snapshot"
+    assert !worker_available(s)
+}

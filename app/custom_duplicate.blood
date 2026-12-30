@@ -1,0 +1,36 @@
+namespace substrate
+
+// Local bot names are validated ASCII. Reserve suffix space before slicing.
+fn custom_copy_name(s:State,name:str) -> str {
+    if !inv_leaf(name) {return ""}
+    for i in 1..MAX_SPACES+2 {
+        let suffix = if i==1 {"-copy"} else {"-copy-${i}"}
+        let end = std.num.min(name.len(),32u64-suffix.len())
+        let candidate = "${name[0..end]}${suffix}"
+        let lower = std.text.ascii_lower_str(candidate)
+        let used = false
+        for bot in s.fleet {if std.text.ascii_lower_str(bot.name)==lower {used=true;break}}
+        if !used {return candidate}
+    }
+    ""
+}
+
+fn custom_duplicate(mut s:State,mut cmds:ui.Cmds<Msg>) {
+    let i = s.desk.active
+    if !s.custom.ready || s.custom.id.is_empty() || !custom_owned(s,i) || s.fleet[i].id!=s.custom.id {return}
+    if s.fleet.len()>=MAX_SPACES {s.custom.note="This workspace has reached its bot limit.";return}
+    for b in s.custom.file.bots {
+        if b.id!=s.custom.id {continue}
+        if s.custom.name!=b.name || s.custom.role!=b.role || s.custom.paused!=b.paused {
+            s.custom.note="Save or discard your changes before duplicating this bot."
+            return
+        }
+        let name = custom_copy_name(s,b.name)
+        if name.is_empty() {return}
+        let role = b.role.clone()
+        s.custom = CustomEditor {ready:true,open:true,copying:true,file:s.custom.file.clone(),name:move name,role:move role}
+        s.service_token+=1
+        cmds.focus(ui.key("custom").child("name"))
+        return
+    }
+}

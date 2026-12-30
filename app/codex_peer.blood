@@ -1,0 +1,225 @@
+namespace substrate
+
+// This synthetic server has no access to the desk, a model or a real account.
+// Its independent request checks and the recorded traces exercise the client.
+@derive(std.Json)
+struct PeerMessage {
+    id: u64 = 0
+    method: str = ""
+    params: std.json.Value = .Null
+    result: std.json.Value = .Null
+}
+
+fn peer_field(v: std.json.Value, key: str) -> std.json.Value fails { std.Malformed } {
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys[i] == key { return values[i].clone() }
+        }
+    }
+    fail std.Malformed { at: 0 }
+}
+
+fn peer_text(v: std.json.Value) -> str fails { std.Malformed } {
+    let .Some(text) = v.as_str() else { fail std.Malformed { at: 0 } }
+    move text
+}
+
+fn peer_bool(v: std.json.Value) -> bool fails { std.Malformed } {
+    let .Some(value) = v.as_bool() else { fail std.Malformed { at: 0 } }
+    value
+}
+
+fn peer_one(v: std.json.Value) -> std.json.Value fails { std.Malformed } {
+    let .List { items } = v else { fail std.Malformed { at: 0 } }
+    if items.len() != 1 { fail std.Malformed { at: 0 } }
+    items[0].clone()
+}
+
+// One byte per read preserves coalesced lines and incomplete UTF-8 without decoding early.
+fn peer_read(limit:u64 = 8192) -> PeerMessage needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let line = std.bytes.Bytes.new()
+    while line.len() < limit {
+        if std.sys.Stdio.read_in_max(mut line, 1)? == 0 { fail std.Malformed { at: 0 } }
+        if line.byte(line.len()-1) == 10 {
+            let raw = line.to_str()?
+            let value = std.json.decode<std.json.Value>(raw)?
+            let .Object { keys, .. } = value else { fail std.Malformed { at: 0 } }
+            if !unique_object_tree(value) { fail std.Malformed { at: 0 } }
+            for i in 0..keys.len() {
+                if keys[i] != "id" && keys[i] != "method" && keys[i] != "params" && keys[i] != "result" {
+                    fail std.Malformed { at: i }
+                }
+            }
+            let message = std.json.decode<PeerMessage>(raw)?
+            if message.method == "initialized" {
+                if keys.len() != 1 { fail std.Malformed { at: 0 } }
+            } else if message.id == 0 { fail std.Malformed { at: 0 } }
+            else if rpc_has(value, "method") {
+                if keys.len() != 3 || message.method.is_empty() || !rpc_has(value, "params") { fail std.Malformed { at: 0 } }
+            } else if keys.len() != 2 || !rpc_has(value, "result") { fail std.Malformed { at: 0 } }
+            return message
+        }
+    }
+    fail std.Malformed { at: 8192 }
+}
+fn peer_send(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out(std.bytes.of_str("${s}\n"))? }
+
+fn session_seed() -> SessionSeed needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let line = std.bytes.Bytes.new()
+    while line.len() < 8192 {
+        if std.sys.Stdio.read_in_max(mut line, 1)? == 0 { fail std.Malformed { at: 0 } }
+        if line.byte(line.len()-1) == 10 {
+            let raw = line.to_str()?
+            let value = std.json.decode<std.json.Value>(raw)?
+            let .Object { keys, .. } = value else { fail std.Malformed { at: 0 } }
+            if keys.len() != 6 || !unique_object_tree(value) { fail std.Malformed { at: 0 } }
+            for k in 0..keys.len() {
+                let key = keys[k]
+                if key != "thread" && key != "turn" && key != "resume" && key != "previous" && key != "count" && key != "mode" { fail std.Malformed { at: 0 } }
+            }
+            let seed = std.json.decode<SessionSeed>(raw)?
+            if !wire_identifier(seed.thread) || !seed.thread.starts_with("thr_") || seed.thread.len() <= 4 ||
+               !wire_identifier(seed.turn) || !seed.turn.starts_with("turn_") || seed.turn.len() <= 5 { fail std.Malformed { at: 0 } }
+            if seed.previous.len() > 1024 || seed.count > MAX_LINES / 2 || (seed.count == 0) != seed.previous.is_empty() ||
+               (!seed.resume && (seed.mode != "normal" || seed.count != 0)) { fail std.Malformed { at: 0 } }
+            if seed.mode != "normal" && seed.mode != "wait" && seed.mode != "busy" && seed.mode != "mismatch" && seed.mode != "lost" { fail std.Malformed { at: 0 } }
+            return seed
+        }
+    }
+    fail std.Malformed { at: 8192 }
+}
+fn session_done(seed: SessionSeed, status: str, error: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    peer_send("{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"${seed.thread}\",\"turn\":{\"id\":\"${seed.turn}\",\"status\":${std.json.encode(status)},\"items\":[],\"error\":${error}}}}")?
+}
+fn session_interrupt(seed: SessionSeed, m: PeerMessage, pending: bool = false) -> bool needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    if m.id != 4 || m.method != "turn/interrupt" { return false }
+    if peer_text(peer_field(m.params,"threadId")?)? != seed.thread || peer_text(peer_field(m.params,"turnId")?)? != seed.turn { return false }
+    if pending {
+        peer_send("{\"method\":\"serverRequest/resolved\",\"params\":{\"threadId\":\"${seed.thread}\",\"requestId\":91}}")?
+    }
+    peer_send("{\"id\":4,\"result\":{}}")?
+    session_done(seed, "interrupted","null")?
+    true
+}
+fn session_delta(seed: SessionSeed, text: str) needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    peer_send("{\"method\":\"item/agentMessage/delta\",\"params\":{\"threadId\":\"${seed.thread}\",\"turnId\":\"${seed.turn}\",\"itemId\":\"msg_1\",\"delta\":${std.json.encode(text)}}}")?
+    std.sys.Clock.sleep(std.time.millis(140))
+}
+
+fn session_counts(n: u64) -> str {
+    "{\"totalTokens\":${n},\"inputTokens\":${n - 32},\"cachedInputTokens\":0,\"outputTokens\":32,\"reasoningOutputTokens\":0}"
+}
+
+// Use the same RPC implementation for recorded ephemeral exchanges and
+// resumable sessions. Only session mode reads a separate fixture bootstrap.
+fn codex_peer() -> u8 needs { std.sys.Stdio, std.sys.Clock } { run_fixture(true) }
+fn session_peer() -> u8 needs { std.sys.Stdio, std.sys.Clock } { run_fixture(false) }
+
+fn run_fixture(legacy: bool) -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    try {
+        let seed = if legacy {
+            SessionSeed { thread: "thr_fixture", turn: "turn_fixture", resume: false, previous: "", count: 0, mode: "normal" }
+        } else { session_seed()? }
+        let m = peer_read()?
+        if m.id != 1 || m.method != "initialize" || !peer_bool(peer_field(peer_field(m.params,"capabilities")?,"experimentalApi")?)? { return 2 }
+        peer_send("{\"id\":1,\"result\":{\"userAgent\":\"substrate synthetic Blood peer\",\"codexHome\":\"/fixture\",\"platformFamily\":\"unix\",\"platformOs\":\"macos\"}}")?
+        let n = peer_read()?
+        if n.id != 0 || n.method != "initialized" { return 2 }
+        let request_id = 2u64
+        if seed.resume {
+            let attempts = 0u64
+            loop {
+                let t = peer_read()?
+                if t.id != request_id || t.method != "thread/resume" { return 2 }
+                let .Object { keys, .. } = t.params else { return 2 }
+                if keys.len() != 5 || peer_text(peer_field(t.params,"threadId")?)? != seed.thread || !peer_bool(peer_field(t.params,"excludeTurns")?)? || peer_text(peer_field(t.params,"sandbox")?)? != "read-only" || peer_text(peer_field(t.params,"approvalPolicy")?)? != "on-request" || peer_text(peer_field(t.params,"approvalsReviewer")?)? != "user" { return 2 }
+                if seed.mode != "busy" && (seed.mode != "wait" || attempts == 3) { break }
+                peer_send("{\"id\":${request_id},\"error\":{\"code\":-32600,\"message\":${std.json.encode("thread ${seed.thread} already has an active writer")}}}")?
+                attempts += 1
+                request_id = if request_id == 2 { 5u64 } else { request_id + 1 }
+            }
+        } else {
+            let t = peer_read()?
+            let .Object { keys: start_keys, .. } = t.params else { return 2 }
+            if start_keys.len() != 5 { return 2 }
+            if t.id != 2 || t.method != "thread/start" || peer_bool(peer_field(t.params,"ephemeral")?)? != legacy || peer_text(peer_field(t.params,"sandbox")?)? != "read-only" || peer_text(peer_field(t.params,"approvalPolicy")?)? != "on-request" { return 2 }
+            if peer_text(peer_field(t.params, "approvalsReviewer")?)? != "user" { return 2 }
+            let spec = peer_one(peer_field(t.params, "dynamicTools")?)?
+            if peer_text(peer_field(spec, "type")?)? != "function" || peer_text(peer_field(spec, "name")?)? != "substrate_add_item" { return 2 }
+            if peer_text(peer_field(spec, "description")?)?.is_empty() { return 2 }
+            let schema = peer_field(spec, "inputSchema")?
+            if peer_text(peer_field(schema, "type")?)? != "object" || peer_bool(peer_field(schema, "additionalProperties")?)? { return 2 }
+            if peer_text(peer_one(peer_field(schema, "required")?)?)? != "title" { return 2 }
+            let title_spec = peer_field(peer_field(schema, "properties")?, "title")?
+            if peer_text(peer_field(title_spec, "type")?)? != "string" { return 2 }
+        }
+        let response_thread = if seed.mode == "mismatch" { "thr_mismatch" } else { seed.thread.clone() }
+        peer_send("{\"id\":${request_id},\"result\":{\"thread\":{\"id\":\"${response_thread}\",\"sessionId\":\"session_fixture\",\"projectId\":null,\"preview\":\"\",\"ephemeral\":${std.json.encode(legacy)},\"modelProvider\":\"fixture\",\"createdAt\":1,\"updatedAt\":1,\"status\":{\"type\":\"idle\"},\"cwd\":\"/fixture\",\"cliVersion\":\"0.179.0\",\"source\":\"appServer\",\"turns\":[]},\"approvalPolicy\":\"on-request\",\"approvalsReviewer\":\"user\",\"cwd\":\"/fixture\",\"model\":\"offline-fixture\",\"modelProvider\":\"fixture\",\"sandbox\":{\"type\":\"readOnly\",\"networkAccess\":false}}}")?
+        let s = peer_read()?
+        if s.id != 3 || s.method != "turn/start" || peer_text(peer_field(s.params,"threadId")?)? != seed.thread { return 2 }
+        let .Object { keys: turn_keys, .. } = s.params else { return 2 }
+        if turn_keys.len() != 2 { return 2 }
+        let input = peer_one(peer_field(s.params, "input")?)?
+        let .Object { keys: input_keys, .. } = input else { return 2 }
+        if input_keys.len() != 3 { return 2 }
+        if peer_text(peer_field(input, "type")?)? != "text" { return 2 }
+        let prompt = peer_text(peer_field(input, "text")?)?
+        let .List { items } = peer_field(input, "text_elements")? else { return 2 }
+        if items.len() != 0 { return 2 }
+        if prompt.trim().is_empty() || prompt.len() > 1024 { return 2 }
+        if seed.mode == "lost" { return 0 }
+        peer_send("{\"id\":3,\"result\":{\"turn\":{\"id\":\"${seed.turn}\",\"status\":\"inProgress\",\"items\":[],\"error\":null}}}")?
+        peer_send("{\"method\":\"turn/started\",\"params\":{\"threadId\":\"${seed.thread}\",\"turn\":{\"id\":\"${seed.turn}\",\"status\":\"inProgress\",\"items\":[],\"error\":null}}}")?
+        let used = if prompt == "limit" { 4096u64 } else { 128u64 }
+        let last = session_counts(used)
+        let total = session_counts(used + 512)
+        peer_send("{\"method\":\"thread/tokenUsage/updated\",\"params\":{\"threadId\":\"${seed.thread}\",\"turnId\":\"${seed.turn}\",\"tokenUsage\":{\"last\":${last},\"total\":${total},\"modelContextWindow\":4096}}}")?
+        if prompt == "retry" || prompt == "limit" || prompt == "fail" {
+            let info = if prompt == "limit" { "contextWindowExceeded" } else { "other" }
+            let err = "{\"message\":\"Synthetic failure\",\"codexErrorInfo\":${std.json.encode(info)}}"
+            let retry = if prompt == "retry" { "true" } else { "false" }
+            peer_send("{\"method\":\"error\",\"params\":{\"threadId\":\"${seed.thread}\",\"turnId\":\"${seed.turn}\",\"willRetry\":${retry},\"error\":${err}}}")?
+            if prompt != "retry" { session_done(seed, "failed",err)?; return 0 }
+            std.sys.Clock.sleep(std.time.millis(520))
+        }
+        let prefix = "Offline readback\n"
+        let body = prompt.clone()
+        if !legacy && prompt == "recall" {
+            prefix = if seed.previous.is_empty() { "No earlier " } else { "Previous prompt\n" }
+            body = if seed.previous.is_empty() { "completed prompt." } else { seed.previous.clone() }
+        }
+        if prompt == "retry" {
+            prefix = "The retry succeeded.\n"
+            body = "The fixture finished the original turn."
+        }
+        if prompt.starts_with("slow ") {
+            prefix = "This reply is paused.\n"
+            body = prompt[5..prompt.len()].trim().clone()
+        }
+        if prompt.starts_with("task ") {
+            let title = prompt[5..prompt.len()].trim().clone()
+            if title.is_empty() || title.len() > 512 { return 2 }
+            let args = "{\"title\":${std.json.encode(title)}}"
+            let item = "{\"id\":\"call_1\",\"type\":\"dynamicToolCall\",\"tool\":\"substrate_add_item\",\"arguments\":${args}"
+            peer_send("{\"method\":\"item/started\",\"params\":{\"startedAtMs\":1000,\"threadId\":\"${seed.thread}\",\"turnId\":\"${seed.turn}\",\"item\":${item},\"status\":\"inProgress\"}}}")?
+            peer_send("{\"id\":91,\"method\":\"item/tool/call\",\"params\":{\"threadId\":\"${seed.thread}\",\"turnId\":\"${seed.turn}\",\"callId\":\"call_1\",\"tool\":\"substrate_add_item\",\"arguments\":${args}}}")?
+            let r = peer_read()?
+            if session_interrupt(seed, r, true)? { return 0 }
+            if r.id != 91 || !r.method.is_empty() { return 2 }
+            let ok = peer_bool(peer_field(r.result,"success")?)?
+            let content = peer_one(peer_field(r.result, "contentItems")?)?
+            if peer_text(peer_field(content, "type")?)? != "inputText" || peer_text(peer_field(content, "text")?)?.is_empty() { return 2 }
+            let status = if ok { "completed" } else { "failed" }
+            peer_send("{\"method\":\"item/completed\",\"params\":{\"completedAtMs\":2000,\"threadId\":\"${seed.thread}\",\"turnId\":\"${seed.turn}\",\"item\":${item},\"status\":${std.json.encode(status)},\"success\":${std.json.encode(ok)}}}}")?
+            prefix = if ok { "Added to Items.\n" } else { "Denied. Nothing was added.\n" }
+            body = title.clone()
+        }
+        peer_send("{\"method\":\"item/started\",\"params\":{\"startedAtMs\":1000,\"threadId\":\"${seed.thread}\",\"turnId\":\"${seed.turn}\",\"item\":{\"id\":\"msg_1\",\"type\":\"agentMessage\",\"text\":\"\"}}}")?
+        session_delta(seed, prefix)?
+        session_delta(seed, body)?
+        if prompt.starts_with("slow ") { let r = peer_read()?; if session_interrupt(seed, r)? { return 0 }; return 2 }
+        peer_send("{\"method\":\"item/completed\",\"params\":{\"completedAtMs\":2000,\"threadId\":\"${seed.thread}\",\"turnId\":\"${seed.turn}\",\"item\":{\"id\":\"msg_1\",\"type\":\"agentMessage\",\"text\":${std.json.encode("${prefix}${body}")}}}}")?
+        session_done(seed, "completed","null")?
+        0
+    } catch { std.sys.IoError { .. } => 3, std.Malformed { .. } => 2, std.json.Bad { .. } => 2 }
+}

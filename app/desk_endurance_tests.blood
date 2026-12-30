@@ -1,0 +1,104 @@
+namespace substrate
+
+// Retain a single native offscreen window through repeated focus and provider
+// transitions. No worker pump, live provider, pasteboard or on-screen events.
+// Longer idle/resume runs are opt-in and bounded, ordinary CI is immediate.
+test "cook retained window preserves navigation and drafts across idle intervals" {
+    provide {ui.WindowHost,std.sys.Host} {
+        let runner = ui.app.Runner.open_headless<ui.app.Main,Msg>(.Scale1x)
+        defer runner.close()
+        runner.set_idle_wait_ms(0)
+        let s = activation_state(activation_fixture())
+        let base = std.sys.Fs.resolve(".")?
+        runner.font(ui.FACE_USER,"${base}/fonts/OpenMono-Regular.ttf")
+        runner.font(ui.FACE_USER+1u8,"${base}/fonts/OpenMono-Bold.ttf")
+        assert runner.next(mut s,shell,draw,on)
+        assert attach_portraits(mut runner,mut s,base)
+        assert runner.next(mut s,shell,draw,on)
+        let portrait_count = s.portraits.len()
+        let at = current(s.desk)
+        let note = "Keep this draft · 日程"
+        assert runner.send(mut s,ui.app.MAIN,.Draft(note.clone()),on)
+        let original = std.json.encode(s.desk)
+        let query = ui.key("root").child("sidebar").child("search").child("query")
+        let panel = bot_page().child("providers")
+        let duration = std.sys.Env.var("SUBSTRATE_REVIEW_IDLE") ?? ""
+        let cycles = if duration == "12m" {24u64} else if duration == "45m" {90u64} else if duration == "3s" {3u64} else {2u64}
+        let started = std.sys.Clock.now()
+        for i in 0..cycles {
+            assert host_press(mut runner,provider_button()) && runner.next(mut s,shell,draw,on)
+            assert s.service == .Some(.Codex)
+            assert runner.next(mut s,shell,draw,on)
+            assert history_host_focused(mut runner,panel.child("choices").child("codex"))
+            if duration == "3s" {std.sys.Clock.sleep(std.time.millis(1000))}
+            else if cycles >= 24 {std.sys.Clock.sleep(std.time.millis(30000))}
+            assert host_press(mut runner,panel.child("heading").child("return"))
+            assert runner.next(mut s,shell,draw,on)
+            assert s.service.is_none() && runner.next(mut s,shell,draw,on)
+            assert history_host_focused(mut runner,provider_button())
+            assert post(mut runner,ui.engine.EV_KEY,1,102,3)
+            assert runner.next(mut s,shell,draw,on)
+            assert runner.next(mut s,shell,draw,on) && history_host_focused(mut runner,query)
+            assert runner.send(mut s,ui.app.MAIN,.Sidebar,on)
+            assert runner.next(mut s,shell,draw,on) && !s.sidebar
+            assert runner.send(mut s,ui.app.MAIN,.Sidebar,on)
+            assert runner.next(mut s,shell,draw,on) && s.sidebar
+            assert std.json.encode(s.desk) == original && current(s.desk) == at
+            assert s.portraits.len() == portrait_count && !bot_watching(s.bot) && s.bot.requests == 0
+            assert runner.open_count() == 1 && runner.open_error_count() == 0
+            if i+1 == cycles || (i+1)%10 == 0 {
+                up_print("Retained window · ${i+1} cycles · ${(std.sys.Clock.now()-started)/1000000} ms · draft, focus and portrait stable")?
+            }
+        }
+    }
+}
+
+// Exercise the real window host with all locally supplied avatars while
+// navigating among groups and pinned tabs. No file save or worker pump.
+test "cook native retained desk preserves eight portraits and draft across tab switches" {
+    provide {ui.WindowHost,std.sys.Host} {
+        let runner = ui.app.Runner.open_headless<ui.app.Main,Msg>(.Scale1x)
+        defer runner.close()
+        runner.set_idle_wait_ms(0)
+        let s = cook_desk()
+        let base = std.sys.Fs.resolve(".")?
+        runner.font(ui.FACE_USER,"${base}/fonts/OpenMono-Regular.ttf")
+        runner.font(ui.FACE_USER+1u8,"${base}/fonts/OpenMono-Bold.ttf")
+        assert runner.next(mut s,shell,draw,on)
+        assert attach_portraits(mut runner,mut s,base)
+        assert runner.next(mut s,shell,draw,on)
+        let extended = std.sys.Env.var("SUBSTRATE_REVIEW_IDLE") == .Some("tabs")
+        let steps = if extended {480u64} else {4u64}
+        let start = current(s.desk)
+        let note = s.desk.spaces[start.space].chats[0].draft.clone()
+        let count = s.portraits.len()
+        if extended {assert count == 8}
+        let client = ui.key("root").child("sidebar").child("entries-Bots").child("local/bobbin-local/client-3")
+        let ops = ui.key("root").child("sidebar").child("entries-Bots").child("local/bobbin-local/ops-6")
+        for i in 0..steps {
+            let group = if i%2 == 0 {client} else {ops}
+            let parent = if i%2 == 0 {"local/client"} else {"local/ops"}
+            assert host_press(mut runner,group.child("target").child("open"))
+            assert runner.next(mut s,shell,draw,on)
+            assert s.picked_parent == parent && current(s.desk) == start
+            assert host_press(mut runner,group.child("threads").child("action"))
+            assert runner.next(mut s,shell,draw,on)
+            assert threads_visible(s,"local/bobbin",parent)
+            let next = 1 + i%5
+            assert runner.send(mut s,ui.app.MAIN,.Select(next),on)
+            assert runner.next(mut s,shell,draw,on)
+            assert current(s.desk).chat == next
+            if extended {std.sys.Clock.sleep(std.time.millis(8000))}
+            assert runner.send(mut s,ui.app.MAIN,.Select(0),on)
+            assert runner.next(mut s,shell,draw,on)
+            assert current(s.desk) == start && s.desk.spaces[start.space].chats[0].draft == note
+            assert host_press(mut runner,group.child("threads").child("action"))
+            assert runner.next(mut s,shell,draw,on)
+            assert s.chat_tree.is_empty() && s.portraits.len() == count
+            if extended {std.sys.Clock.sleep(std.time.millis(8000))}
+            assert runner.open_count() == 1 && runner.open_error_count() == 0
+            assert s.bot.at.is_none() && s.bot.requests == 0 && live_count(s.desk) == 0
+            if (i+1)%40 == 0 {up_print("${i+1} returns · ${count} portraits · home draft unchanged")?}
+        }
+    }
+}

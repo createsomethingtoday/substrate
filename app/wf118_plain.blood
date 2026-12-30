@@ -1,0 +1,34 @@
+namespace substrate
+
+// Inspect the raw response; never strip markup, code, identifiers, or operators.
+// This bounded lexical format check is separate from judgment and authorization.
+fn wf118_plain(reply:str) -> bool {
+    if reply.contains("```") || reply.contains("~~~") || reply.contains("](") {return false}
+    for line in reply.split("\n") {
+        let t=line.trim()
+        if wf118_emphasis(t,42u8) || wf118_emphasis(t,95u8) {return false}
+        for prefix in ["# ","## ","### ","#### ","##### ","###### ","> ","- ","* ","+ "] {
+            if t.starts_with(prefix) {return false}
+        }
+        if t=="---" || t=="***" || t=="___" {return false}
+    }
+    true
+}
+
+fn wf118_plain_instruction() -> str {
+    "Use plain text only. Use unstyled labels such as Decision:, Evidence:, Next check:, Human owner:, and Access:. Do not use Markdown bold, headings, bullets, code fences, or Markdown links. Preserve necessary literal code, identifiers and operators exactly."
+}
+
+// Ignore spaced arithmetic and double underscores inside identifiers.
+fn wf118_emphasis(line:str,mark:u8)->bool {
+    let bytes=std.bytes.of_str(line)
+    let open=false
+    for i in 0..bytes.len() {
+        if bytes[i]!=mark || i+1>=bytes.len() || bytes[i+1]!=mark {continue}
+        let left=if i==0 {32u8} else {bytes[i-1]}
+        let right=if i+2>=bytes.len() {32u8} else {bytes[i+2]}
+        if open && left>32 && left!=mark {return true}
+        if right>32 && right!=mark && (left<=32 || left==40 || left==58 || left==91 || left==34) {open=true}
+    }
+    false
+}

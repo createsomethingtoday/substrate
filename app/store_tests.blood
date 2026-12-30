@@ -1,0 +1,95 @@
+namespace substrate
+
+test "an isolated store restores the exact group selection, open tabs and draft" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir(STORE_DIR)?
+        let d = new_desk()
+        toggle_group(mut d, "local/ops")
+        open_space(mut d, "local/bobbin")
+        new_chat(mut d)
+        draft(mut d, "Line one · Café ☕")
+        assert save_desk(d)
+        let .Some(back) = load_desk() else { assert false; return }
+        assert back.expanded.len() == 1 && back.expanded[0] == "local/ops"
+        assert back.spaces[back.active].entry.key == "local/bobbin"
+        assert back.spaces[back.active].current == 1
+        assert back.spaces[back.active].chats[1].draft == "Line one · Café ☕"
+    }
+}
+
+test "invalid session references leave the original file untouched" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir(STORE_DIR)?
+        let d = new_desk()
+        d.spaces[0].current = 50
+        let original = std.json.encode(d)
+        std.sys.write_text(STORE_FILE, original)?
+        assert load_desk().is_none()
+        assert std.sys.Fs.read_text(STORE_FILE)? == original
+    }
+}
+
+test "unsupported schema, duplicate owners and non-groups cannot be restored" {
+    let d = new_desk()
+    assert valid_desk(d)
+    d.format = 7
+    assert !valid_desk(d)
+    d.format = 6
+    d.expanded.push("local/bobbin")
+    assert !valid_desk(d)
+    d.expanded.clear()
+    d.spaces[1].entry.key = "local/kata"
+    assert !valid_desk(d)
+}
+
+test "a damaged store is never silently replaced by a new workspace" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir(STORE_DIR)?
+        std.sys.write_text(STORE_FILE, "{broken")?
+        assert load_desk().is_none()
+        assert std.sys.Fs.read_text(STORE_FILE)? == "{broken"
+    }
+}
+
+test "a native disk save round trips local members and item backlinks across reopen" {
+    provide { std.sys.Host } {
+        let (pid, suffix) = std.sys.Fs.temp_seed("substrate-test")
+        let root = ".blood/isolated-${pid}-${suffix}"
+        std.sys.Fs.create_dir_mode(root, 448u32)?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let d = new_desk()
+        assert add_space(mut d, .Group, "Review team", ["local/bobbin", "local/kata"]).is_empty()
+        new_chat(mut d)
+        draft(mut d, "/task Check the handoff")
+        assert submit(mut d) == .Started
+        finish_pending(mut d)
+        draft(mut d, "Bring the café notes")
+        assert save_desk(d, root)
+        let .Some(back) = load_desk(root) else { assert false; return }
+        assert std.json.encode(d) == std.json.encode(back)
+        assert back.items[0].owner == back.spaces[back.active].entry.key
+        assert back.spaces[back.active].chats[back.items[0].chat].draft == "Bring the café notes"
+        assert save_desk(back, root)
+    }
+}
+
+test "native local startup creates an isolated directory and rejects linked stores" {
+    provide { std.sys.Host } {
+        let (pid,seed) = std.sys.Fs.temp_seed("launch")
+        let root = ".blood/store-${pid}-${seed}"
+        assert prepare_store(root)
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        assert prepare_store(root) && (std.sys.Fs.lstat(root)?.mode & 63u16) == 0
+        let target = std.sys.Fs.resolve(root)?
+        std.sys.Fs.symlink(target,"${root}/alias")?
+        assert !prepare_store("${root}/alias")
+        std.sys.Fs.remove("${root}/alias")?
+        std.sys.write_text("${root}/untouched","unchanged")?
+        for name in ["desk.json","writer.lock"] {
+            std.sys.Fs.symlink("${target}/untouched","${root}/${name}")?
+            assert !prepare_store(root)
+            std.sys.Fs.remove("${root}/${name}")?
+        }
+        assert std.sys.Fs.read_text("${root}/untouched")? == "unchanged"
+    }
+}

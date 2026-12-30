@@ -1,0 +1,104 @@
+namespace substrate
+
+struct MentionRun {text:str="",color:Option<u32> = .None}
+struct MentionRow {runs:Vec<MentionRun> = []}
+
+// Whitespace belongs to the original message, never reconstructed from tokens.
+fn mention_runs(s:State,raw:str) -> Vec<MentionRun> {
+    let out:Vec<MentionRun> = []
+    let at=0u64
+    while at<raw.len() {
+        let start=at
+        let white=raw.byte(at)<=32
+        while at<raw.len() && (raw.byte(at)<=32)==white {at+=1}
+        let text=raw[start..at].clone()
+        let color:Option<u32> = if !white && text.starts_with("@") {mention_ink(s,text)} else {.None}
+        if !out.is_empty() && out[out.len()-1].color==color {
+            out[out.len()-1].text.push(text)
+        } else {out.push(MentionRun {text,color})}
+    }
+    move out
+}
+
+fn mention_rows(mut v:ui.View<Msg>,runs:Vec<MentionRun>,room:f32,pt:f32) -> Vec<MentionRow> {
+    let rows:Vec<MentionRow> = []
+    let row=MentionRow {}
+    let used=0.0f32
+    let face=md_font(.Plain,pt,false)
+    for run in runs {
+        let lines=run.text.split("\n")
+        for l in 0..lines.len() {
+            if l>0 {rows.push(move row);row=MentionRow {};used=0.0}
+            let words=lines[l].split(" ")
+            for w in 0..words.len() {
+                let text=if w>0 {" ${words[w]}"} else {words[w].clone()}
+                if text.is_empty() {continue}
+                let width=v.measure_text(text,face)
+                if width>room {return []}
+                if used+width>room && !row.runs.is_empty() {
+                    rows.push(move row);row=MentionRow {};used=0.0
+                }
+                let n=row.runs.len()
+                if n>0 && row.runs[n-1].color==run.color {row.runs[n-1].text.push(text)}
+                else {row.runs.push(MentionRun {text,color:run.color})}
+                used+=width
+            }
+        }
+    }
+    rows.push(move row)
+    move rows
+}
+
+fn mention_message(s:State,mut v:ui.View<Msg>,raw:str,room:f32,pt:f32,body:ui.StyleId) {
+    if !s.fleet_session || raw.len()>4096 || raw.contains("\t") || raw.contains("\r") {
+        v.text_box("note",raw,.Fill,.Hug,body)
+        return
+    }
+    let runs=mention_runs(s,raw)
+    if runs.len()>128 {
+        v.text_box("note",raw,.Fill,.Hug,body)
+        return
+    }
+    measured_message(mut v,"note",raw,runs,room,pt,body)
+}
+
+fn plain_message(mut v:ui.View<Msg>,key:str,raw:str,room:f32,pt:f32,body:ui.StyleId) {
+    if raw.len()>4096 || raw.contains("\t") || raw.contains("\r") {v.text_box(key,raw,.Fill,.Hug,body);return}
+    measured_message(mut v,key,raw,[MentionRun {text:raw.clone()}],room,pt,body)
+}
+
+fn measured_message(mut v:ui.View<Msg>,key:str,raw:str,runs:Vec<MentionRun>,room:f32,pt:f32,body:ui.StyleId) {
+    let colored=false
+    for run in runs {if run.color.is_some() {colored=true}}
+    // Native text layout remains the fallback for controls and very large messages.
+    if !colored && !raw.contains("\n") && v.measure_text(raw,md_font(.Plain,pt,false))<=room {
+        v.text_box(key,raw,.Fill,.Hug,body)
+        return
+    }
+    let rows=mention_rows(mut v,runs,room,pt)
+    let count=0u64
+    for row in rows {count+=row.runs.len()}
+    if rows.is_empty() || rows.len()>96 || count>256 {
+        v.text_box(key,raw,.Fill,.Hug,body)
+        return
+    }
+    if !colored && key!="note" {
+        // Reserve the measured height while keeping one native accessibility label.
+        v.text_box(key,raw,.Fill,.Fixed(rows.len().to_f32()*reading_leading(pt)),body)
+        return
+    }
+    v.col(key,ui.Box {w:.Fill}) {mut v =>
+        // One exact readback preserves punctuation and whitespace across visual rows.
+        v.describe(0u8,raw)
+        for i in 0..rows.len() {
+            v.row("row-${i}",ui.Box {h:.Fixed(reading_leading(pt)),align:.Center}) {mut v =>
+                for j in 0..rows[i].runs.len() {
+                    let run=rows[i].runs[j]
+                    let style=if run.color is .Some(color) {v.style(ui.Style {font:md_font(.Plain,pt,false),color:.Some(rgb(color))})} else {body}
+                    v.text("run-${j}",run.text,style)
+                    v.decorative()
+                }
+            }
+        }
+    }
+}

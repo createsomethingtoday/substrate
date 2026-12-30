@@ -1,0 +1,104 @@
+namespace substrate
+
+// Synthetic stdio only: no account, filesystem, environment or provider access.
+fn live_peer_scenario(s: str) -> bool {
+    s == "ok" || s == "invalid-request" || s == "internal" || s == "busy" ||
+        s == "notification" || s == "wrong-id" || s == "malformed" || s == "advisory-ok" ||
+        s == "signed-out" || s == "api-key" || s == "workspace" || s == "changed" ||
+        s == "refresh" || s == "open-error" || s == "tool" || s == "turn-error" ||
+        s == "late" || s == "partial" || s == "bad-exit" || s == "wrong-reply" ||
+        s == "after-tool" || s == "after-change" || s == "requirements"
+}
+fn live_peer_command(exe: str, scenario: str) -> std.sys.Command {
+    let cmd = diagnostic_command(exe,scenario)
+    cmd.args[3] = "--live-peer"
+    move cmd
+}
+const LIVE_PEER_THREAD: str = "thr_synthetic_private_live"
+// Independent oracle: do not call the production request constructors here.
+fn live_peer_expected(step: u64) -> str {
+    if step == 0 { return PLAN_INIT.clone() }
+    if step == 1 { return CODEX_READY.clone() }
+    if step == 2 { return PLAN_ACCOUNT.clone() }
+    if step == 3 {
+        let role = "You are Kata, a design reviewer. Help examine product decisions and next steps. This is a temporary, text-only conversation. Follow the user's requested reply format exactly. Never call tools, browse, read files or claim access to saved work, other chats or private bot context."
+        return "{\"id\":3,\"method\":\"thread/start\",\"params\":{\"modelProvider\":\"openai\",\"ephemeral\":true,\"sandbox\":\"read-only\",\"approvalPolicy\":\"on-request\",\"developerInstructions\":${std.json.encode(role)}}}"
+    }
+    if step == 4 {
+        return "{\"id\":4,\"method\":\"turn/start\",\"params\":{\"threadId\":${std.json.encode(LIVE_PEER_THREAD)},\"input\":[{\"type\":\"text\",\"text\":${std.json.encode(BOT_CHECK_TEXT)},\"text_elements\":[]}]}}"
+    }
+    ""
+}
+fn live_peer_accept(step: u64, line: str) -> bool {
+    step < 5 && line == "${live_peer_expected(step)}\n"
+}
+fn live_peer(scenario: str) -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    if !live_peer_scenario(scenario) { return 2u8 }
+    try {
+        if !live_peer_accept(0,history_line()?) { return 2u8 }
+        peer_send(r#"{"id":1,"result":{"userAgent":"Synthetic Blood live peer","codexHome":"/synthetic-private-home","platformFamily":"unix","platformOs":"macos"}}"#)?
+        if !live_peer_accept(1,history_line()?) || !live_peer_accept(2,history_line()?) { return 2u8 }
+        match scenario {
+            "invalid-request" => peer_send(r#"{"id":2,"error":{"code":-32600,"message":"synthetic-private-invalid"}}"#)?
+            "internal" => peer_send(r#"{"id":2,"error":{"code":-32603,"message":"synthetic-private-internal"}}"#)?
+            "busy" => peer_send(r#"{"id":2,"error":{"code":-32001,"message":"synthetic-private-busy"}}"#)?
+            "notification" => peer_send(r#"{"method":"error","params":{"error":{"message":"synthetic-private-notice","codexErrorInfo":"other"},"willRetry":false}}"#)?
+            "wrong-id" => peer_send(r#"{"id":99,"result":{}}"#)?
+            "malformed" => peer_send("{synthetic-private-malformed")?
+            "signed-out" => peer_send(r#"{"id":2,"result":{"account":null,"requiresOpenaiAuth":true}}"#)?
+            "api-key" => peer_send(r#"{"id":2,"result":{"account":{"type":"apiKey"},"requiresOpenaiAuth":false}}"#)?
+            "requirements" => peer_send(r#"{"id":2,"error":{"code":-32603,"message":"failed to load workspace requirements: cloud config: request failed"}}"#)?
+            "workspace" => peer_send(r#"{"id":2,"error":{"code":-32603,"message":"workspace routing discovery timed out"}}"#)?
+            _ => {
+                if scenario == "advisory-ok" { peer_send(r#"{"method":"warning","params":{"message":"synthetic-private-advisory"}}"#)? }
+                peer_send(ACCOUNT_PEER_OK)?
+                if scenario == "changed" {
+                    peer_send(r#"{"method":"account/updated","params":{"authMode":"chatgpt","reason":"login"}}"#)?
+                    return account_peer_eof(0u8)?
+                }
+                if scenario == "refresh" {
+                    peer_send(r#"{"id":900,"method":"account/chatgptAuthTokens/refresh","params":{}}"#)?
+                    return account_peer_eof(0u8)?
+                }
+                if !live_peer_accept(3,history_line()?) { return 2u8 }
+                if scenario == "open-error" {
+                    peer_send(r#"{"id":3,"error":{"code":-32603,"message":"synthetic-private-open"}}"#)?
+                    return account_peer_eof(0u8)?
+                }
+                peer_send("{\"id\":3,\"result\":{\"thread\":{\"id\":${std.json.encode(LIVE_PEER_THREAD)},\"path\":null,\"ephemeral\":true,\"modelProvider\":\"openai\",\"turns\":[]},\"model\":\"synthetic-live\",\"modelProvider\":\"openai\",\"approvalPolicy\":\"on-request\",\"sandbox\":{\"type\":\"readOnly\",\"networkAccess\":false}}}")?
+                if !live_peer_accept(4,history_line()?) { return 2u8 }
+                let thread = if scenario == "late" { "thr_synthetic_private_old" } else { LIVE_PEER_THREAD }
+                let turn = "turn_synthetic_private_live"
+                let progress = r#"{"id":"turn_synthetic_private_live","status":"inProgress","items":[],"error":null}"#
+                peer_send("{\"id\":4,\"result\":{\"turn\":${progress}}}")?
+                chat_peer_event("turn/started",thread,turn,"\"turn\":${progress}")?
+                if scenario == "tool" {
+                    peer_send("{\"id\":901,\"method\":\"item/tool/call\",\"params\":{\"threadId\":${std.json.encode(thread)},\"turnId\":${std.json.encode(turn)},\"callId\":\"synthetic-private-call\",\"tool\":\"synthetic_forbidden\",\"arguments\":{}}}")?
+                    return account_peer_eof(0u8)?
+                }
+                if scenario == "turn-error" {
+                    chat_peer_event("turn/completed",thread,turn,r#""turn":{"id":"turn_synthetic_private_live","status":"failed","items":[],"error":{"message":"synthetic-private-turn","codexErrorInfo":"other"}}"#)?
+                    return account_peer_eof(0u8)?
+                }
+                if scenario == "partial" {
+                    // Simulate an actual truncated pipe. Waiting for EOF here
+                    // would require the reader to time out before it can see it.
+                    std.sys.Stdio.write_out(b"{\"method\":\"item/agentMessage/")?
+                    return 0u8
+                }
+                let text = if scenario == "wrong-reply" { "SYNTHETIC_WRONG_REPLY" } else { "SUBSTRATE_BLOOD_OK" }
+                chat_peer_event("item/started",thread,turn,r#""item":{"id":"msg_synthetic_private","type":"agentMessage","text":""}"#)?
+                chat_peer_event("item/agentMessage/delta",thread,turn,"\"itemId\":\"msg_synthetic_private\",\"delta\":${std.json.encode(text)}")?
+                chat_peer_event("item/completed",thread,turn,"\"item\":{\"id\":\"msg_synthetic_private\",\"type\":\"agentMessage\",\"text\":${std.json.encode(text)}}")?
+                chat_peer_event("turn/completed",thread,turn,r#""turn":{"id":"turn_synthetic_private_live","status":"completed","items":[],"error":null}"#)?
+                if scenario == "after-tool" {
+                    peer_send(r#"{"id":902,"method":"item/tool/call","params":{"threadId":"thr_synthetic_private_live","turnId":"turn_synthetic_private_live","callId":"synthetic-private-late-call","tool":"synthetic_forbidden","arguments":{}}}"#)?
+                }
+                if scenario == "after-change" {
+                    peer_send(r#"{"method":"account/updated","params":{"authMode":"chatgpt","reason":"login"}}"#)?
+                }
+            }
+        }
+        account_peer_eof(if scenario == "bad-exit" { 5u8 } else { 0u8 })?
+    } catch { std.sys.IoError { .. } => 3u8, std.Malformed { .. } => 2u8 }
+}

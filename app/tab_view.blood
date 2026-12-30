@@ -1,0 +1,226 @@
+namespace substrate
+
+// Home appends the outgoing conversation. Match the selected bot by
+// stable identity, then switch by session so two chats never share a draft.
+fn profile_session(s:State) -> Option<u64> {
+    if s.fleet_session || !s.fleet_chat_enabled || s.totals.open {return .None}
+    let i = s.parked.len()
+    while i>0 {
+        i -= 1
+        let b = s.parked[i].bot
+        if b.at is .Some(at) && at.space==s.desk.active && at.chat==0 &&
+            !quick_chat(b) && saved_owner(s,at.space,b.key) && fleet_route(b) {return .Some(b.session)}
+    }
+    .None
+}
+
+fn tab_name(b:BotChat) -> str {if quick_chat(b) {"Quick ask"} else {b.name.clone()}}
+
+fn tab_activity(t:ParkedChat) -> str {
+    if t.memory.failed {return "Not saved"}
+    if !t.bot.auto_working && !t.bot.read_request.is_empty() {return "Approval"}
+    if t.bot.stage == .Sending {return "Working"}
+    if tab_uncertain(t.bot) {return "Unconfirmed"}
+    if t.bot.stage == .Failed {return "Failed"}
+    if t.bot.stage == .Cancelled {return "Stopped"}
+    if t.unread {return "Replied"}
+    ""
+}
+
+fn tab_status_color(status:str) -> Option<u32> {
+    if status == "Approval" || status == "Unconfirmed" {return .Some(OB_WARNING_FG)}
+    if status == "Working" {return .Some(OB_PROGRESS_FG)}
+    if status == "Replied" {return .Some(OB_SUCCESS_FG)}
+    if status == "Failed" || status == "Not saved" {return .Some(OB_DESTRUCTIVE_FG)}
+    if status == "Stopped" || status == "Draft" {return .Some(MUTED)}
+    .None
+}
+
+fn live_tab_width(width:f32,show:bool,count:u64) -> f32 {
+    // Reserve traffic lights + fixed Bots/Inbox controls + divider + 4pt gaps.
+    std.num.min(156.0,(width-218.0-(if show {30.0} else {0.0}))/count.to_f32()-9.0)
+}
+
+fn tab_strip(s:State,mut v:ui.View<Msg>,live:bool) {
+    let stamp = s.service_token
+    let resume = profile_session(s)
+    let normal = v.style(ui.Style {
+        bg:.Some(rgb(CHROME)),color:.Some(rgb(MUTED)),
+        hover_bg:.Some(rgb(WASH)),pressed_bg:.Some(rgb(ACTIVE)),pressed_color:.Some(rgb(INK)),
+        font:ui.Font.aligned(12.5,CHROME_REGULAR,.Center),radius:7.0,pad:ui.Insets.xy(6.0,5.0)
+    })
+    let enabled = !live || tab_navigable(s)
+    let count = s.parked.len() + (if live {1u64} else {0u64})
+    let show = live && v.width() >= 900.0 && chat_rail(s) && !s.sidebar
+    let available = if !s.sidebar {v.width()-(if v.width()<800.0 {28.0} else {60.0})} else if v.width()<800.0 {v.width()-226.0} else {v.width()-342.0}
+    let w = if live {live_tab_width(v.width(),show,count)} else {std.num.min(156.0,(available+5.0)/count.to_f32()-9.0)}
+    let compact = w < 132.0
+    let height = 28.0f32
+    v.row(if live {"tabs"} else {"tabs-live"},ui.Box {h:.Fixed(height),gap:4.0,align:.Center}) {mut v =>
+        if live {v.col("traffic",ui.Box {w:.Fixed(70.0)}) {mut v => v.space()}}
+        if show {icon_button(mut v,"show","Show bot sidebar. Command B.","sidebar.left",26.0,false,.Rail(stamp,.Toggle))}
+        if live && enabled {
+            v.key(.Char(48u32),ui.Mods {cmd:true},.Tabs(stamp,.Home))
+            v.button_box("home","Bots",.Fixed(46.0),.Fixed(height),normal,.Tabs(stamp,.Home))
+            v.describe(0u8,"Return to bots and keep this chat open. Command 0.")
+        } else if live {
+            v.button_box("home","Bots",.Fixed(46.0),.Fixed(height),normal,.Locked)
+            v.describe(ui.DISABLED,"Return to bots")
+        }
+        if live {
+            inbox_button(s,mut v,true)
+            v.rect("navigation-divider",ui.Box {w:.Fixed(1.0),h:.Fixed(14.0),style:surface(mut v,0xdddddd,0.0)})
+            v.decorative()
+        }
+        let previous_active = false
+        let after = 0u64
+        for n in 0..count {
+            let next = 18446744073709551615u64
+            let active = false
+            let pos = 0u64
+            for i in 0..s.parked.len() {
+                let id = s.parked[i].bot.session
+                if id > after && id < next {next = id;pos = i}
+            }
+            if live && s.bot.session > after && s.bot.session < next {next = s.bot.session;active = true}
+            if next == 18446744073709551615u64 {break}
+            if n>0 && !previous_active && !active {
+                v.rect("tab-divider-${next}",ui.Box {w:.Fixed(1.0),h:.Fixed(14.0),style:surface(mut v,0xdcdde2,0.0)})
+                v.decorative()
+            }
+            previous_active = active
+            let name=if active {session_label(s,s.bot)} else {session_label(s,s.parked[pos].bot)}
+            let draft = if active {!s.bot.draft.is_empty()} else {!s.parked[pos].bot.draft.is_empty()}
+            let activity = if active {if tab_uncertain(s.bot) {"Unconfirmed"} else if !s.bot.auto_working && !s.bot.read_request.is_empty() {"Approval"} else if s.bot.stage == .Sending || s.bot.consultation.waiting {"Working"} else {""}} else {tab_activity(s.parked[pos])}
+            let status = if activity.is_empty() && draft {"Draft"} else {activity.clone()}
+            let emphatic = active || (!active && (s.parked[pos].unread || activity == "Approval" || activity == "Failed" || activity == "Not saved"))
+            let key = "tab-${next}"
+            let hover = enabled && !active && (v.is_hovered(v.scope_id().child(key)) || v.is_hovered(v.scope_id().child(key).child("hit")))
+            let warmth = v.spring("warm-${next}",if hover {1.0} else {0.0},motion.SWIFT)
+            let ink = if active {rgb(INK)} else {motion_mix(MUTED,INK,warmth)}
+            let fill = if active {rgb(PAPER)} else {motion_mix(CHROME,WASH,warmth)}
+            let size = if compact {12.0f32} else {12.5f32}
+            let dot_color = tab_status_color(status)
+            let has_dot = dot_color.is_some()
+            let hit_style = v.style(ui.Style {bg:.Some(fill),pressed_bg:.Some(rgb(LINE)),color:.Some(ui.Color.clear()),
+                border_w:if active {1.0} else {0.0},border:.Some(rgb(0xdcdde2)),
+                shadow_dy:if active {0.5} else {0.0},shadow_blur:if active {1.5} else {0.0},shadow_alpha:if active {0.05} else {0.0},
+                font:font(1.0,false),radius:7.0,pad:ui.Insets.zero()})
+            let text_style = v.style(ui.Style {color:.Some(ink),font:font(size,emphatic)})
+            let room = w - 16.0 - (if has_dot {11.0} else {0.0})
+            let text = if status.is_empty() || compact {
+                fit(mut v,name,room,size,emphatic)
+            } else {
+                let tail = " · ${status}"
+                let short = fit(mut v,name,room-v.measure_text(tail,font(size,emphatic)),size,emphatic)
+                fit(mut v,"${short}${tail}",room,size,emphatic)
+            }
+            if !enabled {
+                let locked_frame = v.style(ui.Style {
+                    bg:.Some(fill),border_w:if active {1.0} else {0.0},border:.Some(rgb(0xdcdde2)),
+                    shadow_dy:if active {0.5} else {0.0},shadow_blur:if active {1.5} else {0.0},shadow_alpha:if active {0.05} else {0.0},
+                    radius:7.0
+                })
+                let locked_text = v.style(ui.Style {color:.Some(ink),font:font(size,emphatic)})
+                v.row("locked-${next}",ui.Box {w:.Fixed(w),h:.Fixed(height),style:locked_frame,align:.Center,gap:5.5,pad:ui.Insets.xy(8.0,0.0)}) {mut v =>
+                    if dot_color is .Some(dc) {
+                        ob_status_dot(mut v,"dot",dc)
+                    }
+                    v.text_box("tab-${next}",text,.Fill,.Hug,locked_text)
+                    v.describe(ui.DISABLED,"${name} ${status}")
+                }
+                after = next
+                continue
+            }
+            v.key(.Char(49u32+n.to_u32()),ui.Mods {cmd:true},.Tabs(stamp,.Switch(next)))
+            if !live && resume==.Some(next) && count==1 {
+                let return_style = v.style(ui.Style {bg:.Some(fill),pressed_bg:.Some(rgb(LINE)),color:.Some(ink),
+                    border_w:if active {1.0} else {0.0},border:.Some(rgb(0xdcdde2)),
+                    font:font(size,emphatic),radius:7.0,pad:ui.Insets.xy(8.0,5.0)})
+                let title = if activity.is_empty() {"← Back to chat"} else {"← Chat · ${status}"}
+                v.button_box("tab-${next}",title,.Hug,.Fixed(height),return_style,.Tabs(stamp,.Switch(next)))
+                v.describe(0u8,"Back to ${name} chat. Command 1. ${status}${if draft && status!="Draft" {", unsent draft"} else {""}}")
+                if s.fleet_tab!=4 {
+                    v.space()
+                    v.button_styled("new-chat","+ New chat",normal,.Fleet(.Tab(4)))
+                }
+                after = next
+                continue
+            }
+            v.stack(key,ui.Box {w:.Fixed(w),h:.Fixed(height)}) {mut v =>
+                v.button_box("hit",text,.Fill,.Fill,hit_style,.Tabs(stamp,.Switch(next)))
+                v.describe(if active {ui.SELECTED} else {ui.SELECTABLE},"${name} ${status}${if draft && status!="Draft" {", unsent draft"} else {""}}")
+                v.row("content",ui.Box {h:.Fill,align:.Center,gap:5.5,pad:ui.Insets.xy(8.0,0.0)}) {mut v =>
+                    v.decorative()
+                    if dot_color is .Some(dc) {
+                        ob_status_dot(mut v,"dot",dc)
+                    }
+                    v.text("label",text,text_style)
+                }
+            }
+            after = next
+        }
+    }
+
+}
+
+fn tab_pins_view(s:State,mut v:ui.View<Msg>) {
+    let pins = s.pins
+    if !pins.failed && pins.shelf.refs.is_empty() {return}
+    let link = action_style(mut v,CHROME,INK,12.0,true)
+    let meta = label_style(mut v,12.0,MUTED,false)
+    let stamp = s.service_token
+    v.row("pins",ui.Box {align:.Center,gap:4.0}) {mut v =>
+        if pins.failed {
+            v.text("error","Pins unavailable",meta)
+            v.button_styled("retry","Reload",link,.Tabs(stamp,.Reload))
+        } else if pins.missing is .Some(n) {
+            v.text("error","Chat unavailable",meta)
+            v.button_styled("remove","Unpin",link,.Tabs(stamp,.Unpin(n)))
+            v.button_styled("retry","Reload",link,.Tabs(stamp,.Reload))
+        } else {
+            v.text("label","Pinned",meta)
+            let area = if v.width()<800.0 {v.width()-280.0} else {v.width()-400.0}
+            let w = std.num.min(148.0,area/pins.shelf.refs.len().to_f32()-4.0)
+            for i in 0..pins.shelf.refs.len() {
+                let r = pins.shelf.refs[i]
+                let name = "Missing"
+                for j in 0..s.fleet.len() {if saved_owner(s,j,r.key) {name = s.fleet[j].name.clone()}}
+                let text = fit(mut v,"${i+1}  ${name}",w-18.0,12.0,true)
+                v.button_box("pin-${i}",text,.Fixed(w),.Fixed(26.0),link,.Tabs(stamp,.Open(i)))
+                v.describe(ui.SELECTABLE,"Open pinned chat ${i+1} with ${name}")
+            }
+        }
+    }
+}
+
+// Number same-name chats by stable session order in every navigation surface.
+// Do not expose drafts or message bodies in the inbox.
+fn session_label(s:State,b:BotChat) -> str {
+    let base=tab_name(b)
+    let ordinal=1u64
+    let duplicate=false
+    for t in s.parked {
+        if t.bot.session!=b.session && tab_name(t.bot)==base {
+            duplicate=true
+            if t.bot.session<b.session {ordinal+=1}
+        }
+    }
+    if s.fleet_session && s.bot.session!=b.session && tab_name(s.bot)==base {
+        duplicate=true
+        if s.bot.session<b.session {ordinal+=1}
+    }
+    if duplicate {"${base} ${ordinal}"} else {base.clone()}
+}
+
+fn profile_return_label(s:State,session:u64) -> str {
+    for t in s.parked {
+        if t.bot.session!=session {continue}
+        let label=session_label(s,t.bot)
+        if label!=tab_name(t.bot) {
+            if label.len()<=12 {return "← ${label}"}
+            return "← Chat ${label[tab_name(t.bot).len()+1..]}"
+        }
+    }
+    "← Back to chat"
+}

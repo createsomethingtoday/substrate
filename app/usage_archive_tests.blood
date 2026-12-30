@@ -1,0 +1,79 @@
+namespace substrate
+
+test "usage history scratch migrates legacy bytes on first observation and preserves conflicts" {
+    provide {std.sys.Host} {
+        let root = sub_scratch()?
+        defer {let _ = try std.sys.Fs.remove_tree(root)}
+        let data = "${root}/chats"
+        let key = "fleet/kata"
+        let path = "${data}/${archive_leaf(key)}"
+        let a = archive_example()
+        assert archive_save(data,key,mut a)
+        let raw = sub_artifact(path)?
+        assert !raw.contains("meters") && a.schema == 1
+        let .Some(saved) = archive_load(data,key) else {assert false; return}
+        assert saved.chats[0].meters.is_empty()
+        let m = UsageStamp {first:1,turn:1,total:42}
+        saved.chats[0].meters.push(m)
+        assert archive_save(data,key,mut saved)
+        assert saved.schema == 2 && saved.revision == 2
+        assert sub_artifact(path)? == "${std.json.encode(saved)}\n"
+        assert !archive_save(data,key,mut a)
+        let .Some(updated) = archive_load(data,key) else {assert false; return}
+        assert updated.chats[0].meters.len() == 1 && updated.chats[0].meters[0] == m
+        assert fleet_resume_context(updated.chats[0]) == fleet_resume_context(a.chats[0])
+        updated.chats[0].meters = []
+        assert archive_save(data,key,mut updated)
+        assert updated.schema == 1 && !sub_artifact(path)?.contains("meters")
+    }
+}
+
+test "usage history rejects overlapping reversed and out of range thread observations" {
+    let a = archive_example()
+    a.key = "fleet/kata"
+    a.chats[0].lines.push(Line {id:3,body:"Next"})
+    a.chats[0].lines.push(Line {id:4,parent:3,author:"Kata",body:"Answer"})
+    a.chats[0].meters = [UsageStamp {first:1,turn:1,total:1},UsageStamp {first:2,turn:2,total:1000000000000u64}]
+    assert archive_valid(a)
+    a.chats[0].meters[0].turn = 2
+    assert !archive_valid(a)
+    for bad in [
+        UsageStamp {first:0,turn:1,total:1},
+        UsageStamp {first:2,turn:1,total:1},
+        UsageStamp {first:1,turn:3,total:1},
+        UsageStamp {first:1,turn:1,total:0},
+        UsageStamp {first:1,turn:2,total:1000000000001u64}
+    ] {
+        a.chats[0].meters = [bad]
+        assert !archive_valid(a)
+    }
+}
+
+test "usage history scratch rejects noncanonical empty unknown and corrupt schemas without overwrite" {
+    provide {std.sys.Host} {
+        let root = sub_scratch()?
+        defer {let _ = try std.sys.Fs.remove_tree(root)}
+        let data = "${root}/chats"
+        let key = "fleet/kata"
+        let path = "${data}/${archive_leaf(key)}"
+        let a = archive_example()
+        assert archive_save(data,key,mut a)
+        let legacy = sub_artifact(path)?
+        let b = a.clone()
+        let mixed = std.json.encode(b)
+        b.schema = 2
+        let empty = std.json.encode(b)
+        b.chats[0].meters.push(UsageStamp {first:1,turn:1,total:0})
+        let invalid = std.json.encode(b)
+        b.chats[0].meters[0].total = 1
+        let valid = std.json.encode(b)
+        b.schema = 3
+        let unknown = std.json.encode(b)
+        for raw in ["${legacy}\n","${mixed}\n","${empty}\n","${invalid}\n","${unknown}\n","${valid} \n"] {
+            std.sys.write_text(path,raw)?
+            assert archive_load(data,key).is_none()
+            assert !archive_save(data,key,mut a)
+            assert sub_artifact(path)? == raw
+        }
+    }
+}

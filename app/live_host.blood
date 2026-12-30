@@ -1,0 +1,273 @@
+namespace substrate
+
+// Only the headless window's own inbox receives the three native actions.
+fn live_checked(mut runner: ui.app.Runner<ui.app.Main,Msg>, mut s: State) -> bool needs { ui.WindowHost } {
+    if !bot_visible(s) || !bot_target(s) || s.bot.stage != .Checked || !s.bot.account_checked ||
+        s.bot.open_requested || s.bot.opened || !s.bot.lines.is_empty() || s.bot.leaving || s.dirty { return false }
+    runner.invalidate(ui.app.MAIN)
+    if !runner.next(mut s,shell,draw,on) { return false }
+    let lease = runner.take_slot(0)
+    if move lease is .Some(slot) {
+        defer runner.restore_slot(0,move slot)
+        let controls = bot_page().child("bot-input").child("buttons")
+        return slot.session.scene.focused() == bot_page().child("bot-title").child("end") &&
+            native_label(slot.session.scene,bot_page().child("check").child("heading")) == "ChatGPT sign-in confirmed" &&
+            native_label(slot.session.scene,bot_page().child("check").child("preview")) == bot_role("local/kata") &&
+            native_label(slot.session.scene,controls.child("start")) == "Start chat" &&
+            slot.session.scene.rect_of(bot_field()).is_none() && slot.session.scene.rect_of(controls.child("send")).is_none()
+    }
+    false
+}
+
+fn live_compose(mut runner: ui.app.Runner<ui.app.Main,Msg>, mut s: State, mut t: LiveTrace) -> bool needs { ui.WindowHost } {
+    if !s.bot.opened || s.bot.stage != .Ready || !s.bot.draft.is_empty() || !s.bot.lines.is_empty() ||
+        s.bot.requests != 0 || !s.bot.focus_draft || !t.start_pressed || t.composer_focused || t.send_pressed { return false }
+    runner.invalidate(ui.app.MAIN)
+    if !runner.next(mut s,shell,draw,on) || !runner.send(mut s,ui.app.MAIN,.Pulse,on) ||
+        !runner.next(mut s,shell,draw,on) || s.bot.focus_draft || !history_host_focused(mut runner,bot_field()) { return false }
+    t.composer_focused = true
+    let at = current(s.desk)
+    let token = s.service_token
+    if !runner.send(mut s,ui.app.MAIN,.Bot(at,token,.Draft(BOT_CHECK_TEXT)),on) ||
+        !runner.next(mut s,shell,draw,on) || s.bot.draft != BOT_CHECK_TEXT || !bot_can_send(s.bot) ||
+        !host_press(mut runner,bot_page().child("bot-input").child("buttons").child("send")) ||
+        !runner.next(mut s,shell,draw,on) || s.bot.stage != .Queued || s.bot.requests != 0 ||
+        s.bot.action_stamp != token || s.service_token != token || s.bot.draft != BOT_CHECK_TEXT { return false }
+    t.send_pressed = true
+    true
+}
+
+// The same decoder and worker that serve the desktop process the fixed turn.
+// They have no launch capability here. A fixture has no account permission,
+// and an account connection cannot fall back to a fixture.
+fn live_actions(mut runner: ui.app.Runner<ui.app.Main,Msg>, mut s: State, mut w: BotWorker,
+    source: AccountSource, guard: str, start: BotBudget, mut t: LiveTrace)
+    needs { std.sys.Clock, std.sys.Process, std.sys.Fs, ui.WindowHost } {
+    while bot_left(start) > 12_000_000_000 {
+        if !w.fixed || !bot_visible(s) || !bot_target(s) || s.bot.session != w.session ||
+            s.bot.key != "local/kata" || s.bot.at != .Some(w.owner) || s.bot.route != .Codex ||
+            s.bot.leaving || s.dirty { t.outcome = .Display; return }
+        if s.bot.stage == .Failed { t.outcome = .Provider; return }
+        if s.bot.stage == .Completed { return }
+        if s.bot.stage == .Checked {
+            if t.start_pressed || !w.read_written || w.wire.phase != .Checked ||
+                !live_checked(mut runner,mut s) { t.outcome = .Display; return }
+            t.check_visible = true
+            let token = s.service_token
+            if !host_press(mut runner,bot_page().child("bot-input").child("buttons").child("start")) ||
+                !runner.next(mut s,shell,draw,on) || s.bot.stage != .Starting || s.service_token == token ||
+                s.bot.action_stamp != s.service_token { t.outcome = .Display; return }
+            t.start_pressed = true
+            w.allow_open = true
+        }
+        if s.bot.stage == .Ready {
+            if !w.role_written || w.wire.phase != .Ready || !live_compose(mut runner,mut s,mut t) {
+                t.outcome = .Display
+                return
+            }
+        }
+        if s.bot.stage == .Starting || s.bot.stage == .Queued {
+            if s.bot.action_stamp == 0 || s.bot.action_stamp != s.service_token || !bot_visible(s) ||
+                !bot_target(s) || s.bot.leaving { t.outcome = .Display; return }
+            if source == .ExistingSignIn && !live_pending_at(EVIDENCE_ROOT,guard,t.send_reserved) {
+                t.outcome = .Reservation
+                return
+            }
+            if s.bot.stage == .Queued && !t.send_reserved {
+                if !t.send_pressed || w.allow_turn || s.bot.draft != BOT_CHECK_TEXT ||
+                    s.bot.requests != 0 || !w.role_written || !s.bot.opened || w.wire.phase != .Ready ||
+                    bot_left(start) < 20_000_000_000 { t.outcome = .Reservation; return }
+                if source == .ExistingSignIn && !live_mark_at(EVIDENCE_ROOT,guard) {
+                    t.outcome = .Reservation
+                    return
+                }
+                // A marker may exist without a write. A write is never allowed
+                // before the marker. Preserve both facts if interrupted.
+                t.send_reserved = true
+                w.allow_turn = true
+            }
+        }
+        bot_pump(mut w,mut s,BotAccess {})
+        if s.bot.stage == .Completed || s.bot.stage == .Failed { continue }
+        std.sys.Clock.sleep(std.time.millis(8))
+    }
+    t.outcome = .Deadline
+}
+
+// After EOF only a successful exit with no partial line can qualify. A late
+// account update, error or tool request overrides even a complete exact reply.
+fn live_drain(mut w: BotWorker, mut b: BotChat, start: BotBudget, mut t: LiveTrace)
+    needs { std.sys.Process, std.sys.Clock } {
+    w.child.close_stdin()
+    let draining = bot_begin()
+    let bytes = std.bytes.Bytes.new()
+    let ignored = 0u64
+    try {
+        loop {
+            let left = std.num.min(bot_left(start),account_remaining(draining,10_000_000_000))
+            if left == 0 { return }
+            bytes.clear()
+            let count = w.child.read_stdout_within(mut bytes,left)?
+            if count == 0 { t.eof = true; break }
+            if count > 4194304-ignored { return }
+            ignored += count
+            if b.stage == .Completed { bot_consume(mut w,mut b,bytes.view_of()) }
+        }
+        let left = std.num.min(bot_left(start),account_remaining(draining,10_000_000_000))
+        if left == 0 { return }
+        t.clean_exit = w.child.wait_within(left)? == .Some(.Code(0u8))
+    } catch { _ => return }
+}
+
+fn live_observe(w: BotWorker, b: BotChat, mut t: LiveTrace) {
+    let wire = w.wire
+    t.phase = if wire.phase == .Failed { wire.failed_at } else { wire.phase }
+    t.signal = wire.signal
+    t.reason = wire.reason
+    t.detail = wire.detail
+    t.issue = b.issue
+    t.retry_cause = b.retry_cause
+    t.signed_out = wire.signed_out
+    t.catalog = wire.catalog
+    t.warnings = wire.warnings
+    t.advisory = wire.advisory
+    t.ready_sent = w.ready_sent
+    t.account_reads = w.account_reads
+    t.read_written = w.read_written
+    t.account_checked = b.account_checked
+    t.thread_requests = if b.open_requested { 1u64 } else { 0u64 }
+    t.role_written = w.role_written
+    t.thread_opened = b.opened
+    t.turn_requests = b.requests
+    t.turn_written = w.turn_written
+    t.turn_accepted = wire.accepted
+    t.turn_started = wire.started
+    t.message_done = wire.message_done
+    t.completed = wire.phase == .Complete && b.stage == .Completed && b.completions == 1 &&
+        wire.requests == 1 && b.requests == 1 && wire.message_done && b.acknowledged && b.started && !b.uncertain
+    t.exact_text = t.completed && b.lines.len() == 2 && b.lines[0].author.is_empty() &&
+        b.lines[0].body == BOT_CHECK_TEXT && b.lines[1].author == "Kata" &&
+        b.lines[1].body == PLAN_MATCH && wire.text == PLAN_MATCH && wire.sent_digest == output_digest(BOT_CHECK_TEXT)
+    if t.outcome == .Pending {
+        if b.stage == .Failed { t.outcome = .Provider }
+        else if !w.pending.is_empty() || !t.completed { t.outcome = .Incomplete }
+        else if !t.exact_text { t.outcome = .UnexpectedText }
+    }
+    if !t.clean_exit && t.outcome == .Pending { t.outcome = .UncleanExit }
+}
+
+fn live_initialize(mut w: BotWorker, mut t: LiveTrace) -> bool {
+    if t.launched || t.init_sent || !t.pressed || w.fixed || w.wire.phase != .Initialize { return false }
+    t.launched = true
+    w.fixed = true
+    t.init_sent = send_line(mut w.child,PLAN_INIT)
+    if !t.init_sent { t.outcome = .Setup; t.issue = .Transport }
+    t.init_sent
+}
+
+fn live_exchange(mut runner: ui.app.Runner<ui.app.Main,Msg>, mut s: State, cmd: std.sys.Command,
+    source: AccountSource, guard: str, start: BotBudget, mut t: LiveTrace)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, ui.WindowHost } {
+    if !account_current(s) || !t.pressed || t.launched || t.outcome != .Pending || !live_contract() ||
+        (source == .Simulation && (!guard.is_empty() || cmd.program != SUB_SANDBOX ||
+            cmd.args.len() != 5 || cmd.args[3] != "--live-peer" || !live_peer_scenario(cmd.args[4]))) ||
+        (source == .ExistingSignIn && (!live_pending_at(EVIDENCE_ROOT,guard,false) ||
+            cmd.program != SUB_SANDBOX || !cmd.args.contains("app-server") || cmd.args.contains("--live-peer"))) {
+        t.outcome = .Reservation
+        return
+    }
+    let pool = Vec.new<BotWorker>()
+    defer bot_shutdown(move pool)
+    if !bot_spawn(mut pool,s.bot,cmd,"") { t.outcome = .Setup; t.issue = .Launch; return }
+    let pid = pool[0].child.pid()
+    if live_initialize(mut pool[0],mut t) {
+        live_actions(mut runner,mut s,mut pool[0],source,guard,start,mut t)
+        live_drain(mut pool[0],mut s.bot,start,mut t)
+        // bot_reap consumes the child. Snapshot only closed, in-memory state first.
+        live_observe(pool[0],s.bot,mut t)
+    }
+    let released = bot_reap(mut pool)
+    t.reaped = released && pool.is_empty() && reaped(pid)
+    if !t.reaped { t.outcome = .UncleanExit }
+}
+
+// Re-read the committed native accessibility nodes as well as the independent
+// scene layout. Nothing from the untrusted stream can become a saved picture
+// unless BOTH messages have already matched the two fixed constants.
+fn live_reply_nodes(mut runner: ui.app.Runner<ui.app.Main,Msg>, s: State) -> bool {
+    let lease = runner.take_slot(0)
+    if move lease is .Some(slot) {
+        defer runner.restore_slot(0,move slot)
+        let list = bot_page().child("bot-lines-${s.bot.session}-2")
+        let controls = bot_page().child("bot-input").child("buttons")
+        return native_label(slot.session.scene,list.child("post-1").child("bubble").child("note")) == BOT_CHECK_TEXT &&
+            native_label(slot.session.scene,list.child("reply-2").child("answer")) == PLAN_MATCH &&
+            native_label(slot.session.scene,bot_page().child("bot-title").child("route")) == bot_source(s.bot) &&
+            native_label(slot.session.scene,controls.child("status")) == bot_status(s.bot) &&
+            slot.session.scene.rect_of(controls.child("send")).is_none() && slot.session.scene.rect_of(bot_field()).is_none()
+    }
+    false
+}
+
+fn live_finish(mut runner: ui.app.Runner<ui.app.Main,Msg>, mut s: State, original: str, source: AccountSource,
+    mut t: LiveTrace, pictures: bool) needs { std.sys.Fs, ui.WindowHost } {
+    t.desk_unchanged = !s.dirty && std.json.encode(s.desk) == original && runner.open_error_count() == 0
+    if !t.desk_unchanged { t.outcome = .Display; return }
+    if !t.cleaned_up { t.outcome = .Cleanup; return }
+    if !t.pressed || (t.launched && !t.reaped) { return }
+    s.bot.verification_done = true
+    s.bot.sample_check = source == .Simulation
+    s.notice = if s.bot.sample_check { "Offline sample. No account was used." }
+        else if t.turn_requests == 0 { "Check finished. No message was sent." } else { "One-message check finished. No active session." }
+    if t.outcome == .Pending && t.exact_text && t.clean_exit && t.eof {
+        runner.invalidate(ui.app.MAIN)
+        t.visible_in_chat = runner.next(mut s,shell,draw,on) && live_reply_nodes(mut runner,s) && bot_reply_visible(s)
+        t.outcome = if t.visible_in_chat { .Confirmed } else { .Display }
+        if t.visible_in_chat && pictures && !live_capture(s,if s.bot.sample_check { "sample-reply" } else { "decision" }) {
+            t.outcome = .Display
+        }
+    } else if pictures && bot_before_chat(s.bot) && s.bot.stage == .Failed && s.bot.lines.is_empty() &&
+        s.bot.draft.is_empty() && t.turn_requests == 0 {
+        runner.invalidate(ui.app.MAIN)
+        if !runner.next(mut s,shell,draw,on) ||
+            !live_capture(s,if s.bot.sample_check { "sample-error" } else { "decision" }) { t.outcome = .Display }
+    }
+    if t.outcome == .Pending { t.outcome = .Incomplete }
+}
+
+fn live_receipt(source: AccountSource, guard: str, began: str, t: LiveTrace) -> LiveReceipt needs { std.sys.Clock } {
+    LiveReceipt {source,reservation:guard.clone(),began:began.clone(),ended:bot_stamp(),trace:t.clone(),verified:live_complete(t)}
+}
+
+// This branch has no environment capability. The only path supplied is the
+// executable containing the fixture. The parser and storage never select it.
+fn live_simulate(scenario: str, exe: str, pictures: bool = false) -> LiveReceipt
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, ui.WindowHost } {
+    let began = bot_stamp()
+    let t = LiveTrace {cleaned_up:true}
+    let s = account_desk()
+    let before = std.json.encode(s.desk)
+    let runner = ui.app.Runner.open_headless<ui.app.Main,Msg>(.Scale1x)
+    defer runner.close()
+    runner.set_idle_wait_ms(0)
+    if !live_peer_scenario(scenario) || exe.is_empty() || !account_press(mut runner,mut s) {
+        t.outcome = .Display
+    } else {
+        t.pressed = true
+        live_exchange(mut runner,mut s,live_peer_command(exe,scenario),.Simulation,"",bot_begin(),mut t)
+        live_finish(mut runner,mut s,before,.Simulation,mut t,pictures)
+    }
+    live_receipt(.Simulation,"",began,t)
+}
+
+fn live_sample_command(scenario: str) -> u8
+    needs { ui.WindowHost, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    if !live_peer_scenario(scenario) { return 2u8 }
+    let exe = try { std.sys.Fs.resolve(std.sys.Process.self_path()?)? } catch { _ => return 2u8 }
+    let report = live_simulate(scenario,exe)
+    try {
+        up_print(std.json.encode(report))?
+        if !live_trace_valid(report.trace) { return 3u8 }
+        if report.verified { 0u8 } else { 1u8 }
+    } catch { _ => 2u8 }
+}

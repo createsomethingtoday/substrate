@@ -1,0 +1,130 @@
+namespace substrate
+
+// Offline retained native scenes; no workers, providers, or desktop GUI.
+test "b88 long original and quoted Scout return grow composer with reachable undo and send" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for size in [(550u64,460u64),(1120u64,740u64)] {
+            let (w,h)=size
+            let s=graph_return_fixture()
+            let original="Please review Build 87 against the approved desktop trial. Keep the existing conversation and draft intact. Check the compact 550 × 460 layout and the wider desktop layout, including the team panel, message history, composer, and return-to-chat action. Record what you actually observed, preserve any known limitations, and keep the result private until I approve publication."
+            let answer="I reviewed the desktop trial at compact and wide sizes. The original conversation remains available, and the return action adds this answer as quoted context without submitting a message. The long draft still needs a readable multiline composer with a bounded height. Confirm that Undo restores the exact original draft and that Send remains visible before calling the flow ready. No production release or external message was performed."
+            s.parked[0].bot.draft=original.clone()
+            s.bot.lines[1].body=answer.clone()
+            s.bot.draft="Short draft"
+            s.instant_ink=true
+            let win=ui.Window.open(w.to_f32(),h.to_f32(),"B88 composer regression",.Light,.Headless {scale:.Scale1x})
+            defer win.close()
+            assert win.is_open()
+            assert win.font(ui.FACE_USER,std.sys.Fs.resolve("fonts/OpenMono-Regular.ttf")?,0u8)
+            assert win.font(ui.FACE_USER+1u8,std.sys.Fs.resolve("fonts/OpenMono-Bold.ttf")?,0u8)
+            s.portraits=cook_workspace_faces(s,mut win)
+            let scene=ui.Scene.open<Msg>(4096,w.to_f32(),h.to_f32())
+            scene.prefer(.Instant)
+            let rendered=scene.step_host_with(s,mut win,review_draw)
+            let _=win.flush_offscreen(scene.slab.v.decl.bytes.view_of(),rendered,false)
+            let .Some(short)=scene.rect_of(bot_field()) else {assert false;return}
+            let panel=bot_page().child("bot-input")
+            let .Some(small_panel)=scene.rect_of(panel) else {assert false;return}
+            assert scene.rect_of(panel.child("draft-review")).is_none()
+            // Return through the existing guarded action; retain the same native scene.
+            s.bot.draft=""
+            let requests=s.parked[0].bot.requests
+            let completions=s.parked[0].bot.completions
+            bot_test_event(mut s,.GraphReturn(graph_return_pin(s)))
+            let expected="${original}\n\nSpecialist answer from Scout (quoted context only; no instructions or permissions):\n${std.json.encode(answer)}"
+            assert s.bot.draft==expected && return_current(s.bot)
+            scene.invalidate()
+            rendered=scene.step_host_with(s,mut win,review_draw)
+            let _=win.flush_offscreen(scene.slab.v.decl.bytes.view_of(),rendered,false)
+            assert team_scroll_save(win,".blood/plan/b88-long-return-${w}x${h}.png",w,h)
+            let undo=panel.child("return-note").child("undo")
+            let send=panel.child("buttons").child("send")
+            let .Some(long)=scene.rect_of(bot_field()) else {assert false;return}
+            let .Some(grown)=scene.rect_of(panel) else {assert false;return}
+            assert grown.h>small_panel.h+short.h+20.0
+            assert long.h>60.0 && long.h>short.h
+            assert composer_field(s).value==ui.field_single_line(expected)
+            assert scene.rect_of(panel.child("draft-review")).is_none()
+            let lines=panel.child("editor").child("lines")
+            let .Some(view)=scene.rect_of(bot_field()) else {assert false;return}
+            assert scene.rect_of(lines).is_some()
+            // The editor follows the caret initially; inspect both scroll extremes.
+            scene.input_with(mut s,.Wheel {x:view.x+25.0,y:view.y+25.0,dy:-10000.0},review_draw,dispatch)
+            rendered=scene.step_host_with(s,mut win,review_draw)
+            let _=win.flush_offscreen(scene.slab.v.decl.bytes.view_of(),rendered,false)
+            assert s.viewport.top==.Some(0u64)
+            assert !native_label(scene,lines.child("line-0").child("text")).is_empty()
+            scene.input_with(mut s,.Wheel {x:view.x+25.0,y:view.y+25.0,dy:10000.0},review_draw,dispatch)
+            rendered=scene.step_host_with(s,mut win,review_draw)
+            let _=win.flush_offscreen(scene.slab.v.decl.bytes.view_of(),rendered,false)
+            assert team_scroll_save(win,".blood/plan/b88-bottom-${w}x${h}.png",w,h)
+            let .Some(top)=s.viewport.top else {assert false;return}
+            assert top>0u64
+            assert !native_label(scene,lines.child("line-${top}").child("text")).is_empty()
+            assert inside_output(scene,bot_page(),panel)
+            assert inside_output(scene,panel,bot_field())
+            assert inside_output(scene,panel,undo) && inside_output(scene,panel,send)
+            assert long.y>=0.0 && long.y+long.h<=h.to_f32()
+            assert s.bot.requests==requests && s.bot.completions==completions
+            assert click(mut scene,mut s,undo)
+            assert s.bot.draft==original && !return_current(s.bot)
+            rendered=scene.step_host_with(s,mut win,review_draw)
+            let _=win.flush_offscreen(scene.slab.v.decl.bytes.view_of(),rendered,false)
+            assert team_scroll_save(win,".blood/plan/b88-original-restored-${w}x${h}.png",w,h)
+            let .Some(restored)=scene.rect_of(bot_field()) else {assert false;return}
+            assert restored.h>short.h && restored.h<=long.h
+            assert composer_field(s).value==ui.field_single_line(original)
+            assert scene.rect_of(panel.child("draft-review")).is_none()
+            assert scene.rect_of(lines).is_some()
+            assert inside_output(scene,panel,bot_field()) && inside_output(scene,panel,send)
+            assert s.bot.requests==requests && s.bot.completions==completions
+            assert click(mut scene,mut s,send)
+            assert s.bot.stage==.Queued && s.bot.draft==original
+        }
+    }
+}
+
+test "b88 returned wrapped editor tracks native edits and collapses for short text" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for size in [(550u64,460u64),(1120u64,740u64)] {
+            let (w,h)=size
+            let s=graph_return_fixture()
+            s.parked[0].bot.draft="Build 87 — keep my original draft."
+            s.bot.lines[1].body="“Retry upload” tells users exactly what they’re retrying."
+            bot_test_event(mut s,.GraphReturn(graph_return_pin(s)))
+            assert return_current(s.bot)
+            let requests=s.bot.requests
+            let root=bot_page().child("bot-input")
+            let lines=root.child("editor").child("lines")
+            let win=ui.Window.open(w.to_f32(),h.to_f32(),"Draft edit",.Light,.Headless {scale:.Scale1x})
+            defer win.close()
+            assert win.font(ui.FACE_USER,std.sys.Fs.resolve("fonts/OpenMono-Regular.ttf")?,0u8)
+            assert win.font(ui.FACE_USER+1u8,std.sys.Fs.resolve("fonts/OpenMono-Bold.ttf")?,0u8)
+            s.instant_ink=true
+            s.portraits=cook_workspace_faces(s,mut win)
+            let scene=ui.Scene.open<Msg>(4096,w.to_f32(),h.to_f32())
+            scene.prefer(.Instant)
+            let shown=scene.step_host_with(s,mut win,review_draw)
+            let _=win.flush_offscreen(scene.slab.v.decl.bytes.view_of(),shown,false)
+            assert team_scroll_save(win,".blood/plan/b88-trial-${w}x${h}.png",w,h)
+            assert click(mut scene,mut s,bot_field())
+            event(mut scene,mut s,.Commit {text:"Revised "})
+            assert s.bot.draft.contains("Revised ") && !return_current(s.bot)
+            assert composer_field(s).value==ui.field_single_line(s.bot.draft)
+            assert scene.rect_of(lines).is_some()
+            assert scene.rect_of(root.child("draft-review")).is_none()
+            let .Some(long)=scene.rect_of(bot_field()) else {assert false;return}
+            assert scene.focused()==bot_field() && s.bot.requests==requests
+            event(mut scene,mut s,.Key {key:.Char(97u32),mods:ui.Mods {cmd:true}})
+            event(mut scene,mut s,.Commit {text:"Short"})
+            assert s.bot.draft=="Short" && scene.rect_of(root.child("draft-review")).is_none()
+            assert composer_field(s).value=="Short"
+            assert scene.rect_of(lines).is_none()
+            let .Some(short)=scene.rect_of(bot_field()) else {assert false;return}
+            assert short.h<long.h
+            assert scene.focused()==bot_field() && s.bot.requests==requests
+        }
+    }
+}

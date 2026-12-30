@@ -1,0 +1,91 @@
+namespace substrate
+
+fn dressing_choice(mut v:ui.View<Msg>,s:State,key:str,label:str,index:u64,selected:bool) {
+    let felt=key.starts_with("color-")
+    let colors=[0x474747u32,0x375879u32,0x58683eu32,0x71425cu32,0xa64a2au32]
+    let tint=colors[(index/4)%5]
+    let style=v.style(ui.Style {bg:.Some(rgb(if felt {tint} else if selected {0xe6ebe2} else {CHROME})),color:.Some(rgb(if felt {PAPER} else {INK})),border:.Some(rgb(if selected {INK} else if felt {tint} else {LINE})),border_w:if selected {2.0} else {1.0},radius:8.0,pad:ui.Insets.xy(if felt {7.0} else {9.0},7.0),font:font(13.0,selected),hover_bg:.Some(rgb(if felt {INK} else {ACTIVE}))})
+    v.button_styled(key,if selected && felt {"✓ ${label}"} else {label.clone()},style,.Fleet(.Custom(s.service_token,.Look(index))))
+    if selected {v.describe(ui.SELECTED,"Selected look")}
+}
+
+fn dressing_view(s:State,mut v:ui.View<Msg>) {
+    let compact=v.width()<760.0 || v.height()<580.0
+    let look=s.custom.look
+    let shape=look/20
+    let color=(look%20)/4
+    let accessory=look%4
+    let quiet=action_style(mut v,CHROME,INK,13.0,true)
+    let label=label_style(mut v,13.0,INK,true)
+    let meta=label_style(mut v,12.0,MUTED,false)
+    let image=if compact {188.0} else {std.num.min(350.0,v.height()-252.0)}
+    let inset=if compact {20.0} else {std.num.max(36.0,(v.width()-900.0)*0.5)}
+    v.key(.Escape,ui.Mods {},.Fleet(.Custom(s.service_token,.Look(62))))
+    v.key(.Char(113u32),ui.Mods {cmd:true},.Quit)
+    v.col("dressing",ui.Box {h:.Fill,gap:if compact {12.0} else {20.0},pad:ui.Insets.xy(inset,if compact {24.0} else {std.num.max(28.0,(v.height()-600.0)*0.5)}),style:surface(mut v,0xf8f8f5,0.0)}) {mut v =>
+        v.row("header",ui.Box {align:.Center,gap:12.0}) {mut v =>
+            v.col("heading",ui.Box {gap:3.0}) {mut v =>
+                v.text("title","Dress your bot",label_style(mut v,if compact {24.0} else {32.0},INK,true))
+            }
+            v.space()
+            v.button_styled("back","Back",quiet,.Fleet(.Custom(s.service_token,.Look(62))))
+        }
+        v.row("studio",ui.Box {w:.Fill,h:.Fill,gap:if compact {16.0} else {28.0}}) {mut v =>
+            v.col("preview",ui.Box {w:.Fill,h:.Fill,pad:ui.Insets.xy(12.0,12.0),gap:8.0,align:.Center,justify:.Center,style:surface(mut v,0x272b29,18.0)}) {mut v =>
+                v.text("caption","${if s.custom.name.is_empty() {"Your bot"} else {fit(mut v,s.custom.name,180.0,12.0,false)}}",label_style(mut v,12.0,0xe8eadf,false))
+                v.space()
+                if !s.wardrobe.handle.is_none() {
+                    v.image_styled("portrait",ui.Size {w:image,h:image},s.wardrobe.handle,surface(mut v,0x272b29,0.0))
+                    v.describe(0u8,"Bot portrait with the selected shape, felt color and accessory")
+                } else {
+                    v.text("loading","Portrait unavailable",label_style(mut v,12.0,0xe8eadf,false))
+                }
+                v.space()
+                v.row("play",ui.Box {w:.Fill,gap:6.0,align:.Center}) {mut v =>
+                    if s.custom.undo_look.is_some() {v.button_styled("undo","Undo",quiet,.Fleet(.Custom(s.service_token,.Look(61))))}
+                    v.space()
+                    v.button_styled("surprise","Surprise me",quiet,.Fleet(.Custom(s.service_token,.Look(60))))
+                }
+            }
+            v.scroll("choices",ui.Box {w:.Fixed(if compact {234.0} else {290.0}),h:.Fill,gap:if compact {12.0} else {20.0}}) {mut v =>
+                v.col("shape",ui.Box {gap:7.0}) {mut v =>
+                    v.text("label","Shape",label)
+                    v.row("options",ui.Box {gap:5.0}) {mut v =>
+                        for i in 0..3u64 {
+                            let name=if i==0 {"Classic"} else if i==1 {"Round"} else {"Tall"}
+                            dressing_choice(mut v,s,"shape-${i}",name,i*20+color*4+accessory,shape==i)
+                        }
+                    }
+                }
+                v.col("color",ui.Box {gap:7.0}) {mut v =>
+                    v.text("label","Felt",label)
+                    v.row("first",ui.Box {gap:5.0}) {mut v =>
+                        for i in 0..3u64 {
+                            let name=if i==0 {"Graphite"} else if i==1 {"Marine"} else {"Moss"}
+                            dressing_choice(mut v,s,"color-${i}",name,shape*20+i*4+accessory,color==i)
+                        }
+                    }
+                    v.row("second",ui.Box {gap:5.0}) {mut v =>
+                        dressing_choice(mut v,s,"color-3","Plum",shape*20+12+accessory,color==3)
+                        dressing_choice(mut v,s,"color-4","Rust",shape*20+16+accessory,color==4)
+                    }
+                }
+                v.col("accessory",ui.Box {gap:7.0}) {mut v =>
+                    v.text("label","Accessory",label)
+                    v.row("first",ui.Box {gap:5.0}) {mut v =>
+                        dressing_choice(mut v,s,"accessory-0","None",shape*20+color*4,accessory==0)
+                        dressing_choice(mut v,s,"accessory-1","Glasses",shape*20+color*4+1,accessory==1)
+                    }
+                    v.row("second",ui.Box {gap:5.0}) {mut v =>
+                        dressing_choice(mut v,s,"accessory-2","Bow",shape*20+color*4+2,accessory==2)
+                        dressing_choice(mut v,s,"accessory-3","Scarf",shape*20+color*4+3,accessory==3)
+                    }
+                }
+            }
+        }
+        v.row("actions",ui.Box {align:.Center,gap:12.0}) {mut v =>
+            v.text_box("note","A local look. No messages sent.",.Fill,.Hug,meta)
+            v.button_styled("use","Use this look →",bot_primary(mut v),.Fleet(.Custom(s.service_token,.Look(63))))
+        }
+    }
+}

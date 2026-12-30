@@ -1,0 +1,61 @@
+namespace substrate
+
+test "native frames from the scripted process and effect-free replay" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let pool = Vec.new<Worker>()
+        defer shutdown(move pool)
+        let s = State { desk: new_desk() }
+        toggle_group(mut s.desk, "local/client")
+        toggle_group(mut s.desk, "local/ops")
+        open_space(mut s.desk, "local/bobbin")
+        new_chat(mut s.desk)
+        draft(mut s.desk, "/run ")
+        assert capture(s, "examples", 550, 460)
+        draft(mut s.desk, "/run plan Review the brief, Check the compact layout, Send feedback")
+        assert submit(mut s.desk) == .Started
+        let at = current(s.desk)
+        let shown = false
+        for _ in 0..140u64 {
+            pump_once(mut pool, mut s, exe)
+            let c = s.desk.spaces[at.space].chats[at.chat]
+            if running(c) && c.turns[0].events.len() >= 3 {
+                shown = capture(s, "stream", 1120, 740)
+                break
+            }
+        }
+        assert shown && drain_processes(mut pool, mut s, exe)
+        draft(mut s.desk, "/run task Review the compact layout")
+        assert submit(mut s.desk) == .Started
+        let .Some(request) = await_request(mut pool, mut s, exe, at) else { assert false; return }
+        assert capture(s, "approval", 1120, 740)
+        assert capture(s, "approval", 550, 460)
+        decide_tool(mut s, request, false)
+        assert drain_processes(mut pool, mut s, exe)
+        assert capture(s, "declined", 550, 460)
+        assert start_turn(mut s.desk, "task Prepare an alternate layout") == .Started
+        let .Some(next) = await_request(mut pool, mut s, exe, at) else { assert false; return }
+        decide_tool(mut s, next, true)
+        assert drain_processes(mut pool, mut s, exe)
+        s.panel = .Items
+        assert capture(s, "approved", 1120, 740)
+        open_log(mut s, 2)
+        assert capture(s, "replay", 880, 540)
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s, .Frame(2), mut cmds)
+        assert capture(s, "replay-request", 550, 460)
+        on(mut s, .Dismiss, mut cmds)
+        s.panel = .Bots
+        assert start_turn(mut s.desk, "slow Sample pending work") == .Started
+        for _ in 0..150u64 {
+            pump_once(mut pool, mut s, exe)
+            if s.desk.spaces[at.space].chats[at.chat].turns[3].events.len() >= 3 { break }
+        }
+        assert !pool.is_empty()
+        let token = pool[0].run.clone()
+        assert end_run(mut s.desk, at, token, .Interrupted)
+        pump_once(mut pool, mut s, exe)
+        assert pool.is_empty()
+        assert capture(s, "interrupted", 880, 540)
+    }
+}

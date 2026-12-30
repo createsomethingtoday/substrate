@@ -1,0 +1,64 @@
+namespace substrate
+
+test "native frames for desktop and compact layouts" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let s = State { desk: new_desk() }
+        assert capture(s, "home", 1120, 740)
+        toggle_group(mut s.desk, "local/client")
+        toggle_group(mut s.desk, "local/ops")
+        assert capture(s, "groups", 1120, 740)
+        open_space(mut s.desk, "local/bobbin")
+        draft(mut s.desk, "Review the client handoff")
+        assert capture(s, "member", 880, 540)
+        s.query = "bobbin"
+        s.cursor = 1
+        assert capture(s, "search", 550, 460)
+        reset_search(mut s)
+        s.panel = .Chats
+        s.query = "Home"
+        s.cursor = 14
+        assert capture(s, "pages", 550, 460)
+        reset_search(mut s)
+        s.form = Form { visible: true, kind: .Group, name: "Launch team", members: ["local/kata", "local/bobbin"] }
+        assert capture(s, "editor", 880, 540)
+        s.notice = "Select 1–32 local bots."
+        s.form.members.clear()
+        assert capture(s, "error", 550, 460)
+        s.notice = ""
+        s.form = Form {}
+        new_chat(mut s.desk)
+        assert capture(s, "empty", 550, 460)
+        draft(mut s.desk, "/task Review the launch checklist")
+        assert submit(mut s.desk) == .Started
+        assert capture(s, "pending", 550, 460)
+        finish_pending(mut s.desk)
+        s.panel = .Items
+        draft(mut s.desk, "/task Bring a layout for the compact window")
+        assert submit(mut s.desk) == .Started
+        finish_pending(mut s.desk)
+        s.desk.items[0].done = true
+        assert capture(s, "items", 1120, 740)
+        let text = "A long comment should stay readable. Here is a note about grouping, tab layout and independent drafts. "
+        for i in 0..6u64 {
+            draft(mut s.desk, "${text}${text}Note ${i}")
+            assert submit(mut s.desk) == .Note
+        }
+        assert capture(s, "history", 640, 600)
+        s.sidebar = false
+        for i in 0..3u64 {
+            new_chat(mut s.desk)
+            draft(mut s.desk, "Review the notes from today's workspace session ${i}")
+            assert submit(mut s.desk) == .Note
+        }
+        assert capture(s, "wide-tabs", 550, 460)
+        s.sidebar = true
+        s.local = true
+        sample_question(mut s.desk)
+        choose(mut s, choices(s)[0])
+        assert capture(s, "decision", 1120, 740)
+        hold_answer(mut s, 2, "Compact")
+        assert capture(s, "held", 550, 460)
+        record_answer(mut s, 2)
+        assert capture(s, "recorded", 880, 540)
+    }
+}

@@ -1,0 +1,288 @@
+namespace substrate
+
+// Search local labels only. No transcript, skill body or connector payload is indexed.
+@derive(Copy,Eq)
+enum Jump {Chat(u64),Profile(u64),Skill(u64,u64),Connectors(u64),Inbox,Automations,WorkspaceMemory,Migrate,Settings,Shortcuts,Usage,Saved,SavedQuery,Float,Context,Prompts,Devour,SendTask,QuickStart,ToggleUnified,ReopenClosed}
+struct JumpRow {target:Jump,title:str,detail:str,key:str="",recent:bool=false}
+enum PaletteOp {DevourWanted(bool),Open,Cancel,Filter(InboxFilter),ClearRecent,Query(str),Prev,Next,Run,Choose(u64,Jump)}
+struct CommandPalette {
+    devour:bool=false
+    statuses:Vec<CommandStatus>=[]
+    filter:InboxFilter=.All
+    open:bool=false
+    epoch:u64=0
+    owner:u64=0
+    query:str=""
+    rows:Vec<JumpRow>=[]
+    cursor:u64=0
+    note:str=""
+}
+fn palette_field() -> ui.Id {ui.key("commands").child("card").child("find").child("query")}
+fn palette_msg(s:State,op:PaletteOp) -> Msg {.Palette(s.service_token,s.palette.epoch,op.clone())}
+fn palette_available(s:State) -> bool {
+    !s.local && s.fleet_chat_enabled && !s.fleet.is_empty() && !s.spaces_open && !s.onboarding.open &&
+        !s.inbox.open && !s.automations.open && !s.workspace_memory_panel.open && !s.settings.open && !s.migration.open && !s.saved.open && !s.compact.open && !s.aside.shown && !s.custom.open &&
+        !s.task_dispatch.open && !s.orca_sidebar.quick_start_open &&
+        !s.console.open && !s.totals.open && !s.memory.load && !s.memory.erase && !s.memory.confirm &&
+        !s.memory.slack && !s.memory.access.removing && s.memory.access.pending.is_none() &&
+        s.pins.pending.is_none() && s.recovery.confirm.is_none() && !s.bot.picker.open && s.branch.mode == .Closed &&
+        (!s.fleet_session || (tab_navigable(s) && bot_target(s)))
+}
+struct CommandStatus {session:u64,activity:str}
+fn palette_statuses(s:State) -> Vec<CommandStatus> {
+    let list:Vec<CommandStatus>=[]
+    for t in s.parked {list.push(CommandStatus {session:t.bot.session,activity:tab_activity(t)})}
+    move list
+}
+// Only rebuild results when visible activity changes. Never silently move Return to another chat.
+fn palette_refresh(mut s:State) {
+    let changed=s.parked.len()!=s.palette.statuses.len()
+    if !changed {
+        for i in 0..s.parked.len() {
+            let old=s.palette.statuses[i]
+            if old.session!=s.parked[i].bot.session || old.activity!=tab_activity(s.parked[i]) {changed=true;break}
+        }
+    }
+    if !changed {return}
+    let next=palette_rows(s,s.palette.query)
+    let cursor=0u64
+    if s.palette.cursor<s.palette.rows.len() {
+        let old=s.palette.rows[s.palette.cursor]
+        let found=false
+        for i in 0..next.len() {
+            if next[i].target==old.target && next[i].key==old.key {cursor=i;found=true;break}
+        }
+        if !found {s.palette.note="Chat changed. Use ↑ ↓ or click to choose."}
+    }
+    s.palette.cursor=cursor
+    s.palette.statuses=palette_statuses(s)
+    s.palette.rows=move next
+    s.refresh=true
+}
+fn palette_has_chats(s:State) -> bool {
+    !s.parked.is_empty() && (s.fleet_session || (s.memory.draft.is_empty() && !s.memory.missing_thread))
+}
+fn palette_rows(s:State,query:str) -> Vec<JumpRow> {
+    palette_filtered(s,query,s.palette.filter)
+}
+fn palette_filtered(s:State,query:str,filter:InboxFilter) -> Vec<JumpRow> {
+    let all:Vec<JumpRow>=[]
+    for rank in 0..(if filter==.Attention {2u64} else {1u64}) {
+      for t in s.parked {
+        if filter==.Attention && inbox_rank(t)!=rank {continue}
+        if !palette_has_chats(s) {break}
+        if !inbox_matches(t,filter) {continue}
+        let b=t.bot
+        let state=tab_activity(t)
+        all.push(JumpRow {target:.Chat(b.session),title:session_label(s,b),detail:if state.is_empty() {"Open chat"} else {"Chat · ${state}"},key:b.key.clone()})
+      }
+    }
+    if filter==.All {
+        if picker_eligible(s) && s.bot.attachment.data.is_empty() {all.push(JumpRow {target:.Context,title:"Attach chat context",detail:"⌘K"})}
+        if s.fleet_session && bot_visible(s) && !quick_chat(s.bot) && !bot_busy(s.bot) && !s.bot.leaving && !tab_uncertain(s.bot) {
+            let count=s.saved_prompts.len()
+            all.push(JumpRow {target:.Prompts,title:"Reusable prompts",detail:if count==0 {"Library"} else {"${count} saved"}})
+        }
+        if !s.fleet_session || !tab_uncertain(s.bot) {all.push(JumpRow {target:.Float,title:if s.floating.open {"Hide activity panel"} else {"Show activity panel"},detail:"Window"})}
+        let can_park=if s.fleet_session {s.parked.len()<4} else {s.memory.draft.is_empty() && !s.memory.missing_thread}
+        if can_park {
+            let stage_ok = orca_can_stage(s).is_empty()
+            if stage_ok {
+                all.push(JumpRow {target:.QuickStart,title:"Start a chat anywhere",detail:"Quick start"})
+                all.push(JumpRow {target:.SendTask,title:"Send task to bot",detail:"GitHub · GitLab · Linear · Jira"})
+            }
+            all.push(JumpRow {target:.ToggleUnified,title:if s.orca_sidebar.prefs.unified_sidebar {"Switch to classic sidebar"} else {"Enable unified sidebar"},detail:"Sidebar"})
+            if stage_ok && closed_chat_can_reopen(s.closed_chats,s.fleet) {
+                all.push(JumpRow {target:.ReopenClosed,title:"Reopen closed chat",detail:"⇧⌘T"})
+            }
+            all.push(JumpRow {target:.Inbox,title:"Activity inbox",detail:"⇧⌘I"})
+            all.push(JumpRow {target:.Automations,title:"Automations",detail:"⇧⌘A"})
+            let wm_n = s.workspace_memory.notes.len()
+            all.push(JumpRow {target:.WorkspaceMemory,title:"Workspace memory",detail:if wm_n == 0 {"Local rules"} else if wm_n == 1 {"1 rule"} else {"${wm_n} rules"}})
+            all.push(JumpRow {target:.Migrate,title:"Migrate from Orca & OpenBot",detail:"Import"})
+            all.push(JumpRow {target:.Settings,title:"Settings & guardrails",detail:"⌘,",key:"preferences approvals"})
+            all.push(JumpRow {target:.Shortcuts,title:"Keyboard shortcuts",detail:"⌘/",key:"hotkeys keybindings"})
+            all.push(JumpRow {target:.Saved,title:"Search workspace",detail:"⇧⌘F",key:"search saved chats local"})
+            all.push(JumpRow {target:.Usage,title:"Token usage",detail:"This Mac"})
+            for i in 0..std.num.min(s.fleet.len(),s.desk.spaces.len()) {
+                let b=s.fleet[i]
+                all.push(JumpRow {target:.Profile(i),title:b.name.clone(),detail:"Bot profile",key:b.id.clone()})
+            }
+            for i in 0..std.num.min(s.fleet.len(),s.desk.spaces.len()) {
+                let b=s.fleet[i]
+                all.push(JumpRow {target:.Connectors(i),title:"${b.name} connectors",detail:"Integrations",key:b.id.clone()})
+                for j in 0..b.skills.len() {
+                    all.push(JumpRow {target:.Skill(i,j),title:profile_skill_title(b.skills[j].path),detail:"${b.name} · Skill",key:"${b.id}/${b.skills[j].path}"})
+                }
+            }
+        }
+    }
+    if filter==.All {all.push(JumpRow {target:.Devour,title:"Devour diagnostics",detail:"Session only · Local events"})}
+    let term=std.text.ascii_lower_str(query.trim())
+    if filter!=.All && term.is_empty() {return move all}
+    if term.is_empty() {return recent_first(s.recent_commands,move all)}
+    let matches:Vec<JumpRow>=[]
+    for rank in 0..3u64 {
+        for row in all {
+            let title=std.text.ascii_lower_str(row.title)
+            let priority=if title==term {0u64} else if title.starts_with(term) {1u64} else {2u64}
+            if priority!=rank {continue}
+            let label="${title} ${std.text.ascii_lower_str(row.detail)} ${std.text.ascii_lower_str(row.key)}"
+            let hit=true
+            for word in term.split(" ") {if !word.is_empty() && !label.contains(word) {hit=false;break}}
+            if hit {matches.push(row.clone())}
+        }
+    }
+    if filter==.All && term.len()>=2 && !s.fleet_session && s.memory.draft.is_empty() && !s.memory.missing_thread {
+        matches.push(JumpRow {target:.SavedQuery,title:"Search workspace for “${shorten(query.trim(),28)}”",detail:"Local search"})
+    }
+    move matches
+}
+fn palette_cancel(mut s:State,mut cmds:ui.Cmds<Msg>) {
+    s.palette=CommandPalette {epoch:s.palette.epoch+1}
+    if s.fleet_session {cmds.focus(if tab_uncertain(s.bot) {ui.key("root").child("tabs").child("inbox")} else {bot_field()})}
+    else if s.sidebar {cmds.focus(ui.key("fleet").child("roster").child("row-search").child("search"))}
+    else {cmds.focus(profile_control(s,"find"))}
+}
+fn palette_action(mut s:State,token:u64,epoch:u64,op:PaletteOp,mut cmds:ui.Cmds<Msg>) {
+    if epoch!=s.palette.epoch || token!=s.service_token {return}
+    if op is .Open {
+        if s.palette.open || !palette_available(s) {return}
+        let rows=palette_rows(s,"")
+        s.palette=CommandPalette {epoch:epoch+1,open:true,owner:token,statuses:palette_statuses(s),rows}
+        cmds.focus(palette_field())
+        return
+    }
+    if !s.palette.open {return}
+    if op is .Cancel || !palette_available(s) || s.palette.owner!=token {palette_cancel(mut s,mut cmds);return}
+    if op is .DevourWanted(wanted) {
+        if s.palette.devour {s.devour.wanted=wanted}
+        return
+    }
+    if s.palette.devour {return}
+    if op is .Filter(f) {
+        s.palette.filter=f
+        s.palette.rows=palette_filtered(s,s.palette.query,f)
+        s.palette.cursor=0
+        s.palette.note=""
+        s.palette.epoch+=1
+        cmds.focus(palette_field())
+        return
+    }
+    if op is .ClearRecent {
+        s.recent_commands=[]
+        s.palette.rows=palette_rows(s,s.palette.query)
+        s.palette.cursor=0
+        s.palette.note=""
+        s.palette.epoch+=1
+        cmds.focus(palette_field())
+        return
+    }
+    if op is .Query(q) {
+        let rows=palette_rows(s,q)
+        s.palette.query=q.clone()
+        s.palette.rows=move rows
+        s.palette.cursor=0
+        s.palette.note=""
+        return
+    }
+    let n=s.palette.rows.len()
+    if n==0 {return}
+    let i=s.palette.cursor
+    if op is .Run && !s.palette.note.is_empty() {return}
+    if op is .Next || op is .Prev {s.palette.note=""}
+    if op is .Next {s.palette.cursor=(i+1)%n;return}
+    if op is .Prev {s.palette.cursor=if i==0 {n-1} else {i-1};return}
+    if op is .Choose(index,expected) {
+        if index>=n || s.palette.rows[index].target!=expected {return}
+        i=index
+    }
+    if i>=n {return}
+    let chosen=s.palette.rows[i].clone()
+    let current_rows=palette_rows(s,s.palette.query)
+    let valid=false
+    for row in current_rows {if row.target==chosen.target && row.key==chosen.key && row.detail==chosen.detail {valid=true}}
+    if !valid {
+        s.palette.rows=move current_rows
+        s.palette.cursor=0
+        s.palette.note="Destination changed. Use ↑ ↓ or click to choose."
+        return
+    }
+    if chosen.target==.Devour {
+        s.palette.devour=true
+        cmds.focus(ui.key("commands").child("card").child("control").child("toggle"))
+        return
+    }
+    let saved_q = s.palette.query.trim().clone()
+    s.palette=CommandPalette {epoch:epoch+1}
+    let target=chosen.target
+    remember_command(mut s,chosen)
+    if target is .Chat(id) {tab_action(mut s,token,.Switch(id),mut cmds);return}
+    if target is .Inbox {inbox_action(mut s,token,.Show,mut cmds);return}
+    if target is .Automations {automations_action(mut s,token,.Show,mut cmds);return}
+    if target is .WorkspaceMemory {workspace_memory_action(mut s,token,.Open,mut cmds);return}
+    if target is .Migrate {migrate_action(mut s,token,.Open,mut cmds);return}
+    if target is .Settings {settings_action(mut s,token,.Open(.Preferences),mut cmds);return}
+    if target is .Shortcuts {settings_action(mut s,token,.Open(.Shortcuts),mut cmds);return}
+    if target is .Float {
+        float_action(mut s,if s.floating.open {.Hide} else {.Show},mut cmds)
+        if s.fleet_session {cmds.focus(bot_field())}
+        return
+    }
+    if target is .Context {picker_action(mut s,.Open,mut cmds);return}
+    if target is .Prompts {branch_action(mut s,token,s.branch.epoch,.OpenPrompts,mut cmds);return}
+    let palette_origin:Option<u64> = if s.fleet_session {.Some(s.bot.session)} else {.None}
+    if s.fleet_session {
+        tab_action(mut s,token,.Home,mut cmds)
+        if s.fleet_session {return}
+    }
+    if target is .Usage {fleet_action(mut s,.Totals,mut cmds);return}
+    if target is .Saved {saved_action(mut s,.Show,mut cmds);return}
+    if target is .SavedQuery {
+        saved_action(mut s,.Show,mut cmds)
+        if !saved_q.is_empty() {saved_action(mut s,.PickQuery(saved_q),mut cmds)}
+        return
+    }
+    if target is .QuickStart {
+        orca_sidebar_action(mut s,s.service_token,.OpenQuickStart,mut cmds)
+        if s.orca_sidebar.quick_start_open && palette_origin.is_some() {
+            s.orca_sidebar.quick_start_origin = palette_origin
+        }
+        return
+    }
+    if target is .SendTask {orca_task_dispatch_action(mut s,s.service_token,s.task_dispatch.epoch,.Open,mut cmds);return}
+    if target is .ToggleUnified {orca_sidebar_action(mut s,s.service_token,.ToggleUnified,mut cmds);return}
+    if target is .ReopenClosed {orca_reopen_closed(mut s,s.service_token,mut cmds);return}
+    let index=match target {.Profile(k)=>k,.Skill(k,_)=>k,.Connectors(k)=>k,_=>return}
+    fleet_action(mut s,.Pick(index),mut cmds)
+    if target is .Skill(_,j) {fleet_action(mut s,.Skill(j),mut cmds)}
+    else if target is .Connectors(_) {fleet_action(mut s,.Tab(2),mut cmds)}
+}
+
+// Rebuild labels from the current roster. Keep only references for this launch.
+struct RecentCommand {target:Jump,key:str}
+
+fn remember_command(mut s:State,row:JumpRow) {
+    if row.target==.Float || row.target==.Context || row.target==.Prompts {return}
+    let next:Vec<RecentCommand>=[RecentCommand {target:row.target,key:row.key.clone()}]
+    for old in s.recent_commands {
+        if old.target!=row.target && next.len()<4 {next.push(old.clone())}
+    }
+    s.recent_commands=move next
+}
+
+fn recent_first(history:Vec<RecentCommand>,move rows:Vec<JumpRow>) -> Vec<JumpRow> {
+    if history.is_empty() {return move rows}
+    let sorted:Vec<JumpRow>=[]
+    for old in history {
+        for i in 0..rows.len() {
+            if rows[i].target==old.target && rows[i].key==old.key {
+                rows[i].recent=true
+                sorted.push(rows[i].clone())
+                break
+            }
+        }
+    }
+    for row in rows {if !row.recent {sorted.push(row.clone())}}
+    move sorted
+}

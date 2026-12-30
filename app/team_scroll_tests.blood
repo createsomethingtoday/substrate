@@ -1,0 +1,80 @@
+namespace substrate
+
+// Preserve the retained scene when saving: fresh-scene captures conceal stale offsets.
+fn team_scroll_save(win:ui.Window,path:str,w:u64,h:u64) -> bool needs {std.sys.Fs,ui.WindowHost} {
+    let pixels=Vec.filled<u8>(w*h*4,0u8)
+    let wrote={let dst:[u8]=std.buf.slice_u8_mut(mut pixels.items,0u64,w*h*4);win.read_pixels(mut dst)}
+    wrote==w*h*4 && save_frame_png(path,w,h,pixels.view_of())
+}
+
+fn team_scroll_text_visible(scene:ui.Scene<Msg>,viewport:ui.Id,text:ui.Id) -> bool {
+    let .Some(v)=scene.rect_of(viewport) else {return false}
+    let .Some(t)=scene.rect_of(text) else {return false}
+    t.w>0.0 && t.h>0.0 && t.x<v.x+v.w && t.x+t.w>v.x &&
+        std.num.min(t.y+t.h,v.y+v.h)-std.num.max(t.y,v.y)>=12.0
+}
+
+test "blocked duplicate mention keeps scrolled transcript text visible in same native scene wide" {
+    provide {std.sys.Host,ui.WindowHost} {team_scroll_regression(1120,740,"wide")?}
+}
+
+test "blocked duplicate mention keeps scrolled transcript text visible in same native scene compact" {
+    provide {std.sys.Host,ui.WindowHost} {team_scroll_regression(550,460,"compact")?}
+}
+
+fn team_scroll_regression(w:u64,h:u64,label:str) needs {std.sys.Host,ui.WindowHost} fails {std.sys.IoError} {
+    std.sys.Fs.make_dir_all(".blood/plan")?
+    let s=team_picker_ready_fixture()
+    s.instant_ink=true
+    s.bot.stage=.Completed
+    s.bot.requests=1
+    s.bot.completions=1
+    s.bot.lines=[Line {id:1,body:"Review the release direction."},Line {id:2,parent:1,author:"Canon",body:"Previous verified response remains available for review."}]
+    let long=""
+    for i in 0..80u64 {long.push("Verified contribution ${i}: preserve the approved direction and inspect the actual output before promotion. ")}
+    long.push("End of verified Flick contribution.")
+    s.bot.consultation=Consultation {started:true,expanded:true,focus_note:0,notes:[TeamNote {name:"Flick",body:long}]}
+    s.bot.draft="@Flick @Flick review the release direction"
+    let draft=s.bot.draft.clone()
+    let win=ui.Window.open(w.to_f32(),h.to_f32(),"Blood scroll regression",.Light,.Headless {scale:.Scale1x})
+    defer win.close()
+    assert win.is_open()
+    assert win.font(ui.FACE_USER,std.sys.Fs.resolve("fonts/OpenMono-Regular.ttf")?,0u8)
+    assert win.font(ui.FACE_USER+1u8,std.sys.Fs.resolve("fonts/OpenMono-Bold.ttf")?,0u8)
+    let scene=ui.Scene.open<Msg>(4096,w.to_f32(),h.to_f32())
+    scene.prefer(.Instant)
+    s.portraits=cook_workspace_faces(s,mut win)
+    let initial=scene.step_host_with(s,mut win,review_draw)
+    let _=win.flush_offscreen(scene.slab.v.decl.bytes.view_of(),initial,false)
+    let viewport=bot_page().child("bot-lines-${s.bot.session}-2")
+    let .Some(r)=scene.rect_of(viewport) else {assert false;return}
+    scene.input_with(mut s,.Wheel {x:r.x+r.w*0.7,y:r.y+r.h*0.5,dy:100000.0},review_draw,dispatch)
+    let scrolled=scene.step_host_with(s,mut win,review_draw)
+    let _=win.flush_offscreen(scene.slab.v.decl.bytes.view_of(),scrolled,false)
+    let note=viewport.child("team-review").child("note-0").child("answer")
+    assert team_scroll_save(win,".blood/plan/team-scroll-${label}-before.png",w,h)
+    assert team_scroll_text_visible(scene,viewport,note)
+    let offset=scene.scroll_of(viewport)
+    assert offset>0.0
+    let .Some(field)=scene.rect_of(bot_field()) else {assert false;return}
+    scene.input_with(mut s,.Down {x:field.x+12.0,y:field.y+12.0},review_draw,dispatch)
+    scene.input_with(mut s,.Up {x:field.x+12.0,y:field.y+12.0},review_draw,dispatch)
+    scene.input_with(mut s,.Key {key:.Enter,mods:ui.Mods {cmd:true}},review_draw,dispatch)
+    let after=scene.step_host_with(s,mut win,review_draw)
+    let _=win.flush_offscreen(scene.slab.v.decl.bytes.view_of(),after,false)
+    assert team_scroll_save(win,".blood/plan/team-scroll-${label}-after.png",w,h)
+    assert s.bot.draft==draft && s.bot.requests==1 && s.bot.completions==1
+    assert s.bot.consultation.problem.contains("Flick")
+    let .Some(warning)=scene.rect_of(bot_page().child("team-problem")) else {assert false;return}
+    assert warning.y>=0.0 && warning.y+warning.h<=field.y && warning.x+warning.w<=w.to_f32()
+    assert s.bot.stage!=.Queued && s.bot.stage!=.Sending
+    assert scene.scroll_of(viewport)==offset && team_scroll_text_visible(scene,viewport,note)
+    bot_test_send(mut s,"Ask Flick and Loupe to review the draft.")
+    scene.invalidate()
+    let retry=scene.step_host_with(s,mut win,review_draw)
+    let _=win.flush_offscreen(scene.slab.v.decl.bytes.view_of(),retry,false)
+    assert team_scroll_save(win,".blood/plan/team-scroll-${label}-retry.png",w,h)
+    let current_list=bot_page().child(transcript_scroll_key(s.bot,2))
+    assert s.bot.consultation.waiting && s.bot.consultation.problem.is_empty()
+    assert team_scroll_text_visible(scene,current_list,current_list.child("team-review").child("waiting-head"))
+}

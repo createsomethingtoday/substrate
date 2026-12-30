@@ -1,0 +1,183 @@
+namespace substrate
+
+// Transient current-turn display. Only approved bounded diagnostics may supply terminal text.
+struct ToolBeat {
+    ctx_searching:bool = false
+    terminal:str = ""
+    name:str = ""
+    turn:u64 = 0
+    at:u64 = 0
+    shared:bool = false
+}
+
+fn tool_title(kind:str,provider:str) -> str {
+    if kind=="ask_teammate" {return "Teammate"}
+    if kind=="save_memory" {return "Memory"}
+    if provider==LIVE_LINEAR {return "Live Linear"}
+    if kind=="ctx_search" {return "CTX"}
+    if kind=="turbopuffer_search" {return "Turbopuffer"}
+    if kind=="browser_open" {return "Browser"}
+    if kind=="mac_command" {return "Mac command"}
+    if kind=="mac_screen" {return "Screen capture"}
+    if kind=="mac_pointer" {return "Pointer"}
+    let name = grant_name(provider)
+    if name.is_empty() {"Tool"} else {"${name} snapshot"}
+}
+
+fn tool_pending(b:BotChat) -> bool {
+    b.stage == .Sending && (b.generating || !b.read_request.is_empty()) && !b.leaving
+}
+
+fn tool_recent(b:BotChat,ms:u64) -> bool {
+    !b.leaving && (b.stage == .Sending || b.stage == .Completed) &&
+        !b.beat.name.is_empty() && b.beat.turn==b.requests && ms>=b.beat.at && ms-b.beat.at<2200
+}
+
+fn connector_busy(s:State) -> bool {
+    if s.fleet_session || !s.fleet_chat_enabled || s.fleet_tab!=2 {return false}
+    let pending = s.memory.access.pending
+    s.memory.slack || !s.memory.lookup.pending.is_empty() ||
+        (pending.is_some() && pending!=.Some(.Review) && pending!=.Some(.Browser) && pending!=.Some(.Reconnect))
+}
+
+// Ride the existing provider poll. Never schedule a timer for decoration.
+fn tool_in_tabs(s:State) -> bool {
+    if !s.autonomous || s.aside.shown || s.inbox.open {return false}
+    for t in s.parked {
+        if t.bot.auto_working && tool_pending(t.bot) {return true}
+    }
+    false
+}
+
+fn tool_motion_step(mut s:State,ms:u64) {
+    let b = if s.aside.shown {s.aside.chat} else {s.bot}
+    let active = connector_busy(s) || tool_in_tabs(s) || (s.autonomous && s.fleet_session &&
+        (b.consultation.waiting || tool_pending(b) || tool_recent(b,ms)))
+    let next = if active {ms} else {0u64}
+    if next/50 != s.tool_ms/50 {
+        if !s.instant_ink || s.tool_ms==0 || next==0 {s.refresh = true}
+        s.tool_ms = next
+    }
+}
+
+// A soft travelling crest. The five dots always occupy the same footprint.
+fn tool_wave(ms:u64,i:u64) -> f32 {
+    let phase = ((ms%1100+1100-i*90)%1100).to_f32()/300.0
+    let t = std.num.clamp(if phase<1.0 {phase} else {2.0-phase},0.0,1.0)
+    t*t*(3.0-2.0*t)
+}
+
+fn tool_symbol(name:str) -> str {
+    if name=="CTX" {return "magnifyingglass"}
+    if name=="Browser" {return "globe"}
+    if name=="Mac command" {return "terminal"}
+    if name=="Screen capture" {return "camera.viewfinder"}
+    if name=="Pointer" {return "cursorarrow.click"}
+    if name=="Teammate" {return "person.2"}
+    if name=="Image" {return "photo"}
+    if name=="Live Linear" {return "checklist"}
+    "link"
+}
+
+fn tool_ribbon(mut v:ui.View<Msg>,label:str,ms:u64,still:bool,settled:bool,shared:bool,name:str = "") {
+    let target_color = if !settled {LINK} else if shared {0x14745e} else {ALERT}
+    let state_t = if still {if settled {1.0f32} else {0.0f32}} else {std.num.clamp(v.spring("tool-state",if settled {1.0} else {0.0},motion.SWIFT),0.0,1.0)}
+    let color = if !settled {LINK} else if shared {0x14745e} else {ALERT}
+    let badge_bg = motion_mix(0xeef4ff,if shared {0xe4f5ee} else {0xffeee5},state_t)
+    v.row("tool-activity",ui.Box {h:.Fixed(28.0),align:.Center,gap:8.0}) {mut v =>
+        v.row("wave",ui.Box {w:.Fixed(44.0),h:.Fixed(22.0),gap:3.0,align:.Center}) {mut v =>
+            v.decorative()
+            if settled {
+                v.rect("inset",ui.Box {w:.Fixed(23.0),h:.Fixed(1.0)})
+                workspace_icon(mut v,if shared {"check"} else {"blocked"},18.0,target_color)
+            } else {
+                for i in 0..5u64 {
+                    // Searches sweep across, device actions radiate outwards,
+                    // connector reads draw in from both edges.
+                    let distance = if i<2 {2-i} else {i-2}
+                    let delay = if name=="CTX" {i} else if name=="Screen capture" || name=="Pointer" || name=="Mac command" {distance*2} else {4-distance*2}
+                    let level = if still {0.0f32} else {tool_wave(ms,delay)}
+                    v.rect("dot-${i}",ui.Box {w:.Fixed(5.0),h:.Fixed(5.0+12.0*level),
+                        style:v.style(ui.Style {bg:.Some(motion_mix(0xb9c8d9,color,0.54+0.46*level)),radius:2.5})})
+                }
+            }
+        }
+        if !name.is_empty() {
+            v.row("tool-icon",ui.Box {w:.Fixed(22.0),h:.Fixed(22.0),align:.Center,justify:.Center,style:v.style(ui.Style {bg:.Some(badge_bg),radius:6.0})}) {mut v =>
+                v.decorative()
+                v.system_symbol("sym",tool_symbol(name),15.0,11.5,1,.Color(motion_mix(LINK,target_color,state_t)))
+            }
+        }
+        v.text("tool-working",label,label_style(mut v,13.0,color,true))
+    }
+}
+
+fn delegation_label(raw:str) -> str {
+    let trimmed=shorten(raw,28)
+    if trimmed.ends_with("…") {"Consulting ${trimmed}"} else {"Consulting ${trimmed}…"}
+}
+
+fn delegation_ribbon(s:State,b:BotChat,mut v:ui.View<Msg>,label:str,targets:str,use_conduit:bool = false) {
+    let still = s.instant_ink || v.springs.pref != .Full
+    let ms = s.tool_ms
+    v.row("tool-activity",ui.Box {h:.Fixed(28.0),align:.Center,gap:8.0}) {mut v =>
+        v.row("transfer",ui.Box {w:.Hug,h:.Fixed(24.0),align:.Center,gap:4.0}) {mut v =>
+            v.decorative()
+            if b.at is .Some(at) && saved_owner(s,at.space,b.key) {fleet_face(s,mut v,at.space,22.0)}
+            else {chat_badge(mut v,22.0)}
+            if use_conduit {
+                let ctx_on=b.beat.ctx_searching
+                v.canvas("conduit",ui.Size {w:40.0,h:22.0},|mut ctx,_| {
+                    draw_delegation_conduit(mut ctx,40.0,22.0,ctx_on,still)
+                })
+            } else if still {
+                v.system_symbol("arrow","arrow.right",14.0,11.0,1,.Color(rgb(LINK)))
+            } else {
+                for i in 0..3u64 {
+                    let level = tool_wave(ms,i*2)
+                    v.rect("relay-${i}",ui.Box {w:.Fixed(4.0),h:.Fixed(4.0+6.0*level),
+                        style:v.style(ui.Style {bg:.Some(motion_mix(0xb9c8d9,LINK,0.45+0.55*level)),radius:2.0})})
+                }
+            }
+            let shown = 0u64
+            for raw in targets.split(",") {
+                let peer = raw.trim()
+                if peer.is_empty() || shown >= 3 {continue}
+                if clip_origin_index(s,peer) is .Some(idx) {
+                    v.row("peer-${shown}",ui.Box {w:.Fixed(22.0),h:.Fixed(22.0)}) {mut v => fleet_face(s,mut v,idx,22.0)}
+                    shown += 1
+                }
+            }
+            if shown == 0 {chat_badge(mut v,22.0)}
+        }
+        v.text("tool-working",label,label_style(mut v,13.0,LINK,true))
+    }
+}
+
+fn tool_activity(s:State,b:BotChat,mut v:ui.View<Msg>) {
+    if !s.autonomous {return}
+    if terminal_visible(b) {terminal_observer(b,mut v,s.tool_ms,s.instant_ink);return}
+    if b.stage==.Queued && b.consultation.waiting {
+        // Multi-wave topology stage already renders live specialist activity above the composer.
+        if b.consultation.waves>1 {return}
+        delegation_ribbon(s,b,mut v,delegation_label(b.consultation.names),b.consultation.names,false)
+    } else if tool_pending(b) && b.generating {
+        tool_ribbon(mut v,"Creating image…",s.tool_ms,s.instant_ink,false,false,"Image")
+    } else if tool_pending(b) {
+        let provider = if b.fleet_context is .Some(c) {c.provider.clone()} else {""}
+        let name = tool_title(b.host_kind,provider)
+        let label = if !b.host_output.is_empty() {"${name} · Checking result"}
+            else if b.host_kind=="ask_teammate" && b.beat.ctx_searching {"Team · Searching CTX…"}
+            else if b.host_kind=="ask_teammate" {delegation_label(b.beat.name)}
+            else if b.host_kind=="browser_open" {"Opening page…"} else if b.host_kind=="ctx_search" {"Searching CTX…"} else if b.host_kind=="save_memory" {"Saving memory…"} else {"${name} · Checking access"}
+        if b.host_kind=="ask_teammate" && b.host_output.is_empty() {
+            delegation_ribbon(s,b,mut v,label,b.beat.name,true)
+        } else {
+            tool_ribbon(mut v,label,s.tool_ms,s.instant_ink,false,false,name)
+        }
+    } else if tool_recent(b,s.tool_ms) {
+        let status = if b.beat.shared {"Result sent to Codex"} else {"Declined"}
+        let label=if b.beat.name=="Terminal stopped" || b.beat.name=="Terminal output withheld" {b.beat.name.clone()} else {"${b.beat.name} · ${status}"}
+        tool_ribbon(mut v,label,s.tool_ms-b.beat.at,s.instant_ink,true,b.beat.shared,b.beat.name)
+    }
+}

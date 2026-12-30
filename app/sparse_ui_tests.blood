@@ -1,0 +1,175 @@
+namespace substrate
+
+fn comparison_panel() -> ui.Id {
+    ui.key("root").child("workspace").child("page").child("history")
+}
+
+test "sparse inspector separates both sources reports conflict and preserves focus through Escape" {
+    let s = restored_sample()
+    let original = std.json.encode(s.desk)
+    let scene = ui.Scene.open<Msg>(1024,550.0,460.0)
+    scene.prefer(.Instant)
+    let panel = comparison_panel()
+    let open = panel.child("actions").child("compare")
+    let back = panel.child("heading").child("return")
+    let inspect = panel.child("scope").child("sources")
+    let roster = panel.child("results").child("pick-0")
+    let first = panel.child("results").child("pick-1")
+    let second = panel.child("results").child("pick-2")
+    frame(mut scene,s)
+    assert native_label(scene,open) == "Compare results"
+    for _ in 0..100u64 {
+        event(mut scene,mut s,.Key { key:.Tab })
+        if scene.focused() == open { break }
+    }
+    assert scene.focused() == open
+    event(mut scene,mut s,.Key { key:.Enter })
+    assert comparing(s,2) && scene.focused() == back
+    let diff = panel.child("summary-2")
+    assert native_label(scene,second).contains("Differs")
+    assert native_label(scene,diff.child("result").child("title")) == "Output differs"
+    assert native_label(scene,diff.child("saved").child("output-0")).contains("time is blank")
+    assert native_label(scene,diff.child("observed").child("output-0")).contains("10 AM")
+    assert scene.rect_of(panel.child("actions").child("restore")).is_none()
+    assert click(mut scene,mut s,roster) && comparing(s,0) && scene.focused() == roster
+    let sparse = panel.child("summary-0")
+    assert native_label(scene,sparse.child("saved").child("output-1")).contains("All six")
+    assert native_label(scene,sparse.child("observed").child("empty")) == "No output supplied."
+    event(mut scene,mut s,.Key { key:.Tab })
+    assert scene.focused() == first
+    event(mut scene,mut s,.Key { key:.Enter })
+    assert comparing(s,1) && scene.focused() == first
+    let matching = panel.child("summary-1")
+    assert native_label(scene,matching.child("result").child("title")) == "Outputs match"
+    assert native_label(scene,matching.child("saved").child("label")).contains("Failed")
+    assert native_label(scene,matching.child("observed").child("label")).contains("620 ms")
+    assert click(mut scene,mut s,inspect) && comparing(s,1,true) && scene.focused() == back
+    let detail = panel.child("fields-1")
+    let saved = detail.child("saved")
+    let switcher = panel.child("identity").child("switch")
+    assert native_label(scene,saved.child("input")).contains("/task Check the printed proof")
+    assert native_label(scene,detail.child("call")).contains("i_hist_thr_archive_0_2_5_2")
+    let .Some(input) = scene.a11y.node(saved.child("input")) else { assert false; return }
+    assert input.role == .Label
+    event(mut scene,mut s,.Activate {id:saved.child("input")})
+    assert comparing(s,1,true)
+    event(mut scene,mut s,.Key { key:.Tab })
+    assert scene.focused() == switcher
+    event(mut scene,mut s,.Key { key:.Enter })
+    let observed = panel.child("record-1").child("observed")
+    assert scene.focused() == switcher && scene.rect_of(saved).is_none()
+    assert native_label(scene,observed.child("status")).contains("Not supplied")
+    assert native_label(scene,observed.child("duration")).contains("620 ms")
+    for label in [observed.child("input"),observed.child("output-0")] {
+        let .Some(node) = scene.a11y.node(label) else { assert false; return }
+        assert node.role == .Label
+        event(mut scene,mut s,.Activate {id:label})
+        assert scene.focused() != label && comparing(s,1,true)
+    }
+    event(mut scene,mut s,.Resize { width:1120.0,height:740.0 })
+    assert comparing(s,1,true) && scene.rect_of(switcher).is_none()
+    let both = detail.child("pair")
+    assert scene.rect_of(both.child("saved")).is_some() && scene.rect_of(both.child("observed")).is_some()
+    event(mut scene,mut s,.Key { key:.Escape })
+    assert comparing(s,1) && scene.focused() == inspect
+    event(mut scene,mut s,.Key { key:.Escape })
+    assert s.history.comparison.is_none() && scene.focused() == open
+    event(mut scene,mut s,.Key { key:.Escape })
+    assert s.history.stage == .Closed
+    assert std.json.encode(s.desk) == original && !s.dirty && s.desk.items.is_empty() && s.vote.is_none()
+}
+
+test "sparse inspector fits the smallest viewport and both source pages are keyboard accessible" {
+    let s = restored_sample()
+    let owner = current(s.desk)
+    let token = s.history.token
+    history_action(mut s,owner,token,.Compare)
+    let scene = ui.Scene.open<Msg>(1024,550.0,460.0)
+    scene.prefer(.Instant)
+    let panel = comparison_panel()
+    frame(mut scene,s)
+    for i in 0..3u64 {
+        assert click(mut scene,mut s,panel.child("results").child("pick-${i}"))
+        assert comparing(s,i)
+        let summary = panel.child("summary-${i}")
+        let .Some(view) = scene.rect_of(summary) else { assert false; return }
+        let .Some(end) = scene.rect_of(summary.child("explain")) else { assert false; return }
+        assert end.y + end.h <= view.y + view.h
+        assert click(mut scene,mut s,panel.child("scope").child("sources"))
+        let first = panel.child("fields-${i}")
+        let second = panel.child("record-${i}")
+        let switcher = panel.child("identity").child("switch")
+        assert scene.rect_of(first).is_some() && scene.rect_of(second).is_none()
+        for page in [first,second] {
+            let .Some(clip) = scene.rect_of(page) else { assert false; return }
+            let side = if page == first { "saved" } else { "observed" }
+            let .Some(card) = scene.rect_of(page.child(side)) else { assert false; return }
+            assert card.y >= clip.y && card.y + card.h <= clip.y + clip.h
+            if page == first {
+                event(mut scene,mut s,.Key { key:.PageDown })
+                assert scene.rect_of(first).is_none() && scene.focused() == switcher
+            } else {
+                event(mut scene,mut s,.Key { key:.PageUp })
+                assert scene.rect_of(first).is_some() && scene.focused() == switcher
+            }
+        }
+        assert click(mut scene,mut s,panel.child("heading").child("return")) && comparing(s,i)
+    }
+}
+
+test "sparse inspector headless host keeps search separate and returns focus to its opener" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let s = restored_sample()
+        close_history(mut s)
+        let pool = Vec.new<Worker>()
+        defer shutdown(move pool)
+        assert read_history(mut pool,mut s,exe)
+        let original = std.json.encode(s.desk)
+        let read_token = s.history.token
+        let owner = current(s.desk)
+        let host = ui.app.Runner.open_headless<ui.app.Main,Msg>(.Scale1x)
+        defer host.close()
+        host.set_idle_wait_ms(0)
+        let panel = comparison_panel()
+        let open = panel.child("actions").child("compare")
+        let back = panel.child("heading").child("return")
+        let tab = panel.child("results").child("pick-1")
+        let inspect = panel.child("scope").child("sources")
+        assert desktop_step(mut host,mut pool,mut s,exe)
+        for step in [(open,back),(tab,tab),(inspect,back)] {
+            let (control,expected) = step
+            assert host_press(mut host,control)
+            for _ in 0..2u64 { assert desktop_step(mut host,mut pool,mut s,exe) }
+            assert history_host_focused(mut host,expected)
+            if control == open {
+                // A queued selection from another generation is inert, even for focus.
+                assert host.send(mut s,ui.app.MAIN,.History(owner,read_token,.PickResult(2,0)),on)
+                assert desktop_step(mut host,mut pool,mut s,exe)
+                assert comparing(s,2) && history_host_focused(mut host,back)
+                let active = s.history.token
+                assert host.send(mut s,ui.app.MAIN,.History(owner,active,.PickResult(1,0)),on)
+                assert desktop_step(mut host,mut pool,mut s,exe)
+                assert comparing(s,2) && history_host_focused(mut host,back)
+            }
+        }
+        assert comparing(s,1,true)
+        let input = panel.child("fields-1").child("pair").child("observed").child("input")
+        assert host_press(mut host,input)
+        assert desktop_step(mut host,mut pool,mut s,exe)
+        assert comparing(s,1,true) && s.desk.items.is_empty() && s.vote.is_none()
+        assert post(mut host,ui.engine.EV_KEY,1,102,3)
+        assert desktop_step(mut host,mut pool,mut s,exe)
+        assert host.send(mut s,ui.app.MAIN,.Search("Bobbin"),on)
+        assert desktop_step(mut host,mut pool,mut s,exe) && s.query == "Bobbin"
+        assert post(mut host,ui.engine.EV_KEY,0,27,53)
+        assert desktop_step(mut host,mut pool,mut s,exe) && s.query.is_empty() && comparing(s,1,true)
+        for expected in [inspect,open] {
+            assert post(mut host,ui.engine.EV_KEY,0,27,53)
+            for _ in 0..2u64 { assert desktop_step(mut host,mut pool,mut s,exe) }
+            assert history_host_focused(mut host,expected)
+        }
+        assert s.history.stage == .Ready && s.history.comparison.is_none()
+        assert std.json.encode(s.desk) == original && !s.dirty && pool.is_empty() && live_count(s.desk) == 0
+    }
+}

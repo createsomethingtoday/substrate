@@ -1,0 +1,57 @@
+namespace substrate
+
+test "daily config validates launch identifiers and resets agent choices" {
+    let base = DailyConfig {}
+    assert daily_config_valid(base)
+    let chosen = DailyConfig {model:"gpt-6.1-sol",effort:"high"}
+    assert daily_config_valid(chosen)
+    assert daily_config_agent(chosen,.Codex) == chosen
+    assert daily_config_agent(chosen,.Claude) == DailyConfig {agent:.Claude}
+    for model in ["model with spaces","a\nb","x\"y","--model=x","$$HOME"] {
+        assert !daily_config_valid(DailyConfig {model:model.clone()})
+    }
+    assert !daily_config_valid(DailyConfig {effort:"custom"})
+    for key in ["../kata","local/../kata","local/project-blood","runtime:lab/bobbin",""] {
+        assert daily_config_leaf(key).is_empty()
+    }
+}
+
+test "daily config persists per bot with safe defaults for bad data" {
+    provide { std.sys.Host } {
+        let root = sub_scratch()?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let data = "${root}/.substrate-blood"
+        let chosen = DailyConfig {model:"gpt-6.1-sol",effort:"high",role:"Review the visible layout."}
+        assert daily_load(data,"local/kata") == DailyConfig {}
+        assert daily_save(data,"local/kata",chosen)
+        assert daily_load(data,"local/kata") == chosen
+        assert daily_load(data,"local/bobbin") == DailyConfig {}
+        assert !daily_save(data,"../outside",chosen)
+        assert !daily_save(data,"local/kata",DailyConfig {model:"bad value"})
+        assert daily_load(data,"local/kata") == chosen
+        let switched = daily_config_agent(chosen,.Claude)
+        assert daily_save(data,"local/kata",switched)
+        assert daily_load(data,"local/kata") == switched
+        assert switched.role == chosen.role
+        assert !daily_save(data,"local/kata",DailyConfig {role:"line\nbreak"})
+        assert daily_load(data,"local/kata") == switched
+        let path = "${data}/${daily_config_leaf("local/kata")}"
+        for raw in ["{broken","{}","{\"agent\":\"Codex\",\"model\":\"x\",\"effort\":\"high\",\"token\":\"private\"}\n"] {
+            std.sys.write_text(path,raw)?
+            assert daily_load(data,"local/kata") == DailyConfig {}
+        }
+        std.sys.Fs.remove(path)?
+        let outside = "${root}/untouched"
+        std.sys.write_text(outside,"untouched")?
+        std.sys.Fs.symlink(outside,path)?
+        assert daily_load(data,"local/kata") == DailyConfig {}
+        assert !daily_save(data,"local/kata",chosen)
+        assert sub_artifact(outside)? == "untouched"
+        std.sys.Fs.symlink("${root}/absent","${data}/${daily_config_leaf("local/bobbin")}")?
+        assert !daily_save(data,"local/bobbin",chosen)
+        let linked = "${root}/linked"
+        std.sys.Fs.symlink(data,linked)?
+        assert !daily_save(linked,"local/kata",chosen)
+        assert daily_load(linked,"local/kata") == DailyConfig {}
+    }
+}

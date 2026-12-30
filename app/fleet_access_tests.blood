@@ -1,0 +1,90 @@
+namespace substrate
+
+fn access_fixture() -> State {
+    let s = fleet_picker_fixture()
+    s.fleet[0].connectors = ["Slack (2)","Linear (2)","MCP · notion"]
+    s.fleet_tab = 2
+    move s
+}
+
+test "fleet credential screens require confirmation and partition every selection" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for size in [(550u64,460u64),(1120u64,740u64)] {
+            let (w,h) = size
+            let s = access_fixture()
+            let scene = ui.Scene.open<Msg>(4096,w.to_f32(),h.to_f32())
+            scene.prefer(.Instant)
+            let reader = ui.key("fleet").child("reader")
+            let service = reader.child("page-0-2-0").child("slack")
+            frame(mut scene,s)
+            assert capture(s,"plan/cook-accounts",w,h)
+            assert inside_output(scene,reader,service.child("actions").child("forget"))
+            assert click(mut scene,mut s,service.child("actions").child("forget"))
+            assert s.memory.access.removing && s.memory.access.pending.is_none()
+            assert scene.focused() == service.child("confirm").child("keep")
+            assert capture(s,"plan/cook-remove",w,h)
+            memory_action(mut s,"fleet/kata",.Grant("notion",.Confirm))
+            assert s.memory.access.pending.is_none()
+            assert click(mut scene,mut s,service.child("confirm").child("keep"))
+            assert scene.focused() == service.child("actions").child("forget")
+            assert !s.memory.access.removing
+            assert click(mut scene,mut s,service.child("actions").child("add"))
+            assert s.memory.access.pending == .Some(.Add) && grant_valid(s,"slack","kata")
+            assert s.bot.at.is_none()
+            let cmds = ui.Cmds.new<Msg>()
+            fleet_action(mut s,.Pick(1),mut cmds)
+            assert !grant_valid(s,"slack","kata") && s.memory.access.pending.is_none()
+        }
+    }
+}
+
+test "fleet credential actions clear sharing and never reuse a failed or stale grant" {
+    let s = access_fixture()
+    let key = "fleet/kata"
+    memory_action(mut s,key,.Grant("slack",.Confirm))
+    memory_action(mut s,key,.Grant("slack",.List))
+    memory_action(mut s,"fleet/bobbin",.Grant("linear",.Add))
+    memory_action(mut s,key,.Grant("unknown",.Check))
+    assert s.memory.access.pending.is_none()
+    s.memory.verified = "T1 · U1"
+    s.memory.channels = "#old"
+    s.memory.share = true
+    memory_action(mut s,key,.Grant("slack",.Add))
+    assert !s.memory.share && s.memory.verified.is_empty() && s.memory.channels.is_empty()
+    assert grant_finish(mut s,.Add,"T2 · U2",false,"unused").contains("could not add")
+    assert s.memory.verified.is_empty() && s.memory.access.token_binding.is_empty()
+    assert grant_finish(mut s,.Add,"T2 · U2",true,"synthetic").contains("Saved")
+    s.memory.access.pending = .None
+    memory_action(mut s,key,.Channels)
+    assert s.memory.access.pending == .Some(.List) && !s.memory.slack
+    s.memory.access.pending = .None
+    memory_action(mut s,key,.Grant("slack",.Forget))
+    memory_action(mut s,key,.Grant("slack",.Confirm))
+    assert s.memory.access.pending == .Some(.Confirm) && s.memory.access.token_binding.is_empty()
+    s.fleet_tab = 4
+    assert !grant_valid(s,"slack","kata")
+}
+
+test "fleet credential profile pipe verifies only the selected identity with network denied" {
+    provide {std.sys.Host} {
+        let s = access_fixture()
+        for pair in [("linear","lin_api_synthetic_fixture_123456"),("notion","ntn_synthetic_fixture_123456")] {
+            let (provider,token) = pair
+            let cmd = diagnostic_command(std.sys.Fs.resolve("substrate")?,provider)
+            cmd.args[3] = "--profile-fixture"
+            assert cmd.program == SUB_SANDBOX && cmd.args[1].contains("(deny network*)")
+            let pool = Vec.new<SlackProbe>()
+            defer {for p in move pool {slack_close(move p)}}
+            assert profile_pipe(mut pool,s.fleet[0],provider,token,cmd,false)
+            let until = std.sys.Clock.now()+3000000000
+            let result = ""
+            while std.sys.Clock.now() < until {
+                if slack_poll(mut pool[0]) is .Some(id) {result = id.clone();break}
+                std.sys.Clock.sleep(std.time.millis(8))
+            }
+            assert result == "01234567-89ab-4cde-8f01-23456789abcd"
+            assert s.bot.requests == 0 && s.memory.verified.is_empty()
+        }
+    }
+}

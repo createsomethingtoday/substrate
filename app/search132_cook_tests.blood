@@ -1,0 +1,187 @@
+namespace substrate
+
+fn search132_workspace_base() -> State {
+    let s = starter_fleet()
+    s.fleet_chat_enabled = true
+    s.daily_enabled = true
+    s.sidebar = true
+    s.instant_ink = true
+    s.workspace_memory = WorkspaceMemory {
+        schema: 1,
+        revision: 3,
+        notes: [
+            WorkspaceMemoryNote { text: "Keep Substrate desktop implementation 100% native Blood with zero webviews.", saved_by: "Canon" },
+            WorkspaceMemoryNote { text: "Use Geist Variable for chrome, System for reading, and OpenMono for code and metadata.", saved_by: "Loupe" },
+            WorkspaceMemoryNote { text: "Verify full native Blood test suite before signing any release.", saved_by: "Canon" }
+        ]
+    }
+    s.parked = [
+        openbot_parked(BotChat {
+            enabled: true, at: .Some(Visit { space: 0, chat: 0 }), session: 201, route: .Codex,
+            key: s.desk.spaces[0].entry.key.clone(), name: s.fleet[0].name.clone(),
+            stage: .Completed, opened: true, requests: 2, completions: 2,
+            lines: [
+                Line { id: 1, author: "", body: "Check the native Blood terminal quick commands and launch checklist." },
+                Line { id: 2, author: s.fleet[0].name.clone(), body: "Verified the Blood v0.0.19 terminal ANSI renderer and launch readiness checks." }
+            ]
+        }),
+        openbot_parked(BotChat {
+            enabled: true, at: .Some(Visit { space: 1, chat: 0 }), session: 202, route: .Codex,
+            key: s.desk.spaces[1].entry.key.clone(), name: s.fleet[1].name.clone(),
+            stage: .Completed, opened: true, requests: 1, completions: 1,
+            lines: [
+                Line { id: 1, author: "", body: "Review the needle-felted bot portrait lighting and Blood icon craft." },
+                Line { id: 2, author: s.fleet[1].name.clone(), body: "Lighting contrast looks warm and crisp across both 550x460 and 1120x740." }
+            ]
+        })
+    ]
+    s.automations.registry.jobs = [
+        AutomationJob {
+            id: "j1", name: "Nightly Blood test sweep", bot_id: "canon", bot_name: "Canon",
+            schedule: "0 2 * * *", enabled: true, execution_mode: "read-only",
+            prompt: "Run the native Blood test shards and report any failures before morning launch.",
+            last_status: "completed", total_runs: 18,
+            last_summary: "All 1,557 native Blood tests passed with zero regressions."
+        }
+    ]
+    move s
+}
+
+test "search 132 cook harness renders all ten flagship search shots" {
+    provide { std.sys.Host, ui.WindowHost } {
+        std.sys.Fs.make_dir_all(".blood/plan/search132")?
+
+        // R01 (1120x740): Exact user screenshot scenario ("blood", 0 saved archives, rich open chats + memory + automations).
+        let s1 = search132_workspace_base()
+        s1.saved = SavedSearch { open: true, query: "blood", term: "blood", scanning: false, hits: [] }
+        assert capture(s1, "plan/search132/R01", 1120, 740)
+
+        // R02 (1120x740): Populated cross-bot results ("launch") across saved archives + open chats + automations.
+        let s2 = search132_workspace_base()
+        s2.saved = SavedSearch {
+            open: true, query: "launch", term: "launch", scanning: false,
+            hits: [
+                SavedHit { index: 0, key: s2.desk.spaces[0].entry.key.clone(), id: "chat-a", revision: 1, line: 0, excerpt: "Which launch checklist should we run before notarizing Build 131?" },
+                SavedHit { index: 1, key: s2.desk.spaces[1].entry.key.clone(), id: "chat-b", revision: 1, line: 3, excerpt: "Loupe checks visual readiness and typography parity before launch." },
+                SavedHit { index: 2, key: s2.desk.spaces[2].entry.key.clone(), id: "chat-c", revision: 1, line: 1, excerpt: "Post-launch telemetry shows zero terminal flash events on fast commands." }
+            ]
+        }
+        assert capture(s2, "plan/search132/R02", 1120, 740)
+
+        // R03 (1120x740): Browse / Empty query landing state.
+        let s3 = search132_workspace_base()
+        s3.saved = SavedSearch { open: true }
+        assert capture(s3, "plan/search132/R03", 1120, 740)
+
+        // R04 (1120x740): True zero-matches across all local sources.
+        let s4 = search132_workspace_base()
+        s4.saved = SavedSearch { open: true, query: "xyznonexistent", term: "xyznonexistent", scanning: false, hits: [] }
+        assert capture(s4, "plan/search132/R04", 1120, 740)
+
+        // R05 (1120x740): Saved chat exchange preview.
+        let s5 = s2.clone()
+        s5.saved.detail = .Some(0)
+        s5.saved.question = "Which launch checklist should we run before notarizing Build 131?"
+        s5.saved.reply = "Run the 8-shard native Blood test suite, verify Developer ID strict signing, run `--check-codex-offline` and `--test-ui`, then submit to Apple notarytool before launch."
+        assert capture(s5, "plan/search132/R05", 1120, 740)
+
+        // R06 (1120x740): Multi-word query ("blood terminal") + active Bot Filter (Canon).
+        let s6 = search132_workspace_base()
+        s6.saved = SavedSearch {
+            open: true, query: "blood terminal", term: "blood terminal",
+            bot_filter: .Some(0), scanning: false,
+            hits: [
+                SavedHit { index: 0, key: s6.desk.spaces[0].entry.key.clone(), id: "chat-t1", revision: 1, line: 1, excerpt: "Built the native Blood obsidian terminal with 256-color and truecolor ANSI support." }
+            ]
+        }
+        assert capture(s6, "plan/search132/R06", 1120, 740)
+
+        // R07 (1120x740): Active chat with In-Chat Find bar open ("blood", match 1 of 4).
+        let s7 = polish_cook_chat_state()
+        s7.bot.lines = [
+            Line { id: 1, author: "", body: "How does Blood handle ANSI 256-color sequences in the terminal?" },
+            Line { id: 2, author: s7.bot.name.clone(), body: "Blood parses `38;5;N` and `48;5;N` into `TermSpan` structs, rendering background colors as real Metal surfaces without leaking escape codes into `Console.output`." },
+            Line { id: 3, author: "", body: "Does Blood also keep quick commands isolated from agent turns?" },
+            Line { id: 4, author: s7.bot.name.clone(), body: "Yes — Blood quick commands only render and dispatch on your personal interactive `zsh` session and are blocked whenever an agent command is active." }
+        ]
+        s7.bot.find = ChatFind { open: true, query: "blood", cursor: 0 }
+        assert capture(s7, "plan/search132/R07", 1120, 740)
+
+        // R08 (1120x740): Home Sidebar Unified Search ("blood").
+        let s8 = search132_workspace_base()
+        s8.fleet_query = "blood"
+        assert capture(s8, "plan/search132/R08", 1120, 740)
+
+        // R09 (1120x740): Command Palette Search ("search").
+        let s9 = search132_workspace_base()
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s9, palette_msg(s9, .Open), mut cmds)
+        on(mut s9, palette_msg(s9, .Query("search")), mut cmds)
+        assert capture(s9, "plan/search132/R09", 1120, 740)
+
+        // R10 (550x460): Compact 550x460 Search responsive stress ("blood").
+        let s10 = s1.clone()
+        assert capture(s10, "plan/search132/R10", 550, 460)
+    }
+}
+
+test "search 132 unified search invariants multi-word workspace hits chat find palette handoff" {
+    // 1. Multi-word AND matching across non-adjacent words.
+    assert saved_match_span("built the native blood obsidian terminal", "blood terminal").is_some()
+    assert saved_match_span("built the native blood obsidian terminal", "terminal blood").is_some()
+    assert saved_match_span("built the native blood obsidian terminal", "blood missing").is_none()
+    let ex = saved_excerpt("Built the native Blood obsidian terminal with ANSI support.", "blood terminal")
+    assert !ex.is_empty()
+
+    // 2. Instant local workspace search finds hits across Open Chats, Memory, and Automations even with 0 saved archives.
+    let s = search132_workspace_base()
+    let hits = saved_workspace_hits(s, "blood", .None)
+    assert hits.len() >= 4
+
+    // 3. Bot filter narrows workspace hits cleanly.
+    let canon_hits = saved_workspace_hits(s, "blood", .Some(0))
+    assert !canon_hits.is_empty()
+    assert canon_hits.len() < hits.len()
+
+    // 4. PickQuery from Home (when saved.open == false) opens Search and runs immediately.
+    let cmds = ui.Cmds.new<Msg>()
+    assert !s.saved.open
+    on(mut s, saved_msg(.PickQuery("blood")), mut cmds)
+    assert s.saved.open
+    assert s.saved.term == "blood"
+    assert s.saved.scanning
+
+    // 5. In-chat Find bar state transitions (Open -> Query -> Next -> Prev -> Close).
+    let sc = polish_cook_chat_state()
+    sc.bot.lines = [
+        Line { id: 1, author: "", body: "Check blood terminal." },
+        Line { id: 2, author: sc.bot.name.clone(), body: "Blood ANSI renderer ok." },
+        Line { id: 3, author: "", body: "Unrelated turn." },
+        Line { id: 4, author: sc.bot.name.clone(), body: "Blood build signed." }
+    ]
+    let c2 = ui.Cmds.new<Msg>()
+    let at = current(sc.desk)
+    on(mut sc, Msg.Bot(at, sc.service_token, .FindChat(.Op(.Open))), mut c2)
+    assert sc.bot.find.open
+    on(mut sc, Msg.Bot(at, sc.service_token, .FindChat(.Query("blood"))), mut c2)
+    let matches = chat_find_matches(sc.bot.lines, sc.bot.find.query)
+    assert matches.len() == 3
+    on(mut sc, Msg.Bot(at, sc.service_token, .FindChat(.Op(.Next))), mut c2)
+    assert sc.bot.find.cursor == 1
+    on(mut sc, Msg.Bot(at, sc.service_token, .FindChat(.Op(.Prev))), mut c2)
+    assert sc.bot.find.cursor == 0
+    on(mut sc, Msg.Bot(at, sc.service_token, .FindChat(.Op(.Close))), mut c2)
+    assert !sc.bot.find.open
+
+    // 6. Command Palette dynamic workspace search hand-off.
+    let sp = search132_workspace_base()
+    let c3 = ui.Cmds.new<Msg>()
+    on(mut sp, palette_msg(sp, .Open), mut c3)
+    on(mut sp, palette_msg(sp, .Query("blood")), mut c3)
+    let rows = palette_rows(sp, "blood")
+    let has_handoff = false
+    for r in rows {
+        if r.target == .SavedQuery { has_handoff = true }
+    }
+    assert has_handoff
+}

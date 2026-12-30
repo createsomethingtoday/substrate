@@ -1,0 +1,129 @@
+namespace substrate
+
+fn account_test_trace() -> AccountTrace {
+    AccountTrace {outcome:.Confirmed,pressed:true,launched:true,init_sent:true,ready_sent:true,
+        account_reads:1,read_written:true,chatgpt_reply:true,eof:true,clean_exit:true,reaped:true,
+        cleaned_up:true,decision_visible:true,visible:true,closed:true}
+}
+
+fn account_test_moment(hms: str) -> str {
+    try { std.time.format_rfc3339(std.time.parse_rfc3339("2026-12-24T${hms}Z")?) }
+    catch { _ => "" }
+}
+
+fn account_test_binding() -> AccountBinding {
+    AccountBinding {
+        source_sha256:output_digest("input"),samples_sha256:output_digest("pictures"),executable_sha256:output_digest("executable"),
+        folder_sha256:output_digest("fixture"),protocol_sha256:account_protocol_digest(),
+        qualified:account_test_moment("12:00:00"),example:account_test_trace()
+    }
+}
+
+test "account storage only exact and timely rehearsal evidence qualifies" {
+    let p = account_test_binding()
+    let raw = "${std.json.encode(p)}\n"
+    let digest = output_digest(raw)
+    assert account_binding_ok(p,raw,digest)
+    assert account_in_window(p.qualified,account_test_moment("12:09:59"),600_000_000_000)
+    assert !account_in_window(p.qualified,account_test_moment("12:10:00"),600_000_000_000)
+    assert !account_in_window(p.qualified,account_test_moment("11:59:59"),600_000_000_000)
+    assert !account_in_window(p.qualified,"invalid",600_000_000_000)
+    assert !account_binding_ok(p,raw,output_digest("old"))
+    for bad in [raw.trim(),raw.replace("${p.protocol_sha256}",output_digest("other")),
+        raw.replace("\"thread_requests\":0","\"thread_requests\":1"),raw.replace("\"ready_sent\":true","\"ready_sent\":false")] {
+        assert bad != raw && !account_binding_ok(p,bad,output_digest(bad))
+    }
+}
+
+test "account storage a partial reservation consumes the opportunity even without a result" {
+    provide { std.sys.Host } {
+        let root = sub_scratch()?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let p = account_test_binding()
+        let raw = "${std.json.encode(p)}\n"
+        let claim = AccountReservation {binding:output_digest(raw),reserved:account_test_moment("12:01:00")}
+        let guard = "${std.json.encode(claim)}\n"
+        assert account_store_at(root,p.source_sha256,p.executable_sha256,p.folder_sha256).kind == .Missing
+        assert sub_write_once(root,ACCOUNT_REHEARSAL,raw)
+        assert !sub_write_once(root,ACCOUNT_REHEARSAL,raw)
+        assert account_reserve_at(root,guard)
+        assert account_pending_at(root,output_digest(guard))
+        assert !account_pending_at(root,output_digest("unrelated"))
+        assert !account_reserve_at(root,guard)
+        assert account_store_at(root,p.source_sha256,p.executable_sha256,p.folder_sha256).kind == .Invalid
+        let folder = "${root}/account-only"
+        let result = AccountReceipt {source:.ExistingSignIn,reservation:output_digest(guard),began:claim.reserved,
+            ended:account_test_moment("12:01:01"),trace:account_test_trace(),verified:true}
+        let text = "${std.json.encode(result)}\n"
+        assert sub_write_once(folder,"result.json",text)
+        assert !account_pending_at(root,output_digest(guard))
+        assert account_store_at(root,p.source_sha256,p.executable_sha256,p.folder_sha256).kind == .Invalid
+        assert sub_write_once(folder,"result.sha256","${output_digest(text)}\n")
+        let h = account_store_at(root,p.source_sha256,p.executable_sha256,p.folder_sha256)
+        assert h.kind == .Saved && h.outcome == .Confirmed && h.when == "2026-12-24 12:01 UTC"
+        assert !account_reserve_at(root,guard)
+        assert account_store_at(root,output_digest("wrong"),p.executable_sha256,p.folder_sha256).kind == .Invalid
+        assert account_store_at(root,p.source_sha256,output_digest("old"),p.folder_sha256).kind == .Invalid
+        assert account_store_at(root,p.source_sha256,p.executable_sha256,output_digest("copy")).kind == .Invalid
+        assert sub_write_once(folder,"extra","no")
+        assert account_store_at(root,p.source_sha256,p.executable_sha256,p.folder_sha256).kind == .Invalid
+        std.sys.Fs.remove("${folder}/extra")?
+        std.sys.Fs.remove("${folder}/result.json")?
+        assert sub_write_once(root,"replacement",text)
+        std.sys.Fs.symlink("${root}/replacement","${folder}/result.json")?
+        assert account_store_at(root,p.source_sha256,p.executable_sha256,p.folder_sha256).kind == .Invalid
+        assert !sub_write_once(folder,"result.json","wrong")
+        assert sub_artifact("${root}/replacement")? == text
+    }
+}
+
+test "account storage canonical result cannot turn a simulation or interrupted check into confirmation" {
+    let p = account_test_binding()
+    let proof = "${std.json.encode(p)}\n"
+    let claim = AccountReservation {binding:output_digest(proof),reserved:account_test_moment("12:00:02")}
+    let guard = "${std.json.encode(claim)}\n"
+    let r = AccountReceipt {source:.ExistingSignIn,reservation:output_digest(guard),began:claim.reserved,
+        ended:account_test_moment("12:00:03"),trace:account_test_trace(),verified:true}
+    let good = "${std.json.encode(r)}\n"
+    assert account_decode(p,proof,guard,good).kind == .Saved
+    for row in [("source","\"ExistingSignIn\"","\"Simulation\""),("schema","1","2"),("account_reads","1","2"),
+        ("thread_requests","0","1"),("turn_requests","0","1"),("tool_replies","0","1"),
+        ("refresh_requested","false","true"),("automatic_retry","false","true"),("role_sent","false","true"),
+        ("decision_visible","true","false"),("visible","true","false"),("closed","true","false"),("pressed","true","false"),("read_written","true","false"),
+        ("chatgpt_reply","true","false"),("clean_exit","true","false"),("reaped","true","false"),
+        ("cleaned_up","true","false"),("eof","true","false"),("verified","true","false")] {
+        let (key,was,changed) = row
+        let bad = good.replace("\"${key}\":${was}","\"${key}\":${changed}")
+        assert bad != good && account_decode(p,proof,guard,bad).kind == .Invalid
+    }
+    for bad in [good.trim(),good.replace("12:00:03","12:00:01"),good.replace("{","{\"account\":\"private\","),
+        good.replace("{","{\"verified\":false,"),good.replace(output_digest(guard),output_digest("other"))] {
+        assert bad != good && account_decode(p,proof,guard,bad).kind == .Invalid
+    }
+    assert account_decode(p,proof,guard.trim(),good).kind == .Invalid
+    r.trace.outcome = .WorkspaceTimeout
+    r.trace.chatgpt_reply = false
+    r.verified = false
+    let failure = "${std.json.encode(r)}\n"
+    let h = account_decode(p,proof,guard,failure)
+    assert h.kind == .Saved && h.outcome == .WorkspaceTimeout
+    assert account_decode(p,proof,guard,failure.replace("\"read_written\":true","\"read_written\":false")).kind == .Invalid
+}
+
+test "account storage rejects redirected and preexisting directories without writing through them" {
+    provide { std.sys.Host } {
+        let root = sub_scratch()?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let target = "${root}/target"
+        std.sys.Fs.create_dir_mode(target,448u32)?
+        std.sys.Fs.symlink(target,"${root}/account-only")?
+        assert !account_reserve_at(root,"never")
+        assert std.sys.Fs.list(target)?.is_empty()
+        let p = account_test_binding()
+        assert account_store_at(root,p.source_sha256,p.executable_sha256,p.folder_sha256).kind == .Invalid
+        std.sys.Fs.remove("${root}/account-only")?
+        std.sys.Fs.create_dir_mode("${root}/account-only",448u32)?
+        assert !account_reserve_at(root,"never")
+        assert std.sys.Fs.list("${root}/account-only")?.is_empty()
+    }
+}

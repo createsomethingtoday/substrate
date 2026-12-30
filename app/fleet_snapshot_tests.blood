@@ -1,0 +1,71 @@
+namespace substrate
+
+test "fleet titles require verified selection and explicit sharing through the sandboxed worker" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for pair in [("linear","lin_api_synthetic_fixture_123456"),("notion","ntn_synthetic_fixture_123456")] {
+            let (provider,token) = pair
+            let s = access_fixture()
+            let key = "fleet/kata"
+            let other = if provider == "linear" {"notion"} else {"linear"}
+            memory_action(mut s,key,.Grant(provider.clone(),.List))
+            assert s.memory.access.pending.is_none()
+            memory_action(mut s,key,.Grant(provider.clone(),.Check))
+            assert grant_valid(s,provider,"kata")
+            let _ = grant_finish(mut s,.Check,"01234567-89ab-4cde-8f01-23456789abcd",false,output_digest(token))
+            s.memory.access.pending = .None
+            memory_action(mut s,key,.Grant(other.clone(),.List))
+            memory_action(mut s,key,.Channels)
+            assert s.memory.access.pending.is_none() && !s.memory.slack
+            memory_action(mut s,key,.Grant(provider.clone(),.List))
+            assert grant_valid(s,provider,"kata")
+            let cmd = diagnostic_command(std.sys.Fs.resolve("substrate")?,provider)
+            cmd.args[3] = "--titles-fixture"
+            assert cmd.program == SUB_SANDBOX && cmd.args[1].contains("(deny network*)")
+            let pool = Vec.new<SlackProbe>()
+            defer {for p in move pool {slack_close(move p)}}
+            assert profile_pipe(mut pool,s.fleet[0],provider,token,cmd,true)
+            let until = std.sys.Clock.now()+3000000000
+            let result = ""
+            while std.sys.Clock.now() < until {
+                if slack_poll(mut pool[0]) is .Some(text) {result = text.clone();break}
+                std.sys.Clock.sleep(std.time.millis(8))
+            }
+            let expected = if provider == "linear" {"QA-42 · Review navigation"} else {"Review navigation"}
+            assert result == expected
+            let _ = grant_finish(mut s,.List,result,false,"")
+            s.memory.access.pending = .None
+            assert !s.memory.share && s.memory.channels == expected && s.bot.requests == 0
+            assert capture(s,"plan/cook-${provider}-list",1120,740,true)
+            memory_action(mut s,key,.Share)
+            assert s.memory.share && s.fleet_tab == 4 && fleet_snapshot_bound(s,s.fleet[0])
+            assert capture(s,"plan/cook-${provider}-review",550,460)
+            let chat = s.clone()
+            let cmds = ui.Cmds.new<Msg>()
+            on(mut chat,.Fleet(.Continue),mut cmds)
+            bot_test_event(mut chat,.Connect)
+            assert bot_target(chat)
+            let workers = Vec.new<BotWorker>()
+            defer bot_shutdown(move workers)
+            let peer = bot_fixture_command(std.sys.Fs.resolve("substrate")?,"fleet-${provider}-review")
+            assert peer.program == SUB_SANDBOX && peer.args[1].contains("(deny network*)")
+            assert bot_child(mut workers,chat.bot,peer,"")
+            assert daily_wait(mut workers[0],mut chat,.Checked)
+            bot_test_event(mut chat,.StartChat)
+            assert daily_wait(mut workers[0],mut chat,.Ready)
+            bot_test_send(mut chat,"Review my titles")
+            assert fleet_test_allow(mut workers[0],mut chat)
+            assert daily_wait(mut workers[0],mut chat,.Completed)
+            assert workers[0].wire.tool.request_ids.len() == 1
+            memory_action(mut s,key,.Share)
+            assert !s.memory.share
+            s.fleet_tab = 2
+            memory_action(mut s,key,.Share)
+            assert s.memory.share
+            s.fleet_tab = 2
+            memory_action(mut s,key,.Grant(other.clone(),.Check))
+            assert !s.memory.share && s.memory.channels.is_empty() && s.memory.verified.is_empty()
+            assert s.memory.access.token_binding.is_empty() && s.memory.snapshot_provider == other
+        }
+    }
+}

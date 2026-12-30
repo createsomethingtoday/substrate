@@ -1,0 +1,135 @@
+namespace substrate
+
+// The main display uses the Quartz origin (top left) in logical points.
+// A preview and an event therefore share coordinates even on Retina screens.
+struct DeviceFrame {width:u64,height:u64,pixels:Vec<u8>}
+@repr(C) @derive(Copy)
+struct DevicePoint {x:f64,y:f64}
+
+extern service DeviceNative {
+    fn system_ui() -> u64 = "AXUIElementCreateSystemWide"
+    fn element_at(root:u64,x:f32,y:f32,mut element:u64) -> i32 = "AXUIElementCopyElementAtPosition"
+    fn owner(element:u64,mut pid:i32) -> i32 = "AXUIElementGetPid"
+    fn process_id() -> i32 = "getpid"
+    fn main_screen() -> u32 = "CGMainDisplayID"
+    fn copy_mode(display:u32) -> u64 = "CGDisplayCopyDisplayMode"
+    fn width(mode:u64) -> u64 = "CGDisplayModeGetWidth"
+    fn height(mode:u64) -> u64 = "CGDisplayModeGetHeight"
+    fn release_mode(mode:u64) = "CGDisplayModeRelease"
+    fn can_capture() -> u8 = "CGPreflightScreenCaptureAccess"
+    fn trusted() -> u8 = "AXIsProcessTrusted"
+    fn can_post() -> u8 = "CGPreflightPostEventAccess"
+    fn mouse(source:u64,kind:u32,at:DevicePoint,button:u32) -> u64 = "CGEventCreateMouseEvent"
+    fn set_field(event:u64,field:u32,value:i64) = "CGEventSetIntegerValueField"
+    fn post(tap:u32,event:u64) = "CGEventPost"
+    fn release(event:u64) = "CFRelease"
+}
+
+fn device_size_ok(w:u64,h:u64) -> bool {
+    w>0 && h>0 && w<=4096 && h<=4096 && w*h<=10000000
+}
+
+fn device_size() -> Option<(u32,u64,u64)> needs {DeviceNative} {
+    let display = DeviceNative.main_screen()
+    if display == 0 {return .None}
+    let mode = DeviceNative.copy_mode(display)
+    if mode == 0 {return .None}
+    defer DeviceNative.release_mode(mode)
+    let w = DeviceNative.width(mode)
+    let h = DeviceNative.height(mode)
+    if !device_size_ok(w,h) {return .None}
+    .Some((display,w,h))
+}
+
+fn device_target_ok(x:u64,y:u64,w:u64,h:u64) -> bool {
+    device_size_ok(w,h) && x<w && y<h
+}
+
+fn device_external(pid:i32,own:i32) -> bool {pid>0 && own>0 && pid!=own}
+
+// Never let a synthetic click approve another action inside Substrate.
+fn device_owner(x:u64,y:u64) -> i32 needs {DeviceNative} {
+    if DeviceNative.can_post()==0 {return 0}
+    let root = DeviceNative.system_ui()
+    if root==0 {return 0}
+    defer DeviceNative.release(root)
+    let item = 0u64
+    if DeviceNative.element_at(root,x.to_f32(),y.to_f32(),mut item)!=0 || item==0 {return 0}
+    defer DeviceNative.release(item)
+    let pid = 0i32
+    if DeviceNative.owner(item,mut pid)!=0 || !device_external(pid,DeviceNative.process_id()) {return 0}
+    pid
+}
+
+// Posting has no completion acknowledgment. True means posted only.
+fn device_mouse(x:u64,y:u64,click:bool,owner:i32) -> bool needs {DeviceNative} {
+    provide {DeviceNative} {
+        if DeviceNative.can_post() == 0 {return false}
+        let .Some(size) = device_size() else {return false}
+        let (_,w,h) = size
+        if !device_target_ok(x,y,w,h) || owner<=0 || owner!=device_owner(x,y) {return false}
+        let pt = DevicePoint {x:x.to_f64(),y:y.to_f64()}
+        let first = DeviceNative.mouse(0,if click {1u32} else {5u32},pt,0)
+        if first == 0 {return false}
+        defer DeviceNative.release(first)
+        if !click {DeviceNative.post(0,first);return true}
+        // Allocate both before posting to avoid a half-click on allocation failure.
+        let up = DeviceNative.mouse(0,2,pt,0)
+        if up == 0 {return false}
+        defer DeviceNative.release(up)
+        DeviceNative.set_field(first,1,1)
+        DeviceNative.set_field(up,1,1)
+        DeviceNative.post(0,first)
+        DeviceNative.post(0,up)
+        true
+    }
+}
+
+fn device_frame_from_png(bytes:[u8],w:u64,h:u64) -> Option<DeviceFrame> {
+    if !device_size_ok(w,h) {return .None}
+    try {
+        let src = image.png_decode(bytes,image.Caps {max_pixels:w*h*4,max_chunks:8192},.Libpng)?
+        let retina = src.w.to_u64() == w*2 && src.h.to_u64() == h*2
+        if !retina && (src.w.to_u64()!=w || src.h.to_u64()!=h) {return .None}
+        let dest = if retina {image.resize(src,w.to_u32(),h.to_u32())?} else {move src}
+        let image.Image {pixels,..} = move dest
+        if pixels.len() != w*h*4 {return .None}
+        for point in 0..w*h {
+            let offset = point*4
+            let r = pixels[offset]
+            pixels[offset] = pixels[offset+2]
+            pixels[offset+2] = r
+            pixels[offset+3] = 255u8
+        }
+        .Some(DeviceFrame {width:w,height:h,pixels:move pixels})
+    } catch {_ => .None}
+}
+
+// Apple's capture utility targets a file or the clipboard. Use one private
+// 0700 directory, never a user's screenshot destination or clipboard. The
+// temporary file is removed before decoding, including on capture failure.
+fn device_capture() -> Option<DeviceFrame> needs {DeviceNative,std.sys.Fs,std.sys.Process} {
+    provide {DeviceNative} {
+        if DeviceNative.can_capture()==0 {return .None}
+        let .Some(size) = device_size() else {return .None}
+        let (_,w,h) = size
+        let root = try {sub_scratch()?} catch {_ => return .None}
+        let path = "${root}/main.png"
+        let cmd = std.sys.command("/usr/sbin/screencapture")
+        cmd.args = ["-x","-m","-t","png",path.clone()]
+        cmd.env = .Some([SUB_PATH])
+        cmd.cwd = root.clone()
+        cmd.timeout_ns = 5000000000
+        cmd.stdout = .Null
+        cmd.stderr = .Null
+        let bytes:Option<std.bytes.Bytes> = try {
+            let status = std.sys.Process.run_status(cmd)?
+            if !status.timed_out && status.status == .Code(0u8) {
+                .Some(std.sys.Fs.read_regular_bounded_nofollow(path,67108864)?)
+            } else {.None}
+        } catch {_ => .None}
+        if !bot_remove(root) || device_size() != .Some(size) {return .None}
+        let .Some(data) = bytes else {return .None}
+        device_frame_from_png(data.view_of(),w,h)
+    }
+}

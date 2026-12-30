@@ -1,0 +1,133 @@
+namespace substrate
+
+fn branch_origin_banner(s:State,mut v:ui.View<Msg>,origin:BranchOrigin,width:f32) {
+    let live = branch_origin_live(s,origin.session)
+    let quiet = label_style(mut v,12.5,MUTED,false)
+    let strong = label_style(mut v,12.5,INK,true)
+    let link = action_style(mut v,PAPER,LINK,12.5,true)
+    v.row("branch-origin",ui.Box {w:.Fill,align:.Center,gap:8.0,pad:ui.Insets.xy(11.0,7.0),style:ob_card_style(mut v,OB_CARD_SURFACE,9.0)}) {mut v =>
+        v.system_symbol("icon","arrow.triangle.branch",15.0,12.0,1,.Color(rgb(LINK)))
+        v.decorative()
+        let label = "Branched from ${origin.bot_name} · Exchange ${origin.exchange}"
+        v.text("label",fit(mut v,label,std.num.max(120.0,width-165.0),12.5,true),strong)
+        v.space()
+        if live {
+            v.button_styled("jump","Return to origin",link,branch_msg(s,.JumpOrigin(origin.session)))
+            v.describe(0u8,"Switch back to ${origin.bot_name} without losing this draft")
+        } else {
+            v.text("closed","Origin closed",quiet)
+        }
+    }
+}
+
+fn branch_bot_summary(soul:str) -> str {
+    for raw in soul.split("\n") {
+        let line = raw.trim()
+        if line.is_empty() || line.starts_with("#") {continue}
+        return shorten(line,96)
+    }
+    shorten(soul.trim().replace("\n"," "),96)
+}
+
+fn branch_drawer(s:State,mut v:ui.View<Msg>,width:f32,reveal:f32) {
+    let mode = s.branch.mode
+    if mode == .Closed {return}
+    let small = width < 580.0 || v.height() < 550.0
+    let muted = label_style(mut v,12.5,MUTED,false)
+    let bold = label_style(mut v,14.0,INK,true)
+    let normal = label_style(mut v,13.5,BODY,false)
+    let alert = label_style(mut v,12.5,ALERT,true)
+    let low = action_style(mut v,WASH,INK,12.5,true)
+    let blue = action_style(mut v,ACTIVE,LINK,12.5,true)
+    let heading = match mode {
+        .AskBot => "Ask another bot"
+        .AttachTo => "Attach exchange to chat"
+        .Prompts => "Reusable prompts"
+        .Closed => ""
+    }
+    let panel_style = v.style(ui.Style {
+        bg:.Some(motion_mix(PAPER,CHROME,reveal)),
+        border_w:1.0,
+        border:.Some(motion_mix(LINK,LINE,reveal)),
+        radius:14.0
+    })
+    v.col("branch-drawer",ui.Box {w:.Fill,h:.Fill,style:panel_style,pad:ui.Insets.xy(14.0,10.0),gap:if small {6.0} else {10.0}}) {mut v =>
+        v.key(.Escape,ui.Mods {},branch_msg(s,.Cancel))
+        v.row("head",ui.Box {gap:6.0,align:.Center}) {mut v =>
+            v.text("title",fit(mut v,heading,width-76.0,14.0,true),bold)
+            v.space()
+            icon_button(mut v,"close","Close panel","xmark",26.0,false,branch_msg(s,.Cancel))
+        }
+        if !s.branch.note.is_empty() {
+            v.text_box("note",s.branch.note,.Fill,.Hug,alert)
+        }
+        if mode == .AskBot {
+            v.text_box("hint","Your current chat stays open. The selected exchange is staged as an editable draft for the next bot.",.Fill,.Hug,muted)
+            v.scroll("bots",ui.Box {h:.Fill,gap:7.0}) {mut v =>
+                for i in 0..std.num.min(s.fleet.len(),s.desk.spaces.len()) {
+                    let bot = s.fleet[i]
+                    if !fleet_role_available(bot) {continue}
+                    let same = "fleet/${bot.id}" == s.bot.key
+                    v.row("bot-${i}",ui.Box {w:.Fill,align:.Center,gap:9.0,style:ob_card_style(mut v,PAPER,9.0),pad:ui.Insets.xy(10.0,8.0)}) {mut v =>
+                        fleet_face(s,mut v,i,26.0)
+                        v.col("meta",ui.Box {w:.Fill,gap:2.0}) {mut v =>
+                            v.text("name",if same {"${bot.name} (new chat)"} else {bot.name.clone()},bold)
+                            v.text("summary",fit(mut v,branch_bot_summary(bot.soul),std.num.max(90.0,width-164.0),12.5,false),muted)
+                        }
+                        v.button_styled("pick","Stage",blue,branch_msg(s,.PickBot(i)))
+                        v.describe(0u8,"Stage this exchange for ${bot.name} without sending")
+                    }
+                }
+            }
+        } else if mode == .AttachTo {
+            v.text_box("hint","Attaches this exchange as quoted context without overwriting the destination draft or sending anything.",.Fill,.Hug,muted)
+            let targets = branch_attach_targets(s)
+            v.scroll("chats",ui.Box {h:.Fill,gap:7.0}) {mut v =>
+                if targets.is_empty() {
+                    v.text_box("empty","No other idle chats are open. Use Ask another bot or Copy thread instead.",.Fill,.Hug,normal)
+                }
+                for sid in targets {
+                    for t in s.parked {
+                        if t.bot.session != sid {continue}
+                        let name = session_label(s,t.bot)
+                        let busy_attach = !t.bot.attachment.data.is_empty()
+                        v.row("chat-${sid}",ui.Box {w:.Fill,align:.Center,gap:9.0,style:ob_card_style(mut v,PAPER,9.0),pad:ui.Insets.xy(10.0,8.0)}) {mut v =>
+                            if t.bot.at is .Some(at) && saved_owner(s,at.space,t.bot.key) {fleet_face(s,mut v,at.space,26.0)}
+                            else {chat_badge(mut v,26.0)}
+                            v.col("meta",ui.Box {w:.Fill,gap:2.0}) {mut v =>
+                                v.text("name",fit(mut v,name,std.num.max(90.0,width-160.0),13.5,true),bold)
+                                v.text("detail",if busy_attach {"Already has an attachment"} else if !t.bot.draft.is_empty() {"Draft kept intact"} else {"Ready"},muted)
+                            }
+                            v.button_styled("attach",if busy_attach {"Busy"} else {"Attach"},if busy_attach {low} else {blue},branch_msg(s,.PickChat(sid)))
+                        }
+                    }
+                }
+            }
+        } else if mode == .Prompts {
+            v.text_box("hint","Insert a saved prompt into your draft. Nothing is sent until you press Send.",.Fill,.Hug,muted)
+            if s.prompts_save_failed {
+                v.row("save-error",ui.Box {w:.Fill,align:.Center,gap:8.0,pad:ui.Insets.xy(10.0,8.0),style:v.style(ui.Style {bg:.Some(rgb(OB_DESTRUCTIVE_BG)),border_w:1.0,border:.Some(rgb(0xf0c9c6)),radius:8.0})}) {mut v =>
+                    v.text_box("msg","Couldn’t save prompts to disk. Changes stay in memory until saved.",.Fill,.Hug,alert)
+                    v.button_styled("retry","Retry save",low,branch_msg(s,.RetrySavePrompts))
+                }
+            }
+            v.scroll("prompts",ui.Box {h:.Fill,gap:7.0}) {mut v =>
+                if s.saved_prompts.is_empty() {
+                    v.text_box("empty","No saved prompts yet. Click the bookmark button beside any sent prompt or response to save one.",.Fill,.Hug,normal)
+                }
+                for i in 0..s.saved_prompts.len() {
+                    let item = s.saved_prompts[i]
+                    v.col("prompt-${i}",ui.Box {w:.Fill,gap:6.0,style:ob_card_style(mut v,PAPER,9.0),pad:ui.Insets.xy(10.0,9.0)}) {mut v =>
+                        v.row("top",ui.Box {align:.Center,gap:6.0}) {mut v =>
+                            v.text("title",fit(mut v,item.title,std.num.max(80.0,width-158.0),13.5,true),bold)
+                            v.space()
+                            v.button_styled("insert","Insert",blue,branch_msg(s,.InsertPrompt(i)))
+                            icon_button(mut v,"delete","Remove saved prompt","xmark",24.0,false,branch_msg(s,.DeletePrompt(i)))
+                        }
+                        v.text_box("preview",shorten(item.body,160),.Fill,.Hug,normal)
+                    }
+                }
+            }
+        }
+    }
+}

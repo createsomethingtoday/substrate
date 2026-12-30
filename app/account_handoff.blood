@@ -1,0 +1,39 @@
+namespace substrate
+
+fn account_connect_pin(name: str) -> str {
+    match name {
+        "sources.sha256" => "2202ec58207f4ce737f9f9d40bdd607fc151761cfb8f97699370022440bad202"
+        "frames.sha256" => "ebf18835394f96bf7868a8db69707c56696de1ed3818e934c3a3d73520474a0c"
+        "views.sha256" => "53b0ee27b1e392875905d602196180e8dbec00d09d273a252b73737e684ff8fc"
+        "substrate" => "09b231845a103caa08c66650034c5a8d5838d8147eb37ecb669939397ae04a9f"
+        _ => ""
+    }
+}
+
+fn account_executable_at(root: str, pin: str) -> u8 needs { std.sys.Fs } {
+    if !sub_digest(pin) { return 2u8 }
+    try {
+        let raw = handoff_read(root,"substrate",268435456)?
+        if std.enc.hex_str_in(std.crypto.sha256(raw.view_of()),.Lower) != pin { return 1u8 }
+        0u8
+    } catch { _ => 2u8 }
+}
+
+// Explicit historical comparison only. Never executes the old binary, starts
+// an account check, or interprets preserved evidence as current authority.
+fn account_handoff() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let root = "../substrate-blood-connect"
+    try {
+        if !(std.sys.Fs.lstat("..")?.kind is .Dir) || connection_saved() != .NotSent { return 2u8 }
+        for row in [("sources.sha256",221u64),("frames.sha256",281u64),("views.sha256",111u64)] {
+            let (name,count) = row
+            let status = connection_manifest_at(root,".",name,account_connect_pin(name),count,true)
+            if status != 0u8 { return status }
+            up_print("Matched ${count} sealed connect entries in ${name}.")?
+        }
+        let status = account_executable_at(root,account_connect_pin("substrate"))
+        if status != 0u8 { return status }
+        up_print("Previous connect executable, inputs, history, frames and views preserved. No account activity.")?
+        0u8
+    } catch { _ => 2u8 }
+}

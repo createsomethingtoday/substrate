@@ -1,0 +1,516 @@
+namespace substrate
+
+// First-class Blood-native Turbopuffer v2 client, hybrid BM25 + ANN RRF ranker,
+// path lookup, and bot/CLI search surface. Zero Python or Electron Orca dependency.
+
+const TURBO_HOST_PREFIX: str = "https://gcp-us-central1.turbopuffer.com/v2/namespaces/"
+const TURBO_MAX_RESPONSE_BYTES: u64 = 524288
+const TURBO_MAX_KEY_BYTES: u64 = 256
+const TURBO_MAX_QUERY_BYTES: u64 = 240
+const TURBO_MAX_PATH_BYTES: u64 = 260
+const TURBO_MAX_SNIPPET_BYTES: u64 = 360
+
+@derive(Eq, std.Json)
+struct TurbopufferConfig {
+    ns: str = ""
+    revision: str = ""
+    endpoint: str = ""
+    key_path: str = ""
+    key_present: bool = false
+    ready: bool = false
+    note: str = ""
+}
+
+@derive(Eq, std.Json)
+struct TurbopufferHit {
+    id: str = ""
+    path: str = ""
+    revision: str = ""
+    start_line: u64 = 0
+    end_line: u64 = 0
+    kind: str = ""
+    snippet: str = ""
+    citation: str = ""
+    score_milli: u64 = 0
+}
+
+@derive(Eq, std.Json)
+struct TurbopufferResult {
+    ns: str = ""
+    revision: str = ""
+    mode: str = "hybrid"
+    query: str = ""
+    hits: Vec<TurbopufferHit> = []
+    error: str = ""
+}
+
+fn turbo_namespace_valid(ns: str) -> bool {
+    if ns.len() < 2 || ns.len() > 128 { return false }
+    if ns.starts_with("-") || ns.starts_with("_") { return false }
+    for b in std.bytes.of_str(ns) {
+        if !((b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 95u8) {
+            return false
+        }
+    }
+    true
+}
+
+fn turbo_hex40(s: str) -> bool {
+    if s.len() != 40 { return false }
+    for b in std.bytes.of_str(s) {
+        if !((b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)) { return false }
+    }
+    true
+}
+
+fn turbo_query_valid(query: str) -> bool {
+    let t = query.trim()
+    if t.is_empty() || t.len() > TURBO_MAX_QUERY_BYTES { return false }
+    if t.starts_with("-") { return false }
+    for c in t.chars() {
+        if c < 32 || c == 127 || (c >= 128 && c <= 159) || (c >= 8234 && c <= 8238) || (c >= 8294 && c <= 8297) {
+            return false
+        }
+    }
+    true
+}
+
+fn turbo_path_valid(path: str) -> bool {
+    let t = path.trim()
+    if t.is_empty() || t.len() > TURBO_MAX_PATH_BYTES { return false }
+    if t.starts_with("/") || t.starts_with("-") || t.contains("..") || t.contains("\\") { return false }
+    for c in t.chars() {
+        if c < 33 || c > 126 { return false }
+    }
+    true
+}
+
+fn turbo_mode_valid(mode: str) -> bool {
+    mode == "hybrid" || mode == "lexical" || mode == "semantic"
+}
+
+fn turbo_key_path(home: str) -> str {
+    "${home}/.config/createsomething/turbopuffer/pilot.key"
+}
+
+fn turbo_ns_file_path(home: str) -> str {
+    "${home}/.config/createsomething/turbopuffer/namespace"
+}
+
+fn turbo_read_regular_small(path: str, max_bytes: u64) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let info = std.sys.Fs.lstat(path)?
+        if !(info.kind is .File) { return .None }
+        let parent = std.path.parent(path)?
+        let parts = path.split("/")
+        if parts.is_empty() { return .None }
+        let leaf = parts[parts.len() - 1]
+        if leaf.is_empty() || leaf == "." || leaf == ".." { return .None }
+        let canon_parent = std.sys.Fs.resolve(parent)?
+        let canon = std.sys.Fs.resolve(path)?
+        if canon != "${canon_parent}/${leaf}" { return .None }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes)?
+        let raw = bytes.to_str()?
+        .Some(raw.clone())
+    } catch { _ => .None }
+}
+
+fn turbo_key_valid(raw: str) -> bool {
+    let t = raw.trim()
+    if t.len() < 8 || t.len() > 200 { return false }
+    for c in t.chars() {
+        if c < 33 || c > 126 || c == 34 || c == 92 { return false }
+    }
+    true
+}
+
+fn turbo_key_private(path: str) -> bool needs { std.sys.Process, std.sys.Clock } {
+    if !path.starts_with("/") { return false }
+    let cmd = std.sys.command("/usr/bin/stat")
+    cmd.cwd = "/"
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=en_US.UTF-8"])
+    cmd.args = ["-f", "%Op", path.clone()]
+    let (code, timed_out, out) = auto_exec_bounded(cmd, "", 3u64, 64u64)
+    if timed_out || code != 0 { return false }
+    let mode = out.trim()
+    // Regular file (100xxx) with zero group/other permission bits (xxx00)
+    mode.len() == 6 && mode.starts_with("100") && mode.ends_with("00")
+}
+
+fn turbo_read_key(home: str) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if home.is_empty() { return .None }
+    let kp = turbo_key_path(home)
+    let .Some(raw) = turbo_read_regular_small(kp, TURBO_MAX_KEY_BYTES) else { return .None }
+    let canon = try { std.sys.Fs.resolve(kp)? } catch { _ => return .None }
+    if !turbo_key_private(canon) { return .None }
+    let trimmed = raw.trim()
+    if !turbo_key_valid(trimmed) { return .None }
+    .Some(trimmed.clone())
+}
+
+fn turbo_revision_from_ns(ns: str) -> str {
+    if ns.starts_with("cs-complete-") && ns.len() == 52 {
+        let rev = ns[12..52]
+        if turbo_hex40(rev) { return rev.clone() }
+    }
+    ""
+}
+
+fn turbo_resolve_namespace(home: str) -> Option<(str, str)> needs { std.sys.Fs, std.sys.Env } {
+    // 1. Blood-owned namespace config file (~/.config/createsomething/turbopuffer/namespace)
+    if !home.is_empty() {
+        if turbo_read_regular_small(turbo_ns_file_path(home), 256) is .Some(raw) {
+            let ns = raw.trim()
+            if turbo_namespace_valid(ns) {
+                return .Some((ns.clone(), turbo_revision_from_ns(ns)))
+            }
+        }
+    }
+    // 2. Explicit environment override
+    if std.sys.Env.var("SUBSTRATE_TURBOPUFFER_NS") is .Some(env_ns) {
+        let ns = env_ns.trim()
+        if turbo_namespace_valid(ns) {
+            return .Some((ns.clone(), turbo_revision_from_ns(ns)))
+        }
+    }
+    // 3. Read-only pointer from hourly index latest-run.json (revision -> cs-complete-<rev>)
+    if !home.is_empty() {
+        let candidates = [
+            "${home}/.config/createsomething/turbopuffer/latest-run.json",
+            "${home}/Library/Application Support/orca-dev-business-suggestions/bots/loupe-substrate/cook-code/cre-2747-hourly-index/latest-run.json"
+        ]
+        for p in candidates {
+            if turbo_read_regular_small(p, 8192) is .Some(raw) {
+                let parsed = try { std.json.decode<std.json.Value>(raw)? } catch { _ => continue }
+                let rev = rpc_text(parsed, "revision").trim()
+                if turbo_hex40(rev) {
+                    let ns = "cs-complete-${rev}"
+                    if turbo_namespace_valid(ns) { return .Some((move ns, rev.clone())) }
+                }
+            }
+        }
+    }
+    .None
+}
+
+fn turbo_config(home: str) -> TurbopufferConfig needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
+    let kp = turbo_key_path(home)
+    let file_readable = turbo_read_regular_small(kp, TURBO_MAX_KEY_BYTES).is_some()
+    let has_key = turbo_read_key(home).is_some()
+    let ns_info = turbo_resolve_namespace(home)
+    let ns = if ns_info is .Some((n, _)) { n.clone() } else { "" }
+    let rev = if ns_info is .Some((_, r)) { r.clone() } else { "" }
+    let endpoint = if !ns.is_empty() { "${TURBO_HOST_PREFIX}${ns}/query" } else { "" }
+    let ready = has_key && !ns.is_empty()
+    let note = if ready { "Blood-native Turbopuffer v2 ready." }
+        else if !has_key && file_readable { "Turbopuffer key file must be private (chmod 600) at ${kp}." }
+        else if !has_key { "Turbopuffer key missing or unreadable at ${kp}." }
+        else { "Turbopuffer namespace unavailable; set ~/.config/createsomething/turbopuffer/namespace." }
+    TurbopufferConfig { ns: move ns, revision: move rev, endpoint: move endpoint, key_path: move kp, key_present: has_key, ready, note }
+}
+
+fn turbo_push_utf8(mut buf: Vec<u8>, c: u32) {
+    if c < 0x80u32 {
+        buf.push(c.to_u8())
+    } else if c < 0x800u32 {
+        buf.push((0xC0u32 | (c >> 6u32)).to_u8())
+        buf.push((0x80u32 | (c & 0x3Fu32)).to_u8())
+    } else if c < 0x10000u32 {
+        buf.push((0xE0u32 | (c >> 12u32)).to_u8())
+        buf.push((0x80u32 | ((c >> 6u32) & 0x3Fu32)).to_u8())
+        buf.push((0x80u32 | (c & 0x3Fu32)).to_u8())
+    } else if c <= 0x10FFFFu32 {
+        buf.push((0xF0u32 | (c >> 18u32)).to_u8())
+        buf.push((0x80u32 | ((c >> 12u32) & 0x3Fu32)).to_u8())
+        buf.push((0x80u32 | ((c >> 6u32) & 0x3Fu32)).to_u8())
+        buf.push((0x80u32 | (c & 0x3Fu32)).to_u8())
+    }
+}
+
+fn turbo_sanitize_text(raw: str, max_bytes: u64) -> str {
+    let norm = raw.replace("\r\n", "\n").replace("\r", "\n")
+    let buf: Vec<u8> = []
+    let prev_space = false
+    for c in norm.chars() {
+        if (c < 32 && c != 10 && c != 9) || (c >= 127 && c <= 159) || (c >= 8234 && c <= 8238) || (c >= 8294 && c <= 8297) {
+            if !prev_space { buf.push(32u8); prev_space = true }
+            continue
+        }
+        if c == 10 || c == 9 || c == 32 {
+            if !prev_space { buf.push(32u8); prev_space = true }
+        } else {
+            turbo_push_utf8(mut buf, c)
+            prev_space = false
+        }
+        if buf.len() >= max_bytes + 32 { break }
+    }
+    let out = try { std.text.from_utf8(buf)? } catch { _ => "" }
+    let trimmed = out.trim()
+    if trimmed.is_empty() { return "" }
+    if !harness_shareable(trimmed) { return "[redacted: potential credential marker]" }
+    let clipped = if trimmed.len() > max_bytes { trimmed[0..trimmed.floor_char_boundary(max_bytes)].trim().clone() } else { trimmed.clone() }
+    if !detail_text_valid(clipped) { return "" }
+    clipped
+}
+
+fn turbo_build_query_body(query: str, mode: str, top_k: u64) -> str {
+    let k = std.num.clamp(top_k, 1u64, 12u64)
+    let qj = std.json.encode(query)
+    let attrs = r#"["path","revision","start_line","end_line","kind","text"]"#
+    let lex = "{\"rank_by\":[\"search_text\",\"BM25\",${qj}],\"top_k\":${k},\"include_attributes\":${attrs}}"
+    let sem = "{\"rank_by\":[\"search_text\",\"ANN\",[\"Embed\",${qj}]],\"top_k\":${k},\"include_attributes\":${attrs}}"
+    if mode == "lexical" { "{\"queries\":[${lex}]}" }
+    else if mode == "semantic" { "{\"queries\":[${sem}]}" }
+    else { "{\"queries\":[${lex},${sem}]}" }
+}
+
+fn turbo_build_path_body(path: str, top_k: u64) -> str {
+    let k = std.num.clamp(top_k, 1u64, 12u64)
+    let pj = std.json.encode(path)
+    let attrs = r#"["path","revision","start_line","end_line","kind","text"]"#
+    "{\"rank_by\":[\"start_byte\",\"asc\"],\"filters\":[\"path\",\"Eq\",${pj}],\"top_k\":${k},\"include_attributes\":${attrs}}"
+}
+
+fn turbo_curl_command(endpoint: str, body: str) -> std.sys.Command {
+    let cmd = std.sys.command("/usr/bin/curl")
+    cmd.cwd = "/"
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "LC_ALL=en_US.UTF-8", "NO_COLOR=1"])
+    cmd.args = [
+        "-q", "--config", "-", "--silent", "--show-error",
+        "--proto", "=https", "--proto-redir", "=https", "--tlsv1.2",
+        "--connect-timeout", "4", "--max-time", "12",
+        "--max-filesize", "524288", "--max-redirs", "0",
+        "--write-out", "\n%{http_code}",
+        "--request", "POST",
+        "--header", "Content-Type: application/json",
+        "--data-binary", body.clone(),
+        endpoint.clone()
+    ]
+    cmd
+}
+
+fn turbo_curl_config(api_key: str) -> str {
+    "header = \"Authorization: Bearer ${api_key}\"\n"
+}
+
+fn turbo_row_to_hit(row: std.json.Value, default_rev: str, score_milli: u64) -> Option<TurbopufferHit> {
+    if !(row is .Object {..}) { return .None }
+    let id = rpc_text(row, "id").trim()
+    let path = rpc_text(row, "path").trim()
+    if id.is_empty() || id.len() > 128 || !turbo_path_valid(path) { return .None }
+    let rev = rpc_text(row, "revision").trim()
+    let clean_rev = if turbo_hex40(rev) { rev.clone() } else { default_rev.clone() }
+    let start_line = rpc_field(row, "start_line").as_u64() ?? 0u64
+    let end_line = rpc_field(row, "end_line").as_u64() ?? 0u64
+    let kind = rpc_text(row, "kind").trim()
+    let clean_kind = if kind == "text" || kind == "catalog" { kind.clone() } else { "text" }
+    let raw_text = rpc_text(row, "text")
+    let snippet = turbo_sanitize_text(raw_text, TURBO_MAX_SNIPPET_BYTES)
+    let rev_suffix = if !clean_rev.is_empty() { "@${clean_rev}" } else { "" }
+    let citation = if clean_kind == "text" && start_line > 0 && end_line >= start_line {
+        "${path}:${start_line}-${end_line}${rev_suffix}"
+    } else {
+        "${path}${rev_suffix}"
+    }
+    .Some(TurbopufferHit {
+        id: id.clone(), path: path.clone(), revision: move clean_rev,
+        start_line, end_line, kind: move clean_kind, snippet, citation, score_milli
+    })
+}
+
+fn turbo_parse_response(raw: str, ns: str, rev: str, mode: str, query: str, limit: u64) -> TurbopufferResult {
+    let lim = std.num.clamp(limit, 1u64, 12u64)
+    if raw.len() > TURBO_MAX_RESPONSE_BYTES || !raw.ends_with("\n200") {
+        let code = if raw.contains("\n") {
+            let parts = raw.split("\n")
+            parts[parts.len() - 1].trim()
+        } else { "unknown" }
+        return TurbopufferResult { ns: ns.clone(), revision: rev.clone(), mode: mode.clone(), query: query.clone(), error: "Turbopuffer request failed (HTTP ${code})." }
+    }
+    let body = raw[0..raw.len() - 4]
+    let data = try { std.json.decode<std.json.Value>(body)? } catch {
+        _ => return TurbopufferResult { ns: ns.clone(), revision: rev.clone(), mode: mode.clone(), query: query.clone(), error: "Turbopuffer returned unreadable JSON." }
+    }
+    if !(data is .Object {..}) || rpc_has(data, "error") || rpc_has(data, "errors") {
+        return TurbopufferResult { ns: ns.clone(), revision: rev.clone(), mode: mode.clone(), query: query.clone(), error: "Turbopuffer returned an error payload." }
+    }
+    let hits: Vec<TurbopufferHit> = []
+    // Multi-query hybrid/lexical/semantic response: { "results": [ { "rows": [...] }, ... ] }
+    if rpc_field(data, "results") is .List { items: groups } {
+        for gi in 0..groups.len() {
+            let .List { items: rows } = rpc_field(groups[gi], "rows") else { continue }
+            for rank_idx in 0..rows.len() {
+                let rank = rank_idx + 1u64
+                let rrf = 1_000_000u64 / (60u64 + rank)
+                let .Some(hit) = turbo_row_to_hit(rows[rank_idx], rev, rrf) else { continue }
+                let merged = false
+                for i in 0..hits.len() {
+                    if hits[i].id == hit.id {
+                        hits[i].score_milli += rrf
+                        if hits[i].snippet.is_empty() && !hit.snippet.is_empty() {
+                            hits[i].snippet = hit.snippet.clone()
+                        }
+                        merged = true
+                        break
+                    }
+                }
+                if !merged { hits.push(move hit) }
+            }
+        }
+    } else if rpc_field(data, "rows") is .List { items: rows } {
+        // Single-query path response: { "rows": [...] }
+        for rank_idx in 0..rows.len() {
+            let score = 1_000_000u64 / (60u64 + rank_idx + 1u64)
+            let .Some(hit) = turbo_row_to_hit(rows[rank_idx], rev, score) else { continue }
+            hits.push(move hit)
+        }
+    } else {
+        return TurbopufferResult { ns: ns.clone(), revision: rev.clone(), mode: mode.clone(), query: query.clone(), error: "Turbopuffer payload missing rows." }
+    }
+    // Deterministic sort: descending score_milli, tie-break by text-before-catalog then id
+    for i in 0..hits.len() {
+        let best = i
+        for j in (i + 1)..hits.len() {
+            let better = hits[j].score_milli > hits[best].score_milli ||
+                (hits[j].score_milli == hits[best].score_milli && hits[j].kind == "text" && hits[best].kind != "text") ||
+                (hits[j].score_milli == hits[best].score_milli && hits[j].kind == hits[best].kind && hits[j].id < hits[best].id)
+            if better { best = j }
+        }
+        if best != i {
+            let tmp = hits[i].clone()
+            hits[i] = hits[best].clone()
+            hits[best] = move tmp
+        }
+    }
+    let out: Vec<TurbopufferHit> = []
+    for h in hits {
+        if out.len() >= lim { break }
+        out.push(h.clone())
+    }
+    TurbopufferResult { ns: ns.clone(), revision: rev.clone(), mode: mode.clone(), query: query.clone(), hits: move out }
+}
+
+fn turbo_http_post(endpoint: str, api_key: str, body: str) -> Option<str> needs { std.sys.Process, std.sys.Clock } {
+    if !endpoint.starts_with(TURBO_HOST_PREFIX) || !endpoint.ends_with("/query") { return .None }
+    let cmd = turbo_curl_command(endpoint, body)
+    let (code, timed_out, stdout) = auto_exec_bounded(cmd, turbo_curl_config(api_key), 14u64, TURBO_MAX_RESPONSE_BYTES)
+    if timed_out || code != 0 { return .None }
+    .Some(move stdout)
+}
+
+fn turbopuffer_query(home: str, query: str, mode: str = "hybrid", limit: u64 = 3) -> TurbopufferResult
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let q = query.trim().clone()
+    let m = if turbo_mode_valid(mode) { mode.clone() } else { "hybrid" }
+    if !turbo_query_valid(q) {
+        return TurbopufferResult { mode: m, query: q, error: "Invalid Turbopuffer query." }
+    }
+    let cfg = turbo_config(home)
+    if !cfg.ready {
+        return TurbopufferResult { ns: cfg.ns, revision: cfg.revision, mode: m, query: q, error: cfg.note }
+    }
+    let .Some(key) = turbo_read_key(home) else {
+        return TurbopufferResult { ns: cfg.ns, revision: cfg.revision, mode: m, query: q, error: "Turbopuffer API key unavailable." }
+    }
+    let lim = std.num.clamp(limit, 1u64, 12u64)
+    let top_k = std.num.max(lim * 2u64, 8u64)
+    let body = turbo_build_query_body(q, m, top_k)
+    let .Some(raw) = turbo_http_post(cfg.endpoint, key, body) else {
+        return TurbopufferResult { ns: cfg.ns, revision: cfg.revision, mode: m, query: q, error: "Turbopuffer transport unavailable." }
+    }
+    turbo_parse_response(raw, cfg.ns, cfg.revision, m, q, lim)
+}
+
+fn turbopuffer_path(home: str, path: str, limit: u64 = 5) -> TurbopufferResult
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let p = path.trim().clone()
+    if !turbo_path_valid(p) {
+        return TurbopufferResult { mode: "path", query: p, error: "Invalid repository path." }
+    }
+    let cfg = turbo_config(home)
+    if !cfg.ready {
+        return TurbopufferResult { ns: cfg.ns, revision: cfg.revision, mode: "path", query: p, error: cfg.note }
+    }
+    let .Some(key) = turbo_read_key(home) else {
+        return TurbopufferResult { ns: cfg.ns, revision: cfg.revision, mode: "path", query: p, error: "Turbopuffer API key unavailable." }
+    }
+    let lim = std.num.clamp(limit, 1u64, 12u64)
+    let body = turbo_build_path_body(p, lim)
+    let .Some(raw) = turbo_http_post(cfg.endpoint, key, body) else {
+        return TurbopufferResult { ns: cfg.ns, revision: cfg.revision, mode: "path", query: p, error: "Turbopuffer transport unavailable." }
+    }
+    turbo_parse_response(raw, cfg.ns, cfg.revision, "path", p, lim)
+}
+
+fn turbopuffer_format_text(res: TurbopufferResult) -> str {
+    if !res.error.is_empty() { return "Turbopuffer error: ${res.error}" }
+    if res.hits.is_empty() { return "No Turbopuffer matches for ${res.query} (${res.ns})." }
+    let out = "Turbopuffer (${res.ns} · ${res.mode}):\n"
+    for i in 0..res.hits.len() {
+        let h = res.hits[i]
+        let excerpt = if h.snippet.is_empty() { "[catalog entry]" } else { h.snippet.clone() }
+        out.push("${i + 1}. ${h.citation}\n   ${excerpt}\n")
+    }
+    move out
+}
+
+fn turbo_parse_u64(raw: str, fallback: u64) -> u64 {
+    if raw.is_empty() || raw.len() > 4 { return fallback }
+    let val = 0u64
+    for b in std.bytes.of_str(raw) {
+        if b < 48u8 || b > 57u8 { return fallback }
+        val = val * 10u64 + (b - 48u8).to_u64()
+    }
+    val
+}
+
+fn turbopuffer_cli(args: Vec<str>, home: str) -> u8
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } {
+    if args.is_empty() { return 2u8 }
+    if args[0] == "--turbopuffer-status" {
+        let cfg = turbo_config(home)
+        let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${std.json.encode(cfg)}\n"))
+        return if cfg.ready { 0u8 } else { 1u8 }
+    }
+    if args[0] == "--turbopuffer-search" {
+        if args.len() < 2 {
+            std.sys.Stdio.eprintln("Usage: --turbopuffer-search <query> [--limit N] [--mode hybrid|lexical|semantic] [--text]")
+            return 2u8
+        }
+        let query = args[1].clone()
+        let limit = 3u64
+        let mode = "hybrid"
+        let text_out = false
+        let i = 2u64
+        while i < args.len() {
+            if args[i] == "--limit" && i + 1 < args.len() { limit = turbo_parse_u64(args[i + 1], 3u64); i += 2 }
+            else if args[i] == "--mode" && i + 1 < args.len() { mode = args[i + 1].clone(); i += 2 }
+            else if args[i] == "--text" { text_out = true; i += 1 }
+            else { i += 1 }
+        }
+        let res = turbopuffer_query(home, query, mode, limit)
+        let payload = if text_out { "${turbopuffer_format_text(res)}\n" } else { "${std.json.encode(res)}\n" }
+        let _ = try std.sys.Stdio.write_out(std.bytes.of_str(payload))
+        return if res.error.is_empty() { 0u8 } else { 1u8 }
+    }
+    if args[0] == "--turbopuffer-path" {
+        if args.len() < 2 {
+            std.sys.Stdio.eprintln("Usage: --turbopuffer-path <path> [--limit N] [--text]")
+            return 2u8
+        }
+        let path = args[1].clone()
+        let limit = 5u64
+        let text_out = false
+        let i = 2u64
+        while i < args.len() {
+            if args[i] == "--limit" && i + 1 < args.len() { limit = turbo_parse_u64(args[i + 1], 5u64); i += 2 }
+            else if args[i] == "--text" { text_out = true; i += 1 }
+            else { i += 1 }
+        }
+        let res = turbopuffer_path(home, path, limit)
+        let payload = if text_out { "${turbopuffer_format_text(res)}\n" } else { "${std.json.encode(res)}\n" }
+        let _ = try std.sys.Stdio.write_out(std.bytes.of_str(payload))
+        return if res.error.is_empty() { 0u8 } else { 1u8 }
+    }
+    2u8
+}

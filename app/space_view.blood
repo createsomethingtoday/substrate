@@ -1,0 +1,634 @@
+namespace substrate
+
+fn space_secondary_btn(mut v:ui.View<Msg>,pt:f32 = 12.5) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(rgb(PAPER)),
+        hover_bg: .Some(rgb(WASH)),
+        pressed_bg: .Some(rgb(ACTIVE)),
+        border_w: 1.0,
+        border: .Some(rgb(OB_NEUTRAL_BORDER)),
+        color: .Some(rgb(INK)),
+        font: ui.Font.sized(pt, CHROME_SEMIBOLD),
+        radius: 7.0,
+        pad: ui.Insets.xy(10.0, 5.0)
+    })
+}
+
+// A Space is an assignment inventory. Selection never grants access or starts work.
+fn space_choices(mut v:ui.View<Msg>,s:State,small:bool = false) {
+    let count = if s.spaces.is_empty() { 1u64 } else { s.spaces.len() }
+    let tile_w = if small {
+        let row_w = std.num.max(200.0, v.width() - 24.0)
+        let gaps = (count - 1).to_f32() * 6.0
+        std.num.max(72.0, (row_w - gaps) / count.to_f32())
+    } else {
+        216.0
+    }
+    let pt = if small { 11.5 } else { 13.0 }
+    let logo_sz = if small { 18.0 } else { 24.0 }
+    let pad_l = if small { 6.0 } else { 8.0 }
+    let pad_r = if small { 7.0 } else { 10.0 }
+    let row_gap = if small { 5.0 } else { 8.0 }
+    let row_h = if small { 34.0 } else { 40.0 }
+    let active_pill_style = surface(mut v, OB_SUCCESS_BG, 5.0)
+    let active_pill_ink = medium_style(mut v, 10.5, OB_SUCCESS_FG)
+
+    for i in 0u64..s.spaces.len() {
+        let sp = s.spaces[i]
+        let picked = i == s.space_index
+        let is_active_ws = sp.id == s.active_space_id
+        let fg = if picked { OB_PROGRESS_FG } else { BODY }
+        let style = v.style(ui.Style {
+            bg: .Some(rgb(if picked { OB_PROGRESS_BG } else { CHROME })),
+            hover_bg: .Some(rgb(WASH)),
+            pressed_bg: .Some(rgb(ACTIVE)),
+            border_w: if picked { 1.0 } else { 0.0 },
+            border: .Some(rgb(OB_PROGRESS_BORDER)),
+            radius: 8.0,
+            pad: ui.Insets.zero(),
+            font: font(1.0, false),
+            color: .Some(ui.Color.clear())
+        })
+        let active_reserve = if !is_active_ws { 0.0 } else if small { 12.0 } else { 48.0 }
+        let text_avail = std.num.max(40.0, tile_w - pad_l - logo_sz - row_gap - pad_r - active_reserve)
+        let shown_name = fit(mut v, sp.name, text_avail, pt, true)
+        let desc = if is_active_ws {
+            "Review ${sp.name} · active workspace · ${sp.members.len()} assigned bots · sends nothing"
+        } else {
+            "Review ${sp.name} · ${sp.members.len()} assigned bots · sends nothing"
+        }
+        v.stack("row-${i}",ui.Box {w:.Fill,h:.Fixed(row_h)}) {mut v =>
+            v.button_box("space-${i}",sp.name,.Fill,.Fill,style,.Space(i))
+            v.describe(if picked {ui.SELECTED} else {0u8},desc)
+            v.row("art",ui.Box {w:.Fill,h:.Fill,align:.Center,gap:row_gap,pad:ui.Insets {left:pad_l,right:pad_r}}) {mut v =>
+                v.decorative()
+                space_logo(mut v,s,sp.id,logo_sz)
+                v.text("lbl",shown_name,label_style(mut v,pt,fg,true))
+                v.space()
+                if is_active_ws {
+                    if small {
+                        ob_status_dot(mut v,"active-dot",OB_SUCCESS_FG)
+                    } else {
+                        v.row("active-badge",ui.Box {w:.Hug,align:.Center,style:active_pill_style,pad:ui.Insets.xy(6.0,2.0)}) {mut v =>
+                            v.text("t","Active",active_pill_ink)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn space_switch_notice(mut v:ui.View<Msg>,key:str,msg:str,small:bool) {
+    let warn_card = v.style(ui.Style {
+        bg: .Some(rgb(OB_WARNING_BG)),
+        border_w: 1.0,
+        border: .Some(rgb(OB_WARNING_BORDER)),
+        radius: 8.0
+    })
+    let return_btn = v.style(ui.Style {
+        bg: .Some(rgb(PAPER)),
+        hover_bg: .Some(rgb(WASH)),
+        pressed_bg: .Some(rgb(OB_WARNING_BG)),
+        border_w: 1.0,
+        border: .Some(rgb(OB_WARNING_BORDER)),
+        color: .Some(rgb(OB_WARNING_FG)),
+        font: ui.Font.sized(11.5, CHROME_SEMIBOLD),
+        radius: 6.0,
+        pad: ui.Insets.xy(9.0, 3.5)
+    })
+    v.row(key, ui.Box { w: .Fill, align: .Center, gap: 8.0, pad: ui.Insets.xy(10.0, if small { 5.5 } else { 6.5 }), style: warn_card }) { mut v =>
+        v.system_symbol("sym", "exclamationmark.triangle.fill", 15.0, 12.0, 2, .Color(rgb(OB_WARNING_FG)))
+        v.decorative()
+        v.text_box("msg", msg, .Fill, .Hug, medium_style(mut v, if small { 11.5 } else { 12.0 }, OB_WARNING_FG))
+        v.button_styled("return-chat", "Return to active chat", return_btn, .Spaces)
+        v.describe(0u8, "Return to your active chat to finish or stop running work")
+    }
+}
+
+fn space_inventory(mut v:ui.View<Msg>,space:SpaceOverview,small:bool,s:State) {
+    let body = label_style(mut v,if small {12.5} else {13.0},BODY,false)
+    let quiet = label_style(mut v,if small {11.5} else {12.0},MUTED,false)
+    let label = label_style(mut v,if small {11.5} else {12.0},MUTED,true)
+    let card = ob_card_style(mut v,OB_CARD_SURFACE,10.0)
+    let is_active = space.id == s.active_space_id
+    let can_switch_space = space.id == "create-something" || migrate_space_is_migrated(s, space.id)
+    let blocked = space_can_switch(s)
+    let chat_blocked = !is_active && !blocked.is_empty()
+    let warn_msg = if !blocked.is_empty() { blocked.clone() } else { s.studio_space.note.clone() }
+    let btn_pt = if small { 11.5 } else { 12.5 }
+    let btn_pad = if small { ui.Insets.xy(8.5, 4.0) } else { ui.Insets.xy(10.0, 5.0) }
+    let profile_btn_style = v.style(ui.Style {
+        bg: .Some(rgb(PAPER)),
+        hover_bg: .Some(rgb(WASH)),
+        pressed_bg: .Some(rgb(ACTIVE)),
+        border_w: 1.0,
+        border: .Some(rgb(OB_NEUTRAL_BORDER)),
+        color: .Some(rgb(INK)),
+        font: ui.Font.sized(btn_pt, CHROME_SEMIBOLD),
+        radius: 7.0,
+        pad: btn_pad
+    })
+    let chat_btn_style = v.style(ui.Style {
+        bg: .Some(rgb(OB_PROGRESS_BG)),
+        hover_bg: .Some(rgb(0xdce8ff)),
+        pressed_bg: .Some(rgb(OB_PROGRESS_BORDER)),
+        border_w: 1.0,
+        border: .Some(rgb(OB_PROGRESS_BORDER)),
+        color: .Some(rgb(OB_PROGRESS_FG)),
+        font: ui.Font.sized(btn_pt, CHROME_SEMIBOLD),
+        radius: 7.0,
+        pad: btn_pad
+    })
+    let disabled_btn_style = v.style(ui.Style {
+        bg: .Some(rgb(CHROME)),
+        hover_bg: .Some(rgb(CHROME)),
+        pressed_bg: .Some(rgb(CHROME)),
+        border_w: 1.0,
+        border: .Some(rgb(LINE)),
+        color: .Some(rgb(0x9ca3af)),
+        font: ui.Font.sized(btn_pt, CHROME_SEMIBOLD),
+        radius: 7.0,
+        pad: btn_pad
+    })
+    let switch_style = v.style(ui.Style {
+        bg: .Some(rgb(if blocked.is_empty() { OB_PROGRESS_FG } else { CHROME })),
+        hover_bg: .Some(rgb(if blocked.is_empty() { 0x1e40af } else { CHROME })),
+        pressed_bg: .Some(rgb(if blocked.is_empty() { 0x1e3a8a } else { CHROME })),
+        border_w: if blocked.is_empty() { 0.0 } else { 1.0 },
+        border: .Some(rgb(LINE)),
+        color: .Some(rgb(if blocked.is_empty() { PAPER } else { 0x9ca3af })),
+        font: ui.Font.sized(if small { 11.5 } else { 12.5 }, CHROME_SEMIBOLD),
+        radius: 7.0,
+        pad: ui.Insets.xy(if small { 10.0 } else { 12.0 }, if small { 4.5 } else { 5.5 })
+    })
+
+    v.text_box("name", space.name, .Fill, .Hug, label_style(mut v, if small { 18.0 } else { 25.0 }, INK, true))
+    let count_lbl = if space.members.len() == 1 { "1 assigned bot" } else { "${space.members.len()} assigned bots" }
+    v.row("space-bar", ui.Box { w: .Fill, align: .Center, gap: 10.0 }) { mut v =>
+        v.text("count", count_lbl, quiet)
+        v.space()
+        if can_switch_space {
+            if is_active {
+                ob_status_pill(mut v, "active-pill", "Active workspace", OB_SUCCESS_FG, OB_SUCCESS_BG)
+            } else {
+                v.button_styled("switch-workspace", "Open workspace", switch_style, if blocked.is_empty() { .SpaceOp(space.id.clone(), .SwitchWorkspace) } else { .Locked })
+                v.describe(if blocked.is_empty() { 0u8 } else { ui.DISABLED }, if blocked.is_empty() { "Switch active Codex workspace to ${space.name}" } else { blocked.clone() })
+            }
+        }
+    }
+    if can_switch_space && !warn_msg.is_empty() {
+        space_switch_notice(mut v, "switch-paused", warn_msg, small)
+    }
+    let chat_cta = if is_active { "Open chat" } else { "Switch & chat" }
+    for i in 0u64..space.members.len() {
+        let member = space.members[i]
+        v.col("member-${i}",ui.Box {w:.Fill,gap:if small {3.5} else {6.5},pad:ui.Insets.xy(if small {11.0} else {16.0},if small {8.0} else {12.0}),style:card}) {mut v =>
+            v.row("profile",ui.Box {w:.Fill,align:.Center,gap:if small {7.0} else {10.0}}) {mut v =>
+                if space.id=="create-something" {space_avatar(mut v,s.portraits,member,"fleet")}
+                else {space_avatar(mut v,s.webflow_art,member,space.id)}
+                v.text_box("name",member.name,.Fill,.Hug,label_style(mut v,if small {14.0} else {16.0},INK,true))
+                if space_image_id(space.id) || migrate_space_is_migrated(s,space.id) {
+                    if migrate_space_is_migrated(s,space.id) {
+                        v.button_styled("open", "Open profile", profile_btn_style, .SpaceOp(space.id.clone(), .Open(i)))
+                        v.button_styled("open-chat", chat_cta, if chat_blocked { disabled_btn_style } else { chat_btn_style }, if chat_blocked { .Locked } else { .SpaceOp(space.id.clone(), .OpenInWorkspace(i)) })
+                        if chat_blocked { v.describe(ui.DISABLED, blocked.clone()) }
+                    } else if space.id == "create-something" {
+                        v.button_styled("open", chat_cta, if chat_blocked { disabled_btn_style } else { chat_btn_style }, if chat_blocked { .Locked } else { .SpaceOp(space.id.clone(), .OpenInWorkspace(i)) })
+                        if chat_blocked { v.describe(ui.DISABLED, blocked.clone()) }
+                    } else {
+                        v.button_styled("open", "Open profile", profile_btn_style, .SpaceOp(space.id.clone(), .Open(i)))
+                    }
+                }
+            }
+            if !member.model.is_empty() {v.text_box("model","Model · ${member.model}",.Fill,.Hug,quiet)}
+            let skip_redundant_group = member.groups.len() == 1 && member.groups[0] == space.name
+            if !skip_redundant_group {
+                for j in 0u64..member.groups.len() {
+                    v.text_box("group-${j}",member.groups[j],.Fill,.Hug,quiet)
+                }
+            }
+            if !member.model.is_empty() || (!skip_redundant_group && !member.groups.is_empty()) {
+                v.spacer("model-gap", .Fixed(1.0), .Fixed(if small { 2.5 } else { 4.5 }))
+            }
+            v.text_box("skills-label","Skills · ${member.skills.len()}",.Fill,.Hug,label)
+            if member.skills.is_empty() {v.text_box("skills-empty","No skills assigned",.Fill,.Hug,quiet)}
+            for j in 0u64..member.skills.len() {
+                v.text_box("skill-${j}",member.skills[j],.Fill,.Hug,body)
+            }
+            separator(mut v,"rule",false)
+            v.text_box("connectors-label","Connectors · ${member.connectors.len()}",.Fill,.Hug,label)
+            if member.connectors.is_empty() {v.text_box("connectors-empty","No connectors assigned",.Fill,.Hug,quiet)}
+            let max_conns = if small { 3u64 } else { 4u64 }
+            let shown_conns = std.num.min(max_conns, member.connectors.len())
+            for j in 0u64..shown_conns {
+                connector_assignment(mut v,s.connector_art,j,member.connectors[j],body)
+            }
+            if member.connectors.len() > shown_conns {
+                let rem = member.connectors.len() - shown_conns
+                v.text_box("connectors-more","+${rem} more · Open profile to view all",.Fill,.Hug,quiet)
+            }
+        }
+    }
+    if space.members.is_empty() {v.text_box("members-empty","No bots assigned to this Space.",.Fill,.Hug,body)}
+}
+
+fn space_panel(mut v:ui.View<Msg>,s:State,small:bool) {
+    if s.studio_space.member.is_some() || s.studio_space.image {space_detail(mut v,s,small);return}
+    let quiet = label_style(mut v,if small {11.0} else {12.5},MUTED,false)
+    let secondary_btn = space_secondary_btn(mut v, if small { 11.5 } else { 12.5 })
+    let picker_rail = v.style(ui.Style {
+        bg: .Some(rgb(CHROME)),
+        border_w: 1.0,
+        border: .Some(rgb(LINE)),
+        radius: 10.0
+    })
+    let is_webflow = s.space_index < s.spaces.len() && s.spaces[s.space_index].id == "webflow"
+    let scope_txt = if is_webflow {
+        "Webflow uses Claude for text chats. Live access is not checked here."
+    } else {
+        "Spaces isolate bots, skills, and local chat history. Live access is not checked here."
+    }
+    v.key(.Escape,ui.Mods {},.Spaces)
+    let paper=surface(mut v,PAPER,0.0)
+    v.col("spaces",ui.Box {style:paper,w:.Fill,h:.Fill,pad:ui.Insets.xy(if small {12.0} else {24.0},if small {8.0} else {14.0}),gap:if small {5.0} else {14.0}}) {mut v =>
+        v.row("heading",ui.Box {w:.Fill,align:.Center,gap:8.0,pad:ui.Insets {left:62.0}}) {mut v =>
+            v.text("title","Spaces",label_style(mut v,if small {16.0} else {18.0},INK,true))
+            v.space()
+            if s.space_index<s.spaces.len() && space_image_id(s.spaces[s.space_index].id) {
+                v.button_styled("change","Change image",secondary_btn,.SpaceOp(s.spaces[s.space_index].id.clone(),.Picture))
+            }
+            v.button_styled("return","Back to bot",secondary_btn,.Spaces)
+            v.describe(0u8,"Return to your bot without sending work (Escape)")
+        }
+        v.text_box("scope",scope_txt,.Fill,.Hug,quiet)
+        separator(mut v,"rule",false)
+        if s.spaces.is_empty() {
+            v.text_box("empty","No Spaces yet",.Fill,.Hug,label_style(mut v,18.0,INK,true))
+            v.text_box("empty-detail","Spaces group bots and their assigned capabilities. Your bots and chats are still available.",.Fill,.Hug,quiet)
+            v.space()
+        } else {
+            if small {
+                v.row("picker",ui.Box {w:.Fill,h:.Fixed(34.0),gap:6.0}) {mut v =>space_choices(mut v,s,true)}
+                separator(mut v,"picker-rule",false)
+                v.scroll("inventory-${s.space_index}",ui.Box {w:.Fill,h:.Fill,gap:6.0}) {mut v =>
+                    if s.space_index<s.spaces.len() {space_inventory(mut v,s.spaces[s.space_index],small,s)}
+                    else {v.text_box("missing","Choose a Space to review its assigned bots.",.Fill,.Hug,quiet)}
+                }
+            } else {
+                v.row("content",ui.Box {w:.Fill,h:.Fill,gap:18.0}) {mut v =>
+                    v.scroll("picker",ui.Box {w:.Fixed(228.0),h:.Fill,gap:5.0,pad:ui.Insets.xy(6.0,6.0),style:picker_rail}) {mut v =>space_choices(mut v,s,false)}
+                    v.scroll("inventory-${s.space_index}",ui.Box {w:.Fill,h:.Fill,gap:10.0}) {mut v =>
+                        if s.space_index<s.spaces.len() {space_inventory(mut v,s.spaces[s.space_index],small,s)}
+                        else {v.text_box("missing","Choose a Space to review its assigned bots.",.Fill,.Hug,quiet)}
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn space_avatar(mut v:ui.View<Msg>,images:Vec<Portrait>,m:SpaceProfile,source:str) {
+    for p in images {
+        if p.key=="${source}/${m.id}" && p.name==m.name {
+            v.image_styled("face",ui.Size {w:34.0,h:34.0},p.handle,surface(mut v,CHROME,8.0))
+            v.decorative()
+            return
+        }
+    }
+    let mono_box = v.style(ui.Style {
+        bg: .Some(rgb(CHROME)),
+        border_w: 1.0,
+        border: .Some(rgb(LINE)),
+        radius: 8.0
+    })
+    let mono_txt = v.style(ui.Style {
+        color: .Some(rgb(BODY)),
+        font: ui.Font.aligned(13.0, CHROME_SEMIBOLD, .Center)
+    })
+    let lead = m.name.split(" · ")[0]
+    v.col("face-mono", ui.Box { w: .Fixed(34.0), h: .Fixed(34.0), align: .Center, style: mono_box }) { mut v =>
+        v.space()
+        v.text("m", migrate_space_monogram(lead), mono_txt)
+        v.space()
+    }
+    v.decorative()
+}
+
+fn space_portraits(s:State,mut win:ui.Window) -> Vec<Portrait> needs {std.sys.Fs,ui.WindowHost} {
+    let images=Vec.new<Portrait>()
+    if !s.webflow_root.is_empty() {
+        for space in s.spaces {
+            if space.id!="webflow" {continue}
+            for m in space.members {
+                if !inv_leaf(m.folder) {continue}
+                let .Some(img)=read_portrait(s.webflow_root,m.folder,m.avatar) else {continue}
+                let tile=portrait_texture(img.pixels.view_of(),23.0)
+                let handle=win.upload_image(tile.view_of(),96,96)
+                if !handle.is_none() {images.push(Portrait {key:"webflow/${m.id}",name:m.name.clone(),handle,circle:handle})}
+            }
+        }
+    }
+    for p in migrate_spaces_portraits(s,mut win) {images.push(p.clone())}
+    move images
+}
+
+fn space_logo(mut v:ui.View<Msg>,s:State,id:str,size:f32) {
+    for p in s.space_art {
+        if p.key==id {
+            let style=surface(mut v,CHROME,size*0.23)
+            v.image_styled("logo",ui.Size {w:size,h:size},p.handle,style)
+            v.decorative()
+            return
+        }
+    }
+    for sp in s.spaces {
+        if sp.id==id && id!="create-something" && id!="webflow" {
+            let badge=v.style(ui.Style {bg:.Some(rgb(0x1f2937)),radius:size*0.23})
+            let txt=v.style(ui.Style {color:.Some(rgb(PAPER)),font:ui.Font.aligned(size*0.42,CHROME_SEMIBOLD,.Center)})
+            v.col("logo-mono",ui.Box {w:.Fixed(size),h:.Fixed(size),align:.Center,style:badge}) {mut v =>
+                v.space()
+                v.text("m",migrate_space_monogram(sp.name),txt)
+                v.space()
+            }
+            v.decorative()
+            return
+        }
+    }
+    workspace_icon(mut v,"sidebar.left",size,MUTED)
+}
+
+fn space_detail(mut v:ui.View<Msg>,s:State,small:bool) {
+    if s.space_index>=s.spaces.len() {return}
+    let space=s.spaces[s.space_index]
+    let id=space.id.clone()
+    let d=s.studio_space
+    if d.grants.open && d.member is .Some(i) && i<space.members.len() {wf_panel(mut v,s,space.members[i]);return}
+    let paper=surface(mut v,PAPER,0.0)
+    let secondary=space_secondary_btn(mut v,if small {11.5} else {12.5})
+    let primary=action_style(mut v,ACTIVE,LINK,13.0,true)
+    let quiet=label_style(mut v,13.0,MUTED,false)
+    let title=label_style(mut v,18.0,INK,true)
+    let field=field_style(mut v,CHROME,14.0)
+    if !d.dirty {v.key(.Escape,ui.Mods {},.Spaces)}
+    v.col("detail",ui.Box {w:.Fill,h:.Fill,pad:ui.Insets.xy(if small {16.0} else {28.0},16.0),gap:12.0,style:paper}) {mut v =>
+        v.row("heading",ui.Box {align:.Center,gap:10.0,pad:ui.Insets {left:62.0}}) {mut v =>
+            space_logo(mut v,s,id,28.0)
+            v.text("space",space.name,title)
+            v.space()
+            if d.chat.phase!=.Idle {v.button_styled("stop","Stop",secondary,.SpaceOp(id.clone(),.StopClaude))}
+            else if d.dirty {v.button_styled("discard","Discard edits",secondary,.SpaceOp(id.clone(),.Discard))}
+            else {v.button_styled("back","Back to Spaces",secondary,.Spaces)}
+        }
+        separator(mut v,"rule",false)
+        if d.image {
+            v.row("preview",ui.Box {align:.Center,gap:16.0}) {mut v =>
+                space_logo(mut v,s,id,64.0)
+                v.col("caption",ui.Box {gap:4.0}) {mut v =>
+                    v.text("title","Workspace image",title)
+                    v.text("detail","Only visible on this Mac",quiet)
+                }
+            }
+            v.text_box("help","Paste the full path to a PNG. Substrate crops the center to a square.",.Fill,.Hug,quiet)
+            let key=id.clone()
+            v.field("file","/Users/…/logo.png",d.value,ui.FieldSpec {style:field,h:.Fixed(38.0)},{move text => Msg.SpaceOp(key.clone(),.Path(move text))})
+            v.row("actions",ui.Box {gap:8.0}) {mut v =>
+                v.button_styled("apply","Save image",primary,.SpaceOp(id.clone(),.Apply))
+                v.button_styled("reset","Restore original",secondary,.SpaceOp(id.clone(),.Reset))
+            }
+            v.text_box("note",d.note,.Fill,.Hug,quiet)
+            v.space()
+        } else if d.member is .Some(i) && i<space.members.len() && id!="webflow" {
+            let m = space.members[i]
+            let blocked = space_can_switch(s)
+            let is_active_ws = id == s.active_space_id
+            let can_open = is_active_ws || blocked.is_empty()
+            let warn_msg = if !can_open { blocked.clone() } else { d.note.clone() }
+            let chat_cta = if is_active_ws { "Open chat" } else { "Switch & chat" }
+            let open_chat_style = v.style(ui.Style {
+                bg: .Some(rgb(if can_open { OB_PROGRESS_FG } else { CHROME })),
+                hover_bg: .Some(rgb(if can_open { 0x1e40af } else { CHROME })),
+                pressed_bg: .Some(rgb(if can_open { 0x1e3a8a } else { CHROME })),
+                border_w: if can_open { 0.0 } else { 1.0 },
+                border: .Some(rgb(LINE)),
+                color: .Some(rgb(if can_open { PAPER } else { 0x9ca3af })),
+                font: ui.Font.sized(if small { 12.0 } else { 12.5 }, CHROME_SEMIBOLD),
+                radius: 7.0,
+                pad: ui.Insets.xy(if small { 10.0 } else { 13.0 }, if small { 5.5 } else { 6.5 })
+            })
+            let model_pill = v.style(ui.Style {
+                bg: .Some(rgb(CHROME)),
+                border_w: 1.0,
+                border: .Some(rgb(LINE)),
+                radius: 6.0
+            })
+            let group_pill = v.style(ui.Style {
+                bg: .Some(rgb(OB_PROGRESS_BG)),
+                border_w: 1.0,
+                border: .Some(rgb(OB_PROGRESS_BORDER)),
+                radius: 6.0
+            })
+            let mono_pill = v.style(ui.Style { color: .Some(rgb(BODY)), font: md_font(.Code, 11.0, false) })
+            let count_mono = v.style(ui.Style { color: .Some(rgb(MUTED)), font: md_font(.Code, 11.5, false) })
+            let surface_card = ob_card_style(mut v, OB_CARD_SURFACE, 10.0)
+            let body_ink = label_style(mut v, 13.5, BODY, false)
+            let col_w = std.num.min(860.0, std.num.max(260.0, v.width() - (if small { 32.0 } else { 56.0 })))
+            let room_w = std.num.max(220.0, col_w - (if small { 28.0 } else { 36.0 }))
+
+            v.col("profile-center",ui.Box {w:.Fill,h:.Fill,align:.Center,gap:12.0}) {mut v =>
+            v.row("who",ui.Box {w:.Fill,max_w:860.0,align:.Center,gap:if small {8.0} else {12.0}}) {mut v =>
+                if id == "create-something" { space_avatar(mut v, s.portraits, m, "fleet") }
+                else { space_avatar(mut v, s.webflow_art, m, id) }
+                v.col("meta",ui.Box {w:.Fill,gap:4.0}) {mut v =>
+                    v.text_box("name",m.name,.Fill,.Hug,label_style(mut v,if small {16.5} else {19.0},INK,true))
+                    if !m.model.is_empty() || !m.groups.is_empty() {
+                        v.row("pills",ui.Box {w:.Fill,align:.Center,gap:6.0}) {mut v =>
+                            if !m.model.is_empty() {
+                                v.row("model-pill",ui.Box {w:.Hug,align:.Center,gap:4.5,pad:ui.Insets.xy(7.0,2.5),style:model_pill}) {mut v =>
+                                    v.system_symbol("sym","cpu",12.0,10.5,2,.Color(rgb(MUTED)))
+                                    v.decorative()
+                                    v.text("val",m.model,mono_pill)
+                                }
+                            }
+                            let max_g = std.num.min(2u64, m.groups.len())
+                            for gi in 0u64..max_g {
+                                v.row("group-pill-${gi}",ui.Box {w:.Hug,align:.Center,pad:ui.Insets.xy(7.0,2.5),style:group_pill}) {mut v =>
+                                    v.text("val",m.groups[gi],medium_style(mut v,11.0,OB_PROGRESS_FG))
+                                }
+                            }
+                        }
+                    } else {
+                        v.text("sub","Migrated local profile",label_style(mut v,12.0,MUTED,false))
+                    }
+                }
+                v.button_styled("open-chat",chat_cta,open_chat_style,if can_open {.SpaceOp(id.clone(),.OpenInWorkspace(i))} else {.Locked})
+                v.describe(if can_open {0u8} else {ui.DISABLED},if can_open {"Switch to ${space.name} and open chat with ${m.name}"} else {blocked.clone()})
+            }
+            if !warn_msg.is_empty() {
+                v.col("warn-wrap",ui.Box {w:.Fill,max_w:860.0}) {mut v =>
+                    space_switch_notice(mut v, "detail-paused", warn_msg, small)
+                }
+            }
+            v.scroll("migrated-profile",ui.Box {w:.Fill,max_w:860.0,h:.Fill,gap:12.0}) {mut v =>
+                v.col("role-card",ui.Box {w:.Fill,pad:ui.Insets.xy(if small {12.0} else {16.0},13.0),gap:9.0,style:surface_card}) {mut v =>
+                    v.row("role-head",ui.Box {w:.Fill,align:.Center,gap:6.0}) {mut v =>
+                        v.system_symbol("sym","doc.text",15.0,12.5,2,.Color(rgb(MUTED)))
+                        v.decorative()
+                        v.text("heading","Role (SOUL.md)",label_style(mut v,13.0,INK,true))
+                        v.space()
+                        if !small {
+                            v.text("hint","Read-only snapshot",label_style(mut v,11.5,MUTED,false))
+                        }
+                    }
+                    separator(mut v,"role-rule",false)
+                    let role_txt = if m.role.trim().is_empty() { "No role description recorded." } else { shorten(m.role, 16000) }
+                    markdown_answer(mut v, role_txt, room_w, 13.5, body_ink)
+                }
+                if small {
+                    v.col("caps-stack",ui.Box {w:.Fill,gap:10.0}) {mut v =>
+                        v.col("skills-col",ui.Box {w:.Fill,pad:ui.Insets.xy(14.0,12.0),gap:7.0,style:surface_card}) {mut v =>
+                            v.row("sk-head",ui.Box {w:.Fill,align:.Center,gap:6.0}) {mut v =>
+                                v.text("sk","Skills",label_style(mut v,12.5,INK,true))
+                                v.space()
+                                v.text("sk-cnt","${m.skills.len()}",count_mono)
+                            }
+                            separator(mut v,"sk-rule",false)
+                            if m.skills.is_empty() {
+                                v.text("sk-none","No skills assigned",label_style(mut v,12.0,MUTED,false))
+                            } else {
+                                v.text_box("sk-note","Bundled locally in ${space.name} · Read-only",.Fill,.Hug,label_style(mut v,11.5,MUTED,false))
+                                for si in 0u64..m.skills.len() {
+                                    v.row("sk-${si}",ui.Box {w:.Fill,align:.Center,gap:7.0}) {mut v =>
+                                        v.system_symbol("sym","doc.text",13.0,11.0,2,.Color(rgb(MUTED)))
+                                        v.decorative()
+                                        v.text_box("lbl",m.skills[si],.Fill,.Hug,body_ink)
+                                    }
+                                }
+                            }
+                        }
+                        v.col("conns-col",ui.Box {w:.Fill,pad:ui.Insets.xy(14.0,12.0),gap:7.0,style:surface_card}) {mut v =>
+                            v.row("cn-head",ui.Box {w:.Fill,align:.Center,gap:6.0}) {mut v =>
+                                v.text("cn","Connectors",label_style(mut v,12.5,INK,true))
+                                v.space()
+                                v.text("cn-cnt","${m.connectors.len()}",count_mono)
+                            }
+                            separator(mut v,"cn-rule",false)
+                            if m.connectors.is_empty() {
+                                v.text("cn-none","No connectors assigned",label_style(mut v,12.0,MUTED,false))
+                            } else {
+                                v.text_box("cn-note","All credentials excluded · Reconnect inside Connectors",.Fill,.Hug,medium_style(mut v,11.5,OB_WARNING_FG))
+                                for ci in 0u64..m.connectors.len() {
+                                    connector_assignment(mut v,s.connector_art,ci,m.connectors[ci],body_ink)
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let max_items = std.num.max(1u64, std.num.max(m.skills.len(), m.connectors.len()))
+                    let equal_h = 88.0 + max_items.to_f32() * 29.0
+                    v.row("caps-grid",ui.Box {w:.Fill,gap:12.0}) {mut v =>
+                        v.col("skills-col",ui.Box {w:.Fill,h:.Fixed(equal_h),pad:ui.Insets.xy(14.0,12.0),gap:7.0,style:surface_card}) {mut v =>
+                            v.row("sk-head",ui.Box {w:.Fill,align:.Center,gap:6.0}) {mut v =>
+                                v.text("sk","Skills",label_style(mut v,12.5,INK,true))
+                                v.space()
+                                v.text("sk-cnt","${m.skills.len()}",count_mono)
+                            }
+                            separator(mut v,"sk-rule",false)
+                            if m.skills.is_empty() {
+                                v.text("sk-none","No skills assigned",label_style(mut v,12.0,MUTED,false))
+                            } else {
+                                v.text_box("sk-note","Bundled locally in ${space.name} · Read-only",.Fill,.Hug,label_style(mut v,11.5,MUTED,false))
+                                for si in 0u64..m.skills.len() {
+                                    v.row("sk-${si}",ui.Box {w:.Fill,align:.Center,gap:7.0}) {mut v =>
+                                        v.system_symbol("sym","doc.text",13.0,11.0,2,.Color(rgb(MUTED)))
+                                        v.decorative()
+                                        v.text_box("lbl",m.skills[si],.Fill,.Hug,body_ink)
+                                    }
+                                }
+                            }
+                            v.space()
+                        }
+                        v.col("conns-col",ui.Box {w:.Fill,h:.Fixed(equal_h),pad:ui.Insets.xy(14.0,12.0),gap:7.0,style:surface_card}) {mut v =>
+                            v.row("cn-head",ui.Box {w:.Fill,align:.Center,gap:6.0}) {mut v =>
+                                v.text("cn","Connectors",label_style(mut v,12.5,INK,true))
+                                v.space()
+                                v.text("cn-cnt","${m.connectors.len()}",count_mono)
+                            }
+                            separator(mut v,"cn-rule",false)
+                            if m.connectors.is_empty() {
+                                v.text("cn-none","No connectors assigned",label_style(mut v,12.0,MUTED,false))
+                            } else {
+                                v.text_box("cn-note","All credentials excluded · Reconnect inside Connectors",.Fill,.Hug,medium_style(mut v,11.5,OB_WARNING_FG))
+                                for ci in 0u64..m.connectors.len() {
+                                    connector_assignment(mut v,s.connector_art,ci,m.connectors[ci],body_ink)
+                                }
+                            }
+                            v.space()
+                        }
+                    }
+                }
+            }
+            }
+        } else if d.member is .Some(i) && i<space.members.len() {
+            let m=space.members[i]
+            v.row("who",ui.Box {align:.Center,gap:10.0}) {mut v =>
+                space_avatar(mut v,s.webflow_art,m,"webflow")
+                v.text_box("name",m.name,.Fill,.Hug,title)
+                if d.chat.phase==.Idle && !wf_services(m).is_empty() {v.button_styled("access","Access",secondary,.SpaceOp(id.clone(),.Grant(m.id.clone(),"","open",s.claude_generation)))}
+            }
+            claude_view(mut v,d,m,small,s.claude_models)
+            separator(mut v,"footer",false)
+            if d.chat.review && claude_pending(d.chat.history) {
+                let can_restore=claude_can_restore(d)
+                let stamp=claude_key(m,d.chat.history)
+                v.text_box("recovery-help",if can_restore {"Claude may have received this message. Dismissing removes only the local entry."} else {"Another draft is saved. Dismissing removes only the unconfirmed message on this Mac."},.Fill,.Hug,quiet)
+                v.row("recovery",ui.Box {align:.Center,gap:6.0}) {mut v =>
+                    if can_restore {v.button_styled("recover","Recover as draft",primary,.SpaceOp(id.clone(),.RecoverPending(stamp.clone())))}
+                    v.button_styled("dismiss","Dismiss local entry",secondary,.SpaceOp(id.clone(),.ClearPending(stamp.clone())))
+                    v.button_styled("cancel","Cancel",secondary,.SpaceOp(id.clone(),.CancelPending))
+                }
+            }
+            if !d.pending_images.is_empty() {
+                let chip = v.style(ui.Style { bg: .Some(rgb(CHROME)), radius: 10.0, border_w: 1.0, border: .Some(rgb(LINE)) })
+                v.row("space-uploads", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    for i in 0..d.pending_images.len() {
+                        let it = d.pending_images[i]
+                        v.row("simg-${i}", ui.Box { style: chip, pad: ui.Insets.xy(6.0, 5.0), gap: 6.0, align: .Center }) { mut v =>
+                            if upload_texture_for(s, it.path) is .Some(tex) {
+                                let scale = 32.0 / std.num.max(tex.w, tex.h)
+                                v.image_styled("thumb", ui.Size { w: tex.w * scale, h: tex.h * scale }, tex.handle, surface(mut v, PAPER, 4.0))
+                            }
+                            v.text("name", shorten(it.name, 22), quiet)
+                            if d.chat.phase == .Idle {
+                                v.button_styled("rm", "×", secondary, .SpaceOp(id.clone(), .RemoveImage(it.path.clone())))
+                            }
+                        }
+                    }
+                }
+            }
+            if d.ready && d.chat.phase==.Idle && !claude_pending(d.chat.history) {
+                let key=id.clone()
+                let owner=m.id.clone()
+                v.field("draft","Draft a message for ${m.name}",d.value,ui.FieldSpec {style:field,h:.Fixed(42.0)},{move text => Msg.SpaceOp(key.clone(),.Edit(owner.clone(),move text))})
+            }
+            if (d.chat.phase==.Inspect || d.chat.phase==.Check) && !d.value.is_empty() {
+                v.text_box("held-draft",shorten(d.value,90),.Fill,.Hug,quiet)
+            }
+            v.row("status",ui.Box {align:.Center,gap:8.0}) {mut v =>
+                let status=if d.chat.phase==.Waiting {"Sent to Claude · Waiting for reply"} else if d.chat.phase==.Check || d.chat.phase==.Inspect {"Checking Claude sign-in…"} else if d.chat.phase==.Stop {"Stopping…"} else if d.chat.history.turns.len()>=CLAUDE_JOURNAL_TURNS && !claude_pending(d.chat.history) {"24-turn limit reached. Drafts only."} else {d.note.clone()}
+                v.text_box("note",status,.Fill,.Hug,quiet)
+                if d.chat.phase==.Idle && claude_pending(d.chat.history) {
+                    if !d.chat.review {v.button_styled("review","Review message",secondary,.SpaceOp(id.clone(),.ReviewPending))}
+                } else if d.ready && d.chat.phase==.Idle {
+                    if d.chat.available && d.pending_images.len() < UPLOAD_MAX_IMAGES && d.chat.history.turns.len()<CLAUDE_JOURNAL_TURNS {
+                        v.button_styled("upload-image",if d.pending_images.is_empty() {"+ Image"} else {"Image · ${d.pending_images.len()}"},secondary,.SpaceOp(id.clone(),.PickImage))
+                    }
+                    if d.dirty {v.button_styled("save","Save draft",secondary,.SpaceOp(id.clone(),.Save))}
+                    if d.chat.available && !d.image_picking && (!d.value.trim().is_empty() || !d.pending_images.is_empty()) && d.chat.history.turns.len()<CLAUDE_JOURNAL_TURNS {
+                        v.button_styled("send","Send to Claude",primary,.SpaceOp(id.clone(),.Send(m.id.clone(),claude_send_key(d,m,s.claude_generation))))
+                    }
+                }
+            }
+        }
+    }
+}

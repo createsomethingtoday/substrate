@@ -1,0 +1,140 @@
+namespace substrate
+
+// An independent full-page example. It must survive the actual receive path
+// without turning the result into a tool request, a prompt or a second turn.
+fn ordered_page() -> str {
+    r#"{"id":3,"result":{"nextCursor":null,"data":[{"id":"t_1","status":"completed","startedAt":1,"itemsView":"full","items":[{"type":"userMessage","id":"u_t_1","content":[{"type":"text","text":"Who is coming?","text_elements":[]}]},{"type":"agentMessage","id":"i_t_1_1","text":"Checking the list."},{"type":"dynamicToolCall","id":"i_t_1_2","tool":"studio_roster","arguments":{},"status":"completed","success":true,"contentItems":[{"type":"inputText","text":"Six editors"},{"type":"inputText","text":"Café table"}]},{"type":"userMessage","id":"i_t_1_3","content":[{"type":"text","text":"All six?","text_elements":[]}]},{"type":"agentMessage","id":"a_t_1","text":"Yes."}]}]}}"#
+}
+
+test "structured history keeps messages and result fragments in wire order" {
+    let r = HistoryReader { thread: "thr_example" }
+    assert history_initialized(mut r)
+    assert history_receive(mut r,page_fixture(2,[1],"")).len() == 1
+    assert history_receive(mut r,ordered_page()).is_empty()
+    assert r.phase == .Done && r.entries.len() == 1
+    let e = r.entries[0]
+    assert e.prompt == "Who is coming?" && e.answer == "Yes." && e.middle.len() == 3
+    assert e.middle[0].kind == .Agent && e.middle[0].text[0] == "Checking the list."
+    assert e.middle[1].kind == .Completed && e.middle[1].tool == "studio_roster" && e.middle[1].id == "i_t_1_2"
+    assert e.middle[1].text.len() == 2 && e.middle[1].text[0] == "Six editors" && e.middle[1].text[1] == "Café table"
+    assert e.middle[2].kind == .User && e.middle[2].text[0] == "All six?"
+}
+
+test "structured history refuses incomplete contradictory or executable tool data after an earlier page" {
+    let full = changed_wire(changed_wire(changed_wire(ordered_page(),"t_1","t_2"),"\"startedAt\":1","\"startedAt\":2"),"\"id\":3","\"id\":5")
+    let row = changed_wire(full,"\"nextCursor\":null","\"nextCursor\":\"older\"")
+    for pair in [
+        ("i_t_2_2","i_t_2_1"),("i_t_2_3","i_t_1_3"),("a_t_2","u_t_2"),
+        ("\"success\":true","\"success\":false"),("\"success\":true","\"success\":\"true\""),
+        ("\"success\":true","\"success\":true,\"success\":false"),("\"success\":true,",""),
+        ("\"status\":\"completed\",\"success\"","\"status\":\"inProgress\",\"success\""),
+        ("\"status\":\"completed\",\"success\"","\"status\":\"failed\",\"success\""),
+        ("studio_roster",""),("studio_roster","items.add"),
+        ("\"arguments\":{}","\"arguments\":{\"key\":1,\"key\":2}"),
+        ("\"arguments\":{},",""),("\"arguments\":{}","\"arguments\":{},\"namespace\":false"),
+        ("\"arguments\":{}","\"arguments\":{},\"durationMs\":-1"),
+        ("inputText","inputImage"),("Six editors","   "),("dynamicToolCall","item/tool/call"),
+        ("Café table",""),("All six?","  "),("Checking the list.",""),
+        ("\"type\":\"inputText\"","\"type\":\"inputText\",\"uri\":\"file:///demo\""),
+        ("\"tool\":\"studio_roster\"","\"tool\":\"studio_roster\",\"execute\":true"),
+        ("\"contentItems\"","\"noResults\""),("\"text_elements\":[]","\"text_elements\":[true]")
+    ] {
+        let (before,after) = pair
+        let bad = changed_wire(row,before,after)
+        assert bad != row
+        let r = HistoryReader { thread: "thr_example" }
+        assert history_initialized(mut r)
+        assert history_receive(mut r,page_fixture(2,[2],"older")).len() == 1
+        assert history_receive(mut r,page_fixture(3,[1],"")).len() == 1
+        assert history_receive(mut r,page_fixture(4,[1],"",true)).len() == 1 && r.entries.len() == 1
+        assert history_receive(mut r,bad).is_empty()
+        assert r.phase == .Failed && r.issue == .Shape && r.entries.is_empty() && r.pages.is_empty()
+    }
+}
+
+test "structured history accepts explicit failure and bounds item and aggregate text" {
+    let page = changed_wire(ordered_page(),"\"status\":\"completed\",\"success\":true","\"status\":\"failed\",\"success\":false")
+    let r = HistoryReader { thread: "thr_example" }
+    assert history_initialized(mut r)
+    assert history_receive(mut r,page_fixture(2,[1],"")).len() == 1
+    assert history_receive(mut r,page).is_empty() && r.phase == .Done
+    assert r.entries[0].middle[1].kind == .Failed
+    let large = ""
+    for _ in 0..1024u64 { large.push("x") }
+    let one = "{\"type\":\"inputText\",\"text\":\"Six editors\"}"
+    let last = "{\"type\":\"inputText\",\"text\":\"Café table\"}"
+    let part = "{\"type\":\"agentMessage\",\"id\":\"i_t_1_"
+    let extra = ""
+    for i in 4..8u64 { extra.push("${part}${i}\",\"text\":\"ok\"},") }
+    let last_message = "{\"type\":\"agentMessage\",\"id\":\"a_t_1\""
+    let aggregate = changed_wire(changed_wire(page,"Checking the list.","${large}${large}${large}"),"Six editors",large)
+    for bad in [
+        changed_wire(page,one,"${one},${one},${one}"), changed_wire(page,"${one},${last}",""),
+        changed_wire(page,"Six editors","${large}x"),changed_wire(page,"All six?","${large}x"),
+        changed_wire(page,last_message,"${extra}${last_message}"),aggregate
+    ] {
+        assert bad != page && bad.len() < WIRE_LIMIT
+        let x = HistoryReader { thread: "thr_example" }
+        assert history_initialized(mut x)
+        assert history_receive(mut x,page_fixture(2,[1],"")).len() == 1
+        assert history_receive(mut x,bad).is_empty() && x.phase == .Failed && x.entries.is_empty()
+    }
+}
+
+test "structured history real pipe brings distinct text replies and both outcomes without requesting a decision" {
+    provide { std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let s = State { desk: new_desk() }
+        let pool = Vec.new<Worker>()
+        defer shutdown(move pool)
+        assert open_history_sample(mut s.desk)
+        let original = std.json.encode(s.desk)
+        assert read_history(mut pool,mut s,exe)
+        let rows = s.history.reader.entries
+        assert rows.len() == 9 && rows[1].middle.len() == 2 && rows[4].middle.len() == 4
+        assert rows[1].middle[1].text.len() == 2 && rows[1].middle[1].kind == .Completed
+        assert rows[4].middle[1].kind == .Failed && rows[4].middle[3].kind == .Completed
+        assert rows[4].middle[1].id != rows[4].middle[3].id && rows[4].middle[1].tool == rows[4].middle[3].tool
+        assert rows[6].middle.len() == 4 && rows[6].middle[1].kind == .User && rows[6].middle[3].kind == .User
+        assert std.json.encode(s.desk) == original && pool.is_empty() && s.vote.is_none() && approval_count(s.desk) == 0
+    }
+}
+
+test "structured history keeps nonempty Orca arguments as inert display data" {
+    // The pinned Orca transcript test uses demo/get_status with project=sample.
+    // Use only its textual shape. No media, file or provider is opened.
+    let example = changed_wire(ordered_page(),"\"status\":\"completed\",\"success\":true","\"status\":\"failed\",\"success\":false")
+    let page = changed_wire(changed_wire(example,"studio_roster","get_status"),"\"arguments\":{}","\"arguments\":{\"project\":\"sample\"},\"namespace\":\"demo\",\"durationMs\":500")
+    let r = HistoryReader { thread: "thr_example" }
+    assert history_initialized(mut r)
+    assert history_receive(mut r,page_fixture(2,[1],"")).len() == 1
+    assert history_receive(mut r,page).is_empty()
+    assert r.phase == .Done && r.entries.len() == 1
+    let part = r.entries[0].middle[1]
+    assert part.input_json == "{\"project\":\"sample\"}" && part.scope == "demo"
+    assert part.duration_ms == .Some(500u64) && part.tool == "get_status" && part.kind == .Failed
+}
+
+test "structured history round trips nested command shaped JSON and refuses excessive input" {
+    let body = ""
+    for _ in 0..510u64 { body.push("x") }
+    let boundary = std.json.encode(body)
+    assert boundary.len() == HISTORY_INPUT_BYTES
+    for raw in ["{}", "null", "true", "4", "[1,\"two\"]", "{\"questions\":[{\"question\":\"Pick one?\"}]}",
+                r#"{"command":"/task sample","options":{"retry":false}}"#,boundary] {
+        let page = changed_wire(ordered_page(),"\"arguments\":{}","\"arguments\":${raw}")
+        let r = HistoryReader { thread: "thr_example" }
+        assert history_initialized(mut r)
+        assert history_receive(mut r,page_fixture(2,[1],"")).len() == 1
+        assert history_receive(mut r,page).is_empty() && r.phase == .Done
+        assert r.entries[0].middle[1].input_json == raw
+    }
+    for raw in [std.json.encode("x${body}"), "[[[[[[1]]]]]]", "[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17]",
+        "{\"nested\":{\"scan\":2,\"scan\":1}}"] {
+        let r = HistoryReader { thread: "thr_example" }
+        assert history_initialized(mut r)
+        assert history_receive(mut r,page_fixture(2,[1],"")).len() == 1
+        let bad = changed_wire(ordered_page(),"\"arguments\":{}","\"arguments\":${raw}")
+        assert history_receive(mut r,bad).is_empty() && r.phase == .Failed && r.entries.is_empty()
+    }
+}

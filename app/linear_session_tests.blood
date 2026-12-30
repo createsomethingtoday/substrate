@@ -1,0 +1,131 @@
+namespace substrate
+
+fn linear_session_fixture(now:i64) -> DriveSession {
+    DriveSession {client:output_digest("linear:fixture"),permission:"01234567-89ab-4cde-8f01-23456789abcd",
+        grant:GoogleGrant {access:"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            refresh:"abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",expires:now+3600000000000}}
+}
+
+test "linear desktop session validates canonical grant identity client expiry and provider" {
+    let now = 1700000000000000000i64
+    let session = linear_session_fixture(now)
+    let raw = std.json.encode(session)
+    assert drive_session(raw,"linear").is_some()
+    assert drive_response(raw,session.client,session.permission,now,"linear").is_some()
+    assert drive_response(raw,session.client,"",now,"linear").is_some()
+    assert drive_response(raw,output_digest("linear:other"),session.permission,now,"linear").is_none()
+    assert drive_response(raw,session.client,"11234567-89ab-4cde-8f01-23456789abcd",now,"linear").is_none()
+    assert drive_response(raw,session.client,session.permission,session.grant.expires,"linear").is_none()
+    assert drive_response(raw,session.client,session.permission,session.grant.expires-120000000000,"linear").is_none()
+    assert drive_response(raw,session.client,session.permission,now-86400000000000,"linear").is_none()
+    assert drive_session(raw,"google").is_none()
+    assert drive_session(raw,"notion").is_none()
+    for bad in ["${raw} ",raw.replace(session.permission,"fixture-linear-id"),
+        raw.replace(session.client,"invalid-client"),raw.replace(session.grant.access,""),
+        raw.replace(session.grant.refresh,""),raw.replace(session.grant.refresh,"lin_api_synthetic_fixture_123456"),
+        raw.replace("\"client\":","\"client\":\"duplicate\",\"client\":")] {
+        assert drive_session(bad,"linear").is_none()
+    }
+    assert !drive_due(session,session.grant.expires-120000000001)
+    assert drive_due(session,session.grant.expires-120000000000)
+}
+
+test "linear desktop browser fixture reviews isolated worker output before save or cancel" {
+    provide {std.sys.Host,ui.WindowHost,FleetKeychain,ConnectorPrompt,std.Unsafe,std.os.Libc} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for scenario in ["save","cancel","replace","stale","wrong-client"] {
+            let s = access_fixture()
+            s.fleet[0].connectors = ["Linear"]
+            s.memory.verified = "Previous account"
+            s.memory.channels = "Previous reviewed titles"
+            s.memory.share = true
+            let scene = ui.Scene.open<Msg>(4096,1120.0,740.0)
+            scene.prefer(.Instant)
+            let card = ui.key("fleet").child("reader").child("page-0-2-0").child("linear")
+            frame(mut scene,s)
+            assert click(mut scene,mut s,card.child("browser"))
+            assert grant_valid(s,"linear","kata") && s.memory.access.pending == .Some(.Browser)
+            assert !s.memory.share && s.memory.verified.is_empty() && s.memory.channels.is_empty()
+            let session = linear_session_fixture(std.sys.Clock.wall().ns)
+            let raw = std.json.encode(session)
+            let cmd = std.sys.command("/bin/cat")
+            cmd.cwd = "/"
+            cmd.env = .Some([])
+            let pool = Vec.new<SlackProbe>()
+            defer {for p in move pool {slack_close(move p)}}
+            let child = std.sys.spawn_io(cmd,std.sys.SpawnOptions {stdin:.Pipe,stdout:.Capture,stderr:.Null,own_group:true,reset_sigpipe:true})?
+            pool.push(SlackProbe {child:move child,owner:"kata",provider:"linear",start:std.sys.Clock.now(),listing:false,
+                account_slot:s.memory.access.pending_slot,rotation:s.rotation_generation,
+                drive_client_hash:if scenario == "wrong-client" {output_digest("linear:other")} else {session.client.clone()},
+                prior_digest:if scenario == "replace" {output_digest("previous")} else {""}})
+            pool[0].child.write_all(std.bytes.of_str(raw))?
+            pool[0].child.close_stdin()
+            if scenario == "stale" {s.desk.active = 1}
+            let deadline = std.sys.Clock.now()+3000000000
+            while s.memory.access.pending == .Some(.Browser) && std.sys.Clock.now() < deadline {
+                grant_step(mut pool,mut s)
+                std.sys.Clock.sleep(std.time.millis(8))
+            }
+            if scenario == "stale" || scenario == "wrong-client" {
+                assert pool.is_empty() && s.memory.verified.is_empty() && s.memory.access.candidate_id.is_empty()
+                continue
+            }
+            assert s.memory.access.pending == .Some(.Review) && !s.memory.share
+            assert s.memory.access.new_slot == (scenario != "replace")
+            assert s.memory.access.candidate_id == session.permission
+            assert s.memory.verified.is_empty() && s.memory.access.token_binding.is_empty()
+            let state = "${s.memory.access.note}${s.memory.access.candidate_id}${s.memory.access.token_binding}${s.memory.verified}${s.memory.channels}${s.memory.status}"
+            assert !state.contains(session.grant.access) && !state.contains(session.grant.refresh)
+            assert !rotation_ready(s,pool[0],std.sys.Clock.now())
+            memory_action(mut s,"fleet/kata",.Grant("linear",.Apply(s.rotation_generation+1)))
+            memory_action(mut s,"fleet/kata",.Grant("google",.Apply(s.rotation_generation)))
+            assert s.memory.access.pending == .Some(.Review)
+            scene.invalidate()
+            frame(mut scene,s)
+            if scenario == "save" {assert capture(s,"plan/linear-review",1120,740)}
+            if scenario == "cancel" {
+                assert click(mut scene,mut s,card.child("decision").child("keep"))
+                grant_step(mut pool,mut s)
+                assert pool.is_empty() && s.memory.access.pending.is_none()
+                assert s.memory.verified.is_empty() && s.memory.access.candidate_id.is_empty()
+                assert s.memory.access.token_binding.is_empty()
+            } else {
+                assert click(mut scene,mut s,card.child("decision").child("apply"))
+                let now = std.sys.Clock.now()
+                assert rotation_ready(s,pool[0],now)
+                assert !rotation_ready(s,pool[0],pool[0].start+60000000000)
+                s.memory.access.linear_slot = 2
+                assert !rotation_ready(s,pool[0],now)
+                s.memory.access.linear_slot = 1
+                // Simulate native return values; never execute a Keychain save.
+                rotation_finish(mut s,session.permission,output_digest(raw),false)
+                assert s.memory.verified.is_empty()
+                rotation_finish(mut s,session.permission,output_digest(raw),true)
+                assert s.memory.verified == session.permission && s.memory.channels.is_empty() && !s.memory.share
+                assert s.memory.access.token_binding == output_digest(raw)
+            }
+        }
+    }
+}
+
+test "linear desktop missing registration stops before Keychain or browser" {
+    provide {std.sys.Host,std.os.Libc,ConnectorPrompt,FleetKeychain,std.Unsafe,ui.WindowHost} {
+        let s = access_fixture()
+        s.fleet[0].connectors = ["Linear"]
+        let scene = ui.Scene.open<Msg>(4096,550.0,460.0)
+        scene.prefer(.Instant)
+        let card = ui.key("fleet").child("reader").child("page-0-2-0").child("linear")
+        frame(mut scene,s)
+        assert click(mut scene,mut s,card.child("browser"))
+        assert grant_valid(s,"linear","kata") && s.memory.access.pending == .Some(.Browser)
+        let pool = Vec.new<SlackProbe>()
+        defer {for p in move pool {slack_close(move p)}}
+        let home = sub_scratch()?
+        defer {let _ = try std.sys.Fs.remove_tree(home)}
+        grant_step(mut pool,mut s,home)
+        assert s.memory.access.note == LINEAR_SETUP && s.memory.access.pending.is_none() && pool.is_empty()
+        assert s.memory.verified.is_empty() && s.memory.access.candidate_id.is_empty()
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        assert capture(s,"plan/linear-setup",550,460)
+    }
+}

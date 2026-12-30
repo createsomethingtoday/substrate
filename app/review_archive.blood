@@ -1,0 +1,56 @@
+namespace substrate
+
+// Store the reviewed native PNGs outside the compiler cache. The original
+// unsuccessful attempt gets its own label. Never infer success from a picture.
+const BOT_VIEWS: [str;19] = ["desk","chooser","records","connecting","signed-out","checked","opening","workspace","account-error","start-error","chat-error","ready","sample","replying","stopping","cancelled","completed","uncertain","end"]
+
+fn review_names(include_followup: bool) -> Vec<str> {
+    let names: Vec<str> = []
+    for size in ["550x460","880x540","1120x740"] {
+        for kind in ["difference","retained","matched"] { names.push("sparse-${kind}-${size}.png") }
+        for call in ["roster","scan-1","scan-2"] {
+            for side in ["saved","later","plain"] { names.push("media-${call}-${side}-${size}.png") }
+        }
+        for service in ["entry","codex","claude"] { names.push("providers-${service}-${size}.png") }
+        for kind in BOT_VIEWS { names.push("bot-${kind}-${size}.png") }
+        names.push("synthetic-missing-${size}.png")
+        names.push("first-unconfirmed-${size}.png")
+        if include_followup { names.push("account-test-${size}.png") }
+    }
+    names.sort()
+    move names
+}
+
+fn view_archive(verify: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let dest = "evidence/native/views"
+    let path = "evidence/native/views.sha256"
+    try {
+        for dir in ["evidence",EVIDENCE_ROOT] { if !(std.sys.Fs.lstat(dir)?.kind is .Dir) { return 2u8 } }
+        if !sub_prior() { return 2u8 }
+        let followup = sub_saved() == .Some(.TurnError)
+        if !followup { return 2u8 }
+        if !verify {
+            if inventory("verify-frames") != 0 || !(std.sys.Fs.lstat(".blood/plan")?.kind is .Dir) { return 2u8 }
+            std.sys.Fs.make_dir_all(dest)?
+        }
+        if !(std.sys.Fs.lstat(dest)?.kind is .Dir) { return 2u8 }
+        let files: Vec<str> = []
+        for name in review_names(followup) {
+            let copy = "${dest}/${name}"
+            if !verify {
+                let plan = name.starts_with("bot-") || name.starts_with("first-") || name.starts_with("account-") || name.starts_with("synthetic-missing-")
+                let src = if plan { ".blood/plan" } else { ".blood/review" }
+                let image = std.sys.Fs.read_regular_bounded_nofollow("${src}/${name}",16777216)?
+                std.sys.Fs.write_atomic(copy,image.view_of())?
+            }
+            files.push(copy)
+        }
+        if std.sys.Fs.list(dest)?.len() != files.len() { return 1u8 }
+        let manifest = inv_manifest(files)?
+        if verify {
+            if sub_artifact(path,SUB_MANIFEST_MAX)? != manifest { return 1u8 }
+        } else { std.sys.Fs.write_atomic(path,std.bytes.of_str(manifest))? }
+        up_print("${files.len()} local review views. Manifest SHA256 ${output_digest(manifest)}")?
+        0u8
+    } catch { _ => 2u8 }
+}

@@ -1,0 +1,29 @@
+namespace substrate
+
+// Return only active organization membership. A personal account check alone
+// would not establish Webflow access. No repository, user or email data leaves here.
+fn wf_github_active(raw:str) -> bool {
+    let doc=try {std.json.decode<std.json.Value>(raw)?} catch {_=>return false}
+    unique_object_tree(doc) && wf_hub_envelope_ok(doc) && !rpc_has(doc,"error") && !rpc_has(doc,"errors") && rpc_text(doc,"state")=="active" &&
+        std.text.ascii_lower_str(rpc_text(rpc_field(doc,"organization"),"login"))=="webflow"
+}
+
+fn wf_github_read(m:SpaceProfile) -> str needs {std.sys.Process,std.sys.Fs,std.sys.Clock,FleetKeychain,std.Unsafe} {
+    if !wf_allowed(m,"github") {return ""}
+    let .Some(token)=wf_remote_token(m.id,"github") else {return ""}
+    if !wf_github_candidate(m,token) {return ""}
+    "Active Webflow GitHub organization membership confirmed. No repositories inspected."
+}
+
+fn wf_github_candidate(m:SpaceProfile,token:str) -> bool needs {std.sys.Process,std.sys.Fs,std.sys.Clock} {
+    if !wf_verify_eligible(m,"github",token) {return false}
+    let .Some(bin)=wf_hub_curl_bin() else {return false}
+    let cmd=std.sys.command(bin)
+    cmd.cwd="/var/empty"
+    cmd.env=.Some(["PATH=/usr/bin:/bin","LC_ALL=C"])
+    cmd.args=["-q","--config","-","--silent","--fail","--proxy","","--noproxy","*","--proto","=https","--tlsv1.2","--max-redirs","0","--connect-timeout","5","--max-time","15","--max-filesize","65536","--write-out","\n%{http_code}","--request","GET","https://api.github.com/user/memberships/orgs/webflow"]
+    let (code,timeout,raw)=auto_exec_bounded(cmd,"header = \"Authorization: Bearer ${token}\"\n",20,65540)
+    if timeout || code!=0 || raw.contains(token) {return false}
+    let (http,body)=wf_hub_split_http_output(raw)
+    http==200 && wf_github_active(body)
+}

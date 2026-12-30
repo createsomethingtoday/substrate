@@ -1,0 +1,120 @@
+namespace substrate
+
+fn mcp_extra_local(key:str) -> bool {
+    key == "canon-todo" || key == "delivery-evidence" || key == "scoped-input" || key == "chrome-devtools"
+}
+fn mcp_label(key:str) -> str {
+    match key {
+        "canon-todo" => "Canon Todo"
+        "delivery-evidence" => "Delivery evidence"
+        "scoped-input" => "Scoped input"
+        "chrome-devtools" => "Chrome DevTools"
+        "stripe" => "Stripe"
+        "cloudflare" => "Cloudflare"
+        "runway" => "Runway"
+        "resend" => "Resend"
+        "composio" => "Composio"
+        _ => ""
+    }
+}
+fn mcp_scope(key:str) -> str {
+    match key {
+        "stripe" => "product names"
+        "cloudflare" => "account names"
+        "runway" => "model names"
+        "resend" => "domain names"
+        "composio" => "connected toolkit names"
+        "chrome-devtools" => "page titles"
+        "canon-todo" => "task preview"
+        "delivery-evidence" => "delivery receipts"
+        "scoped-input" => "approved input preview"
+        _ => ""
+    }
+}
+fn mcp_hint(key:str) -> str {
+    match key {
+        "stripe" => "Restricted key · Account and product reads"
+        "cloudflare" => "User API token with account read access."
+        "runway" => "API key with organization and model catalog access."
+        "resend" => "Domain read access. Sending-only keys cannot list domains."
+        "composio" => "Project API key. Only toolkit names are displayed."
+        "chrome-devtools" => "Read page titles from an existing debug session on 127.0.0.1:9222. No navigation or page content."
+        "canon-todo" => "Preview the local task board without changing assignments."
+        "delivery-evidence" => "Check local delivery receipts. Chat history stays private."
+        "scoped-input" => "Private preview only. Enter the approved input’s SHA-256 digest."
+        "role-context" => "Review this bot’s ROLE-CONTEXT.md from the local Orca folder."
+        _ => "Find up to five paths in the approved local index. File contents stay private."
+    }
+}
+fn mcp_access_hint(key:str) -> str {
+    match key {
+        "stripe" => "Check account and product access."
+        "cloudflare" => "Check token status and account read access."
+        "runway" => "Check organization and catalog access."
+        "resend" => "Check domain read access."
+        "composio" => "Check connected account read access."
+        _ => "Check the token or network."
+    }
+}
+fn mcp_local_button(key:str) -> str {
+    match key {
+        "role-context" => "Preview role context"
+        "repository-context" => "Search paths"
+        "scoped-input" => "Check input"
+        "chrome-devtools" => "List page titles"
+        "canon-todo" => "Preview tasks"
+        _ => "Check receipts"
+    }
+}
+fn mcp_unavailable(key:str) -> str {
+    match key {
+        "role-context" => "No verified role document available."
+        "repository-context" => "No matching path or verified index available."
+        "scoped-input" => "No verified input. Check the digest, approval and expiration."
+        "chrome-devtools" => "No readable pages. Check the local debug session."
+        "canon-todo" => "No verified local tasks available."
+        _ => "No verified local receipts available."
+    }
+}
+fn mcp_extra_tool(key:str) -> str {
+    match key {
+        "chrome-devtools" => "list_chrome_page_titles"
+        "canon-todo" => "read_canon_todo"
+        "delivery-evidence" => "read_delivery_evidence"
+        "scoped-input" => "read_scoped_input"
+        "stripe" => "list_stripe_products"
+        "runway" => "list_runway_models"
+        "resend" => "list_resend_domains"
+        "cloudflare" => "list_cloudflare_accounts"
+        "composio" => "list_composio_toolkits"
+        _ => ""
+    }
+}
+fn mcp_extra_schema(key:str) -> str {
+    if key == "scoped-input" {return r#"{"type":"object","properties":{"digest":{"type":"string","pattern":"^[0-9a-f]{64}$"}},"required":["digest"],"additionalProperties":false}"#}
+    r#"{"type":"object","properties":{},"required":[],"additionalProperties":false}"#
+}
+
+fn mcp_extra_catalog(key:str) -> str {
+    let name = mcp_extra_tool(key)
+    if name.is_empty() {return ""}
+    "{\"name\":\"${name}\",\"description\":\"Read ${mcp_scope(key)}.\",\"inputSchema\":${mcp_extra_schema(key)},\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":false}}"
+}
+
+fn mcp_pages(raw:str) -> Option<str> {
+    if !raw.ends_with("\n200") || raw.len() > 131072 {return .None}
+    let doc = try {std.json.decode<std.json.Value>(raw[0..raw.len()-4])?} catch {_ => return .None}
+    let .List {items} = doc else {return .None}
+    if !unique_object_tree(doc) {return .None}
+    let names = Vec.new<str>()
+    for i in 0..items.len() {
+        let row = items[i]
+        if rpc_text(row,"type") != "page" {continue}
+        let title = rpc_text(row,"title")
+        if title.trim().is_empty() || !mcp_text_safe(title,320) {continue}
+        names.push(title.clone())
+        if names.len() == 10 {break}
+    }
+    if names.is_empty() {return .None}
+    .Some(std.text.join(names,"\n"))
+}

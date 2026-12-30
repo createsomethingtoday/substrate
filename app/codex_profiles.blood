@@ -1,0 +1,87 @@
+namespace substrate
+
+// Only opt-in profile directories are enumerated. The vendor owns auth.json.
+// No email, token, or account object enters the desk or its saved history.
+@derive(std.Json)
+struct ProfileChoice { key:str, alias:str }
+struct CodexProfiles {
+    readings:Vec<ProfileReading>=[]
+    revision:u64=0
+    dirty:bool=false
+    store_failed:bool=false
+    adding:bool=false
+    note:str=""
+    aliases:Vec<str>=[]
+    choices:Vec<ProfileChoice>=[]
+    choosing:bool=false
+}
+
+fn profile_alias_ok(name:str) -> bool {
+    if name.is_empty() || name.len()>18 || name=="default" {return false}
+    for c in name.chars() {
+        if !(c>=97 && c<=122 || c>=48 && c<=57 || c==45 || c==95) {return false}
+    }
+    true
+}
+
+fn profile_folder(home:str) -> str {"${home}/Library/Application Support/Substrate Blood/Accounts"}
+
+fn profile_home(home:str,alias:str) -> Option<str> needs {std.sys.Fs} {
+    if alias.is_empty() {return if sub_regular_signin(home) {.Some(home.clone())} else {.None}}
+    if !profile_alias_ok(alias) {return .None}
+    let path="${profile_folder(home)}/${alias}"
+    if sub_regular_signin(path) {.Some(move path)} else {.None}
+}
+
+fn profile_catalog(home:str) -> CodexProfiles needs {std.sys.Fs} {
+    let root=profile_folder(home)
+    let aliases:Vec<str>=[]
+    try {
+        if std.sys.Fs.resolve(root)?!=root {return CodexProfiles {}}
+        for entry in std.sys.Fs.list(root)? {
+            if profile_alias_ok(entry.name) && profile_home(home,entry.name).is_some() {aliases.push(entry.name.clone())}
+        }
+        aliases.sort()
+        CodexProfiles {aliases:move aliases}
+    } catch {_=>CodexProfiles {}}
+}
+
+fn profile_for(p:CodexProfiles,key:str) -> str {
+    for item in p.choices {if item.key==key {return item.alias.clone()}}
+    ""
+}
+
+fn profile_change(mut s:State,at:Visit,token:u64,choice:str,mut cmds:ui.Cmds<Msg>) {
+    if !s.fleet_session || s.service!=.Some(.Codex) || token!=s.service_token ||
+        at!=current(s.desk) || at.space>=s.fleet.len() || s.bot.at.is_some() || s.local {return}
+    let key="fleet/${s.fleet[at.space].id}"
+    if choice=="+" {
+        if !s.profiles.choosing || s.profiles.adding {return}
+        s.profiles.adding=true
+        s.profiles.note=""
+        s.service_token+=1
+        cmds.focus(bot_page().child("account").child("profile").child("change"))
+        return
+    }
+    if s.profiles.adding && choice!="?" {return}
+    s.profiles.adding=false
+    s.profiles.note=""
+    if choice=="?" {
+        s.profiles.choosing=!s.profiles.choosing
+    } else {
+        if !s.profiles.choosing {return}
+        let found=choice.is_empty() || choice=="*"
+        for name in s.profiles.aliases {if name==choice {found=true}}
+        if !found {return}
+        let next:Vec<ProfileChoice>=[]
+        for item in s.profiles.choices {if item.key!=key {next.push(item.clone())}}
+        next.push(ProfileChoice {key,alias:choice.clone()})
+        s.profiles.choices=move next
+        s.profiles.dirty=true
+        s.profiles.choosing=false
+    }
+    s.service_token+=1
+    if s.profiles.choosing {cmds.focus(bot_page().child("account").child("slot-0"))}
+    else {cmds.focus(profile_focus(s))}
+}
+

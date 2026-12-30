@@ -1,0 +1,150 @@
+namespace substrate
+
+const UPDATE_HELPER_SHA:str="a7e98446b3e0f2f70a15ab050ec213f12eeae790d0f3579e0f238ac9c1837a7c"
+const UPDATE_DAY:i64=86400000000000
+const UPDATE_PREFS:str="updates-v1.json"
+
+@derive(Copy,Eq)
+enum UpdateAction {Show,Close,Check,Stable,Beta,Automatic,Queue,Cancel,Later}
+
+@derive(std.Json)
+struct UpdatePrefs {
+    automatic:bool=false
+    last:i64=0
+    channel:str="stable"
+    attempted:u64=0
+}
+
+struct UpdateDesk {
+    enabled:bool=false
+    open:bool=false
+    automatic:bool=false
+    busy:bool=false
+    muted:bool=false
+    channel:str="stable"
+    latest:u64=0
+    current:u64=128
+    queued:u64=0
+    request:str=""
+    note:str=""
+    last:i64=0
+    attempted:u64=0
+    dirty:bool=false
+}
+
+fn update_start(home:str,root:str)->UpdateDesk needs {std.sys.Fs} {
+    let u=UpdateDesk {enabled:true}
+    let path="${home}/Applications/.substrate-updates/channel"
+    let _=try {
+        if std.sys.Fs.exists(path)? {
+            let bytes=std.sys.Fs.read_regular_bounded_nofollow(path,16)?
+            if bytes.to_str()?=="beta" {u.channel="beta"}
+        }
+        if archive_directory(root) && std.sys.Fs.exists("${root}/${UPDATE_PREFS}")? {
+            let bytes=std.sys.Fs.read_regular_bounded_nofollow("${root}/${UPDATE_PREFS}",512)?
+            let p=std.json.decode<UpdatePrefs>(bytes.to_str()?)?
+            u.automatic=p.automatic
+            if p.channel==u.channel {u.last=p.last}
+            if p.attempted>0 {
+                u.note=if p.attempted==u.current {"Update installed."} else {"The queued update didn’t finish. Check again when ready."}
+                u.dirty=true
+            }
+        }
+        true
+    } catch {_=>{u.note="Couldn’t read update preferences.";false}}
+    move u
+}
+
+fn update_save(mut u:UpdateDesk,root:str) needs {std.sys.Fs} {
+    if !u.dirty {return}
+    u.dirty=false
+    let p=UpdatePrefs {automatic:u.automatic,last:u.last,channel:u.channel.clone(),attempted:u.attempted}
+    let ok=try {
+        if archive_directory(root) {
+            std.sys.Fs.write_atomic("${root}/${UPDATE_PREFS}",std.bytes.of_str(std.json.encode(p)))?
+            true
+        } else {false}
+    } catch {_=>false}
+    if !ok {u.note="Couldn’t save update preferences on this Mac."}
+}
+
+fn update_action(mut s:State,op:UpdateAction,mut cmds:ui.Cmds<Msg>) {
+    if !s.software.enabled {return}
+    if op==.Show {
+        if s.onboarding.open || s.fleet_session || s.inbox.open || s.spaces_open || s.palette.open || s.custom.open || s.task_dispatch.open || s.orca_sidebar.quick_start_open {return}
+        s.software.open=true
+        cmds.focus(ui.key("updates").child("heading").child("done"))
+    } else if !s.software.open {return}
+    else if op==.Close {
+        s.software.open=false
+        let parent=if s.sidebar {ui.key("fleet").child("roster").child("row-updates")} else {ui.key("fleet").child("reader").child("update-entry")}
+        cmds.focus(parent.child("updates"))
+    } else if op==.Automatic && !s.software.busy {
+        s.software.automatic=!s.software.automatic
+        s.software.dirty=true
+    } else if s.software.busy {return}
+    else if op==.Cancel {
+        s.software.queued=0
+        s.software.note="Installation canceled."
+    } else if s.software.queued!=0 {return}
+    else if op==.Later {
+        s.software.muted=true
+        s.software.open=false
+    } else if op==.Queue && s.software.latest>s.software.current {
+        s.software.queued=s.software.latest
+        s.software.note="Quit when ready. Active chats or unfinished work will defer installation."
+    } else if op==.Check || op==.Beta || op==.Stable {
+        let request=if op==.Check {"check"} else if op==.Beta {"beta"} else {"stable"}
+        if request==s.software.channel {return}
+        s.software.request=request.clone()
+        s.software.busy=true
+        s.software.note=""
+    }
+    s.refresh=true
+}
+
+fn update_result(mut s:State,op:str,ok:bool,build:u64) {
+    s.software.busy=false
+    s.software.request=""
+    s.refresh=true
+    if !ok {
+        if op=="check" {s.software.latest=0}
+        s.software.note=if op=="check" {"Couldn’t verify the release feed. Try again later."} else {"Couldn’t change channels. Try again later."}
+        return
+    }
+    if op=="check" {
+        s.software.latest=build
+        s.software.muted=false
+        s.software.note=if build<=s.software.current {"You’re up to date."} else {"Release signature verified."}
+    } else if op=="stable" || op=="beta" {
+        s.software.channel=op.clone()
+        s.software.latest=0
+        s.software.muted=false
+        s.software.last=0
+        s.software.dirty=true
+        s.software.note="Channel saved."
+    }
+}
+
+fn update_schedule(mut s:State,now:i64) {
+    if !s.software.enabled || now<=0 {return}
+    let due=s.software.automatic && !s.software.busy && s.software.queued==0 && !s.onboarding.open &&
+        (s.software.last<=0 || s.software.last>now || now-s.software.last>=UPDATE_DAY)
+    if due {
+        s.software.request="check"
+        s.software.busy=true
+        s.refresh=true
+    }
+    if s.software.request=="check" {
+        s.software.last=now
+        s.software.dirty=true
+    }
+}
+
+fn update_idle(s:State)->bool {
+    !s.fleet_session && s.parked.is_empty() && !s.save_failed && !s.recovery.failed &&
+    !s.profiles.adding && !s.onboarding.setup.waiting && !s.software.busy && !s.aside.shown &&
+    !s.compact.open && !bot_watching(s.bot) && !s.console.open && !s.studio_space.busy &&
+    s.automations.running_job.is_empty() && s.automations.pending_run.is_empty() &&
+    live_count(s.desk)==0 && pending_count(s.desk)==0
+}

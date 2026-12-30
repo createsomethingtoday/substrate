@@ -1,0 +1,32 @@
+namespace substrate
+
+// Empty means the built-in role. A custom role is one visible plain line;
+// formatting controls and invisible characters cannot disguise its meaning.
+fn daily_role_valid(role: str) -> bool {
+    if role.is_empty() { return true }
+    if role.len() > 960 || role != role.trim() || output_units(role) > 240 { return false }
+    for ch in role.chars() {
+        if ch < 32 || (ch >= 127 && ch <= 160) || ch == 173 || ch == 847 ||
+            (ch >= 1536 && ch <= 1541) || ch == 1564 || ch == 1757 || ch == 1807 ||
+            (ch >= 2192 && ch <= 2193) || ch == 2274 || ch == 5760 ||
+            (ch >= 6068 && ch <= 6069) || (ch >= 6155 && ch <= 6159) ||
+            (ch >= 8192 && ch <= 8207) || (ch >= 8232 && ch <= 8239) ||
+            (ch >= 8287 && ch <= 8303) || ch == 10240 || ch == 12288 ||
+            ch == 12644 || ch == 4447 || ch == 4448 ||
+            (ch >= 65024 && ch <= 65039) || ch == 65279 || ch == 65440 ||
+            (ch >= 65529 && ch <= 65531) || ch == 69821 || ch == 69837 ||
+            (ch >= 78896 && ch <= 78911) ||
+            (ch >= 113824 && ch <= 113827) ||
+            (ch >= 119155 && ch <= 119162) || (ch >= 917504 && ch <= 921599) {
+            return false
+        }
+    }
+    true
+}
+
+fn daily_role(key: str, config: DailyConfig) -> str {
+    if activation_key(key) && daily_config_valid(config) { return config.role.clone() }
+    let builtin = bot_role(key)
+    if builtin.is_empty() || !daily_config_valid(config) { return "" }
+    if config.role.is_empty() { builtin } else { config.role.clone() }
+}

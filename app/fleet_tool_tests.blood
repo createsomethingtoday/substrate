@@ -1,0 +1,81 @@
+namespace substrate
+
+fn fleet_tool_fixture() -> ChatWire {
+    ChatWire {phase:.Streaming,thread:"t",turn:"v",started:true,accepted:true,tool:FleetTool {channels:"Public channels · First page\n#design"}}
+}
+fn fleet_tool_started() -> str {
+    r#"{"method":"item/started","params":{"threadId":"t","turnId":"v","item":{"type":"dynamicToolCall","id":"call-1","tool":"fleet_public_slack_channels","arguments":{},"status":"inProgress"}}}"#.clone()
+}
+fn fleet_tool_request() -> str {
+    r#"{"id":"request-1","method":"item/tool/call","params":{"threadId":"t","turnId":"v","callId":"call-1","tool":"fleet_public_slack_channels","arguments":{}}}"#.clone()
+}
+fn fleet_tool_completed() -> str {
+    r#"{"method":"item/completed","params":{"threadId":"t","turnId":"v","item":{"type":"dynamicToolCall","id":"call-1","tool":"fleet_public_slack_channels","arguments":{},"status":"completed","success":true,"contentItems":[{"type":"inputText","text":"Public channels · First page\n#design"}]}}}"#.clone()
+}
+test "fleet dynamic tool advertises one empty argument read only capability" {
+    let .List {items} = std.json.decode<std.json.Value>(fleet_tool_spec())? else {assert false;return}
+    assert items.len() == 1
+    assert rpc_text(items[0],"type") == "function"
+    assert rpc_text(items[0],"name") == "fleet_public_slack_channels"
+    assert rpc_field(rpc_field(items[0],"inputSchema"),"additionalProperties").as_bool() == .Some(false)
+}
+test "fleet dynamic tool returns only verified snapshot and reconciles lifecycle" {
+    let w = fleet_tool_fixture()
+    let writes:Vec<str> = []
+    assert fleet_tool_event(mut w,fleet_tool_started(),mut writes)
+    assert writes.is_empty() && !fleet_tool_settled(w)
+    assert fleet_tool_event(mut w,fleet_tool_request(),mut writes)
+    assert writes.len() == 1 && !fleet_tool_settled(w)
+    let reply = std.json.decode<std.json.Value>(writes[0])?
+    assert rpc_text(reply,"id") == "request-1"
+    let result = rpc_field(reply,"result")
+    assert rpc_field(result,"success").as_bool() == .Some(true)
+    let .List {items} = rpc_field(result,"contentItems") else {assert false;return}
+    assert items.len() == 1 && rpc_text(items[0],"text") == w.tool.channels
+    assert fleet_tool_event(mut w,fleet_tool_completed(),mut writes)
+    assert writes.len() == 1 && fleet_tool_settled(w)
+    let frame = std.json.decode<std.json.Value>(fleet_tool_completed())?
+    assert fleet_tool_snapshot(w,rpc_field(rpc_field(frame,"params"),"item"))
+    assert !fleet_tool_event(mut w,fleet_tool_request(),mut writes)
+    assert !fleet_tool_event(mut w,fleet_tool_completed(),mut writes)
+    assert writes.len() == 1
+}
+test "fleet dynamic tool requires opt in and an active bound turn" {
+    let writes:Vec<str> = []
+    let disabled = ChatWire {phase:.Streaming,thread:"t",turn:"v",started:true}
+    assert !fleet_tool_event(mut disabled,fleet_tool_started(),mut writes)
+    for phase in [ChatWirePhase.Ready,.Sending,.Stopping,.Complete,.Failed,.Cancelled] {
+        let w = fleet_tool_fixture(); w.phase = phase
+        assert !fleet_tool_event(mut w,fleet_tool_started(),mut writes)
+    }
+    let unbound = fleet_tool_fixture(); unbound.turn = ""
+    assert !fleet_tool_event(mut unbound,fleet_tool_started(),mut writes)
+    let not_started = fleet_tool_fixture(); not_started.started = false
+    assert !fleet_tool_event(mut not_started,fleet_tool_started(),mut writes)
+    assert writes.is_empty()
+}
+test "fleet dynamic tool refuses foreign scope unsafe arguments duplicate keys and other tools" {
+    let w = fleet_tool_fixture(); let writes:Vec<str> = []
+    assert fleet_tool_event(mut w,fleet_tool_started(),mut writes)
+    for raw in [
+        r#"{"id":8,"method":"item/tool/call","params":{"threadId":"other","turnId":"v","callId":"call-1","tool":"fleet_public_slack_channels","arguments":{}}}"#,
+        r#"{"id":8,"method":"item/tool/call","params":{"threadId":"t","turnId":"other","callId":"call-1","tool":"fleet_public_slack_channels","arguments":{}}}"#,
+        r#"{"id":8,"method":"item/tool/call","params":{"threadId":"t","turnId":"v","callId":"other","tool":"fleet_public_slack_channels","arguments":{}}}"#,
+        r#"{"id":8,"method":"item/tool/call","params":{"threadId":"t","turnId":"v","callId":"call-1","tool":"fleet_public_slack_channels","arguments":{"channel":"private"}}}"#,
+        r#"{"id":8,"method":"item/tool/call","params":{"threadId":"t","turnId":"v","callId":"call-1","tool":"shell","arguments":{}}}"#,
+        r#"{"id":8,"id":9,"method":"item/tool/call","params":{"threadId":"t","turnId":"v","callId":"call-1","tool":"fleet_public_slack_channels","arguments":{}}}"#,
+        r#"{"id":8,"method":"item/tool/call","params":{"threadId":"t","turnId":"v","callId":"call-1","tool":"fleet_public_slack_channels","arguments":"{}"}}"#
+    ] {assert !fleet_tool_event(mut w,raw,mut writes)}
+    assert writes.is_empty() && !w.tool.called
+}
+test "fleet dynamic tool rejects out of order completion and replayed identifiers" {
+    let w = fleet_tool_fixture(); let writes:Vec<str> = []
+    assert !fleet_tool_event(mut w,fleet_tool_request(),mut writes)
+    assert !fleet_tool_event(mut w,fleet_tool_completed(),mut writes)
+    assert fleet_tool_event(mut w,fleet_tool_started(),mut writes)
+    assert !fleet_tool_event(mut w,fleet_tool_started(),mut writes)
+    assert !fleet_tool_event(mut w,fleet_tool_completed(),mut writes)
+    w.tool.request_ids.push(r#""request-1""#.clone())
+    assert !fleet_tool_event(mut w,fleet_tool_request(),mut writes)
+    assert writes.is_empty()
+}

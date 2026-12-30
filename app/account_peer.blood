@@ -1,0 +1,99 @@
+namespace substrate
+
+// Synthetic protocol only. The command's hard deadline bounds blocking Stdio;
+// the peer bounds every line and reads at most one byte beyond the handshake.
+fn account_peer_command(exe: str, scenario: str) -> std.sys.Command {
+    let cmd = diagnostic_command(exe,scenario)
+    cmd.args[3] = "--account-fixture"
+    cmd.args[4] = scenario.clone()
+    move cmd
+}
+
+fn account_peer_scenario(s: str) -> bool {
+    s == "ok" || s == "signed-out" || s == "api-key" || s == "workspace-timeout" ||
+        s == "workspace-denied" || s == "error" || s == "startup-busy" || s == "wrong-id" ||
+        s == "malformed" || s == "tool" || s == "changed" || s == "partial" ||
+        s == "duplicate" || s == "retry" || s == "bad-exit" || s == "unexpected-thread" ||
+        s == "early" || s == "split-late" || s == "utf8" || s == "hang" || s == "warning-ok" ||
+        s == "missing-workspace" || s == "workspace-failure" || s == "policy" || s == "recovery" ||
+        s == "account-changed" || s == "config-changed" || s == "duplicate-workspace" ||
+        s == "refresh" || s == "after-error" || s == "delayed-start" || s == "trailing-tool"
+}
+
+// Exact spelling is intentional: accepting semantically similar JSON could hide
+// mutations such as refreshed tokens, extra fields or a different request ID.
+fn account_peer_expected(step: u64) -> str {
+    if step == 0 { return PLAN_INIT.clone() }
+    if step == 1 { return CODEX_READY.clone() }
+    if step == 2 { return PLAN_ACCOUNT.clone() }
+    ""
+}
+fn account_peer_accept(step: u64, line: str) -> bool {
+    step < 3 && line == "${account_peer_expected(step)}\n"
+}
+
+const ACCOUNT_PEER_OK: str = r#"{"id":2,"result":{"account":{"type":"chatgpt","id":"synthetic-sensitive-account-id","email":"sensitive-fixture@example.invalid","planType":"synthetic-private-plan","workspaceId":"synthetic-private-workspace","accessToken":"synthetic-private-token","path":"/Users/synthetic/private-account"},"requiresOpenaiAuth":true}}"#
+
+fn account_peer_eof(code: u8) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let tail = std.bytes.Bytes.new()
+    if std.sys.Stdio.read_in_max(mut tail,1)? != 0 { return 4u8 }
+    code
+}
+
+fn account_peer(scenario: str) -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    if !account_peer_scenario(scenario) { return 2u8 }
+    try {
+        if !account_peer_accept(0,history_line()?) { return 2u8 }
+        if scenario == "startup-busy" {
+            peer_send(r#"{"id":1,"error":{"code":-32001,"message":"Synthetic startup busy /Users/synthetic/private"}}"#)?
+            return account_peer_eof(0u8)?
+        }
+        peer_send(r#"{"id":1,"result":{"userAgent":"Synthetic Blood account fixture","codexHome":"/synthetic-private-home","platformFamily":"unix","platformOs":"macos"}}"#)?
+        if !account_peer_accept(1,history_line()?) { return 2u8 }
+        if !account_peer_accept(2,history_line()?) { return 2u8 }
+        if scenario == "early" { return 0u8 }
+        if scenario == "warning-ok" {
+            peer_send(r#"{"method":"warning","params":{"message":"sensitive-fixture@example.invalid"}}"#)?
+        }
+        match scenario {
+            "account-changed" => peer_send(r#"{"id":2,"error":{"code":-32603,"message":"account changed during workspace routing discovery"}}"#)?
+            "config-changed" => peer_send(r#"{"id":2,"error":{"code":-32603,"message":"configuration changed during workspace routing discovery; retry account/read"}}"#)?
+            "duplicate-workspace" => peer_send(r#"{"id":2,"error":{"code":-32603,"message":"duplicate workspace in routing discovery"}}"#)?
+            "refresh" => peer_send(r#"{"id":19,"method":"account/chatgptAuthTokens/refresh","params":{}}"#)?
+            "after-error" => {
+                peer_send(r#"{"id":2,"error":{"code":-32603,"message":"workspace routing discovery failed"}}"#)?
+                peer_send(ACCOUNT_PEER_OK)?
+            }
+            "delayed-start" => peer_send(r#"{"method":"thread/status/changed","params":{"threadId":"synthetic-forbidden"}}"#)?
+            "missing-workspace" => peer_send(r#"{"id":2,"error":{"code":-32603,"message":"selected workspace missing from routing discovery"}}"#)?
+            "workspace-failure" => peer_send(r#"{"id":2,"error":{"code":-32603,"message":"workspace routing discovery failed"}}"#)?
+            "policy" => peer_send(r#"{"id":2,"error":{"code":-32600,"message":"fixture","data":{"reason":"governmentWorkspaceRequired","action":"relogin"}}}"#)?
+            "recovery" => peer_send(r#"{"method":"modelProvider/authRecoveryStarted","params":{}}"#)?
+            "signed-out" => peer_send(r#"{"id":2,"result":{"account":null,"requiresOpenaiAuth":true}}"#)?
+            "api-key" => peer_send(r#"{"id":2,"result":{"account":{"type":"apiKey"},"requiresOpenaiAuth":false}}"#)?
+            "workspace-timeout" => peer_send(r#"{"id":2,"error":{"code":-32603,"message":"workspace routing discovery timed out"}}"#)?
+            "workspace-denied" => peer_send(r#"{"id":2,"error":{"code":-32603,"message":"workspace routing discovery unauthorized (401)"}}"#)?
+            "error" => peer_send(r#"{"id":2,"error":{"code":-32603,"message":"Synthetic sensitive-fixture@example.invalid token synthetic-private-token /Users/synthetic/private-account"}}"#)?
+            "retry" => peer_send(r#"{"id":2,"error":{"code":-32001,"message":"Synthetic busy; retry account/read"}}"#)?
+            "wrong-id" => peer_send(ACCOUNT_PEER_OK.replace("\"id\":2","\"id\":99"))?
+            "malformed" => peer_send("{synthetic malformed")?
+            "tool" => peer_send(r#"{"id":900,"method":"item/tool/call","params":{"tool":"synthetic_forbidden","arguments":{}}}"#)?
+            "unexpected-thread" => peer_send(r#"{"id":3,"result":{"thread":{"id":"synthetic-forbidden-thread"}}}"#)?
+            _ => {
+                peer_send(ACCOUNT_PEER_OK)?
+                if scenario == "trailing-tool" { peer_send(r#"{"id":901,"method":"item/tool/call","params":{}}"#)? }
+                if scenario == "changed" { peer_send(r#"{"method":"account/updated","params":{"authMode":"apiKey"}}"#)? }
+                if scenario == "partial" { std.sys.Stdio.write_out(b"{\"id\":")? }
+                if scenario == "duplicate" { peer_send(ACCOUNT_PEER_OK)? }
+                if scenario == "hang" { std.sys.Clock.sleep(std.time.millis(2000)) }
+                if scenario == "utf8" { std.sys.Stdio.write_out([255u8,10u8])? }
+                if scenario == "split-late" {
+                    std.sys.Stdio.write_out(b"{\"method\":\"account/")?
+                    std.sys.Clock.sleep(std.time.millis(25))
+                    std.sys.Stdio.write_out(b"updated\",\"params\":{\"authMode\":\"chatgpt\",\"reason\":\"login\"}}\n")?
+                }
+            }
+        }
+        account_peer_eof(if scenario == "bad-exit" { 5u8 } else { 0u8 })?
+    } catch { std.sys.IoError { .. } => 3u8, std.Malformed { .. } => 2u8 }
+}

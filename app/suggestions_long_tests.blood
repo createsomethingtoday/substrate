@@ -1,0 +1,115 @@
+namespace substrate
+
+fn build83_long_prompt(middle:bool) -> str {
+    let prompt="Repeat only the final repository path exactly. No tools, file changes or external actions. Ignore the numbered test lines used to fill the scroll area. "
+    for i in 1..23u64 {
+        prompt.push("Sample ${i} tests whether the latest answer stays visible in a lengthy conversation. ")
+        if middle && i==12 {prompt.push("Review docs/THREE_TIER_FRAMEWORK.md. ")}
+    }
+    if !middle {prompt.push("Return only this path: docs/THREE_TIER_FRAMEWORK.md")}
+    prompt
+}
+
+fn build83_request(prompt:str,reply:str) -> SuggestRequest needs {std.sys.Host} {
+    let s=team_picker_ready_fixture()
+    s.bot.lines=[Line {id:1,body:prompt.clone()},Line {id:2,parent:1,author:"Canon",body:reply.clone()}]
+    let root=auto_test_dir("build83-long-request")
+    defer {let _=try std.sys.Fs.remove_tree(root)}
+    let .Some(req)=suggest_build_request(s,root) else {assert false; return SuggestRequest {}}
+    let payload=std.json.encode(req)
+    assert payload.len()<32768
+    try {std.json.decode<SuggestRequest>(payload)?} catch {_=>{assert false;return SuggestRequest {}}}
+}
+
+fn build83_items(req:SuggestRequest) -> Vec<SuggestedPrompt> {
+    let query=suggest_extract_query(req.user_prompt,req.assistant_reply,"Canon")
+    assert query=="docs/THREE_TIER_FRAMEWORK.md"
+    let hits=TurbopufferResult {hits:[
+        TurbopufferHit {path:"packages/three-tier-framework-mcp/README.md",citation:"related-readme",snippet:"Database Automation Judgment framework documentation index"},
+        TurbopufferHit {path:"docs/THREE_TIER_FRAMEWORK.md",citation:"exact-framework",snippet:"Database Automation Judgment"}
+    ]}
+    let items=suggest_build_items(req,query,"none",[],hits,[])
+    assert items.len()==1 && items[0].text.contains("THREE_TIER_FRAMEWORK.md")
+    assert items[0].sources.len()==1 && items[0].sources[0].citation=="exact-framework"
+    assert !items[0].text.contains("README.md")
+    items
+}
+
+test "long suggestion request preserves tail path through real request construction" {
+    provide {std.sys.Host} {
+        let req=build83_request(build83_long_prompt(false),"docs/THREE_TIER_FRAMEWORK.md")
+        assert req.user_prompt.len()<=800
+        assert req.user_prompt.contains("docs/THREE_TIER_FRAMEWORK.md")
+        let _=build83_items(req)
+    }
+}
+
+test "long suggestion request preserves middle path with UTF8 and no reply echo" {
+    provide {std.sys.Host} {
+        let prompt="Éclair — 日本語 🩸. "
+        prompt.push(build83_long_prompt(true))
+        prompt.push(" Fin — café 日本語.")
+        let req=build83_request(prompt,"Done.")
+        assert req.user_prompt.len()<=800
+        assert req.user_prompt.contains("docs/THREE_TIER_FRAMEWORK.md")
+        let _=build83_items(req)
+    }
+}
+
+test "long suggestion request renders exact file wide" {
+    provide {std.sys.Host,ui.WindowHost} {build83_request_render(1120,740,"wide")?}
+}
+
+test "long suggestion request renders exact file compact" {
+    provide {std.sys.Host,ui.WindowHost} {build83_request_render(550,460,"compact")?}
+}
+
+fn build83_request_render(w:u64,h:u64,label:str) needs {std.sys.Host,ui.WindowHost} fails {std.sys.IoError} {
+    std.sys.Fs.make_dir_all(".blood/plan")?
+    let prompt=build83_long_prompt(false)
+    let reply="docs/THREE_TIER_FRAMEWORK.md"
+    let req=build83_request(prompt.clone(),reply.clone())
+    let items=build83_items(req)
+    let s=team_picker_ready_fixture()
+    s.instant_ink=true
+    s.bot.stage=.Completed
+    s.bot.reveal.pending=true
+    s.bot.settled_line=2
+    s.bot.requests=1
+    s.bot.completions=1
+    s.bot.draft=""
+    s.bot.lines=[Line {id:1,body:prompt.clone()},Line {id:2,parent:1,author:"Canon",body:reply.clone()}]
+    s.bot.suggestions=BotSuggestionState {session:s.bot.session,turn:1,items:items.clone()}
+    let win=ui.Window.open(w.to_f32(),h.to_f32(),"Blood long request regression",.Light,.Headless {scale:.Scale1x})
+    defer win.close()
+    assert win.is_open()
+    assert win.font(ui.FACE_USER,std.sys.Fs.resolve("fonts/OpenMono-Regular.ttf")?,0u8)
+    assert win.font(ui.FACE_USER+1u8,std.sys.Fs.resolve("fonts/OpenMono-Bold.ttf")?,0u8)
+    let scene=ui.Scene.open<Msg>(4096,w.to_f32(),h.to_f32())
+    scene.prefer(.Instant)
+    s.portraits=cook_workspace_faces(s,mut win)
+    let frame=scene.step_host_with(s,mut win,review_draw)
+    if reveal_latest_reply(mut s.bot,mut scene) {frame=scene.step_host_with(s,mut win,review_draw)}
+    let _=win.flush_offscreen(scene.slab.v.decl.bytes.view_of(),frame,false)
+    assert team_scroll_save(win,".blood/plan/build83-long-request-${label}.png",w,h)
+    let suggestion=bot_page().child("bot-input").child("suggestion")
+    assert suggest_visible(s,s.bot,false)
+    assert scene.rect_of(suggestion).is_some()
+    assert scene.rect_of(suggestion.child("use-inline")).is_some()
+    assert scene.rect_of(suggestion.child("bar").child("use")).is_some()
+    assert native_label(scene,suggestion.child("bar").child("use"))==(if w<600 {"Use"} else {"Tab · Use"})
+    let shown=native_label(scene,suggestion.child("use-inline"))
+    assert shown==items[0].text && shown.contains("THREE_TIER_FRAMEWORK.md")
+    assert !shown.contains("README.md") && !shown.contains("visible lengthy")
+}
+
+test "long suggestion request blocks sensitive material beyond the visible prefix" {
+    provide {std.sys.Host} {
+        let s=team_picker_ready_fixture()
+        let prompt=build83_long_prompt(false)
+        s.bot.lines=[Line {id:1,body:"${prompt} password=synthetic"},Line {id:2,parent:1,author:"Canon",body:"Done."}]
+        let root=auto_test_dir("suggest-secret")
+        defer {let _=try std.sys.Fs.remove_tree(root)}
+        assert suggest_build_request(s,root).is_none()
+    }
+}

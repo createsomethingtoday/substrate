@@ -1,0 +1,100 @@
+namespace substrate
+
+fn parallel_fixture() -> State {
+    let s = fleet_picker_fixture()
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s,.Fleet(.Tab(4)),mut cmds)
+    on(mut s,.Fleet(.Continue),mut cmds)
+    bot_test_event(mut s,.Connect)
+    s.bot.stage = .Sending
+    s.bot.account_checked = true
+    s.bot.opened = true
+    s.bot.started = true
+    s.bot.acknowledged = true
+    s.bot.requests = 1
+    s.bot.lines = [Line {id:1,body:"Review the weekly notes."}]
+    s.bot.draft = "Main draft"
+    move s
+}
+
+fn parallel_act(mut s:State,act:SideAction) {
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s,.Aside(s.bot.session,s.aside.epoch,act.clone()),mut cmds)
+}
+
+test "parallel quick switch keyboard focus pending approvals and stale sends" {
+    for w in [550.0f32,910.0] {
+        let s = parallel_fixture()
+        let scene = ui.Scene.open<Msg>(4096,w,460.0)
+        frame(mut scene,s)
+        let root = ui.key("aside")
+        let open = bot_page().child("bot-title").child("aside")
+        assert click(mut scene,mut s,open) && s.aside.shown
+        let check = root.child("buttons").child("check")
+        assert scene.focused() == check
+        assert click(mut scene,mut s,check) && s.aside.chat.stage == .Connecting
+        let stale = s.aside.epoch
+        s.aside.chat.stage = .Ready
+        s.aside.chat.opened = true
+        s.aside.chat.account_checked = true
+        s.aside.focus = true
+        scene.invalidate()
+        frame(mut scene,s)
+        event(mut scene,mut s,.Tick {now_ns:1000000})
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s,.Pulse,mut cmds)
+        assert click(mut scene,mut s,root.child("draft"))
+        event(mut scene,mut s,.Commit {text:"Side draft"})
+        assert s.aside.chat.draft == "Side draft" && s.bot.draft == "Main draft"
+        parallel_act(mut s,.Send(s.aside.chat.revision-1))
+        assert s.aside.chat.stage == .Ready
+        event(mut scene,mut s,.Key {key:.Enter})
+        assert s.aside.chat.stage == .Queued
+        assert click(mut scene,mut s,root.child("buttons").child("stop"))
+        assert s.aside.chat.stage == .Ready && s.aside.chat.draft == "Side draft"
+        event(mut scene,mut s,.Key {key:.Escape})
+        assert !s.aside.shown && scene.focused() == open && s.bot.stage == .Sending
+        event(mut scene,mut s,.Key {key:.Char(106u32),mods:ui.Mods {cmd:true}})
+        assert s.aside.shown && scene.focused() == root.child("draft")
+        s.bot.read_request = "pending"
+        bot_test_event(mut s,.ReadDecision("pending",true))
+        assert s.bot.read_choice.is_none()
+        s.bot.read_request = ""
+        assert click(mut scene,mut s,root.child("buttons").child("clear"))
+        assert s.aside.confirm && scene.focused() == root.child("buttons").child("keep")
+        assert click(mut scene,mut s,root.child("buttons").child("discard"))
+        assert !s.aside.exists && !s.aside.shown && s.bot.stage == .Sending
+        parallel_act(mut s,.Show)
+        on(mut s,.Aside(s.bot.session,stale,.Check),mut cmds)
+        assert s.aside.chat.stage == .Closed && s.aside.chat.draft.is_empty()
+        assert s.bot.draft == "Main draft" && s.bot.requests == 1
+    }
+}
+
+test "parallel quick offscreen busy review input answer and confirmation" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let s = parallel_fixture()
+        assert capture(s,"plan/cook-parallel-busy",550,460)
+        parallel_act(mut s,.Show)
+        assert capture(s,"plan/cook-parallel-review",550,460)
+        parallel_act(mut s,.Check)
+        s.aside.chat.stage = .Checked
+        s.aside.chat.account_checked = true
+        assert capture(s,"plan/cook-parallel-check",550,460)
+        s.aside.chat.stage = .Ready
+        s.aside.chat.opened = true
+        parallel_act(mut s,.Draft("What is a release candidate?"))
+        assert capture(s,"plan/cook-parallel-input",550,460)
+        s.aside.chat.stage = .Completed
+        s.aside.chat.requests = 1
+        s.aside.chat.completions = 1
+        s.aside.chat.first_text_ms = .Some(421)
+        s.aside.chat.lines = [Line {id:1,body:s.aside.chat.draft.clone()},Line {id:2,author:"Codex",body:"A **release candidate** is a build the team considers ready to ship if it passes final checks."}]
+        s.aside.chat.draft = ""
+        s.bot.read_request = "fixture"
+        assert capture(s,"plan/cook-parallel-answer",910,600)
+        parallel_act(mut s,.Clear)
+        assert capture(s,"plan/cook-parallel-clear",550,460)
+    }
+}

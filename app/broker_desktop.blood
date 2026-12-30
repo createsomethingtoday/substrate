@@ -1,0 +1,195 @@
+namespace substrate
+
+@derive(Copy,Eq)
+enum HostedAction {Login,Status,Connect,Recover,Renew,Verify,Approve,Cancel,List,Detail}
+
+@derive(std.Json)
+struct HostedData {ids:Vec<str> = [],labels:Vec<str> = [],text:str=""}
+@derive(std.Json)
+struct BrokerResult {status:str,url:str="",workspace:str="",bot:str="",decision:str="",revision:u64=0,data:HostedData=HostedData {}}
+
+const BROKER_PATH:str = "/Library/Application Support/Substrate Blood/broker12"
+const BROKER_SHA:str = "d1a7f8d988f24aa02faaae2919a48a2232e1d62682d9e9b3f769e13112f27f5e"
+
+fn hosted_name(op:HostedAction) -> str {
+    match op {.Login=>"identity",.List=>"list",.Detail=>"detail",.Status=>"status",.Connect=>"connect",.Recover=>"recover",.Renew=>"renew",.Verify=>"verify",.Approve=>"approve",.Cancel=>"cancel"}
+}
+
+fn hosted_id(value:str) -> bool {
+    if value.is_empty() || value.len()>128 {return false}
+    for c in value.chars() {
+        if !((c>=48 && c<=57) || (c>=65 && c<=90) || (c>=97 && c<=122) || c==45 || c==95 || c==46) {return false}
+    }
+    true
+}
+
+fn hosted_url(url:str,provider:str) -> bool {
+    let base = if provider == "slack" {"https://slack.com/oauth/v2/authorize?client_id="} else {"https://api.notion.com/v1/oauth/authorize?client_id="}
+    let end = if provider == "slack" {"&response_type=code&scope=channels%3Aread%2Cchannels%3Ahistory"} else {"&response_type=code&owner=user"}
+    let path = "&redirect_uri=https%3A%2F%2Fsubstrate-auth.createsomething.space%2Fcallback%2F${provider}&state="
+    if !url.starts_with(base) || !url.ends_with(end) || url.len() <= base.len()+end.len() {return false}
+    let split = try {url[base.len()..url.len()-end.len()].split_once(path)?} catch {_ => return false}
+    hosted_id(split.before) && sub_digest(split.after)
+}
+
+fn broker_decode(raw:str,provider:str,action:str) -> Option<BrokerResult> {
+    if (provider != "slack" && provider != "notion") || raw.len() > 16000 {return .None}
+    let r = try {std.json.decode<BrokerResult>(raw)?} catch {_ => return .None}
+    if !hosted_data_valid(r,provider,action) || std.json.encode(r) != raw {return .None}
+    if r.status == "authorize" {
+        if (action != "connect" && action != "recover") || !hosted_url(r.url,provider) {return .None}
+    } else if !r.url.is_empty() {return .None}
+    let review = r.status == "review"
+    if review || r.status == "quarantine" || r.status == "expired" {
+        if !sub_digest(r.decision) {return .None}
+    } else if !r.decision.is_empty() {return .None}
+    if review || r.status == "renew_required" || r.status == "connected" || (r.status == "uncertain" && r.revision != 0) {
+        if r.revision == 0 || !hosted_id(r.bot) || !hosted_id(r.workspace) {return .None}
+    } else if !r.bot.is_empty() || !r.workspace.is_empty() || r.revision != 0 {return .None}
+    for status in ["read_failed","renew_required","authorize","review","quarantine","expired","connected","uncertain","idle","busy","invalid_request","access_denied","cancelled","action_blocked","vault_unavailable","invalid_vault","vault_conflict","verification_failed","unavailable"] {
+        if r.status == status {return .Some(r.clone())}
+    }
+    .None
+}
+
+fn hosted_allowed(r:BrokerResult,op:HostedAction) -> bool {
+    match op {
+        .Login => r.status=="identity_cancelled" || r.status=="signed_out" || r.status=="access_denied" || r.status=="identity_failed" || r.status=="identity_storage"
+        .Status => true
+        .Connect => r.status == "idle" || (r.status == "uncertain" && r.revision == 0)
+        .Recover => r.status == "connected" || (r.status == "uncertain" && r.revision > 0)
+        .List => r.status == "connected"
+        .Detail => r.status == "connected"
+        .Renew => r.status == "connected" || r.status == "renew_required"
+        .Verify => r.status == "quarantine"
+        .Approve => r.status == "review"
+        .Cancel => r.status == "review" || r.status == "expired" || r.status == "quarantine"
+    }
+}
+
+fn hosted_action(mut s:State,key:str,op:HostedAction,version:u64) {
+    if (key != "slack" && key != "notion") || version != s.rotation_generation {return}
+    let owner = s.fleet[s.desk.active].id
+    let a = s.memory.access
+    let slot = grant_slot(a,key)
+    if op != .Status && (a.provider != key || a.owner != owner || a.pending_slot != slot || !hosted_allowed(a.hosted,op)) {return}
+    if op == .List || op == .Detail {
+        if op == .Detail && !preview_member(a,a.selected) {return}
+        s.memory.channels = "";s.memory.status = "";s.memory.share = false;s.memory.detail = false
+        s.memory.verified = "";s.memory.access.note = ""
+        if op == .List {s.memory.access.choices.clear();s.memory.access.selected = ""}
+        s.rotation_generation += 1
+        s.memory.access.pending = .Some(.Hosted(op,s.rotation_generation))
+        return
+    }
+    let ticket = if op == .Approve || op == .Cancel {a.hosted.decision.clone()} else {""}
+    grant_reset_snapshot(mut s.memory)
+    s.rotation_generation += 1
+    s.memory.access.owner = owner.clone()
+    s.memory.access.provider = key.clone()
+    s.memory.access.pending_slot = slot
+    s.memory.access.snapshot_slot = slot
+    s.memory.snapshot_provider = key.clone()
+    s.memory.access.removing = false
+    s.memory.access.note = ""
+    s.memory.access.hosted.decision = ticket.clone()
+    s.memory.access.pending = .Some(.Hosted(op,s.rotation_generation))
+}
+
+fn broker_pinned(path:str) -> bool needs {std.sys.Fs,std.os.Libc} {
+    if !mcp_source_safe(path,false) {return false}
+    let bytes = try {std.sys.Fs.read_regular_bounded_nofollow(path,4194304)?} catch {_ => return false}
+    std.enc.hex_str_in(std.crypto.sha256(bytes.view_of()),.Lower) == BROKER_SHA
+}
+
+fn hosted_session() -> Option<str> needs {FleetKeychain,std.Unsafe} {
+    let bytes:Vec<u8> = []
+    for i in 0..16384 {bytes.push(0u8)}
+    let n = vault_native_read(std.bytes.of_str(ID_SERVICE),std.bytes.of_str(ID_AUDIENCE),mut bytes.items.slice_mut(0,bytes.len()))
+    if n <= 0 || n > 8192 {return .None}
+    try {.Some(std.text.from_utf8(bytes.slice(0,n.to_u64()))?)} catch {_ => .None}
+}
+
+fn hosted_step(mut pool:Vec<SlackProbe>,mut s:State,op:HostedAction) -> bool needs {std.sys.Process,std.sys.Clock,std.sys.Fs,std.os.Libc,FleetKeychain,std.Unsafe} {
+    let a = s.memory.access
+    let action = hosted_name(op)
+    if pool.is_empty() {
+        if !broker_pinned(BROKER_PATH) {
+            s.memory.access.hosted = BrokerResult {status:"setup"}
+            return false
+        }
+        let .Some(token) = hosted_session() else {
+            s.memory.access.hosted = BrokerResult {status:"signed_out"}
+            return false
+        }
+        let proof = if op == .List || op == .Detail {"${hosted_binding(a)}:${a.selected}"} else {a.hosted.decision.clone()}
+        if !broker_start(mut pool,BROKER_PATH,a.owner,a.provider,a.pending_slot,action,token,proof) {
+            s.memory.access.hosted = BrokerResult {status:"unavailable"}
+            return false
+        }
+        pool[0].detail_id = a.selected.clone()
+        return true
+    }
+    let .Some(result) = broker_poll(mut pool[0],action) else {return true}
+    if (op == .List || op == .Detail) && result.status == "connected" {
+        hosted_snapshot(mut s,result,op)
+    } else {
+        grant_reset_snapshot(mut s.memory)
+        s.memory.access.hosted = move result
+    }
+    false
+}
+
+fn hosted_label(r:BrokerResult) -> str {
+    match r.status {
+        "review" => "Approve workspace ${r.workspace} and bot ${r.bot} for this slot?"
+        "connected" => "Authorized · ${r.workspace} · ${r.bot} · Managed"
+        "read_failed" => "Read failed. Refresh the account before trying again."
+        "renew_required" => "Access expires soon. Renew before reading."
+        "quarantine" => "Identity check interrupted. Verify before approving."
+        "expired" => "Review expired. Discard it before signing in again."
+        "idle" => "No managed account for this slot."
+        "uncertain" => "Authorization interrupted. Sign in again."
+        "setup" => "Managed sign-in needs the verified Substrate host. Manual tokens still work."
+        "identity_ready" => "Signed in for 15 minutes. Refresh to check this managed account."
+        "identity_storage" => "Couldn’t save the session. Check Keychain access and try again."
+        "identity_failed" => "Sign-in failed. Check your credentials and connection."
+        "signed_out" => "One 15-minute Identity session covers all managed connectors on this Mac."
+        "identity_cancelled" => "Sign-in cancelled. Your saved session hasn’t changed."
+        "access_denied" => "Check your Substrate session and bot permissions."
+        "busy" => "Another sign-in is running. Check again shortly."
+        "cancelled" => "Sign-in cancelled."
+        "" => ""
+        _ => "Couldn’t confirm the account. Check its status before trying again."
+    }
+}
+
+fn hosted_view(s:State,mut v:ui.View<Msg>,owner:str,key:str,caption:ui.StyleId,action:ui.StyleId,primary:ui.StyleId) {
+    let a = s.memory.access
+    let r = if a.provider == key {a.hosted.clone()} else {BrokerResult {status:""}}
+    if !r.status.is_empty() {v.text_box("managed-note",hosted_label(r),.Fill,.Hug,caption)}
+    if r.status == "connected" {
+        v.button_styled("managed-list",if key == "slack" {"List public channels"} else {"List shared pages"},primary,.Fleet(.Memory(owner.clone(),.Grant(key.clone(),.Hosted(.List,s.rotation_generation)))))
+    }
+    v.row("managed",ui.Box {gap:5.0}) {mut v =>
+        for op in [HostedAction.Login,.Status,.Connect,.Approve,.Verify,.Cancel,.Renew,.Recover] {
+            if !hosted_allowed(r,op) {continue}
+            if op == .Status && (r.status == "review" || r.status == "quarantine") {continue}
+            let label = match op {
+                .Login => "Sign in to Identity"
+                .List => "List"
+                .Detail => "Preview"
+                .Status => if r.status.is_empty() {"Managed account…"} else {"Refresh"}
+                .Connect => "Sign in"
+                .Approve => "Approve"
+                .Verify => "Verify"
+                .Cancel => "Discard"
+                .Renew => "Renew"
+                .Recover => "Recover"
+            }
+            let style = if op == .Login || op == .Approve || op == .Connect || op == .Verify {primary} else {action}
+            v.button_styled(hosted_name(op),label,style,.Fleet(.Memory(owner.clone(),.Grant(key.clone(),.Hosted(op,s.rotation_generation)))))
+            v.describe(0u8,if op==.Login {"Sign in to Identity for all managed connectors on this Mac"} else {"${label} · ${grant_name(key)} · slot ${grant_slot(a,key)}"})
+        }
+    }
+}

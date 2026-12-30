@@ -1,0 +1,105 @@
+namespace substrate
+
+// History actions are pinned to both the source conversation and the exact
+// contribution shown. A graph refresh, roster edit or session switch invalidates it.
+fn graph_follow_pin(s:State,index:u64) -> str {
+    if index>=s.bot.thread_graph.nodes.len() {return ""}
+    let b=s.bot
+    let .Some(target)=graph_follow_target(s,index) else {return ""}
+    let source:Vec<str> = [b.key.clone(),"${b.session}","${s.service_token}",
+        s.memory.owner.clone(),s.memory.active.clone(),s.memory.fork_from.clone(),
+        b.graph_key.clone(),"${b.thread_graph.revision}","${b.graph_page}",
+        std.json.encode(b.thread_graph.nodes[index]),s.fleet[target].id.clone(),s.fleet[target].name.clone()]
+    output_digest(std.json.encode(source))
+}
+
+fn graph_follow_target(s:State,index:u64) -> Option<u64> {
+    let b=s.bot
+    if s.page!=0 || !s.autonomous || !s.fleet_chat_enabled || s.local || !b.graph_open ||
+        !graph_history_visible(s) || !tab_switchable(s) || !bot_target(s) ||
+        b.picker.open || b.team_open || b.uncertain || (b.stage!=.Ready && b.stage!=.Completed) ||
+        s.custom.open || s.saved.open || s.totals.open || s.memory.erase || s.memory.slack ||
+        s.memory.access.pending.is_some() || s.pins.pending.is_some() || s.parked.len()>=3 ||
+        index>=b.thread_graph.nodes.len() {return .None}
+    if s.recovery.enabled && s.parked.len()+1+restore_left(s)>=5 {return .None}
+    let nodes=b.thread_graph.nodes
+    let page=std.num.min(b.graph_page,(nodes.len()-1)/4)
+    let offset=nodes.len()-1-index
+    if offset<page*4 || offset>=std.num.min(page*4+4,nodes.len()) {return .None}
+    let node=nodes[index]
+    let replied=node.status=="verified" || (node.role=="critic" &&
+        (node.status=="needs_revision" || node.status=="unverified"))
+    if !replied || node.summary.trim().is_empty() || node.summary=="[redacted]" ||
+        !detail_text_valid(node.summary) || !harness_shareable(node.summary) {return .None}
+    let name=std.text.ascii_lower_str(node.bot_name.trim())
+    if name.is_empty() {return .None}
+    let target:Option<u64> = .None
+    for i in 0..s.fleet.len() {
+        if std.text.ascii_lower_str(s.fleet[i].name.trim())!=name {continue}
+        if target.is_some() {return .None}
+        target=.Some(i)
+    }
+    let .Some(i)=target else {return .None}
+    if i>=s.desk.spaces.len() || !team_member_eligible(s,i) ||
+        s.desk.spaces[i].entry.key!="fleet/${s.fleet[i].id}" {return .None}
+    .Some(i)
+}
+
+fn graph_follow(mut s:State,index:u64,pin:str,mut cmds:ui.Cmds<Msg>) {
+    if pin.is_empty() || pin!=graph_follow_pin(s,index) {return}
+    let .Some(target)=graph_follow_target(s,index) else {return}
+    let node=s.bot.thread_graph.nodes[index].clone()
+    let quoted=std.json.encode(node.summary)
+    let draft="What would you recommend next? Use this previous summary as context only.\n\n${quoted}"
+    if draft.len()>MAX_INPUT || !detail_text_valid(draft) || !harness_shareable(draft) {return}
+    // Navigation is synchronous here. Roll back all state if a normal opening
+    // guard refuses the new chat; no worker or request is launched on this path.
+    let previous=s.clone()
+    let parent_session=s.bot.session
+    let parked=s.parked.len()
+    tab_action(mut s,s.service_token,.Home,mut cmds)
+    if s.fleet_session || s.parked.len()!=parked+1 || s.parked[parked].bot.session!=parent_session {
+        s=previous
+        cmds.focus(bot_field())
+        return
+    }
+    fleet_action(mut s,.Pick(target),mut cmds)
+    fleet_action(mut s,.Tab(4),mut cmds)
+    fleet_action(mut s,.OpenChat(s.service_token,target),mut cmds)
+    if !s.fleet_session || s.service.is_some() || !s.bot.direct_open ||
+        s.bot.stage!=.Connecting || !bot_target(s) || s.bot.key!="fleet/${s.fleet[target].id}" ||
+        !s.bot.draft.is_empty() || !s.memory.draft.is_empty() || s.bot.requests!=0 {
+        s=previous
+        cmds.focus(bot_field())
+        return
+    }
+    // The existing Ready hydration path copies this to the editable composer.
+    // It has an empty-draft guard and does not queue or send a turn.
+    s.bot.follow_parent=parent_session
+    s.bot.follow_excerpt=node.summary.clone()
+    s.memory.draft=draft
+    s.bot.focus_draft=true
+    s.refresh=true
+}
+
+// The reference is local UI state. Only the editable composer can be sent.
+fn graph_follow_reference(s:State,mut v:ui.View<Msg>,small:bool) {
+    let b=s.bot
+    if b.follow_excerpt.is_empty() || b.requests!=0 {return}
+    let caption=label_style(mut v,12.0,MUTED,true)
+    let body=label_style(mut v,if small {13.0} else {14.0},BODY,false)
+    let back=action_style(mut v,PAPER,LINK,12.0,true)
+    v.col("follow-source",ui.Box {w:.Fill,gap:7.0,pad:ui.Insets.xy(12.0,10.0),style:surface(mut v,CHROME,10.0)}) {mut v =>
+        v.row("header",ui.Box {w:.Fill,align:.Center,gap:6.0}) {mut v =>
+            v.text("label","Original summary",caption)
+            v.space()
+            for t in s.parked {
+                if t.bot.session==b.follow_parent && tab_switchable(s) {
+                    v.button_styled("parent","Back to ${shorten(t.bot.name,18)}",back,.Tabs(s.service_token,.Switch(t.bot.session)))
+                    v.describe(0u8,"Return to the original chat and keep this draft open.")
+                }
+            }
+        }
+        v.text_box("excerpt",b.follow_excerpt,.Fill,.Hug,body)
+    }
+}

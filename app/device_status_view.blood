@@ -1,0 +1,36 @@
+namespace substrate
+
+fn device_status_view(s:State,mut v:ui.View<Msg>) {
+    if !s.memory.host || s.memory.ctx_only {return}
+    let status = s.device_status
+    let compact = v.width()<790.0 || v.height()<600.0
+    let title = label_style(mut v,if compact {13.0} else {14.0},INK,true)
+    let body = label_style(mut v,13.0,BODY,false)
+    let quiet = label_style(mut v,12.5,MUTED,false)
+    let action = action_style(mut v,PAPER,LINK,13.0,true)
+    v.col("device-status",ui.Box {w:.Fill,gap:if compact {7.0} else {10.0},
+        pad:ui.Insets.xy(12.0,10.0),style:surface(mut v,CHROME,9.0)}) {mut v =>
+        v.row("header",ui.Box {align:.Center,gap:8.0}) {mut v =>
+            v.text("title","Mac permissions",title)
+            v.space()
+            v.button_styled("refresh",if status.checked {"Recheck"} else {"Check access"},action,.Fleet(.RefreshDevice))
+            v.describe(0u8,"Check Screen Recording and Accessibility without changing settings.")
+        }
+        for item in [("screen","Screen Recording",status.capture),("pointer","Accessibility",status.pointer)] {
+            let (key,name,allowed) = item
+            let label = if !status.checked {"Not checked"} else if allowed {"Available"} else {"Unavailable"}
+            let color = if !status.checked {MUTED} else if allowed {0x11654c} else {ALERT}
+            v.row(key,ui.Box {align:.Center,gap:8.0}) {mut v =>
+                v.text("name",name,body)
+                v.space()
+                v.text("status",label,label_style(mut v,12.5,color,true))
+            }
+        }
+        if !status.checked {
+            v.text_box("note","Checking permissions won’t capture your screen or move the pointer.",.Fill,.Hug,quiet)
+        } else if !status.capture || !status.pointer {
+            let need = if !status.capture {"Pointer previews also need Screen Recording."} else {"Pointer actions need Accessibility."}
+            v.text_box("note","${need} Review Substrate Blood in System Settings → Privacy & Security, then recheck.",.Fill,.Hug,quiet)
+        }
+    }
+}

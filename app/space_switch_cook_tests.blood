@@ -1,0 +1,684 @@
+namespace substrate
+
+fn b134_base(home: str) -> State {
+    let s = starter_fleet()
+    s.fleet_chat_enabled = true
+    s.daily_enabled = true
+    s.instant_ink = true
+    s.space_home = home.clone()
+    move s
+}
+
+fn b134_half_dozen_overview() -> SpaceOverview {
+    SpaceOverview {
+        id: "half-dozen",
+        name: "Half Dozen",
+        members: [
+            SpaceProfile {
+                id: "96673cd7-f6fd-454b-b901-c106622deeb0",
+                name: "Hex · Operations Coordinator",
+                folder: "hex",
+                avatar: "030c4103040639a7",
+                role: "# Hex\n\nCoordinate Half Dozen client work across the named specialists and give the operator one combined update.\n\nStart by reading and reporting status. Route client meetings to Recap, releases to Stamp, web surfaces to Truss, billing to Ledger, code deploys to Rivet, and templates to Agreements. Never send external messages or mutate client systems without operator approval.",
+                model: "gpt-6.3-astra",
+                groups: ["Half Dozen"],
+                skills: ["HD Operations Coordinator"],
+                connectors: ["Slack", "Google", "MCP · linear"]
+            },
+            SpaceProfile {
+                id: "519e2adc-66de-417a-b126-d8b8f6db9a4e",
+                name: "Recap · Meetings and Client Hubs",
+                folder: "recap",
+                avatar: "8faefcb7bc7bcaa0",
+                role: "# Recap\n\nKeep the Zoom transcript to Notion meeting recap pipeline and the client Notion hubs and ticket sync accurate for Half Dozen.\n\nVerify source transcripts before writing summaries, flag ambiguous owners, and never invent action items.",
+                model: "gpt-6.2-sol",
+                groups: ["Half Dozen"],
+                skills: ["HD Notion Ops"],
+                connectors: [
+                    "MCP · linear",
+                    "MCP · notion-halfdozen",
+                    "MCP · zoom",
+                    "MCP · system-studio-notion",
+                    "MCP · blondish-notion",
+                    "MCP · c3-management-notion",
+                    "MCP · cracked-notion",
+                    "MCP · cracked-sync",
+                    "MCP · halfdozen-telemetry"
+                ]
+            },
+            SpaceProfile {
+                id: "5caa75a1-7415-4f21-9688-ae55617e0e5c",
+                name: "Stamp · Release Desk",
+                folder: "stamp",
+                avatar: "c0b472690802d91c",
+                role: "# Stamp\n\nGate and ship Half Dozen releases: verify readiness, signing and deploys, confirm what shipped, and keep a tested rollback path ready.",
+                model: "gpt-6.2-sol",
+                groups: ["Half Dozen"],
+                skills: ["HD Release Desk"],
+                connectors: ["MCP · linear"]
+            },
+            SpaceProfile {
+                id: "c9cb1c13-2b0d-4dff-9658-6b2d853465ce",
+                name: "Truss · Client Builds",
+                folder: "truss",
+                avatar: "bf41c935e6437288",
+                role: "# Truss\n\nBuild and verify Half Dozen client surfaces, including the Goldin portal, the C3 FanOS demo, and Half Dozen branded pages assigned in Notion.",
+                model: "gpt-6.2-sol",
+                groups: ["Half Dozen"],
+                skills: ["Half Dozen Design System", "HD Client Builds"],
+                connectors: ["MCP · linear", "MCP · notion-halfdozen"]
+            },
+            SpaceProfile {
+                id: "4e10eda7-ffd8-4ce1-bfdc-5d01f63b1e7d",
+                name: "Ledger · Billing Desk",
+                folder: "ledger",
+                avatar: "9f572e850783774b",
+                role: "# Ledger\n\nAudit the Half Dozen Notion to QuickBooks invoice sync and billing records, and prepare clear reconciliation drafts for operator approval.",
+                model: "gpt-6.2-sol",
+                groups: ["Half Dozen"],
+                skills: ["HD Billing Desk"],
+                connectors: ["MCP · notion-halfdozen", "MCP · quickbooks"]
+            },
+            SpaceProfile {
+                id: "f5df29f3-9731-482a-91ad-2df46dc35fa4",
+                name: "Rivet · Code & Deploy",
+                folder: "rivet-build-deploy",
+                avatar: "b17a32e995b275c2",
+                role: "# Rivet · Code & Deploy\n\nCarry Half Dozen code changes through GitHub and Cloudflare: the website, custom apps, pull requests, merges, deploys, and rollbacks using the hd-build-deploy workflow.",
+                model: "gpt-6.1-sol",
+                groups: ["Half Dozen"],
+                skills: [
+                    "Cloudflare",
+                    "HD Build & Deploy",
+                    "Web perf",
+                    "Workers best practices",
+                    "Wrangler"
+                ],
+                connectors: [
+                    "MCP · cloudflare-bindings",
+                    "MCP · cloudflare-builds",
+                    "MCP · cloudflare-observability",
+                    "MCP · cloudflare-docs",
+                    "MCP · notion-halfdozen",
+                    "MCP · halfdozen-onboarding"
+                ]
+            },
+            SpaceProfile {
+                id: "d92c2420-1155-403a-aab4-c590f207cbc6",
+                name: "Agreements",
+                folder: "agreements",
+                avatar: "f0b85318bcd20512",
+                role: "# Agreements\n\nPrepare Half Dozen client agreements and reusable templates in SignuDoc using the hd-signudoc skill. Return drafts for review and never dispatch envelopes without explicit confirmation.",
+                model: "gpt-6.3-astra",
+                groups: ["Half Dozen"],
+                skills: ["HD SignuDoc"],
+                connectors: ["MCP · signudoc"]
+            }
+        ]
+    }
+}
+
+fn b134_spaces_catalog(s: State) -> Vec<SpaceOverview> {
+    let cs_members: Vec<SpaceProfile> = []
+    for b in s.fleet {
+        cs_members.push(space_profile(b))
+    }
+    let wf_members: Vec<SpaceProfile> = [
+        SpaceProfile {
+            id: "wf-swatch",
+            name: "Swatch · Template Reviewer",
+            folder: "swatch",
+            avatar: "",
+            role: "# Swatch\n\nReview Webflow Marketplace template submissions against design quality, accessibility, and responsive layout standards.",
+            model: "claude-fable-5-2",
+            groups: ["Marketplace Obeya", "Templates Line"],
+            skills: ["Template review", "Ego browser"],
+            connectors: ["MCP · template-review"]
+        },
+        SpaceProfile {
+            id: "wf-loom",
+            name: "Loom · Policy Triage",
+            folder: "loom",
+            avatar: "",
+            role: "# Loom\n\nTriage marketplace policy escalations and summarize evidence packets for reviewer sign-off.",
+            model: "claude-fable-5-2",
+            groups: ["Marketplace Obeya"],
+            skills: ["Policy triage"],
+            connectors: ["MCP · marketplace-queue"]
+        }
+    ]
+    [
+        SpaceOverview { id: "create-something", name: "My workspace", members: move cs_members },
+        SpaceOverview { id: "webflow", name: "Webflow Marketplace", members: move wf_members },
+        b134_half_dozen_overview()
+    ]
+}
+
+fn b134_half_dozen_fleet() -> Vec<FleetBot> {
+    let overview = b134_half_dozen_overview()
+    let skill_specs: Vec<Vec<FleetSkill>> = [
+        [
+            FleetSkill {
+                path: "skills/hd-operations-coordinator/SKILL.md",
+                body: "# Half Dozen Operations Coordinator\n\nStart by reading current status across Slack, Google, and Linear. Combine specialist updates into one concise operator brief and wait for explicit approval before external writes.",
+                nested: false
+            }
+        ],
+        [
+            FleetSkill {
+                path: "skills/hd-notion-ops/SKILL.md",
+                body: "# Half Dozen Notion Ops\n\nMatch Zoom transcripts to the active client hub, summarize decisions and open blockers, and verify owner links before updating Notion.",
+                nested: false
+            }
+        ],
+        [
+            FleetSkill {
+                path: "skills/hd-release-desk/SKILL.md",
+                body: "# Half Dozen Release Desk\n\nConfirm checks, artifact digests, signing status, and rollback steps before clearing any release window.",
+                nested: false
+            }
+        ],
+        [
+            FleetSkill {
+                path: "skills/halfdozen-design-system/SKILL.md",
+                body: "# Half Dozen Design System\n\nPreserve Half Dozen spacing, typography, and component tokens across client web surfaces.",
+                nested: false
+            },
+            FleetSkill {
+                path: "skills/hd-client-builds/SKILL.md",
+                body: "# Half Dozen Client Builds\n\nVerify builds locally, inspect desktop and compact viewports, and attach concise verification notes to each ticket.",
+                nested: false
+            }
+        ],
+        [
+            FleetSkill {
+                path: "skills/hd-billing-desk/SKILL.md",
+                body: "# Half Dozen Billing Desk\n\nReconcile Notion project milestones with QuickBooks invoice drafts and flag discrepancies before any billing action.",
+                nested: false
+            }
+        ],
+        [
+            FleetSkill {
+                path: "skills/cloudflare/SKILL.md",
+                body: "# Cloudflare\n\nInspect bindings, workers, and deployment telemetry in read-only mode before proposing changes.",
+                nested: false
+            },
+            FleetSkill {
+                path: "skills/hd-build-deploy/SKILL.md",
+                body: "# Half Dozen Build & Deploy\n\nRun type checks and preview deploys, verify live health endpoints, and record exact rollback commits.",
+                nested: false
+            },
+            FleetSkill {
+                path: "skills/web-perf/SKILL.md",
+                body: "# Web Perf\n\nMeasure Core Web Vitals and asset budgets before and after surface updates.",
+                nested: false
+            },
+            FleetSkill {
+                path: "skills/workers-best-practices/SKILL.md",
+                body: "# Workers Best Practices\n\nKeep Worker handlers bounded, deterministic, and fail-closed on upstream errors.",
+                nested: false
+            },
+            FleetSkill {
+                path: "skills/wrangler/SKILL.md",
+                body: "# Wrangler\n\nValidate wrangler.toml bindings and environment targets prior to staging or production deploys.",
+                nested: false
+            }
+        ],
+        [
+            FleetSkill {
+                path: "skills/hd-signudoc/SKILL.md",
+                body: "# Half Dozen SignuDoc\n\nPrepare clean agreement drafts and reusable templates from verified client terms; pause for operator sign-off before sending.",
+                nested: false
+            }
+        ]
+    ]
+    let out: Vec<FleetBot> = []
+    for i in 0u64..overview.members.len() {
+        let m = overview.members[i]
+        out.push(FleetBot {
+            id: m.id.clone(),
+            folder: m.folder.clone(),
+            name: m.name.clone(),
+            agent: "codex",
+            avatar: m.avatar.clone(),
+            soul: m.role.clone(),
+            skills: skill_specs[i].clone(),
+            connectors: m.connectors.clone(),
+            paused: false
+        })
+    }
+    move out
+}
+
+fn b134_half_dozen_plan() -> MigratePlan {
+    MigratePlan {
+        source: .Orca,
+        source_label: "Orca · Business Suggestions",
+        source_path: "~/Library/Application Support/orca-dev-business-suggestions",
+        redacted_secrets: 10,
+        oauth_reconnects: 2,
+        items: [
+            MigrateItem {
+                id: "96673cd7-f6fd-454b-b901-c106622deeb0",
+                source: .Orca,
+                kind: .Bot,
+                name: "Hex · Operations Coordinator",
+                target_name: "Hex · Operations Coordinator",
+                subtitle: "gpt-6.3-astra · 1 skill · 3 connectors",
+                role_excerpt: "Coordinates Half Dozen client work across named specialists and gives the operator one combined update without mutating external systems.",
+                agent_hint: "codex",
+                skills_count: 1,
+                memory_count: 4,
+                redacted_fields: ["SLACK_BOT_TOKEN", "GOOGLE_OAUTH_TOKEN"],
+                conflict: .New,
+                selected: true,
+                origin_path: "~/Library/Application Support/orca-dev-business-suggestions/bots/hex/SOUL.md"
+            },
+            MigrateItem {
+                id: "519e2adc-66de-417a-b126-d8b8f6db9a4e",
+                source: .Orca,
+                kind: .Bot,
+                name: "Recap · Meetings and Client Hubs",
+                target_name: "Recap · Meetings and Client Hubs",
+                subtitle: "gpt-6.2-sol · 1 skill · 9 connectors",
+                role_excerpt: "Maintains the Zoom transcript to Notion meeting recap pipeline and client Notion hub ticket sync for Half Dozen.",
+                agent_hint: "codex",
+                skills_count: 1,
+                memory_count: 6,
+                redacted_fields: ["NOTION_TOKEN", "ZOOM_CLIENT_SECRET", "TELEMETRY_API_KEY"],
+                conflict: .New,
+                selected: true,
+                origin_path: "~/Library/Application Support/orca-dev-business-suggestions/bots/recap/SOUL.md"
+            },
+            MigrateItem {
+                id: "5caa75a1-7415-4f21-9688-ae55617e0e5c",
+                source: .Orca,
+                kind: .Bot,
+                name: "Stamp · Release Desk",
+                target_name: "Stamp · Release Desk",
+                subtitle: "gpt-6.2-sol · 1 skill · 1 connector",
+                role_excerpt: "Gates and ships Half Dozen releases, checks signing and deploys, verifies what shipped, and keeps a tested rollback ready.",
+                agent_hint: "codex",
+                skills_count: 1,
+                memory_count: 2,
+                conflict: .New,
+                selected: true,
+                origin_path: "~/Library/Application Support/orca-dev-business-suggestions/bots/stamp/SOUL.md"
+            },
+            MigrateItem {
+                id: "c9cb1c13-2b0d-4dff-9658-6b2d853465ce",
+                source: .Orca,
+                kind: .Bot,
+                name: "Truss · Client Builds",
+                target_name: "Truss · Client Builds",
+                subtitle: "gpt-6.2-sol · 2 skills · 2 connectors",
+                role_excerpt: "Builds and verifies Half Dozen client surfaces including the Goldin portal, C3 FanOS demo, and branded client pages.",
+                agent_hint: "codex",
+                skills_count: 2,
+                memory_count: 3,
+                redacted_fields: ["NOTION_API_KEY"],
+                conflict: .New,
+                selected: true,
+                origin_path: "~/Library/Application Support/orca-dev-business-suggestions/bots/truss/SOUL.md"
+            },
+            MigrateItem {
+                id: "4e10eda7-ffd8-4ce1-bfdc-5d01f63b1e7d",
+                source: .Orca,
+                kind: .Bot,
+                name: "Ledger · Billing Desk",
+                target_name: "Ledger · Billing Desk",
+                subtitle: "gpt-6.2-sol · 1 skill · 2 connectors",
+                role_excerpt: "Audits the Half Dozen Notion to QuickBooks invoice sync and prepares reconciliation corrections for operator approval.",
+                agent_hint: "codex",
+                skills_count: 1,
+                memory_count: 2,
+                redacted_fields: ["QUICKBOOKS_REFRESH_TOKEN", "NOTION_BILLING_TOKEN"],
+                conflict: .New,
+                selected: true,
+                origin_path: "~/Library/Application Support/orca-dev-business-suggestions/bots/ledger/SOUL.md"
+            },
+            MigrateItem {
+                id: "f5df29f3-9731-482a-91ad-2df46dc35fa4",
+                source: .Orca,
+                kind: .Bot,
+                name: "Rivet · Code & Deploy",
+                target_name: "Rivet · Code & Deploy",
+                subtitle: "gpt-6.1-sol · 5 skills · 6 connectors",
+                role_excerpt: "Carries Half Dozen code changes through GitHub and Cloudflare across websites, custom apps, pull requests, and rollbacks.",
+                agent_hint: "codex",
+                skills_count: 5,
+                memory_count: 4,
+                redacted_fields: ["CLOUDFLARE_API_TOKEN"],
+                conflict: .New,
+                selected: true,
+                origin_path: "~/Library/Application Support/orca-dev-business-suggestions/bots/rivet-build-deploy/SOUL.md"
+            },
+            MigrateItem {
+                id: "d92c2420-1155-403a-aab4-c590f207cbc6",
+                source: .Orca,
+                kind: .Bot,
+                name: "Agreements",
+                target_name: "Agreements",
+                subtitle: "gpt-6.3-astra · 1 skill · 1 connector",
+                role_excerpt: "Prepares Half Dozen client agreements and reusable SignuDoc templates for review before dispatch.",
+                agent_hint: "codex",
+                skills_count: 1,
+                memory_count: 1,
+                redacted_fields: ["SIGNUDOC_API_KEY"],
+                conflict: .New,
+                selected: true,
+                origin_path: "~/Library/Application Support/orca-dev-business-suggestions/bots/agreements/SOUL.md"
+            },
+            MigrateItem {
+                id: "orca-auto-hex-reconcile-mj",
+                source: .Orca,
+                kind: .Automation,
+                name: "Hex · Reconcile completed MJ tasks in Notion",
+                target_name: "Hex · Reconcile completed MJ tasks in Notion",
+                subtitle: "Weekdays at 5:00 PM · Hex · Paused on import",
+                role_excerpt: "Checks completed Half Dozen deliverables at end of day and drafts Notion status updates for operator review.",
+                schedule: "0 17 * * 1-5",
+                timezone: "America/Chicago",
+                prompt: "Review completed Half Dozen deliverables across Slack and Linear, then prepare a Notion reconciliation summary for operator sign-off.",
+                bot_ref: "Hex · Operations Coordinator",
+                paused_default: true,
+                conflict: .New,
+                selected: true,
+                warnings: [
+                    "Imported paused. Reconnect Half Dozen Slack and Notion credentials before enabling."
+                ],
+                origin_path: "~/Library/Application Support/orca-dev-business-suggestions/profiles/local-default/profile-state.db"
+            },
+            MigrateItem {
+                id: "orca-auto-hex-capture-slack",
+                source: .Orca,
+                kind: .Automation,
+                name: "Hex · Capture new Half Dozen Slack tasks in Notion",
+                target_name: "Hex · Capture new Half Dozen Slack tasks in Notion",
+                subtitle: "Weekdays at 9:00 AM · Hex · Paused on import",
+                role_excerpt: "Scans morning Half Dozen Slack threads and stages candidate Notion tasks without writing directly.",
+                schedule: "0 9 * * 1-5",
+                timezone: "America/Chicago",
+                prompt: "Scan active Half Dozen Slack channels for newly requested client tasks and draft candidate Notion entries for morning review.",
+                bot_ref: "Hex · Operations Coordinator",
+                paused_default: true,
+                conflict: .New,
+                selected: true,
+                warnings: [
+                    "Imported paused. Verify target Notion workspace and bot assignment before enabling."
+                ],
+                origin_path: "~/Library/Application Support/orca-dev-business-suggestions/profiles/local-default/profile-state.db"
+            }
+        ]
+    }
+}
+
+fn b134_half_dozen_receipt() -> MigrateReceipt {
+    MigrateReceipt {
+        schema: 1,
+        receipt_id: "mig-1798605494-9c4f2e18",
+        sha256: "9c4f2e18a6d37b50f1e4c9283a7d6b05e2f814c3d9a70b5e6c4128f0d3a9e7b1",
+        source: .Orca,
+        source_label: "Orca · Business Suggestions",
+        source_path: "~/Library/Application Support/orca-dev-business-suggestions",
+        space_id: "half-dozen",
+        space_name: "Half Dozen",
+        applied_at_s: 1798605494,
+        rolled_back: false,
+        bots_added: 7,
+        automations_added: 2,
+        memory_added: 0,
+        connectors_flagged: 24,
+        skipped: 0,
+        redacted_secrets: 10,
+        bot_ids: [],
+        automation_ids: [
+            "mig-half-dozen-reconcile-mj-notion",
+            "mig-half-dozen-capture-slack-notion"
+        ],
+        memory_notes: [],
+        entries: [
+            MigrateReceiptEntry {
+                kind: .Bot,
+                source_id: "96673cd7-f6fd-454b-b901-c106622deeb0",
+                target_id: "half-dozen/96673cd7-f6fd-454b-b901-c106622deeb0",
+                name: "Hex · Operations Coordinator",
+                action: "Imported",
+                note: "1 skill · 3 connectors (2 secrets excluded)"
+            },
+            MigrateReceiptEntry {
+                kind: .Bot,
+                source_id: "519e2adc-66de-417a-b126-d8b8f6db9a4e",
+                target_id: "half-dozen/519e2adc-66de-417a-b126-d8b8f6db9a4e",
+                name: "Recap · Meetings and Client Hubs",
+                action: "Imported",
+                note: "1 skill · 9 connectors (3 secrets excluded)"
+            },
+            MigrateReceiptEntry {
+                kind: .Bot,
+                source_id: "5caa75a1-7415-4f21-9688-ae55617e0e5c",
+                target_id: "half-dozen/5caa75a1-7415-4f21-9688-ae55617e0e5c",
+                name: "Stamp · Release Desk",
+                action: "Imported",
+                note: "1 skill · 1 connector (0 secrets excluded)"
+            },
+            MigrateReceiptEntry {
+                kind: .Bot,
+                source_id: "c9cb1c13-2b0d-4dff-9658-6b2d853465ce",
+                target_id: "half-dozen/c9cb1c13-2b0d-4dff-9658-6b2d853465ce",
+                name: "Truss · Client Builds",
+                action: "Imported",
+                note: "2 skills · 2 connectors (1 secret excluded)"
+            },
+            MigrateReceiptEntry {
+                kind: .Bot,
+                source_id: "4e10eda7-ffd8-4ce1-bfdc-5d01f63b1e7d",
+                target_id: "half-dozen/4e10eda7-ffd8-4ce1-bfdc-5d01f63b1e7d",
+                name: "Ledger · Billing Desk",
+                action: "Imported",
+                note: "1 skill · 2 connectors (2 secrets excluded)"
+            },
+            MigrateReceiptEntry {
+                kind: .Bot,
+                source_id: "f5df29f3-9731-482a-91ad-2df46dc35fa4",
+                target_id: "half-dozen/f5df29f3-9731-482a-91ad-2df46dc35fa4",
+                name: "Rivet · Code & Deploy",
+                action: "Imported",
+                note: "5 skills · 6 connectors (1 secret excluded)"
+            },
+            MigrateReceiptEntry {
+                kind: .Bot,
+                source_id: "d92c2420-1155-403a-aab4-c590f207cbc6",
+                target_id: "half-dozen/d92c2420-1155-403a-aab4-c590f207cbc6",
+                name: "Agreements",
+                action: "Imported",
+                note: "1 skill · 1 connector (1 secret excluded)"
+            },
+            MigrateReceiptEntry {
+                kind: .Automation,
+                source_id: "orca-auto-hex-reconcile-mj",
+                target_id: "mig-half-dozen-reconcile-mj-notion",
+                name: "Hex · Reconcile completed MJ tasks in Notion",
+                action: "Paused",
+                note: "Weekdays at 5:00 PM (America/Chicago) · Hex · Paused on import"
+            },
+            MigrateReceiptEntry {
+                kind: .Automation,
+                source_id: "orca-auto-hex-capture-slack",
+                target_id: "mig-half-dozen-capture-slack-notion",
+                name: "Hex · Capture new Half Dozen Slack tasks in Notion",
+                action: "Paused",
+                note: "Weekdays at 9:00 AM (America/Chicago) · Hex · Paused on import"
+            }
+        ]
+    }
+}
+
+test "build 134 cook harness renders all eight flagship shots" {
+    provide { std.sys.Host, ui.WindowHost } {
+        std.sys.Fs.make_dir_all(".blood/plan/build134")?
+        let home = std.sys.Env.var("HOME") ?? ""
+        let shared_receipt = b134_half_dozen_receipt()
+
+        // S01 (1120x740): Spaces Panel - Half Dozen Selected.
+        let s1 = b134_base(home)
+        s1.spaces_open = true
+        s1.spaces = b134_spaces_catalog(s1)
+        s1.active_space_id = "create-something"
+        s1.space_index = 2
+        s1.studio_space = SpaceDesk {}
+        assert space_can_switch(s1).is_empty()
+        assert capture(s1, "plan/build134/S01", 1120, 740)
+
+        // S02 (1120x740): Active Half Dozen Workspace (Home Roster).
+        let s2 = b134_base(home)
+        s2.spaces_open = false
+        s2.spaces = b134_spaces_catalog(s2)
+        s2.active_space_id = "half-dozen"
+        let hd_fleet = b134_half_dozen_fleet()
+        let colors: Vec<u32> = [0x477075, 0x466987, 0x81578e, 0x944d2f, 0x4d6b53, 0x5c6478, 0x7a5c47]
+        let hd_desk = Desk {}
+        for i in 0u64..hd_fleet.len() {
+            let b = hd_fleet[i]
+            let entry = Entry { key: "fleet/${b.id}", name: b.name.clone(), summary: "Local copy", color: colors[i] }
+            hd_desk.spaces.push(Space { entry: move entry, chats: [Chat {}] })
+        }
+        s2.desk = move hd_desk
+        s2.fleet = move hd_fleet
+        s2.desk.active = 0
+        s2.fleet_tab = 0
+        s2.sidebar = true
+        s2.workspace_memory = WorkspaceMemory {}
+        assert capture(s2, "plan/build134/S02", 1120, 740)
+
+        // S03 (1120x740): Clean Switch Boundary Refusal Guard.
+        let s3 = b134_base(home)
+        s3.spaces_open = true
+        s3.spaces = b134_spaces_catalog(s3)
+        s3.active_space_id = "create-something"
+        s3.space_index = 2
+        s3.desk.active = 0
+        s3.bot.stage = .Sending
+        s3.studio_space.note = space_can_switch(s3)
+        assert !s3.studio_space.note.is_empty()
+        assert capture(s3, "plan/build134/S03", 1120, 740)
+
+        // S04 (1120x740): Migration Studio - Multi-Profile Orca & OpenBot Discovery.
+        let s4 = b134_base(home)
+        s4.spaces = b134_spaces_catalog(s4)
+        s4.migration.open = true
+        s4.migration.scanned = true
+        s4.migration.compact_inspect = false
+        s4.migration.stage = .Discover
+        s4.migration.orca_summary = MigrateSourceSummary {
+            source: .Orca,
+            label: "Orca.dev",
+            detected: true,
+            root_path: "~/Library/Application Support/orca",
+            secondary_path: "~/.orca",
+            bots: 12,
+            automations: 9,
+            memory_rules: 3,
+            connectors: 14,
+            groups: 4,
+            skills: 22,
+            redacted_secrets: 6,
+            note: "Detected ~/.orca bots and Application Support/orca schedules."
+        }
+        s4.migration.extra_orca_profiles = [
+            MigrateSourceSummary {
+                source: .Orca,
+                label: "Orca · Business Suggestions",
+                detected: true,
+                root_path: "~/Library/Application Support/orca-dev-business-suggestions",
+                bots: 18,
+                automations: 47,
+                groups: 13,
+                connectors: 42,
+                redacted_secrets: 10,
+                note: "13 groups including Create Something and Half Dozen."
+            }
+        ]
+        s4.migration.openbot_summary = MigrateSourceSummary {
+            source: .OpenBot,
+            label: "OpenBot",
+            detected: true,
+            root_path: "~/Library/Application Support/OpenBot",
+            secondary_path: "~/OpenBot",
+            bots: 2,
+            automations: 1,
+            memory_rules: 2,
+            connectors: 2,
+            groups: 0,
+            skills: 6,
+            redacted_secrets: 3,
+            note: "Detected openbot.db and ~/OpenBot workspace rules."
+        }
+        s4.migration.history = [shared_receipt.clone()]
+        assert capture(s4, "plan/build134/S04", 1120, 740)
+
+        // S05 (1120x740): Migration Studio - Orca Group Filter & Destination Space Picker.
+        let s5 = b134_base(home)
+        s5.spaces = b134_spaces_catalog(s5)
+        s5.migration.open = true
+        s5.migration.scanned = true
+        s5.migration.compact_inspect = false
+        s5.migration.stage = .Review
+        s5.migration.active_source = .Orca
+        s5.migration.active_source_path = "~/Library/Application Support/orca-dev-business-suggestions"
+        s5.migration.filter = .All
+        s5.migration.policy = .Skip
+        s5.migration.available_groups = [
+            "Create Something",
+            "Half Dozen",
+            "Delivery Review",
+            "Client Advisory",
+            "Atlas Substrate",
+            "Editorial Desk",
+            "Release Ops",
+            "Partner Pilots",
+            "Design Systems",
+            "MCP Engineering",
+            "QA & Verification",
+            "Security Audits",
+            "Finance Ops"
+        ]
+        s5.migration.selected_group = "Half Dozen"
+        s5.migration.target_new_space = true
+        s5.migration.target_space_name = "Half Dozen"
+        s5.migration.plan = b134_half_dozen_plan()
+        s5.migration.cursor = 0
+        s5.migration.history = [shared_receipt.clone()]
+        assert capture(s5, "plan/build134/S05", 1120, 740)
+
+        // S06 (1120x740): Space Migration Receipt & Direct Launch.
+        let s6 = b134_base(home)
+        s6.spaces = b134_spaces_catalog(s6)
+        s6.migration.open = true
+        s6.migration.scanned = true
+        s6.migration.compact_inspect = false
+        s6.migration.stage = .Receipt
+        s6.migration.rollback_confirm = false
+        s6.migration.receipt = .Some(shared_receipt.clone())
+        s6.migration.history = [shared_receipt.clone()]
+        assert capture(s6, "plan/build134/S06", 1120, 740)
+
+        // S07 (1120x740): Migrated Space Bot Profile (Hex · Operations Coordinator).
+        let s7 = b134_base(home)
+        s7.spaces_open = true
+        s7.spaces = b134_spaces_catalog(s7)
+        s7.active_space_id = "create-something"
+        s7.space_index = 2
+        s7.studio_space.member = .Some(0u64)
+        assert capture(s7, "plan/build134/S07", 1120, 740)
+
+        // S08 (550x460): Compact Window Spaces Switcher (Half Dozen).
+        let s8 = b134_base(home)
+        s8.spaces_open = true
+        s8.spaces = b134_spaces_catalog(s8)
+        s8.active_space_id = "create-something"
+        s8.space_index = 2
+        s8.studio_space = SpaceDesk {}
+        assert capture(s8, "plan/build134/S08", 550, 460)
+    }
+}

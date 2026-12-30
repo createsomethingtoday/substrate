@@ -1,0 +1,162 @@
+namespace substrate
+
+// A read-only prefix predates the local journal. Its rows never acquire
+// executable packets, receipt slots, local sequence numbers or pending work.
+const ARCHIVE_COUNT: u64 = 9
+@derive(std.Json)
+struct Archive {
+    thread: str
+    entries: Vec<HistoryEntry> = []
+    // A complete format-five sample had all nine questions and replies but
+    // no intermediate items. Preserve that exact state until confirmation.
+    text_only: bool = false
+}
+
+fn archive_thread(at: Visit) -> str { "thr_archive_${at.space}_${at.chat}" }
+
+fn open_history_sample(mut d: Desk) -> bool {
+    let space = d.active
+    for i in 0..d.spaces[space].chats.len() {
+        if d.spaces[space].chats[i].archive.is_some() {
+            select_chat(mut d, i)
+            return true
+        }
+    }
+    if d.spaces[space].chats.len() >= MAX_CHATS { return false }
+    new_chat(mut d)
+    let at = current(d)
+    let archive = Archive { thread: archive_thread(at) }
+    for n in [1u64,4u64,9u64] { archive.entries.push(history_sample(archive.thread, n)) }
+    d.spaces[space].chats[at.chat].title = "Launch notes"
+    d.spaces[space].chats[at.chat].archive = .Some(move archive)
+    true
+}
+
+fn history_thread(c: Chat) -> str {
+    if c.archive is .Some(a) { return a.thread.clone() }
+    let .Some(i) = latest_link(c) else { return "" }
+    let .Some(link) = c.turns[i].link else { return "" }
+    link.thread.clone()
+}
+
+fn has_thread(c: Chat) -> bool { c.archive.is_some() || latest_link(c).is_some() }
+
+fn same_entry(a: HistoryEntry, b: HistoryEntry) -> bool {
+    if a.id != b.id || a.started != b.started || a.prompt != b.prompt || a.answer != b.answer ||
+       a.middle.len() != b.middle.len() { return false }
+    // Match the full ordered representation, including result boundaries,
+    // names, arguments and the identity of each distinct call.
+    a.middle.is_empty() || std.json.encode(a.middle) == std.json.encode(b.middle)
+}
+
+fn valid_archive(a: Archive, at: Visit) -> bool {
+    if at.chat == 0 || a.thread != archive_thread(at) { return false }
+    if a.entries.len() != 3 && a.entries.len() != ARCHIVE_COUNT { return false }
+    if a.text_only && a.entries.len() != ARCHIVE_COUNT { return false }
+    let known = [1u64,4u64,9u64]
+    for i in 0..a.entries.len() {
+        let n = if a.entries.len() == 3 { known[i] } else { i+1 }
+        let expected = history_sample(a.thread,n)
+        if a.text_only { expected.middle.clear() }
+        if !same_entry(a.entries[i],expected) { return false }
+    }
+    true
+}
+
+// The ordinary fixture is a text mirror of this chat only. No prompts
+// from scripts, drafts, cancelled turns, decision packets or approvals.
+fn history_snapshot(c: Chat) -> Vec<HistoryEntry> {
+    let entries = Vec.new<HistoryEntry>()
+    for t in c.turns {
+        let .Some(link) = t.link else { continue }
+        if t.end != .Complete || link.turn.is_empty() { continue }
+        entries.push(HistoryEntry { id: link.turn.clone(), prompt: t.events[0].text.clone(),
+            answer: c.lines[t.root].body.clone(), started: 1800000000 + t.root })
+    }
+    move entries
+}
+
+// Re-run this check against the current owner both before preview and
+// before saving. Only the independent Launch notes fixture knows gaps.
+// The golden entries validate incoming text, never fill a missing reply.
+fn history_gap(c: Chat, at: Visit, thread: str, rows: [HistoryEntry]) -> Option<u64> {
+    if active_chat(c) || c.pending > 0 || thread.is_empty() || thread != history_thread(c) || !valid_links(c,at) { return .None }
+    let recent = history_snapshot(c)
+    let prefix = if c.archive.is_some() { ARCHIVE_COUNT } else { 0u64 }
+    if rows.len() != prefix + recent.len() || rows.len() > HISTORY_CAP { return .None }
+    for i in 0..recent.len() {
+        if !same_entry(recent[i], rows[i + prefix]) { return .None }
+    }
+    let .Some(a) = c.archive else { return .Some(0u64) }
+    let gap = ARCHIVE_COUNT - a.entries.len()
+    for i in 0..ARCHIVE_COUNT {
+        if !same_entry(rows[i], history_sample(thread,i + 1)) { return .None }
+        if a.text_only && !rows[i].middle.is_empty() { gap += 1 }
+    }
+    .Some(gap)
+}
+
+fn history_tool(p: HistoryPart) -> bool { p.kind == .Failed || p.kind == .Completed }
+
+fn history_tool_name(p: HistoryPart) -> str {
+    if !p.scope.is_empty() { return "${p.scope}/${p.tool}" }
+    if p.tool == "studio_roster" { return "Studio roster" }
+    if p.tool == "proof_check" { return "Proof check" }
+    p.tool.clone()
+}
+
+fn history_result_title(p: HistoryPart) -> str {
+    let name = history_tool_name(p)
+    let status = if p.kind == .Failed { "Failed" } else { "Completed" }
+    "${name} · ${status}"
+}
+
+fn history_matches(e: HistoryEntry, term: str) -> bool {
+    if std.text.ascii_lower_str(e.prompt).contains(term) || std.text.ascii_lower_str(e.answer).contains(term) { return true }
+    for p in e.middle {
+        if history_tool(p) && (std.text.ascii_lower_str(history_result_title(p)).contains(term) ||
+            std.text.ascii_lower_str(p.tool).contains(term) || std.text.ascii_lower_str(p.input_json).contains(term)) { return true }
+        for text in p.text { if std.text.ascii_lower_str(text).contains(term) { return true } }
+    }
+    false
+}
+
+// Keep both existing prompt and reply handles. Additional rows have a
+// disjoint range above those handles, even in a sparse or older archive.
+const HISTORY_BASE: u64 = MAX_LINES + ARCHIVE_COUNT * 2
+fn part_handle(entry: HistoryEntry, i: u64) -> u64 {
+    HISTORY_BASE + (entry.started - 1700000001) * HISTORY_MIDDLE + i + 1
+}
+
+fn historical_result(c: Chat, id: u64) -> Option<HistoryPart> {
+    if id <= HISTORY_BASE { return .None }
+    let .Some(a) = c.archive else { return .None }
+    for e in a.entries {
+        for i in 0..e.middle.len() {
+            if id == part_handle(e,i) && history_tool(e.middle[i]) { return .Some(e.middle[i].clone()) }
+        }
+    }
+    .None
+}
+
+fn conversation_lines(c: Chat) -> Vec<Line> {
+    let .Some(a) = c.archive else { return reading_order(c.lines) }
+    let out = Vec.new<Line>()
+    for entry in a.entries {
+        // Stable virtual handles keep the three originals in place as
+        // earlier exchanges arrive. They never index the local journal.
+        let id = MAX_LINES + (entry.started - 1700000000) * 2 - 1
+        out.push(Line { id, body: entry.prompt.clone() })
+        for i in 0..entry.middle.len() {
+            let p = entry.middle[i]
+            let author = if p.kind == .User { "" } else if p.kind == .Agent { "Codex fixture · History" }
+                else { history_result_title(p) }
+            let body = std.text.join(p.text,"\n")
+            if history_tool(p) { body = "Recorded input · ${p.input_json}\n${body}" }
+            out.push(Line { id: part_handle(entry,i), parent: id, author: move author, body: move body })
+        }
+        out.push(Line { id: id+1, parent: id, author: "Codex fixture · History", body: entry.answer.clone() })
+    }
+    for line in reading_order(c.lines) { out.push(line.clone()) }
+    move out
+}

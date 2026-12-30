@@ -1,0 +1,101 @@
+namespace substrate
+
+// Render statements about a single past exchange. None of these labels grant
+// an active session or imply that the same account is still selected.
+fn live_summary(t: LiveTrace) -> str {
+    if live_complete(t) { return "Kata returned the expected reply." }
+    if t.outcome == .Cleanup { return "Temporary workspace cleanup was not confirmed." }
+    if t.outcome == .UncleanExit { return "The Codex session did not close cleanly." }
+    if t.outcome == .Deadline { return "The check timed out." }
+    if t.outcome == .Reservation { return "The one-message check stopped before sending." }
+    if t.outcome == .Display { return "The desktop could not verify the result." }
+    if t.outcome == .UnexpectedText { return "The reply differed from the expected text." }
+    if t.outcome == .Incomplete {
+        if t.turn_requests == 0 { return "The connection check did not finish." }
+        return "The reply could not be verified."
+    }
+    if t.detail != .None { return live_diagnostic(t.detail,t.signal,t.reason) }
+    if t.signed_out { return "Codex reported no signed-in account." }
+    if t.issue == .SignIn { return "Codex could not confirm the ChatGPT sign-in." }
+    if t.issue != .None {
+        return bot_issue(BotChat {issue:t.issue,requests:t.turn_requests,open_requested:t.thread_requests == 1,
+            retry_cause:t.retry_cause,account_checked:t.account_checked,uncertain:t.turn_requests == 1})
+    }
+    "The Codex check was inconclusive."
+}
+
+fn live_delivery(t: LiveTrace) -> str {
+    if live_complete(t) { return "One message sent through ChatGPT. The temporary chat closed." }
+    if t.completed { return "Codex completed one turn. Blood could not verify the full check." }
+    if t.turn_accepted && t.turn_started { return "Codex started one turn. No reply was confirmed." }
+    if t.turn_requests == 1 { return "One message attempted. Delivery may have occurred. No resend." }
+    if t.thread_requests == 1 { return "The role may have reached OpenAI. No message was sent." }
+    "No role or message was sent."
+}
+
+fn live_history_title(kind: AccountRecordKind) -> str {
+    match kind {
+        .Saved => "Saved Codex chat check"
+        .Simulation => "Sample Codex chat check"
+        _ => "Chat check unavailable"
+    }
+}
+
+fn live_history_view(s: State, mut v: ui.View<Msg>, small: bool) {
+    let h = s.live_history
+    let at = current(s.desk)
+    let known = h.kind == .Saved || h.kind == .Simulation
+    let sample = h.kind == .Simulation
+    let title = label_style(mut v,if small { 15.0 } else { 18.0 },INK,true)
+    let normal = label_style(mut v,if small { 13.5 } else { 15.0 },BODY,false)
+    let quiet = label_style(mut v,12.5,MUTED,false)
+    let answer = label_style(mut v,if small { 13.0 } else { 15.0 },INK,true)
+    let back = action_style(mut v,PAPER,LINK,12.5,false)
+    let card = surface(mut v,CHROME,9.0)
+    let pad: f32 = if small { 10.0 } else { 18.0 }
+    v.col("detail",ui.Box {w:.Fill,pad:ui.Insets.xy(pad,pad),gap:if small { 6.0 } else { 10.0 },style:card}) { mut v =>
+        v.text_box("title",live_history_title(h.kind),.Fill,.Hug,title)
+        if known {
+            v.text("stamp",h.when,quiet)
+            v.text_box("record",live_summary(h.trace),.Fill,.Hug,normal)
+            if live_complete(h.trace) { v.text_box("match",PLAN_MATCH,.Fill,.Hug,answer) }
+            let label = if sample { "Offline example. No account was used." } else { live_delivery(h.trace) }
+            v.text_box("effect",label,.Fill,.Hug,quiet)
+        } else {
+            v.text_box("record","This check is incomplete or its record changed. Delivery is unknown. Do not resend.",.Fill,.Hug,normal)
+        }
+    }
+    v.text_box("explain","History only. This view can’t confirm your current sign-in.",.Fill,.Hug,quiet)
+    if s.account_record.kind != .Missing {
+        v.row("history-actions",ui.Box {gap:6.0}) { mut v =>
+            v.button_styled("earlier","Earlier connection tests",back,.Bot(at,s.service_token,.Earlier))
+        }
+    }
+    v.button_styled("records","Back to connection",back,.Bot(at,s.service_token,.Records))
+}
+
+fn live_history_state(h: LiveHistory) -> State needs { std.sys.Fs } {
+    let s = account_desk()
+    s.live_history = h.clone()
+    s.account_record = live_previous_account()
+    s.saved_chat = connection_saved()
+    s.saved_probe = match sub_saved() { .Some(p) => p, .None => .EvidenceMissing }
+    let at = current(s.desk)
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s,.Service(at,0,.Open),mut cmds)
+    let stamp = s.service_token
+    on(mut s,.Bot(at,stamp,.Records),mut cmds)
+    move s
+}
+
+fn live_render_record() -> u8 needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost } {
+    let h = live_saved()
+    if h.kind != .Saved { return 2u8 }
+    let s = live_history_state(h)
+    if !s.bot.review_records || s.bot.at.is_some() || bot_watching(s.bot) || live_count(s.desk) != 0 { return 2u8 }
+    if !live_capture(s,"record") { return 3u8 }
+    try {
+        up_print("Saved chat check rendered at three sizes. Offscreen readback only.")?
+        0u8
+    } catch { _ => 3u8 }
+}

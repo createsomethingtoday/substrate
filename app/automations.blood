@@ -1,0 +1,422 @@
+namespace substrate
+
+// Interactive state and non-blocking action handling for the Blood-native Automations view.
+
+@derive(Copy, Eq)
+enum AutomationsFilter { All, Active, Attention, Paused, Blocked }
+
+struct AutomationDraft {
+    editing: bool = false
+    is_new: bool = false
+    id: str = ""
+    name: str = ""
+    bot_idx: u64 = 0
+    schedule: str = "0 9 * * 1-5"
+    prompt: str = ""
+    precheck_cmd: str = ""
+    error: str = ""
+}
+
+enum AutomationsAction {
+    Show,
+    Back,
+    Filter(AutomationsFilter),
+    Select(str),
+    Toggle(str),
+    RunNow(str),
+    MarkRead(str),
+    Refresh,
+    New,
+    Edit(str),
+    CancelEdit,
+    DraftName(str),
+    DraftBot(u64),
+    DraftSchedule(str),
+    DraftPrompt(str),
+    DraftPrecheck(str),
+    SaveDraft,
+    AskDelete(str),
+    CancelDelete,
+    ConfirmDelete(str),
+    ToggleAllRuns
+}
+
+struct AutomationsState {
+    open: bool = false
+    filter: AutomationsFilter = .All
+    selected: str = ""
+    pending_run: str = ""
+    pending_toggle: str = ""
+    pending_mark_read: str = ""
+    pending_save: Option<AutomationJob> = .None
+    pending_delete: str = ""
+    confirm_delete: str = ""
+    show_all_runs: bool = false
+    draft: AutomationDraft = AutomationDraft {}
+    running_job: str = ""
+    note: str = ""
+    last_refresh_ns: u64 = 0
+    registry: AutomationRegistry = AutomationRegistry {}
+    runs: AutomationRuns = AutomationRuns {}
+    attention: AttentionQueue = AttentionQueue {}
+}
+
+fn auto_job_group(j: AutomationJob, runs: AutomationRuns) -> AutomationsFilter {
+    if j.retired || !j.blocked_reason.trim().is_empty() { return .Blocked }
+    if j.last_status == "failed" || j.last_status == "timeout" || auto_job_unread(runs, j.id) { return .Attention }
+    if j.enabled { return .Active }
+    .Paused
+}
+
+fn auto_job_matches(j: AutomationJob, runs: AutomationRuns, f: AutomationsFilter) -> bool {
+    if f == .All { return true }
+    if f == .Attention {
+        return j.last_status == "failed" || j.last_status == "timeout" || auto_job_unread(runs, j.id)
+    }
+    if f == .Active { return j.enabled && auto_enable_allowed(j) }
+    if f == .Paused { return !j.enabled && auto_enable_allowed(j) }
+    j.retired || !j.blocked_reason.trim().is_empty()
+}
+
+fn auto_filter_count(s: AutomationsState, f: AutomationsFilter) -> u64 {
+    let n = 0u64
+    for j in s.registry.jobs {
+        if auto_job_matches(j, s.runs, f) { n += 1 }
+    }
+    n
+}
+
+fn auto_attention_total(s: State) -> u64 {
+    s.automations.attention.items.len() + auto_unread_count(s.automations.runs)
+}
+
+fn auto_selected_job(s: AutomationsState) -> Option<AutomationJob> {
+    if !s.selected.is_empty() {
+        for j in s.registry.jobs {
+            if j.id == s.selected && auto_job_matches(j, s.runs, s.filter) { return .Some(j.clone()) }
+        }
+    }
+    for j in s.registry.jobs {
+        if auto_job_matches(j, s.runs, s.filter) { return .Some(j.clone()) }
+    }
+    .None
+}
+
+fn automations_load_state(mut s: State, root: str) needs { std.sys.Fs } {
+    s.automations.registry = auto_load_registry(root)
+    s.automations.runs = auto_load_runs(root)
+    s.automations.attention = auto_load_attention(root)
+    if s.automations.selected.is_empty() && !s.automations.registry.jobs.is_empty() {
+        s.automations.selected = s.automations.registry.jobs[0].id.clone()
+    }
+}
+
+fn automations_action(mut s: State, stamp: u64, op: AutomationsAction, mut cmds: ui.Cmds<Msg>) {
+    if stamp != s.service_token || !s.fleet_chat_enabled || s.fleet.is_empty() || s.local ||
+        s.saved.open || s.compact.open || s.aside.shown { return }
+    s.recovery.confirm = .None
+    if op is .Show {
+        if s.automations.open || s.memory.load || s.memory.erase || s.memory.confirm || s.memory.slack ||
+            s.memory.access.pending.is_some() || s.pins.pending.is_some() { return }
+        if s.inbox.open { s.inbox = ActivityInbox {} }
+        if s.fleet_session {
+            tab_action(mut s, stamp, .Home, mut cmds)
+            if s.fleet_session { return }
+        } else {
+            s.service_token += 1
+        }
+        s.automations.open = true
+        s.automations.note = ""
+        s.automations.last_refresh_ns = 0
+        s.refresh = true
+        cmds.focus(ui.key("automations").child("heading").child("done"))
+        return
+    }
+    if op is .MarkRead(id) {
+        if (s.automations.open || s.inbox.open) && auto_id_valid(id) {
+            s.automations.pending_mark_read = id.clone()
+            s.refresh = true
+        }
+        return
+    }
+    if !s.automations.open { return }
+    match op {
+        .Back => {
+            if s.automations.draft.editing {
+                s.automations.draft = AutomationDraft {}
+                s.refresh = true
+                return
+            }
+            s.automations.open = false
+            s.automations.note = ""
+            s.automations.confirm_delete = ""
+            s.service_token += 1
+            s.refresh = true
+            cmds.focus(profile_control(s, "automations"))
+        }
+        .Filter(f) => {
+            s.automations.filter = f
+            s.automations.draft = AutomationDraft {}
+            s.automations.confirm_delete = ""
+            if auto_selected_job(s.automations) is .Some(j) {
+                s.automations.selected = j.id.clone()
+            }
+            s.refresh = true
+        }
+        .Select(id) => {
+            s.automations.selected = id.clone()
+            s.automations.draft = AutomationDraft {}
+            s.automations.confirm_delete = ""
+            s.automations.show_all_runs = false
+            s.automations.note = ""
+            s.refresh = true
+        }
+        .Refresh => {
+            s.automations.last_refresh_ns = 0
+            s.automations.note = "Refreshed."
+            s.refresh = true
+        }
+        .Toggle(id) => {
+            if auto_id_valid(id) { s.automations.pending_toggle = id.clone() }
+            s.refresh = true
+        }
+        .RunNow(id) => {
+            if !s.automations.running_job.is_empty() || !s.automations.pending_run.is_empty() {
+                s.automations.note = "Another run is already in progress."
+                return
+            }
+            s.automations.pending_run = id.clone()
+            s.automations.note = "Starting run…"
+            s.refresh = true
+        }
+        .New => {
+            s.automations.confirm_delete = ""
+            s.automations.draft = AutomationDraft {
+                editing: true, is_new: true, bot_idx: 0,
+                schedule: "0 9 * * 1-5"
+            }
+            s.refresh = true
+        }
+        .Edit(id) => {
+            s.automations.confirm_delete = ""
+            for j in s.automations.registry.jobs {
+                if j.id == id {
+                    let bidx = 0u64
+                    for bi in 0..s.fleet.len() {
+                        if s.fleet[bi].id == j.bot_id || s.fleet[bi].name == j.bot_name { bidx = bi; break }
+                    }
+                    s.automations.draft = AutomationDraft {
+                        editing: true, is_new: false, id: j.id.clone(),
+                        name: j.name.clone(), bot_idx: bidx,
+                        schedule: j.schedule.clone(), prompt: j.prompt.clone(),
+                        precheck_cmd: j.precheck_cmd.clone()
+                    }
+                    s.refresh = true
+                    break
+                }
+            }
+        }
+        .CancelEdit => {
+            s.automations.draft = AutomationDraft {}
+            s.refresh = true
+        }
+        .DraftName(v) => { s.automations.draft.name = v.clone(); s.automations.draft.error = ""; s.refresh = true }
+        .DraftBot(bi) => { if bi < s.fleet.len() { s.automations.draft.bot_idx = bi; s.refresh = true } }
+        .DraftSchedule(v) => { s.automations.draft.schedule = v.clone(); s.automations.draft.error = ""; s.refresh = true }
+        .DraftPrompt(v) => { s.automations.draft.prompt = v.clone(); s.automations.draft.error = ""; s.refresh = true }
+        .DraftPrecheck(v) => { s.automations.draft.precheck_cmd = v.clone(); s.automations.draft.error = ""; s.refresh = true }
+        .SaveDraft => {
+            let d = s.automations.draft.clone()
+            let name = d.name.trim()
+            let sched = d.schedule.trim()
+            let prompt = d.prompt.trim()
+            if name.is_empty() { s.automations.draft.error = "Enter a name for this automation."; s.refresh = true; return }
+            if !schedule_valid(sched, "America/Chicago") { s.automations.draft.error = "Enter a valid 5-field cron schedule (e.g. 0 9 * * 1-5)."; s.refresh = true; return }
+            if prompt.is_empty() { s.automations.draft.error = "Enter a standing instruction for the bot."; s.refresh = true; return }
+            let bi = if d.bot_idx < s.fleet.len() { d.bot_idx } else { 0u64 }
+            let bot = s.fleet[bi]
+            let id = if d.is_new { auto_slug_id(name, s.automations.registry.jobs) } else { d.id.clone() }
+            let job = AutomationJob {
+                id: id.clone(), name: name.clone(),
+                bot_id: bot.id.clone(), bot_name: bot.name.clone(),
+                enabled: false, schedule: sched.clone(), timezone: "America/Chicago",
+                prompt: prompt.clone(), precheck_cmd: d.precheck_cmd.trim().clone(),
+                execution_mode: "codex", results_to: "chat", last_status: "never"
+            }
+            if !d.is_new {
+                for existing in s.automations.registry.jobs {
+                    if existing.id == id {
+                        job.enabled = existing.enabled
+                        job.last_run_s = existing.last_run_s
+                        job.next_run_s = existing.next_run_s
+                        job.total_runs = existing.total_runs
+                        job.last_status = existing.last_status.clone()
+                        job.last_summary = existing.last_summary.clone()
+                        job.execution_mode = existing.execution_mode.clone()
+                        job.results_to = existing.results_to.clone()
+                        break
+                    }
+                }
+            }
+            if !auto_job_valid(job) {
+                s.automations.draft.error = "Check name, schedule, and prompt characters or length."
+                s.refresh = true
+                return
+            }
+            // Update in-memory registry immediately and queue atomic disk commit.
+            let replaced = false
+            for idx in 0..s.automations.registry.jobs.len() {
+                if s.automations.registry.jobs[idx].id == job.id {
+                    s.automations.registry.jobs[idx] = job.clone()
+                    replaced = true
+                    break
+                }
+            }
+            if !replaced { s.automations.registry.jobs.push(job.clone()) }
+            s.automations.selected = job.id.clone()
+            s.automations.pending_save = .Some(move job)
+            s.automations.draft = AutomationDraft {}
+            s.automations.note = if d.is_new { "Created ${name} (paused until enabled)." } else { "Saved changes to ${name}." }
+            s.refresh = true
+        }
+        .AskDelete(id) => { s.automations.confirm_delete = id.clone(); s.refresh = true }
+        .CancelDelete => { s.automations.confirm_delete = ""; s.refresh = true }
+        .ConfirmDelete(id) => {
+            if auto_id_valid(id) {
+                let kept: Vec<AutomationJob> = []
+                for j in s.automations.registry.jobs {
+                    if j.id != id { kept.push(j.clone()) }
+                }
+                s.automations.registry.jobs = move kept
+                s.automations.confirm_delete = ""
+                s.automations.pending_delete = id.clone()
+                if s.automations.selected == id {
+                    s.automations.selected = if !s.automations.registry.jobs.is_empty() { s.automations.registry.jobs[0].id.clone() } else { "" }
+                }
+                s.automations.note = "Deleted automation."
+                s.refresh = true
+            }
+        }
+        .ToggleAllRuns => { s.automations.show_all_runs = !s.automations.show_all_runs; s.refresh = true }
+        .MarkRead(_) | .Show => {}
+    }
+}
+
+fn auto_manual_watchdog_ns(s: AutomationsState, id: str) -> u64 {
+    for j in s.registry.jobs {
+        if j.id == id {
+            return (j.precheck_timeout_s + j.run_timeout_s + 60u64) * 1_000_000_000u64
+        }
+    }
+    420_000_000_000u64
+}
+
+fn automations_disk_step(mut jobs: Vec<HostJob>, mut s: State, exe: str, root: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    if !s.fleet_chat_enabled || s.local { return }
+    let now_ns = std.sys.Clock.now()
+
+    // Handle pending save / delete / toggle / markread actions written by pure UI reducer.
+    if s.automations.pending_save.clone() is .Some(job) {
+        s.automations.pending_save = .None
+        if auto_upsert_job(root, job.clone(), auto_now_s()) is .Some(saved) {
+            s.automations.selected = saved.id.clone()
+        } else {
+            s.automations.note = "Could not save automation to disk."
+        }
+        automations_load_state(mut s, root)
+        s.refresh = true
+    } else if !s.automations.pending_delete.is_empty() {
+        let id = s.automations.pending_delete.clone()
+        s.automations.pending_delete = ""
+        let _ = auto_delete_job(root, id)
+        automations_load_state(mut s, root)
+        s.refresh = true
+    } else if !s.automations.pending_toggle.is_empty() {
+        let id = s.automations.pending_toggle.clone()
+        s.automations.pending_toggle = ""
+        let target_enable = false
+        let found = false
+        for j in s.automations.registry.jobs {
+            if j.id == id {
+                target_enable = !j.enabled
+                found = true
+                break
+            }
+        }
+        if found {
+            if auto_toggle_job(root, id, target_enable, auto_now_s()) is .Some(updated) {
+                s.automations.note = if updated.enabled { "Enabled ${updated.name}." } else { "Paused ${updated.name}." }
+            } else {
+                s.automations.note = "Cannot enable a blocked or retired automation."
+            }
+            automations_load_state(mut s, root)
+            s.refresh = true
+        }
+    } else if !s.automations.pending_mark_read.is_empty() {
+        let id = s.automations.pending_mark_read.clone()
+        s.automations.pending_mark_read = ""
+        if id == "__ALL__" {
+            let seen: Vec<str> = []
+            for r in s.automations.runs.runs {
+                if !r.job_id.is_empty() && !seen.contains(r.job_id) && r.status != "failed" && r.status != "timeout" && r.status != "uncertain" {
+                    seen.push(r.job_id.clone())
+                    let _ = auto_mark_job_read(root, r.job_id)
+                }
+            }
+        } else {
+            let _ = auto_mark_job_read(root, id)
+        }
+        automations_load_state(mut s, root)
+        s.refresh = true
+    }
+
+    // Launch non-blocking manual run via self_path --automations-run <id>.
+    if !s.automations.pending_run.is_empty() && jobs.is_empty() && !exe.is_empty() {
+        let id = s.automations.pending_run.clone()
+        s.automations.pending_run = ""
+        if auto_id_valid(id) {
+            let cmd = std.sys.command(exe)
+            cmd.args = ["--automations-run", id.clone()]
+            cmd.cwd = try { std.sys.Fs.resolve(".")? } catch { _ => "/" }
+            if sub_user_home() is .Some(home) {
+                cmd.env = .Some(auto_base_env(home, root))
+            }
+            let watchdog_ns = auto_manual_watchdog_ns(s.automations, id)
+            let spawned = try {
+                let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+                    stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true
+                })?
+                jobs.push(HostJob { child: move child, key: id.clone(), started: now_ns, timeout_ns: watchdog_ns })
+                true
+            } catch { _ => false }
+            if spawned {
+                s.automations.running_job = id.clone()
+                s.automations.note = "Running ${id}…"
+            } else {
+                s.automations.note = "Could not start automation process."
+            }
+            s.refresh = true
+        }
+    }
+
+    // Poll active manual run job without blocking the UI thread.
+    if !jobs.is_empty() {
+        let done_msg = host_tick(mut jobs[0])
+        if done_msg is .Some(result) {
+            let finished_id = jobs[0].key.clone()
+            host_stop(mut jobs)
+            s.automations.running_job = ""
+            s.automations.note = "Finished ${finished_id}: ${auto_first_line(result, 120)}"
+            automations_load_state(mut s, root)
+            s.refresh = true
+        }
+    }
+
+    // Periodic refresh every 15s while Automations or Inbox is visible.
+    if (s.automations.open || s.inbox.open) && (s.automations.last_refresh_ns == 0 || now_ns - s.automations.last_refresh_ns >= 15_000_000_000u64) {
+        s.automations.last_refresh_ns = now_ns
+        automations_load_state(mut s, root)
+        s.refresh = true
+    }
+}

@@ -1,0 +1,733 @@
+namespace substrate
+
+// Canonical, locked, atomic persistence for Blood-native automations, run history,
+// and external attention items (e.g. T3 pending decisions). Zero Electron Orca state.
+
+const AUTO_DIR: str = "automations"
+const AUTO_FILE: str = "automations-v1.json"
+const AUTO_RUNS_FILE: str = "runs-v1.json"
+const AUTO_ATTENTION_FILE: str = "attention-v1.json"
+const AUTO_MAX_JOBS: u64 = 64
+const AUTO_MAX_RUNS: u64 = 200
+const AUTO_MAX_ATTENTION: u64 = 64
+const AUTO_MAX_FILE_BYTES: u64 = 524288
+const AUTO_MAX_PROMPT_BYTES: u64 = 24576
+const AUTO_MAX_CMD_BYTES: u64 = 2048
+const AUTO_MAX_EXCERPT_BYTES: u64 = 2048
+
+@derive(Eq, std.Json)
+struct AutomationJob {
+    id: str = ""
+    name: str = ""
+    bot_id: str = ""
+    bot_name: str = ""
+    enabled: bool = false
+    retired: bool = false
+    blocked_reason: str = ""
+    schedule: str = ""
+    timezone: str = "America/Chicago"
+    cwd: str = ""
+    prompt: str = ""
+    precheck_cmd: str = ""
+    precheck_timeout_s: u64 = 45
+    run_timeout_s: u64 = 300
+    results_to: str = "chat"
+    execution_mode: str = "codex"
+    model: str = ""
+    mcp_profile: str = ""
+    script_cmd: str = ""
+    missed_policy: str = "run_once_within_grace"
+    missed_grace_min: i64 = 720
+    last_run_s: i64 = 0
+    next_run_s: i64 = 0
+    last_status: str = "never"
+    last_summary: str = ""
+    total_runs: u64 = 0
+    source_origin: str = ""
+}
+
+@derive(Eq, std.Json)
+struct AutomationRegistry {
+    schema: u64 = 1
+    revision: u64 = 0
+    jobs: Vec<AutomationJob> = []
+}
+
+@derive(Eq, std.Json)
+struct AutomationRun {
+    run_id: str = ""
+    job_id: str = ""
+    job_name: str = ""
+    bot_name: str = ""
+    started_s: i64 = 0
+    finished_s: i64 = 0
+    status: str = ""
+    precheck_exit: i64 = -1
+    summary: str = ""
+    output_excerpt: str = ""
+    unread: bool = false
+}
+
+@derive(Eq, std.Json)
+struct AutomationRuns {
+    schema: u64 = 1
+    revision: u64 = 0
+    runs: Vec<AutomationRun> = []
+}
+
+@derive(Eq, std.Json)
+struct AttentionItem {
+    id: str = ""
+    source: str = ""
+    bot_id: str = ""
+    title: str = ""
+    summary: str = ""
+    link: str = ""
+    updated_s: i64 = 0
+}
+
+@derive(Eq, std.Json)
+struct AttentionQueue {
+    schema: u64 = 1
+    revision: u64 = 0
+    items: Vec<AttentionItem> = []
+}
+
+@derive(Eq, std.Json)
+struct AutomationManifest {
+    schema: u64 = 1
+    jobs: Vec<AutomationJob> = []
+}
+
+fn auto_id_valid(id: str) -> bool {
+    if id.is_empty() || id.len() > 80 { return false }
+    if id.starts_with("-") || id.starts_with(".") { return false }
+    for b in std.bytes.of_str(id) {
+        if !((b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 95u8) {
+            return false
+        }
+    }
+    true
+}
+
+fn auto_text_ok(text: str, max_bytes: u64, allow_empty: bool = true) -> bool {
+    if !allow_empty && text.trim().is_empty() { return false }
+    if text.len() > max_bytes { return false }
+    detail_text_valid(text)
+}
+
+fn auto_job_valid(j: AutomationJob) -> bool {
+    if !auto_id_valid(j.id) || !auto_text_ok(j.name, 160, false) { return false }
+    if !auto_text_ok(j.bot_id, 80, false) || !auto_text_ok(j.bot_name, 80, false) { return false }
+    if !auto_text_ok(j.blocked_reason, 512) || !auto_text_ok(j.cwd, 512) { return false }
+    if !schedule_valid(j.schedule, j.timezone) { return false }
+    if j.execution_mode != "codex" && j.execution_mode != "script_only" && j.execution_mode != "claude" { return false }
+    if !j.model.is_empty() && !claude_model(j.model) { return false }
+    if !j.mcp_profile.is_empty() && j.mcp_profile != "webflow_review_readonly" { return false }
+    if j.results_to != "chat" && j.results_to != "none" && j.results_to != "inbox" { return false }
+    if j.missed_policy != "run_once_within_grace" && j.missed_policy != "skip" { return false }
+    if j.missed_grace_min < 0 || j.missed_grace_min > 10080 { return false }
+    if j.precheck_timeout_s < 1 || j.precheck_timeout_s > 300 { return false }
+    if j.run_timeout_s < 1 || j.run_timeout_s > 1800 { return false }
+    if j.precheck_cmd.len() > AUTO_MAX_CMD_BYTES || j.script_cmd.len() > AUTO_MAX_CMD_BYTES { return false }
+    if j.prompt.len() > AUTO_MAX_PROMPT_BYTES { return false }
+    if j.execution_mode == "script_only" && j.script_cmd.trim().is_empty() && !j.retired && j.blocked_reason.is_empty() {
+        return false
+    }
+    if (j.execution_mode == "codex" || j.execution_mode == "claude") && j.prompt.trim().is_empty() && !j.retired && j.blocked_reason.is_empty() {
+        return false
+    }
+    if j.enabled && (j.retired || !j.blocked_reason.trim().is_empty()) { return false }
+    if !auto_text_ok(j.last_status, 40) || !auto_text_ok(j.last_summary, 300) || !auto_text_ok(j.source_origin, 160) {
+        return false
+    }
+    true
+}
+
+fn auto_enable_allowed(j: AutomationJob) -> bool {
+    !j.retired && j.blocked_reason.trim().is_empty()
+}
+
+fn auto_sanitize_excerpt(raw: str, max_bytes: u64 = AUTO_MAX_EXCERPT_BYTES) -> str {
+    let norm = raw.replace("\r\n", "\n").replace("\r", "\n")
+    let trimmed = norm.trim()
+    if trimmed.is_empty() { return "" }
+    if !harness_shareable(trimmed) {
+        return "[Output redacted: possible secret marker detected.]"
+    }
+    let clipped = if trimmed.len() > max_bytes {
+        trimmed[0..trimmed.floor_char_boundary(max_bytes)].clone()
+    } else {
+        trimmed.clone()
+    }
+    if !detail_text_valid(clipped) {
+        return "[Output withheld: unsupported control characters.]"
+    }
+    if trimmed.len() > max_bytes {
+        return "${clipped}\n[Trimmed]"
+    }
+    clipped
+}
+
+fn auto_first_line(text: str, max_bytes: u64 = 160) -> str {
+    let norm = text.replace("\r\n", "\n").replace("\r", "\n")
+    let trimmed = norm.trim()
+    if trimmed.is_empty() { return "" }
+    if !harness_shareable(trimmed) { return "Output redacted (possible secret marker)." }
+    let first = trimmed.split("\n")[0].trim()
+    let clipped = if first.len() > max_bytes { first[0..first.floor_char_boundary(max_bytes)].clone() } else { first.clone() }
+    if !detail_text_valid(clipped) { return "Output withheld." }
+    clipped
+}
+
+fn auto_path_safe(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let info = std.sys.Fs.lstat(path)?
+        info.kind is .File && std.sys.Fs.resolve(path)? == path
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => true
+        _ => false
+    }
+}
+
+fn auto_dir_missing_not_symlink(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.lstat(path)?
+        false
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => true
+        _ => false
+    }
+}
+
+fn auto_resolve_dir(root: str, create: bool) -> Option<str> needs { std.sys.Fs } {
+    if root.is_empty() { return .None }
+    try {
+        if !std.sys.Fs.exists(root)? {
+            if !create || !auto_dir_missing_not_symlink(root) { return .None }
+            std.sys.Fs.create_dir_mode(root, 448u32)?
+        }
+        if !archive_directory(root) { return .None }
+        let base = std.sys.Fs.resolve(root)?
+        let dir = "${base}/${AUTO_DIR}"
+        if !std.sys.Fs.exists(dir)? {
+            if !create || !auto_dir_missing_not_symlink(dir) { return .None }
+            std.sys.Fs.create_dir_mode(dir, 448u32)?
+        }
+        if !archive_directory(dir) { return .None }
+        let canon = std.sys.Fs.resolve(dir)?
+        if canon != dir { return .None }
+        .Some(move canon)
+    } catch { _ => .None }
+}
+
+fn auto_read_bounded(dir: str, leaf: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let present = false
+        for e in std.sys.Fs.list(dir)? {
+            if e.name == leaf { present = true }
+        }
+        if !present { return .Some("") }
+        let path = "${dir}/${leaf}"
+        if !(std.sys.Fs.lstat(path)?.kind is .File) || std.sys.Fs.resolve(path)? != path {
+            return .None
+        }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, AUTO_MAX_FILE_BYTES)?
+        .Some(bytes.to_str()?.clone())
+    } catch { _ => .None }
+}
+
+fn auto_load_registry_exact(root: str) -> Option<AutomationRegistry> needs { std.sys.Fs } {
+    if root.is_empty() { return .None }
+    try {
+        if !std.sys.Fs.exists(root)? {
+            return if auto_dir_missing_not_symlink(root) { .Some(AutomationRegistry {}) } else { .None }
+        }
+        if !archive_directory(root) { return .None }
+        let base = std.sys.Fs.resolve(root)?
+        let dir = "${base}/${AUTO_DIR}"
+        if !std.sys.Fs.exists(dir)? {
+            return if auto_dir_missing_not_symlink(dir) { .Some(AutomationRegistry {}) } else { .None }
+        }
+        if !archive_directory(dir) || std.sys.Fs.resolve(dir)? != dir { return .None }
+        let .Some(raw) = auto_read_bounded(dir, AUTO_FILE) else { return .None }
+        if raw.is_empty() { return .Some(AutomationRegistry {}) }
+        let reg = std.json.decode<AutomationRegistry>(raw)?
+        if reg.schema != 1 || reg.revision == 0 || reg.jobs.len() > AUTO_MAX_JOBS { return .None }
+        let seen: Vec<str> = []
+        for j in reg.jobs {
+            if !auto_job_valid(j) || seen.contains(j.id) { return .None }
+            seen.push(j.id.clone())
+        }
+        .Some(move reg)
+    } catch { _ => .None }
+}
+
+fn auto_load_registry(root: str) -> AutomationRegistry needs { std.sys.Fs } {
+    auto_load_registry_exact(root) ?? AutomationRegistry {}
+}
+
+fn auto_load_runs_exact(root: str) -> Option<AutomationRuns> needs { std.sys.Fs } {
+    if root.is_empty() { return .None }
+    try {
+        if !std.sys.Fs.exists(root)? {
+            return if auto_dir_missing_not_symlink(root) { .Some(AutomationRuns {}) } else { .None }
+        }
+        if !archive_directory(root) { return .None }
+        let base = std.sys.Fs.resolve(root)?
+        let dir = "${base}/${AUTO_DIR}"
+        if !std.sys.Fs.exists(dir)? {
+            return if auto_dir_missing_not_symlink(dir) { .Some(AutomationRuns {}) } else { .None }
+        }
+        if !archive_directory(dir) || std.sys.Fs.resolve(dir)? != dir { return .None }
+        let .Some(raw) = auto_read_bounded(dir, AUTO_RUNS_FILE) else { return .None }
+        if raw.is_empty() { return .Some(AutomationRuns {}) }
+        let data = std.json.decode<AutomationRuns>(raw)?
+        if data.schema != 1 || data.revision == 0 || data.runs.len() > AUTO_MAX_RUNS { return .None }
+        for r in data.runs {
+            if !auto_id_valid(r.run_id) || !auto_id_valid(r.job_id) { return .None }
+        }
+        .Some(move data)
+    } catch { _ => .None }
+}
+
+fn auto_load_runs(root: str) -> AutomationRuns needs { std.sys.Fs } {
+    auto_load_runs_exact(root) ?? AutomationRuns {}
+}
+
+fn auto_load_attention_exact(root: str) -> Option<AttentionQueue> needs { std.sys.Fs } {
+    if root.is_empty() { return .None }
+    try {
+        if !std.sys.Fs.exists(root)? {
+            return if auto_dir_missing_not_symlink(root) { .Some(AttentionQueue {}) } else { .None }
+        }
+        if !archive_directory(root) { return .None }
+        let base = std.sys.Fs.resolve(root)?
+        let dir = "${base}/${AUTO_DIR}"
+        if !std.sys.Fs.exists(dir)? {
+            return if auto_dir_missing_not_symlink(dir) { .Some(AttentionQueue {}) } else { .None }
+        }
+        if !archive_directory(dir) || std.sys.Fs.resolve(dir)? != dir { return .None }
+        let .Some(raw) = auto_read_bounded(dir, AUTO_ATTENTION_FILE) else { return .None }
+        if raw.is_empty() { return .Some(AttentionQueue {}) }
+        let q = std.json.decode<AttentionQueue>(raw)?
+        if q.schema != 1 || q.items.len() > AUTO_MAX_ATTENTION { return .None }
+        for item in q.items {
+            let link_ok = item.link.is_empty() || (item.link.starts_with("t3-thread://") && auto_text_ok(item.link, 300))
+            if item.id.trim().is_empty() || !auto_text_ok(item.title, 200, false) || !auto_text_ok(item.summary, 1200) ||
+                !link_ok || !harness_shareable(item.title) || !harness_shareable(item.summary) {
+                return .None
+            }
+        }
+        .Some(move q)
+    } catch { _ => .None }
+}
+
+fn auto_load_attention(root: str) -> AttentionQueue needs { std.sys.Fs } {
+    auto_load_attention_exact(root) ?? AttentionQueue {}
+}
+
+fn auto_write_registry_locked(dir: str, reg: AutomationRegistry) -> bool needs { std.sys.Fs } {
+    let path = "${dir}/${AUTO_FILE}"
+    try {
+        if !auto_path_safe(path) { return false }
+        let raw = "${std.json.encode(reg)}\n"
+        if raw.len() > AUTO_MAX_FILE_BYTES { return false }
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(raw))?
+        let readback = auto_read_bounded(dir, AUTO_FILE) ?? ""
+        if readback != raw { return false }
+        true
+    } catch { _ => false }
+}
+
+fn auto_write_runs_locked(dir: str, data: AutomationRuns) -> bool needs { std.sys.Fs } {
+    let path = "${dir}/${AUTO_RUNS_FILE}"
+    try {
+        if !auto_path_safe(path) { return false }
+        let raw = "${std.json.encode(data)}\n"
+        if raw.len() > AUTO_MAX_FILE_BYTES { return false }
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(raw))?
+        let readback = auto_read_bounded(dir, AUTO_RUNS_FILE) ?? ""
+        readback == raw
+    } catch { _ => false }
+}
+
+enum ClaimSlot {
+    NotDue,
+    Claimed(AutomationJob, bool),
+    Failed,
+}
+
+fn auto_reg_lock(dir: str) -> str { "${dir}/registry.flock" }
+fn auto_runs_lock(dir: str) -> str { "${dir}/runs.flock" }
+
+// Shadow-import a manifest JSON file. Newly imported jobs ALWAYS default to enabled=false.
+// Existing jobs keep their run stats and enabled flag (forced false if blocked/retired).
+fn auto_import_manifest(root: str, manifest_path: str, now_s: i64) -> Option<(u64, u64)> needs { std.sys.Fs } {
+    let .Some(dir) = auto_resolve_dir(root, true) else { return .None }
+    let lock = auto_reg_lock(dir)
+    if !auto_path_safe(lock) { return .None }
+    try {
+        let info = std.sys.Fs.lstat(manifest_path)?
+        if !(info.kind is .File) { return .None }
+        let mbytes = std.sys.Fs.read_regular_bounded_nofollow(manifest_path, AUTO_MAX_FILE_BYTES)?
+        let manifest = std.json.decode<AutomationManifest>(mbytes.to_str()?)?
+        if manifest.schema != 1 || manifest.jobs.len() > AUTO_MAX_JOBS { return .None }
+        let seen: Vec<str> = []
+        for j in manifest.jobs {
+            if !auto_job_valid(j) || seen.contains(j.id) { return .None }
+            seen.push(j.id.clone())
+        }
+        std.sys.Fs.with_lock(lock, .Exclusive) {
+            let .Some(current) = auto_load_registry_exact(root) else { return .None }
+            let next = current.clone()
+            next.schema = 1
+            let added = 0u64
+            let updated = 0u64
+            for incoming in manifest.jobs {
+                let clean = incoming.clone()
+                let found = false
+                for i in 0..next.jobs.len() {
+                    if next.jobs[i].id == clean.id {
+                        let old = next.jobs[i]
+                        clean.last_run_s = old.last_run_s
+                        clean.total_runs = old.total_runs
+                        clean.last_status = old.last_status.clone()
+                        clean.last_summary = old.last_summary.clone()
+                        clean.enabled = if auto_enable_allowed(clean) { old.enabled } else { false }
+                        clean.next_run_s = if clean.enabled {
+                            schedule_next_after(clean.schedule, clean.timezone, now_s) ?? 0
+                        } else { 0 }
+                        next.jobs[i] = clean.clone()
+                        updated += 1
+                        found = true
+                        break
+                    }
+                }
+                if !found {
+                    if next.jobs.len() >= AUTO_MAX_JOBS { return .None }
+                    clean.enabled = false
+                    clean.next_run_s = 0
+                    if clean.last_status.is_empty() { clean.last_status = "never" }
+                    next.jobs.push(move clean)
+                    added += 1
+                }
+            }
+            next.revision += 1
+            if !auto_write_registry_locked(dir, next) { return .None }
+            .Some((added, updated))
+        }?
+    } catch { _ => .None }
+}
+
+fn auto_slug_id(name: str, existing: Vec<AutomationJob>) -> str {
+    let raw = std.text.ascii_lower_str(name.trim())
+    let base = ""
+    let last_dash = true
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) {
+            base.push(raw[i..(i + 1)].clone())
+            last_dash = false
+        } else if !last_dash && base.len() < 48 {
+            base.push("-")
+            last_dash = true
+        }
+        if base.len() >= 48 { break }
+    }
+    while base.ends_with("-") { base = base[0..(base.len() - 1)].clone() }
+    if base.is_empty() { base = "automation" }
+    let cand = base.clone()
+    let n = 2u64
+    loop {
+        let taken = false
+        for j in existing { if j.id == cand { taken = true; break } }
+        if !taken { return move cand }
+        cand = "${base}-${n}"
+        n += 1
+    }
+}
+
+fn auto_upsert_job(root: str, incoming: AutomationJob, now_s: i64) -> Option<AutomationJob> needs { std.sys.Fs } {
+    if !auto_job_valid(incoming) { return .None }
+    let .Some(dir) = auto_resolve_dir(root, true) else { return .None }
+    let lock = auto_reg_lock(dir)
+    if !auto_path_safe(lock) { return .None }
+    try {
+        std.sys.Fs.with_lock(lock, .Exclusive) {
+            let .Some(current) = auto_load_registry_exact(root) else { return .None }
+            let next = current.clone()
+            next.schema = 1
+            let clean = incoming.clone()
+            let found = false
+            for i in 0..next.jobs.len() {
+                if next.jobs[i].id == clean.id {
+                    let old = next.jobs[i]
+                    clean.last_run_s = old.last_run_s
+                    clean.total_runs = old.total_runs
+                    clean.last_status = old.last_status.clone()
+                    clean.last_summary = old.last_summary.clone()
+                    clean.enabled = if auto_enable_allowed(clean) { old.enabled } else { false }
+                    clean.next_run_s = if clean.enabled {
+                        schedule_next_after(clean.schedule, clean.timezone, now_s) ?? 0
+                    } else { 0 }
+                    next.jobs[i] = clean.clone()
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                if next.jobs.len() >= AUTO_MAX_JOBS { return .None }
+                clean.enabled = false
+                clean.next_run_s = 0
+                if clean.last_status.is_empty() { clean.last_status = "never" }
+                next.jobs.push(clean.clone())
+            }
+            next.revision += 1
+            if !auto_write_registry_locked(dir, next) { return .None }
+            .Some(move clean)
+        }?
+    } catch { _ => .None }
+}
+
+fn auto_delete_job(root: str, id: str) -> bool needs { std.sys.Fs } {
+    if !auto_id_valid(id) { return false }
+    let .Some(dir) = auto_resolve_dir(root, false) else { return false }
+    let lock = auto_reg_lock(dir)
+    if !auto_path_safe(lock) { return false }
+    try {
+        std.sys.Fs.with_lock(lock, .Exclusive) {
+            let .Some(current) = auto_load_registry_exact(root) else { return false }
+            let next = current.clone()
+            let removed = false
+            let kept: Vec<AutomationJob> = []
+            for j in next.jobs {
+                if j.id == id { removed = true } else { kept.push(j.clone()) }
+            }
+            if !removed { return false }
+            next.jobs = move kept
+            next.revision += 1
+            auto_write_registry_locked(dir, next)
+        }?
+    } catch { _ => false }
+}
+
+fn auto_toggle_job(root: str, job_id: str, enable: bool, now_s: i64) -> Option<AutomationJob> needs { std.sys.Fs } {
+    if !auto_id_valid(job_id) { return .None }
+    let .Some(dir) = auto_resolve_dir(root, false) else { return .None }
+    let lock = auto_reg_lock(dir)
+    if !auto_path_safe(lock) { return .None }
+    try {
+        std.sys.Fs.with_lock(lock, .Exclusive) {
+            let .Some(current) = auto_load_registry_exact(root) else { return .None }
+            let next = current.clone()
+            let out: Option<AutomationJob> = .None
+            for i in 0..next.jobs.len() {
+                if next.jobs[i].id == job_id {
+                    if enable && !auto_enable_allowed(next.jobs[i]) { return .None }
+                    next.jobs[i].enabled = enable
+                    next.jobs[i].next_run_s = if enable {
+                        schedule_next_after(next.jobs[i].schedule, next.jobs[i].timezone, now_s) ?? 0
+                    } else { 0 }
+                    out = .Some(next.jobs[i].clone())
+                    break
+                }
+            }
+            let .Some(updated_job) = out else { return .None }
+            next.revision += 1
+            if !auto_write_registry_locked(dir, next) { return .None }
+            .Some(move updated_job)
+        }?
+    } catch { _ => .None }
+}
+
+fn auto_advance_next_run(root: str, job_id: str, next_run_s: i64, mark_missed: bool = false) -> bool needs { std.sys.Fs } {
+    if !auto_id_valid(job_id) { return false }
+    let .Some(dir) = auto_resolve_dir(root, false) else { return false }
+    let lock = auto_reg_lock(dir)
+    if !auto_path_safe(lock) { return false }
+    try {
+        std.sys.Fs.with_lock(lock, .Exclusive) {
+            let .Some(current) = auto_load_registry_exact(root) else { return false }
+            let next = current.clone()
+            let found = false
+            for i in 0..next.jobs.len() {
+                if next.jobs[i].id == job_id {
+                    next.jobs[i].next_run_s = next_run_s
+                    if mark_missed {
+                        next.jobs[i].last_status = "skipped_missed"
+                        next.jobs[i].last_summary = "Missed scheduled window past grace period."
+                    }
+                    found = true
+                    break
+                }
+            }
+            if !found { return false }
+            next.revision += 1
+            auto_write_registry_locked(dir, next)
+        }?
+    } catch { _ => false }
+}
+
+fn auto_claim_scheduled_slot(root: str, job_id: str, now_s: i64) -> ClaimSlot needs { std.sys.Fs } {
+    if !auto_id_valid(job_id) { return .Failed }
+    let .Some(dir) = auto_resolve_dir(root, false) else { return .Failed }
+    let lock = auto_reg_lock(dir)
+    if !auto_path_safe(lock) { return .Failed }
+    try {
+        std.sys.Fs.with_lock(lock, .Exclusive) {
+            let .Some(current) = auto_load_registry_exact(root) else { return .Failed }
+            let next = current.clone()
+            let out: Option<(AutomationJob, bool)> = .None
+            for i in 0..next.jobs.len() {
+                if next.jobs[i].id != job_id { continue }
+                let j = next.jobs[i].clone()
+                let due = schedule_due(
+                    j.enabled, j.retired, j.blocked_reason,
+                    j.schedule, j.timezone, j.next_run_s,
+                    j.missed_policy, j.missed_grace_min, now_s
+                )
+                if due == .Skip { return .NotDue }
+                let next_s = schedule_next_after(j.schedule, j.timezone, now_s) ?? 0
+                next.jobs[i].next_run_s = next_s
+                if due == .AdvanceOnly {
+                    if j.next_run_s > 0 {
+                        next.jobs[i].last_status = "skipped_missed"
+                        next.jobs[i].last_summary = "Missed scheduled window past grace period."
+                    }
+                    out = .Some((next.jobs[i].clone(), false))
+                } else {
+                    next.jobs[i].last_run_s = now_s
+                    next.jobs[i].last_status = "running"
+                    next.jobs[i].last_summary = "Running scheduled slot…"
+                    out = .Some((next.jobs[i].clone(), true))
+                }
+                break
+            }
+            let .Some((claimed_job, should_run)) = out else { return .NotDue }
+            next.revision += 1
+            if !auto_write_registry_locked(dir, next) { return .Failed }
+            .Claimed(move claimed_job, should_run)
+        }?
+    } catch { _ => .Failed }
+}
+
+fn auto_record_run(root: str, run: AutomationRun, next_run_s: i64, update_next: bool = true) -> bool needs { std.sys.Fs } {
+    if !auto_id_valid(run.run_id) || !auto_id_valid(run.job_id) { return false }
+    let .Some(dir) = auto_resolve_dir(root, true) else { return false }
+    let lock = auto_reg_lock(dir)
+    let rlock = auto_runs_lock(dir)
+    if !auto_path_safe(lock) || !auto_path_safe(rlock) { return false }
+    try {
+        // Update authoritative scheduling & status registry FIRST under its kernel lock.
+        let reg_ok = std.sys.Fs.with_lock(lock, .Exclusive) {
+            let .Some(current) = auto_load_registry_exact(root) else { return false }
+            let next = current.clone()
+            let found = false
+            for i in 0..next.jobs.len() {
+                if next.jobs[i].id == run.job_id {
+                    next.jobs[i].last_run_s = run.finished_s
+                    if update_next { next.jobs[i].next_run_s = next_run_s }
+                    next.jobs[i].last_status = run.status.clone()
+                    next.jobs[i].last_summary = auto_first_line(run.summary, 280)
+                    next.jobs[i].total_runs += 1
+                    found = true
+                    break
+                }
+            }
+            if !found { return false }
+            next.revision += 1
+            auto_write_registry_locked(dir, next)
+        }?
+        if !reg_ok { return false }
+        // Then append run record under its kernel lock.
+        std.sys.Fs.with_lock(rlock, .Exclusive) {
+            let .Some(curr_runs) = auto_load_runs_exact(root) else { return false }
+            let next_runs: Vec<AutomationRun> = [run.clone()]
+            for old in curr_runs.runs {
+                if next_runs.len() >= AUTO_MAX_RUNS { break }
+                next_runs.push(old.clone())
+            }
+            let updated_runs = AutomationRuns { schema: 1, revision: curr_runs.revision + 1, runs: next_runs }
+            auto_write_runs_locked(dir, updated_runs)
+        }?
+    } catch { _ => false }
+}
+
+fn auto_mark_run_read(root: str, run_id: str) -> bool needs { std.sys.Fs } {
+    if !auto_id_valid(run_id) { return false }
+    let .Some(dir) = auto_resolve_dir(root, false) else { return false }
+    let rlock = auto_runs_lock(dir)
+    if !auto_path_safe(rlock) { return false }
+    try {
+        std.sys.Fs.with_lock(rlock, .Exclusive) {
+            let .Some(curr) = auto_load_runs_exact(root) else { return false }
+            let next = curr.clone()
+            let changed = false
+            for i in 0..next.runs.len() {
+                if next.runs[i].run_id == run_id && next.runs[i].unread {
+                    next.runs[i].unread = false
+                    changed = true
+                    break
+                }
+            }
+            if !changed { return true }
+            next.revision += 1
+            auto_write_runs_locked(dir, next)
+        }?
+    } catch { _ => false }
+}
+
+fn auto_mark_job_read(root: str, job_id: str) -> bool needs { std.sys.Fs } {
+    if !auto_id_valid(job_id) { return false }
+    let .Some(dir) = auto_resolve_dir(root, false) else { return false }
+    let rlock = auto_runs_lock(dir)
+    if !auto_path_safe(rlock) { return false }
+    try {
+        std.sys.Fs.with_lock(rlock, .Exclusive) {
+            let .Some(curr) = auto_load_runs_exact(root) else { return false }
+            let next = curr.clone()
+            let changed = false
+            for i in 0..next.runs.len() {
+                if next.runs[i].job_id == job_id && next.runs[i].unread {
+                    next.runs[i].unread = false
+                    changed = true
+                }
+            }
+            if !changed { return true }
+            next.revision += 1
+            auto_write_runs_locked(dir, next)
+        }?
+    } catch { _ => false }
+}
+
+fn auto_unread_count(runs: AutomationRuns) -> u64 {
+    let n = 0u64
+    for r in runs.runs {
+        if r.unread { n += 1 }
+    }
+    n
+}
+
+fn auto_failed_unread_count(runs: AutomationRuns) -> u64 {
+    let n = 0u64
+    for r in runs.runs {
+        if r.unread && (r.status == "failed" || r.status == "timeout" || r.status == "uncertain") { n += 1 }
+    }
+    n
+}
+
+fn auto_nonfailed_unread_count(runs: AutomationRuns) -> u64 {
+    let n = 0u64
+    for r in runs.runs {
+        if r.unread && r.status != "failed" && r.status != "timeout" && r.status != "uncertain" { n += 1 }
+    }
+    n
+}
+
+fn auto_job_unread(runs: AutomationRuns, job_id: str) -> bool {
+    for r in runs.runs {
+        if r.job_id == job_id && r.unread { return true }
+    }
+    false
+}

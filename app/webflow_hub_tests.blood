@@ -1,0 +1,116 @@
+namespace substrate
+
+test "webflow hub allowlist excludes all write tools, validates entitlement/session/SSE/hold checks strictly" {
+    // 1. Read-only tool allowlist contains required Phase 1-4 tools and ZERO write tools
+    let tools = wf_hub_readonly_tools()
+    assert tools.len() == 26
+    assert wf_hub_readonly_tool_allowed("template_review_health")
+    assert wf_hub_readonly_tool_allowed("template_review_list_comments")
+    assert wf_hub_readonly_tool_allowed("template_review_get_checklists")
+    assert wf_hub_readonly_tool_allowed("template_review_get_submission_guidelines")
+    assert wf_hub_readonly_tool_allowed("template_review_capture_published_site_screenshots")
+    assert wf_hub_readonly_tool_allowed("template_review_check_feedback_text")
+    for forbidden in [
+        "template_review_assign_self", "template_review_unassign_self",
+        "template_review_set_review_status", "template_review_request_changes",
+        "template_review_approve_version", "template_review_reject_version",
+        "template_review_create_admin_template", "template_review_complete_admin_template",
+        "template_review_complete_publishing", "template_review_set_checklist_items",
+        "template_review_save_draft_feedback", "template_review_save_agent_feedback",
+        "template_review_release_feedback", "template_review_send_ticket_followup",
+        "template_review_add_comment", "template_review_delete_comment",
+        "template_review_delist_template", "template_review_update_version_review"
+    ] {
+        assert !wf_hub_readonly_tool_allowed(forbidden)
+    }
+
+    // 2. Endpoint allowlist & header safety fail closed
+    assert wf_hub_url_allowed(WF_ENTITLEMENTS_URL) && wf_hub_url_allowed(WF_ADMIN_MINT_URL) && wf_hub_url_allowed(WF_HUB_URL)
+    assert !wf_hub_url_allowed("https://evil.example/mcp")
+    assert wf_hub_header_safe("Authorization: Bearer ms_tok_abc123")
+    assert !wf_hub_header_safe("Authorization: Bearer abc\nX-Inject: 1")
+    assert !wf_hub_header_safe("Authorization: Bearer \"quoted\"")
+
+    // 3. Entitlement & read-only session validation reject wrong account, host, or write mode
+    let ok_ent = r#"{"allowed":true,"checks":{"policy_accepted":true},"account_id":"acct_wf_micah","workspace_account_id":"acct_wf_micah","tenant_id":"tenant_webflow_marketplace"}"#
+    assert wf_hub_validate_entitlement(ok_ent)
+    let bad_ent = r#"{"allowed":true,"checks":{"policy_accepted":false},"account_id":"acct_wf_micah","workspace_account_id":"acct_wf_micah","tenant_id":"tenant_webflow_marketplace"}"#
+    assert !wf_hub_validate_entitlement(bad_ent)
+
+    let ok_sess = r#"{"policy":{"decision":"allow"},"account_id":"acct_wf_micah","user_id":"b8adb839-ddbb-4747-968e-7668687cf140","tenant_id":"tenant_webflow_marketplace","bound_host":"wf-template-review-micah","tool_mode":"read_only","token":"ms_tok_synthetic_0123456789abcdef","expires_at":"2026-12-27T17:30:00Z"}"#
+    let now_base = wf_hub_parse_iso_utc_s("2026-12-27T17:00:00Z") ?? 0
+    assert now_base > 0
+    let .Some(s) = wf_hub_validate_session(ok_sess, now_base) else { assert false; return }
+    assert s.token == "ms_tok_synthetic_0123456789abcdef" && s.expires_s == now_base + 1800
+
+    // Expired, malformed, and out-of-range expires_at fail closed
+    let expired_sess = ok_sess.replace("2026-12-27T17:30:00Z", "2026-12-27T16:59:00Z")
+    assert wf_hub_validate_session(expired_sess, now_base).is_none()
+    let bogus_exp = ok_sess.replace("2026-12-27T17:30:00Z", "not-a-timestamp")
+    assert wf_hub_validate_session(bogus_exp, now_base).is_none()
+    let empty_frac = ok_sess.replace("2026-12-27T17:30:00Z", "2026-12-27T17:30:00.Z")
+    assert wf_hub_validate_session(empty_frac, now_base).is_none()
+    let short_sess = ok_sess.replace("2026-12-27T17:30:00Z", "2026-12-27T17:10:00Z")
+    let .Some(s_short) = wf_hub_validate_session(short_sess, now_base) else { assert false; return }
+    assert s_short.expires_s == now_base + 600
+
+    let write_sess = ok_sess.replace("\"read_only\"", "\"read_write\"")
+    assert wf_hub_validate_session(write_sess, now_base).is_none()
+    let wrong_host = ok_sess.replace("wf-template-review-micah", "other-host")
+    assert wf_hub_validate_session(wrong_host, now_base).is_none()
+
+    // 4. SSE/HTTP splitting + Unicode-escaped credential echo detection
+    let (code, body) = wf_hub_split_http_output("event: message\ndata: {\"ok\":true}\n200\n")
+    assert code == 200 && wf_hub_unwrap_body(body) == r#"{"ok":true}"#
+    let escaped_echo = try { std.json.decode<std.json.Value>(r#"{"result":{"content":[{"type":"text","text":"\u006ds_tok_synthetic_0123456789abcdef"}]}}"#)? } catch { _ => std.json.Value.Null }
+    assert wf_hub_value_contains_token(escaped_echo, "ms_tok_synthetic_0123456789abcdef")
+
+    // 5. Deterministic live hold-note parser verifies comments strictly and fails closed on malformed/error payloads
+    let clean_comments = r#"{"structuredContent":{"comments":[{"text":"Checked typography and spacing."}]}}"#
+    let hc1 = wf_hub_parse_hold_result(clean_comments)
+    assert hc1.verified && !hc1.has_hold && hc1.comment_count == 1
+
+    let held_comments = r#"{"structuredContent":{"comments":[{"text":"Owner hold: do not review until creator uploads new hero."}]}}"#
+    let hc2 = wf_hub_parse_hold_result(held_comments)
+    assert hc2.verified && hc2.has_hold && hc2.comment_count == 1
+
+    let explicit_tag = r#"{"structuredContent":{"comments":[{"text":"[HOLD] awaiting owner approval"}]}}"#
+    assert wf_hub_parse_hold_result(explicit_tag).has_hold
+    let prefix_tag = r#"{"structuredContent":{"comments":[{"text":"HOLD: awaiting creator reply"}]}}"#
+    assert wf_hub_parse_hold_result(prefix_tag).has_hold
+    let negated_hold = r#"{"structuredContent":{"comments":[{"text":"Confirmed no hold on this version; hold cleared."}]}}"#
+    let hc_neg = wf_hub_parse_hold_result(negated_hold)
+    assert hc_neg.verified && !hc_neg.has_hold
+
+    let empty_comments = r#"{"content":[{"type":"text","text":"{\"ok\":true,\"data\":{\"comments\":[]}}"}]}"#
+    let hc3 = wf_hub_parse_hold_result(empty_comments)
+    assert hc3.verified && !hc3.has_hold && hc3.comment_count == 0
+
+    let wrapped_hold = r#"{"content":[{"type":"text","text":"{\"ok\":true,\"data\":{\"comments\":[{\"body\":\"On hold until creator replies\"}]}}"}]}"#
+    let hc3b = wf_hub_parse_hold_result(wrapped_hold)
+    assert hc3b.verified && hc3b.has_hold && hc3b.comment_count == 1
+
+    // Fail-closed regressions: count-only, [null], top-level/inner ok=false/isError/error, duplicate keys
+    assert !wf_hub_parse_hold_result(r#"{"structuredContent":{"count":1}}"#).verified
+    assert !wf_hub_parse_hold_result(r#"{"structuredContent":{"comments":[null]}}"#).verified
+    assert !wf_hub_parse_hold_result(r#"{"structuredContent":{"comments":[{}]}}"#).verified
+    assert !wf_hub_parse_hold_result(r#"{"structuredContent":{"ok":false,"comments":[]}}"#).verified
+    assert !wf_hub_parse_hold_result(r#"{"structuredContent":{"isError":true,"comments":[]}}"#).verified
+    assert !wf_hub_parse_hold_result(r#"{"structuredContent":{"ok":true,"data":{"isError":true,"comments":[]}}}"#).verified
+    assert !wf_hub_parse_hold_result(r#"{"ok":false,"structuredContent":{"comments":[]}}"#).verified
+    assert !wf_hub_parse_hold_result(r#"{"error":"denied","structuredContent":{"comments":[]}}"#).verified
+    assert !wf_hub_parse_hold_result(r#"{"structuredContent":{"error":"Forbidden"}}"#).verified
+    assert !wf_hub_parse_hold_result(r#"{"structuredContent":{"comments":[],"comments":[]}}"#).verified
+
+    // 6. MCP tools/list catalog emits valid JSON with all 26 read-only tools and zero write tools
+    let catalog_raw = wf_hub_mcp_tools_list()
+    let catalog = try { std.json.decode<std.json.Value>(catalog_raw)? } catch { _ => std.json.Value.Null }
+    let .List { items } = rpc_field(catalog, "tools") else { assert false; return }
+    assert items.len() == 26
+    for it in std.buf.view_of(items) {
+        let nm = rpc_text(it, "name")
+        assert wf_hub_readonly_tool_allowed(nm)
+        assert rpc_field(rpc_field(it, "annotations"), "readOnlyHint").as_bool() == .Some(true)
+        assert rpc_field(rpc_field(it, "annotations"), "destructiveHint").as_bool() == .Some(false)
+    }
+}

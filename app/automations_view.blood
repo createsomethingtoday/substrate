@@ -1,0 +1,462 @@
+namespace substrate
+
+fn automations_button(s: State, mut v: ui.View<Msg>, compact: bool) {
+    let total = auto_attention_total(s)
+    let op = Msg.Automations(s.service_token, .Show)
+    let label = if compact { "Autos" } else { "Automations" }
+    let caption = if total > 0 { "${label} · ${total}" } else { label.clone() }
+    if !compact {
+        profile_tool(mut v, "automations", "clock", caption, "Scheduled automations, ${total} unread or pending. Command Shift A.", false, total > 0, move op)
+        return
+    }
+    let style = v.style(ui.Style {
+        bg: .Some(rgb(if total > 0 { 0xeef4ff } else { CHROME })),
+        hover_bg: .Some(rgb(WASH)),
+        pressed_bg: .Some(rgb(ACTIVE)),
+        color: .Some(rgb(if total > 0 { LINK } else { MUTED })),
+        font: font(12.5, total > 0),
+        radius: 7.0,
+        pad: ui.Insets.xy(8.0, 5.0)
+    })
+    v.button_styled("automations", caption, style, move op)
+    v.describe(0u8, "Scheduled automations, ${total} unread or pending. Command Shift A.")
+}
+
+fn auto_status_palette(j: AutomationJob, runs: AutomationRuns) -> (str, u32, u32) {
+    if j.retired { return ("Retired", MUTED, CHROME) }
+    if !j.blocked_reason.trim().is_empty() { return ("Blocked", OB_WARNING_FG, OB_WARNING_BG) }
+    if j.last_status == "failed" || j.last_status == "timeout" { return ("Failed", OB_DESTRUCTIVE_FG, OB_DESTRUCTIVE_BG) }
+    if auto_job_unread(runs, j.id) { return ("Unread", OB_PROGRESS_FG, OB_PROGRESS_BG) }
+    if j.enabled { return ("Active", OB_SUCCESS_FG, OB_SUCCESS_BG) }
+    ("Paused", MUTED, CHROME)
+}
+
+fn auto_bot_badge(s: State, mut v: ui.View<Msg>, bot_id: str, bot_name: str, size: f32) {
+    for i in 0..s.fleet.len() {
+        if s.fleet[i].id == bot_id || (!bot_name.is_empty() && s.fleet[i].name == bot_name) {
+            fleet_face(s, mut v, i, size)
+            return
+        }
+    }
+    let short = if bot_name.is_empty() { "?" } else { bot_name[0..bot_name.floor_char_boundary(1)].clone() }
+    v.col("badge", ui.Box { w: .Fixed(size), h: .Fixed(size), style: surface(mut v, 0xe2e8f0, size * 0.5), align: .Center }) { mut v =>
+        v.space()
+        v.text("initial", short, v.style(ui.Style { color: .Some(rgb(INK)), font: ui.Font.aligned(size * 0.42, CHROME_SEMIBOLD, .Center) }))
+        v.space()
+    }
+}
+
+fn auto_job_row(s: State, mut v: ui.View<Msg>, j: AutomationJob, selected_id: str, stamp: u64, row_w: f32) {
+    let active = j.id == selected_id
+    let (badge, fg, bg) = auto_status_palette(j, s.automations.runs)
+    let running = s.automations.running_job == j.id
+    let label_badge = if running { "Running" } else { badge }
+    let title = label_style(mut v, 13.5, INK, true)
+    let meta = label_style(mut v, 12.0, MUTED, false)
+    let bstyle = label_style(mut v, 11.5, if running { LINK } else { fg }, true)
+    let row_frame = v.style(ui.Style {
+        bg: .Some(rgb(if active { 0xf5f9ff } else { PAPER })),
+        border_w: if active { 1.0 } else { 0.0 },
+        border: .Some(rgb(if active { 0xdbeafe } else { LINE })),
+        radius: 9.0
+    })
+    let hit = v.style(ui.Style {
+        bg: .Some(ui.Color.clear()),
+        hover_bg: .Some(rgb(if active { OB_CARD_SURFACE } else { CHROME })),
+        pressed_bg: .Some(rgb(ACTIVE)),
+        radius: 8.0,
+        pad: ui.Insets.zero(),
+        color: .Some(ui.Color.clear()),
+        font: font(1.0, false)
+    })
+    let can_toggle = auto_enable_allowed(j)
+    let name_fit = fit(mut v, j.name, std.num.max(120.0, row_w - 204.0), 13.5, true)
+    let sentence = "${ob_schedule_sentence(j.schedule)} · ${j.bot_name}"
+    let sentence_fit = fit(mut v, sentence, std.num.max(120.0, row_w - 204.0), 12.0, false)
+    v.row("job-${j.id}", ui.Box { w: .Fill, h: .Fixed(60.0), align: .Center, gap: 8.0, pad: ui.Insets { right: 8.0 }, style: row_frame }) { mut v =>
+        v.stack("pick", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.button_box("select", j.name, .Fill, .Fill, hit, .Automations(stamp, .Select(j.id.clone())))
+            v.describe(if active { ui.SELECTED } else { ui.SELECTABLE }, "${j.name}, ${sentence}, ${label_badge}")
+            v.row("content", ui.Box { h: .Fill, align: .Center, gap: 10.0, pad: ui.Insets { left: 10.0, right: 2.0 } }) { mut v =>
+                v.decorative()
+                auto_bot_badge(s, mut v, j.bot_id, j.bot_name, 30.0)
+                v.col("info", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                    v.text("name", name_fit, title)
+                    v.text("meta", sentence_fit, meta)
+                }
+                let pill_border = if running { OB_PROGRESS_BORDER } else if label_badge == "Unread" { OB_PROGRESS_BORDER } else { bg }
+                let pill_style = v.style(ui.Style { bg: .Some(rgb(if running { OB_PROGRESS_BG } else { bg })), border_w: if label_badge == "Unread" || running { 1.0 } else { 0.0 }, border: .Some(rgb(pill_border)), radius: 6.0 })
+                v.row("pill", ui.Box { w: .Hug, align: .Center, gap: 4.5, style: pill_style, pad: ui.Insets.xy(7.0, 3.0) }) { mut v =>
+                    if label_badge == "Unread" || running { ob_status_dot(mut v, "dot", if running { OB_PROGRESS_FG } else { fg }) }
+                    v.text("status", label_badge, bstyle)
+                }
+            }
+        }
+        if can_toggle {
+            let toggle_style = v.style(ui.Style {
+                bg: .Some(rgb(if j.enabled { PAPER } else { OB_SUCCESS_BG })),
+                border_w: 1.0, border: .Some(rgb(if j.enabled { LINE } else { OB_SUCCESS_BORDER })),
+                color: .Some(rgb(if j.enabled { BODY } else { OB_SUCCESS_FG })),
+                hover_bg: .Some(rgb(WASH)), pressed_bg: .Some(rgb(ACTIVE)),
+                font: ui.Font.aligned(11.5, CHROME_SEMIBOLD, .Center), radius: 7.0, pad: ui.Insets.xy(0.0, 5.0)
+            })
+            v.button_box("toggle", ob_routine_toggle_label(j), .Fixed(56.0), .Fixed(28.0), toggle_style, .Automations(stamp, .Toggle(j.id.clone())))
+            v.describe(0u8, "${ob_routine_toggle_label(j)} ${j.name}")
+        } else {
+            // Reserve the exact toggle column width so Blocked/Retired badges align vertically with Active/Paused.
+            v.spacer("toggle-slot", .Fixed(56.0), .Fixed(1.0))
+        }
+    }
+}
+
+fn auto_next_run_label(j: AutomationJob, now_s: u64) -> str {
+    if !j.enabled { return "Paused" }
+    if j.next_run_s <= 0 { return "Scheduled" }
+    let now_i = now_s.to_i64()
+    if now_i <= 0 || j.next_run_s <= now_i { return "Due soon" }
+    let diff = j.next_run_s - now_i
+    if diff < 60 { return "Next run in < 1m" }
+    let mins = diff / 60
+    if mins < 60 { return "Next run in ${mins}m" }
+    let hrs = mins / 60
+    let rem_m = mins % 60
+    if hrs < 24 {
+        if rem_m == 0 { return "Next run in ${hrs}h" }
+        return "Next run in ${hrs}h ${rem_m}m"
+    }
+    let days = hrs / 24
+    let rem_h = hrs % 24
+    if rem_h == 0 { "Next run in ${days}d" } else { "Next run in ${days}d ${rem_h}h" }
+}
+
+fn auto_editor_pane(s: State, mut v: ui.View<Msg>, stamp: u64) {
+    let d = s.automations.draft
+    let title = label_style(mut v, 17.0, INK, true)
+    let section = label_style(mut v, 12.0, MUTED, true)
+    let meta = label_style(mut v, 12.0, MUTED, false)
+    let primary = bot_primary(mut v)
+    let quiet = v.style(ui.Style { bg: .Some(rgb(PAPER)), hover_bg: .Some(rgb(WASH)), pressed_bg: .Some(rgb(ACTIVE)), border_w: 1.0, border: .Some(rgb(OB_NEUTRAL_BORDER)), color: .Some(rgb(INK)), font: font(12.5, true), radius: 7.0, pad: ui.Insets.xy(11.0, 6.0) })
+    let input_st = v.style(ui.Style { bg: .Some(rgb(PAPER)), border_w: 1.0, border: .Some(rgb(LINE)), color: .Some(rgb(INK)), font: font(13.0, false), radius: 8.0, pad: ui.Insets.xy(10.0, 6.5), caret_ink: .Some(rgb(OB_PROGRESS_FG)) })
+    let code_input = v.style(ui.Style { bg: .Some(rgb(PAPER)), border_w: 1.0, border: .Some(rgb(LINE)), color: .Some(rgb(INK)), font: md_font(.Code, 12.5, false), radius: 8.0, pad: ui.Insets.xy(10.0, 6.5), caret_ink: .Some(rgb(OB_PROGRESS_FG)) })
+
+    v.scroll("auto-editor", ui.Box { w: .Fill, h: .Fill, gap: 11.0, pad: ui.Insets.xy(16.0, 14.0), style: ob_card_style(mut v, OB_CARD_SURFACE, 11.0) }) { mut v =>
+        v.row("ed-top", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.text("ed-title", if d.is_new { "New automation" } else { "Edit automation" }, title)
+            v.space()
+            if !d.is_new {
+                ob_status_pill(mut v, "ed-id", d.id.clone(), MUTED, CHROME)
+            }
+        }
+        v.text("ed-sub", if d.is_new { "New automations start paused on this Mac until you enable them." } else { "Changes save atomically to local automations storage." }, meta)
+        if !d.error.is_empty() {
+            v.row("ed-err", ui.Box { w: .Fill, pad: ui.Insets.xy(10.0, 7.0), style: v.style(ui.Style { bg: .Some(rgb(OB_DESTRUCTIVE_BG)), border_w: 1.0, border: .Some(rgb(OB_DESTRUCTIVE_BORDER)), radius: 8.0 }) }) { mut v =>
+                v.text("msg", d.error, label_style(mut v, 12.5, OB_DESTRUCTIVE_FG, true))
+            }
+        }
+        v.col("f-name", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+            v.text("lbl", "Name", section)
+            v.field("name", "e.g. Morning release readiness brief", d.name, ui.FieldSpec { w: .Fill, h: .Fixed(34.0), style: input_st }, { move q => Msg.Automations(stamp, .DraftName(move q)) })
+        }
+        v.col("f-bot", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+            v.text("lbl", "Bot", section)
+            v.row("bot-chips", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                let cap = std.num.min(s.fleet.len(), 6u64)
+                for bi in 0..cap {
+                    let chosen = bi == d.bot_idx
+                    let st = if chosen {
+                        v.style(ui.Style { bg: .Some(rgb(OB_PROGRESS_BG)), border_w: 1.0, border: .Some(rgb(OB_PROGRESS_BORDER)), color: .Some(rgb(OB_PROGRESS_FG)), font: font(12.0, true), radius: 7.0, pad: ui.Insets.xy(9.0, 4.5) })
+                    } else {
+                        v.style(ui.Style { bg: .Some(rgb(PAPER)), hover_bg: .Some(rgb(WASH)), border_w: 1.0, border: .Some(rgb(LINE)), color: .Some(rgb(BODY)), font: font(12.0, false), radius: 7.0, pad: ui.Insets.xy(9.0, 4.5) })
+                    }
+                    v.button_styled("bot-${bi}", s.fleet[bi].name, st, .Automations(stamp, .DraftBot(bi)))
+                }
+            }
+        }
+        v.col("f-sched", ui.Box { w: .Fill, gap: 6.0 }) { mut v =>
+            v.row("sched-head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                v.text("lbl", "Schedule", section)
+                let preview_ok = schedule_valid(d.schedule.trim(), "America/Chicago")
+                let p_txt = if preview_ok { ob_schedule_sentence(d.schedule.trim()) } else { "Invalid 5-field cron" }
+                ob_status_pill(mut v, "sched-preview", p_txt, if preview_ok { OB_PROGRESS_FG } else { OB_WARNING_FG }, if preview_ok { OB_PROGRESS_BG } else { OB_WARNING_BG })
+            }
+            v.row("presets", ui.Box { align: .Center, gap: 5.0 }) { mut v =>
+                for preset in [("Hourly", "0 * * * *"), ("Weekdays 9 AM", "0 9 * * 1-5"), ("Daily 8 AM", "0 8 * * *"), ("Weekly Mon", "0 9 * * 1")] {
+                    let (plbl, pcron) = preset
+                    let on = d.schedule.trim() == pcron
+                    let st = if on {
+                        v.style(ui.Style { bg: .Some(rgb(WASH)), border_w: 1.0, border: .Some(rgb(OB_NEUTRAL_BORDER)), color: .Some(rgb(INK)), font: font(11.5, true), radius: 6.5, pad: ui.Insets.xy(8.5, 4.0) })
+                    } else {
+                        v.style(ui.Style { bg: .Some(rgb(PAPER)), hover_bg: .Some(rgb(WASH)), border_w: 1.0, border: .Some(rgb(LINE)), color: .Some(rgb(MUTED)), font: font(11.5, false), radius: 6.5, pad: ui.Insets.xy(8.5, 4.0) })
+                    }
+                    v.button_styled("pre-${plbl}", plbl, st, .Automations(stamp, .DraftSchedule(pcron.clone())))
+                }
+            }
+            v.field("cron", "0 9 * * 1-5", d.schedule, ui.FieldSpec { w: .Fill, h: .Fixed(32.0), style: code_input }, { move q => Msg.Automations(stamp, .DraftSchedule(move q)) })
+        }
+        v.col("f-prompt", ui.Box { w: .Fill, gap: 5.0 }) { mut v =>
+            v.text("lbl", "Standing instruction", section)
+            v.field("prompt", "What should this bot check or summarize on each run?", d.prompt, ui.FieldSpec { w: .Fill, h: .Fixed(36.0), style: input_st }, { move q => Msg.Automations(stamp, .DraftPrompt(move q)) })
+            if d.prompt.trim().len() > 56 {
+                v.col("prompt-wrap-preview", ui.Box { w: .Fill, pad: ui.Insets.xy(10.0, 8.0), style: ob_card_style(mut v, PAPER, 8.0), gap: 2.0 }) { mut v =>
+                    v.text("p-lbl", "Full instruction preview", label_style(mut v, 11.0, MUTED, true))
+                    v.text_box("p-body", d.prompt.trim(), .Fill, .Hug, label_style(mut v, 12.5, BODY, false))
+                }
+            }
+        }
+        v.col("f-pre", ui.Box { w: .Fill, gap: 4.0 }) { mut v =>
+            v.text("lbl", "Precheck command (optional)", section)
+            v.field("precheck", "e.g. git status --short (exit 0 to proceed)", d.precheck_cmd, ui.FieldSpec { w: .Fill, h: .Fixed(32.0), style: code_input }, { move q => Msg.Automations(stamp, .DraftPrecheck(move q)) })
+        }
+        v.row("ed-actions", ui.Box { align: .Center, gap: 8.0, pad: ui.Insets { top: 4.0 } }) { mut v =>
+            v.button_styled("save", if d.is_new { "Create automation" } else { "Save changes" }, primary, .Automations(stamp, .SaveDraft))
+            v.button_styled("cancel", "Cancel", quiet, .Automations(stamp, .CancelEdit))
+        }
+    }
+}
+
+fn auto_detail_pane(s: State, mut v: ui.View<Msg>, j: AutomationJob, stamp: u64) {
+    let title = label_style(mut v, 17.0, INK, true)
+    let section = label_style(mut v, 12.5, MUTED, true)
+    let body = label_style(mut v, 13.0, BODY, false)
+    let meta = label_style(mut v, 12.0, MUTED, false)
+    let can_enable = auto_enable_allowed(j)
+    let unread = auto_job_unread(s.automations.runs, j.id)
+    let (badge, fg, bg) = auto_status_palette(j, s.automations.runs)
+    let running = s.automations.running_job == j.id
+    let primary = bot_primary(mut v)
+    let quiet = v.style(ui.Style { bg: .Some(rgb(PAPER)), hover_bg: .Some(rgb(WASH)), pressed_bg: .Some(rgb(ACTIVE)), border_w: 1.0, border: .Some(rgb(OB_NEUTRAL_BORDER)), color: .Some(rgb(INK)), font: font(12.5, true), radius: 7.0, pad: ui.Insets.xy(11.0, 6.0) })
+    let disabled_btn = action_style(mut v, PAPER, MUTED, 12.5, false)
+
+    v.scroll("detail-${j.id}", ui.Box { w: .Fill, h: .Fill, gap: 11.0, pad: ui.Insets.xy(16.0, 14.0), style: ob_card_style(mut v, OB_CARD_SURFACE, 11.0) }) { mut v =>
+        v.row("top", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            auto_bot_badge(s, mut v, j.bot_id, j.bot_name, 34.0)
+            v.col("id", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                v.text_box("name", j.name, .Fill, .Hug, title)
+                v.text("sub", "${j.bot_name} · ${j.execution_mode} · ${ob_schedule_sentence(j.schedule)}", meta)
+            }
+            ob_status_pill(mut v, "pill", if running { "Running" } else { badge }, if running { OB_PROGRESS_FG } else { fg }, if running { OB_PROGRESS_BG } else { bg })
+        }
+        v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            if can_enable {
+                if running {
+                    v.button_styled("run", "Running…", disabled_btn, .Locked)
+                } else {
+                    v.button_styled("run", "Run now", primary, .Automations(stamp, .RunNow(j.id.clone())))
+                }
+                v.button_styled("toggle", if j.enabled { "Pause" } else { "Enable" }, quiet, .Automations(stamp, .Toggle(j.id.clone())))
+            } else {
+                v.button_styled("toggle", if j.retired { "Retired" } else { "Blocked" }, disabled_btn, .Locked)
+                v.describe(ui.DISABLED, "Cannot enable while blocked or retired")
+            }
+            if unread {
+                let mark_btn = v.style(ui.Style {
+                    bg: .Some(rgb(OB_PROGRESS_BG)), hover_bg: .Some(rgb(0xdce8ff)), pressed_bg: .Some(rgb(OB_PROGRESS_BORDER)),
+                    border_w: 1.0, border: .Some(rgb(OB_PROGRESS_BORDER)), color: .Some(rgb(OB_PROGRESS_FG)),
+                    font: font(12.5, true), radius: 7.0, pad: ui.Insets.xy(11.0, 6.0)
+                })
+                v.button_styled("mark-read", "Mark read", mark_btn, .Automations(stamp, .MarkRead(j.id.clone())))
+            }
+            v.space()
+            v.button_styled("edit", "Edit", quiet, .Automations(stamp, .Edit(j.id.clone())))
+            let del_st = v.style(ui.Style {
+                bg: .Some(rgb(PAPER)), hover_bg: .Some(rgb(OB_DESTRUCTIVE_BG)), pressed_bg: .Some(rgb(OB_DESTRUCTIVE_BORDER)),
+                border_w: 1.0, border: .Some(rgb(LINE)), color: .Some(rgb(OB_DESTRUCTIVE_FG)),
+                font: font(12.0, true), radius: 7.0, pad: ui.Insets.xy(10.0, 6.0)
+            })
+            v.button_styled("delete", "Delete", del_st, .Automations(stamp, .AskDelete(j.id.clone())))
+        }
+        if s.automations.confirm_delete == j.id {
+            v.row("del-confirm", ui.Box { w: .Fill, align: .Center, gap: 8.0, pad: ui.Insets.xy(11.0, 9.0), style: v.style(ui.Style { bg: .Some(rgb(OB_DESTRUCTIVE_BG)), border_w: 1.0, border: .Some(rgb(OB_DESTRUCTIVE_BORDER)), radius: 8.0 }) }) { mut v =>
+                v.text("ask", "Delete “${shorten(j.name, 36)}” from local automations?", label_style(mut v, 12.5, OB_DESTRUCTIVE_FG, true))
+                v.space()
+                v.button_styled("keep", "Cancel", quiet, .Automations(stamp, .CancelDelete))
+                let confirm_btn = v.style(ui.Style { bg: .Some(rgb(OB_DESTRUCTIVE_FG)), color: .Some(rgb(PAPER)), font: font(12.0, true), radius: 7.0, pad: ui.Insets.xy(10.0, 5.0) })
+                v.button_styled("confirm-del", "Delete", confirm_btn, .Automations(stamp, .ConfirmDelete(j.id.clone())))
+            }
+        }
+        if j.retired || !j.blocked_reason.trim().is_empty() {
+            v.col("notice", ui.Box { w: .Fill, pad: ui.Insets.xy(11.0, 9.0), style: v.style(ui.Style { bg: .Some(rgb(OB_WARNING_BG)), border_w: 1.0, border: .Some(rgb(OB_WARNING_BORDER)), radius: 8.0 }), gap: 3.0 }) { mut v =>
+                v.text("head", if j.retired { "Retired" } else { "Needs setup before enabling" }, label_style(mut v, 12.5, OB_WARNING_FG, true))
+                v.text_box("reason", j.blocked_reason, .Fill, .Hug, body)
+            }
+        }
+        v.col("meta-card", ui.Box { w: .Fill, pad: ui.Insets.xy(12.0, 10.0), style: ob_card_style(mut v, PAPER, 9.0), gap: 5.0 }) { mut v =>
+            v.row("sched-top", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                v.text("head", "Schedule", section)
+                v.space()
+                let next_lbl = auto_next_run_label(j, s.observed_at)
+                let (n_fg, n_bg) = if j.enabled { (OB_SUCCESS_FG, OB_SUCCESS_BG) } else { (MUTED, CHROME) }
+                ob_status_pill(mut v, "next-run", next_lbl, n_fg, n_bg)
+            }
+            v.row("sched-row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                v.text("s", ob_schedule_sentence(j.schedule), label_style(mut v, 13.0, INK, true))
+                v.text("cron", "${j.schedule} · ${j.timezone}", v.style(ui.Style { color: .Some(rgb(MUTED)), font: md_font(.Code, 11.5, false) }))
+            }
+            let model_tag = if j.model.is_empty() { "" } else { " · Model: ${j.model}" }
+            v.text("r", "Last status: ${j.last_status} · Runs: ${j.total_runs} · Results: ${j.results_to}${model_tag}", meta)
+            if !j.cwd.is_empty() { v.text_box("cwd", "Dir: ${j.cwd}", .Fill, .Hug, meta) }
+            if !j.source_origin.is_empty() { v.text("src", "Origin: ${j.source_origin}", meta) }
+        }
+        if !j.prompt.trim().is_empty() || !j.precheck_cmd.trim().is_empty() {
+            v.col("instruction-card", ui.Box { w: .Fill, pad: ui.Insets.xy(12.0, 10.0), style: ob_card_style(mut v, PAPER, 9.0), gap: 5.0 }) { mut v =>
+                v.text("head", "Standing instruction", section)
+                if !j.prompt.trim().is_empty() {
+                    v.text_box("prompt", j.prompt.trim(), .Fill, .Hug, body)
+                }
+                if !j.precheck_cmd.trim().is_empty() {
+                    v.row("precheck", ui.Box { w: .Fill, align: .Center, gap: 6.0, pad: ui.Insets { top: 2.0 } }) { mut v =>
+                        v.text("pre-label", "Precheck", medium_style(mut v, 11.0, MUTED))
+                        v.text("pre-cmd", shorten(j.precheck_cmd.trim(), 72), v.style(ui.Style { color: .Some(rgb(BODY)), font: md_font(.Code, 11.5, false) }))
+                    }
+                }
+            }
+        }
+        if !j.last_summary.is_empty() {
+            v.col("latest", ui.Box { w: .Fill, pad: ui.Insets.xy(12.0, 10.0), style: ob_card_style(mut v, PAPER, 9.0), gap: 3.0 }) { mut v =>
+                v.text("head", "Latest summary", section)
+                v.text_box("text", j.last_summary, .Fill, .Hug, body)
+            }
+        }
+        v.text("hist-head", "Recent runs", section)
+        let matching_runs = 0u64
+        for r in s.automations.runs.runs { if r.job_id == j.id { matching_runs += 1 } }
+        let cap_runs = if s.automations.show_all_runs { 50u64 } else { 8u64 }
+        let shown = 0u64
+        for r in s.automations.runs.runs {
+            if r.job_id != j.id { continue }
+            shown += 1
+            if shown > cap_runs { break }
+            let rcol = if r.status == "failed" || r.status == "timeout" { OB_DESTRUCTIVE_FG } else if r.status == "completed" { OB_SUCCESS_FG } else { MUTED }
+            let rlabel = if r.status == "completed" { "Completed" } else if r.status == "failed" { "Failed" } else if r.status == "timeout" { "Timed out" } else { r.status.clone() }
+            v.col("run-${r.run_id}", ui.Box { w: .Fill, pad: ui.Insets.xy(12.0, 10.0), style: ob_card_style(mut v, PAPER, 9.0), gap: 4.0 }) { mut v =>
+                v.row("top", ui.Box { align: .Center, gap: 7.0 }) { mut v =>
+                    ob_status_dot(mut v, "dot", rcol)
+                    v.text("st", rlabel, label_style(mut v, 12.0, rcol, true))
+                    if r.unread {
+                        let u_box = v.style(ui.Style { bg: .Some(rgb(OB_PROGRESS_BG)), border_w: 1.0, border: .Some(rgb(OB_PROGRESS_BORDER)), radius: 6.0 })
+                        v.row("u-pill", ui.Box { w: .Hug, align: .Center, gap: 4.0, style: u_box, pad: ui.Insets.xy(6.0, 1.5) }) { mut v =>
+                            ob_status_dot(mut v, "udot", OB_PROGRESS_FG)
+                            v.text("u", "Unread", medium_style(mut v, 10.5, OB_PROGRESS_FG))
+                        }
+                    }
+                    v.space()
+                    let dur = if r.finished_s > r.started_s && r.started_s > 0 {
+                        let secs = r.finished_s - r.started_s
+                        if secs < 60 { "${secs}s · " } else { "${secs / 60}m ${secs % 60}s · " }
+                    } else { "" }
+                    let exit_col = if r.precheck_exit > 0 { OB_DESTRUCTIVE_FG } else { MUTED }
+                    v.text("pc", if r.precheck_exit >= 0 { "${dur}exit ${r.precheck_exit}" } else { "${dur}${r.run_id}" }, v.style(ui.Style { color: .Some(rgb(exit_col)), font: md_font(.Code, 11.0, false) }))
+                }
+                if !r.summary.is_empty() { v.text_box("sum", r.summary, .Fill, .Hug, body) }
+                if !r.output_excerpt.is_empty() && r.output_excerpt != r.summary {
+                    v.text_box("exc", r.output_excerpt, .Fill, .Hug, meta)
+                }
+            }
+        }
+        if shown == 0 {
+            v.text("none", "No runs recorded yet.", meta)
+        } else if matching_runs > 8 {
+            v.button_styled("toggle-runs", if s.automations.show_all_runs { "Show fewer runs" } else { "Show all ${matching_runs} runs" }, quiet, .Automations(stamp, .ToggleAllRuns))
+        }
+    }
+}
+
+fn automations_view(s: State, mut v: ui.View<Msg>) {
+    let stamp = s.service_token
+    let back = Msg.Automations(stamp, .Back)
+    let compact = v.width() < 860.0
+    let pad = if compact { 14.0 } else { std.num.max(20.0, (v.width() - 1040.0) * 0.5) }
+    let title = label_style(mut v, if compact { 20.0 } else { 24.0 }, INK, true)
+    let meta = label_style(mut v, 12.5, MUTED, false)
+    let quiet = v.style(ui.Style { bg: .Some(rgb(OB_CARD_SURFACE)), hover_bg: .Some(rgb(WASH)), pressed_bg: .Some(rgb(ACTIVE)), border_w: 1.0, border: .Some(rgb(OB_NEUTRAL_BORDER)), color: .Some(rgb(INK)), font: font(12.5, true), radius: 7.0, pad: ui.Insets.xy(11.0, 5.0) })
+    let filter = s.automations.filter
+    let selected = auto_selected_job(s.automations)
+    let enabled_count = auto_filter_count(s.automations, .Active)
+    let total_count = s.automations.registry.jobs.len()
+
+    v.key(.Escape, ui.Mods {}, back.clone())
+    v.key(.Char(119u32), ui.Mods { cmd: true }, back.clone())
+    v.key(.Char(97u32), ui.Mods { cmd: true, shift: true }, back.clone())
+    v.key(.Char(113u32), ui.Mods { cmd: true }, .Quit)
+
+    v.col("automations", ui.Box { h: .Fill, pad: ui.Insets { left: pad, right: pad, top: if compact { 26.0 } else { 32.0 }, bottom: 12.0 }, gap: 10.0, style: surface(mut v, PAPER, 0.0) }) { mut v =>
+        v.row("heading", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            v.text("title", "Automations", title)
+            v.row("counts-pill", ui.Box { w: .Hug, style: surface(mut v, CHROME, 6.0), pad: ui.Insets.xy(8.0, 2.5) }) { mut v =>
+                v.text("counts", "${enabled_count}/${total_count} enabled", medium_style(mut v, 11.5, MUTED))
+            }
+            v.space()
+            v.button_styled("new-auto", "+ New automation", bot_primary(mut v), .Automations(stamp, .New))
+            v.button_styled("refresh", "Refresh", quiet, .Automations(stamp, .Refresh))
+            v.button_styled("done", "Done", quiet, move back)
+        }
+        if !s.automations.note.is_empty() {
+            v.text_box("note", s.automations.note, .Fill, .Hug, label_style(mut v, 12.5, LINK, false))
+        }
+        v.row("filters", ui.Box { gap: 4.0, align: .Center }) { mut v =>
+            for f in [AutomationsFilter.All, AutomationsFilter.Active, AutomationsFilter.Attention, AutomationsFilter.Paused, AutomationsFilter.Blocked] {
+                let label = match f { .All => "All", .Active => "Active", .Attention => "Attention", .Paused => "Paused", .Blocked => "Blocked" }
+                let count = auto_filter_count(s.automations, f)
+                let chosen = f == filter
+                let style = if chosen {
+                    v.style(ui.Style { bg: .Some(rgb(OB_PROGRESS_BG)), hover_bg: .Some(rgb(0xdce8ff)), pressed_bg: .Some(rgb(OB_PROGRESS_BORDER)), border_w: 1.0, border: .Some(rgb(OB_PROGRESS_BORDER)), color: .Some(rgb(OB_PROGRESS_FG)), font: font(12.0, true), radius: 7.0, pad: ui.Insets.xy(9.0, 5.0) })
+                } else {
+                    action_style(mut v, CHROME, MUTED, 12.0, false)
+                }
+                v.button_styled(label, "${label} ${count}", style, .Automations(stamp, .Filter(f)))
+                v.describe(if chosen { ui.SELECTED } else { ui.SELECTABLE }, "${label}, ${count}")
+            }
+        }
+        separator(mut v, "top-rule", false)
+        if s.automations.draft.editing && s.automations.registry.jobs.is_empty() {
+            auto_editor_pane(s, mut v, stamp)
+        } else if s.automations.registry.jobs.is_empty() {
+            v.col("empty", ui.Box { gap: 10.0, pad: ui.Insets.xy(16.0, 28.0), align: .Center, style: ob_card_style(mut v, OB_CARD_SURFACE, 11.0) }) { mut v =>
+                workspace_icon(mut v, "clock", 22.0, MUTED)
+                v.text("head", "No automations yet", label_style(mut v, 15.5, INK, true))
+                v.text("hint", "Create a recurring schedule for any bot on this Mac. New jobs start paused until you enable them.", meta)
+                v.button_styled("empty-new", "+ New automation", bot_primary(mut v), .Automations(stamp, .New))
+            }
+        } else if compact {
+            if s.automations.draft.editing {
+                auto_editor_pane(s, mut v, stamp)
+            } else {
+                let list_h = 180.0f32
+                let row_w = v.width() - pad * 2.0
+                v.scroll("list", ui.Box { w: .Fill, h: .Fixed(list_h), gap: 2.0 }) { mut v =>
+                    let sel_id = if selected is .Some(j) { j.id.clone() } else { "" }
+                    for j in s.automations.registry.jobs {
+                        if auto_job_matches(j, s.automations.runs, filter) {
+                            auto_job_row(s, mut v, j, sel_id, stamp, row_w)
+                        }
+                    }
+                }
+                separator(mut v, "compact-split", false)
+                if selected is .Some(j) {
+                    auto_detail_pane(s, mut v, j, stamp)
+                }
+            }
+        } else {
+            v.row("split", ui.Box { w: .Fill, h: .Fill, gap: 16.0 }) { mut v =>
+                let list_w = 436.0f32
+                let sel_id = if selected is .Some(j) { j.id.clone() } else { "" }
+                v.scroll("list", ui.Box { w: .Fixed(list_w), h: .Fill, gap: 2.0 }) { mut v =>
+                    for j in s.automations.registry.jobs {
+                        if auto_job_matches(j, s.automations.runs, filter) {
+                            auto_job_row(s, mut v, j, sel_id, stamp, list_w)
+                        }
+                    }
+                }
+                if s.automations.draft.editing {
+                    auto_editor_pane(s, mut v, stamp)
+                } else if selected is .Some(j) {
+                    auto_detail_pane(s, mut v, j, stamp)
+                } else {
+                    v.col("none", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+                        v.text("empty", "No automations match this filter.", meta)
+                    }
+                }
+            }
+        }
+    }
+}

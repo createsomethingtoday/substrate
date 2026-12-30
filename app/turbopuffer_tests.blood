@@ -1,0 +1,130 @@
+namespace substrate
+
+test "turbopuffer validates namespaces, queries, paths, and keeps keys off curl argv" {
+    assert turbo_namespace_valid("cs-complete-9b77ab30c719b0f8e0d986102bc549e859eb1e35")
+    assert !turbo_namespace_valid("../evil")
+    assert !turbo_namespace_valid("-leading")
+    assert !turbo_namespace_valid("UPPER")
+    assert turbo_revision_from_ns("cs-complete-9b77ab30c719b0f8e0d986102bc549e859eb1e35") == "9b77ab30c719b0f8e0d986102bc549e859eb1e35"
+
+    assert turbo_query_valid("Blood rendering runtime")
+    assert !turbo_query_valid("-flag")
+    assert !turbo_query_valid("")
+    assert !turbo_query_valid("bad\nnewline")
+
+    assert turbo_path_valid("packages/ground/blood/core/host.blood")
+    assert !turbo_path_valid("/etc/passwd")
+    assert !turbo_path_valid("../secret")
+    assert !turbo_path_valid("-flag")
+
+    let endpoint = "${TURBO_HOST_PREFIX}cs-complete-9b77ab30c719b0f8e0d986102bc549e859eb1e35/query"
+    let body = turbo_build_query_body("Blood rendering", "hybrid", 6)
+    assert body.contains("\"BM25\"") && body.contains("\"ANN\"") && body.contains("\"Embed\"")
+    let cmd = turbo_curl_command(endpoint, body)
+    assert cmd.program == "/usr/bin/curl" && cmd.cwd == "/"
+    for a in cmd.args {
+        assert !a.contains("Bearer ") && !a.contains("tpuf_")
+    }
+    let cfg_stdin = turbo_curl_config("tpuf_synthetic_fixture_12345")
+    assert cfg_stdin == "header = \"Authorization: Bearer tpuf_synthetic_fixture_12345\"\n"
+}
+
+test "turbopuffer parses hybrid responses with RRF fusion, sanitization, and secret redaction" {
+    let rev = "9b77ab30c719b0f8e0d986102bc549e859eb1e35"
+    let ns = "cs-complete-${rev}"
+    // Hit b appears rank 1 in BM25 and rank 1 in ANN -> highest RRF score.
+    // Hit a appears rank 2 in BM25 only.
+    // Hit c contains a secret marker -> redacted in snippet.
+    let raw = "{\"results\":[{\"rows\":[{\"id\":\"h-b\",\"path\":\"experiments/canon-felt/README.md\",\"revision\":\"${rev}\",\"start_line\":1,\"end_line\":24,\"kind\":\"text\",\"text\":\"Blood native rendering\\t\\u0007\\nwith Canon tokens.\"},{\"id\":\"h-a\",\"path\":\"docs/MCP_FIRST_THESIS.md\",\"revision\":\"${rev}\",\"start_line\":10,\"end_line\":20,\"kind\":\"text\",\"text\":\"MCP creation thesis.\"}]},{\"rows\":[{\"id\":\"h-b\",\"path\":\"experiments/canon-felt/README.md\",\"revision\":\"${rev}\",\"start_line\":1,\"end_line\":24,\"kind\":\"text\",\"text\":\"Blood native rendering with Canon tokens.\"},{\"id\":\"h-c\",\"path\":\"ops/bad.txt\",\"revision\":\"${rev}\",\"start_line\":1,\"end_line\":3,\"kind\":\"text\",\"text\":\"Authorization: Bearer sk-live-secret123\"}]}]}\n200"
+    let res = turbo_parse_response(raw, ns, rev, "hybrid", "Blood rendering", 3)
+    assert res.error.is_empty() && res.hits.len() == 3
+    assert res.hits[0].id == "h-b"
+    assert res.hits[0].citation == "experiments/canon-felt/README.md:1-24@${rev}"
+    assert res.hits[0].score_milli > res.hits[1].score_milli
+    let redacted = false
+    for h in res.hits {
+        if h.id == "h-c" {
+            assert !h.snippet.contains("sk-live-secret123") && h.snippet.contains("redacted")
+            redacted = true
+        }
+    }
+    assert redacted
+
+    // tpuf_ tokens are rejected by both harness_shareable and turbo_sanitize_text
+    assert !harness_shareable("leak tpuf_synthetic_secret_9876543210")
+    assert turbo_sanitize_text("key is tpuf_synthetic_secret_9876543210", 200).contains("redacted")
+
+    // Non-200 fails closed without leaking payload
+    let err = turbo_parse_response("{\"error\":\"unauthorized\"}\n401", ns, rev, "hybrid", "Blood", 3)
+    assert !err.error.is_empty() && err.hits.is_empty()
+}
+
+test "turbopuffer rejects symlinked and world-readable key files and supports CTX -> Turbopuffer -> action receipts" {
+    provide { std.sys.Host } {
+        let root = auto_test_dir("turbo")
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let cfg_dir = "${root}/.config/createsomething/turbopuffer"
+        std.sys.Fs.make_dir_all(cfg_dir)?
+        let real_key = "${root}/real.key"
+        std.sys.Fs.write_atomic(real_key, std.bytes.of_str("tpuf_synthetic_fixture_99999\n"))?
+        std.sys.Fs.symlink(real_key, "${cfg_dir}/pilot.key")?
+        // Symlinked key must be rejected
+        assert turbo_read_key(root).is_none()
+        // World-readable 0644 key must be rejected with clear config note
+        std.sys.Fs.remove("${cfg_dir}/pilot.key")?
+        std.sys.Fs.write_atomic("${cfg_dir}/pilot.key", std.bytes.of_str("tpuf_synthetic_fixture_99999\n"))?
+        let chmod_open = std.sys.command("/bin/chmod")
+        chmod_open.args = ["644", "${cfg_dir}/pilot.key"]
+        let _ = try std.sys.Process.run_status(chmod_open)
+        std.sys.Fs.write_atomic("${cfg_dir}/namespace", std.bytes.of_str("cs-complete-9b77ab30c719b0f8e0d986102bc549e859eb1e35\n"))?
+        let bad_cfg = turbo_config(root)
+        assert !bad_cfg.ready && !bad_cfg.key_present && bad_cfg.note.contains("chmod 600")
+        // Private 0600 key + regular namespace accepted
+        let chmod_priv = std.sys.command("/bin/chmod")
+        chmod_priv.args = ["600", "${cfg_dir}/pilot.key"]
+        let _ = try std.sys.Process.run_status(chmod_priv)
+        let cfg = turbo_config(root)
+        assert cfg.ready && cfg.key_present && cfg.ns == "cs-complete-9b77ab30c719b0f8e0d986102bc549e859eb1e35"
+
+        // CTX -> Turbopuffer -> mac_command sequencing & ordered snapshot receipts
+        let w = fleet_tool_fixture()
+        w.tool = FleetTool { provider: "host", channels: HOST_MARK, team: true }
+        let writes: Vec<str> = []
+        assert fleet_tool_event(mut w, ctx_start("c1", "Blood rendering"), mut writes)
+        assert ctx_settle(mut w, 920, "c1", "Blood rendering", "CTX hit")
+        assert fleet_tool_event(mut w, ctx_start("t1", "Blood rendering", "turbopuffer_search"), mut writes)
+        assert ctx_settle(mut w, 921, "t1", "Blood rendering", "Turbo hit", "turbopuffer_search")
+        // A second repository search can only receive a refusal.
+        let excess=w.clone()
+        assert fleet_tool_event(mut excess, ctx_start("t2", "Another query", "turbopuffer_search"), mut writes)
+        assert excess.tool.search_limited
+        // Follow-up mac_command after CTX + Turbopuffer succeeds
+        assert fleet_tool_event(mut w, ctx_start("m1", "pwd", "mac_command"), mut writes)
+        assert ctx_settle(mut w, 922, "m1", "pwd", "/tmp", "mac_command")
+        let e1 = ctx_echo("c1", "Blood rendering", "CTX hit")
+        let e2 = ctx_echo("t1", "Blood rendering", "Turbo hit", "turbopuffer_search")
+        let e3 = ctx_echo("m1", "pwd", "/tmp", "mac_command")
+        let good_snap = std.json.decode<std.json.Value>("{\"items\":[${e1},${e2},${e3}]}")?
+        assert chat_snapshot(w, good_snap) == .None
+        let bad_order = std.json.decode<std.json.Value>("{\"items\":[${e2},${e1},${e3}]}")?
+        assert chat_snapshot(w, bad_order) == .Mismatch
+
+        // HOST_MARK (Codex Auto) sessions must emit isolatedDynamicTools:true with turbopuffer_search
+        // so gpt-6.3-astra invokes dynamicTools directly over stdio instead of failing in disabled code-mode host.
+        let s = fleet_picker_fixture()
+        s.ctx_default = true
+        s.autonomous = true
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s, .Fleet(.Tab(4)), mut cmds)
+        on(mut s, .Fleet(.Continue), mut cmds)
+        bot_test_event(mut s, .Connect)
+        let b = s.bot.clone()
+        b.opened = false
+        b.account_checked = true
+        b.stage = .Starting
+        b.catalog.ready = true
+        let open_wire = ChatWire { phase: .Checked }
+        let .Some(open_json) = fleet_launch_open(mut open_wire, b) else { assert false; return }
+        assert open_json.contains("\"isolatedDynamicTools\":true") && open_json.contains("\"turbopuffer_search\"")
+    }
+}

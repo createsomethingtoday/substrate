@@ -1,0 +1,56 @@
+namespace substrate
+
+fn review_question(s: State, mut v: ui.View<Msg>, k: u64) {
+    let item = s.desk.items[k]
+    let title = label_style(mut v, 17.0, INK, true)
+    let detail = label_style(mut v, 13.0, MUTED, false)
+    let prompt = label_style(mut v, 15.5, BODY, false)
+    let plain = v.style(ui.Style {
+        bg: .Some(rgb(OB_CARD_SURFACE)), hover_bg: .Some(rgb(WASH)), pressed_bg: .Some(rgb(ACTIVE)),
+        border_w: 1.0, border: .Some(rgb(LINE)), color: .Some(rgb(INK)),
+        radius: 9.0, font: font(13.5, false), pad: ui.Insets.xy(12.0, 9.0)
+    })
+    let selected = v.style(ui.Style {
+        bg: .Some(rgb(OB_PROGRESS_BG)), hover_bg: .Some(rgb(0xdce8ff)), pressed_bg: .Some(rgb(0xc7dafc)),
+        border_w: 1.0, border: .Some(rgb(0xc7dafc)), color: .Some(rgb(OB_PROGRESS_FG)),
+        radius: 9.0, font: font(13.5, true), pad: ui.Insets.xy(12.0, 9.0)
+    })
+    let save = v.style(ui.Style {
+        bg: .Some(rgb(INK)), hover_bg: .Some(rgb(0x374858)), pressed_bg: .Some(rgb(0x4b6078)),
+        color: .Some(rgb(PAPER)), radius: 8.0, font: font(13.0, true), pad: ui.Insets.xy(14.0, 8.0)
+    })
+    v.key(.Escape, ui.Mods {}, .Dismiss)
+    v.row("question-title", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        v.text("heading", if item.done { "Answered" } else { "Needs you" }, title)
+        v.space()
+        v.button_styled("return", "Back to chat", plain, .Dismiss)
+    }
+    v.scroll("question-${k}", ui.Box { h: .Fill, gap: 10.0, pad: ui.Insets.xy(1.0, 4.0) }) { mut v =>
+        v.text_box("prompt", item.body, .Fill, .Hug, prompt)
+        if item.done {
+            v.text("label", "Your answer", label_style(mut v, 13.0, MUTED, true))
+            v.text_box("result", item.answer, .Fill, .Hug, prompt)
+        } else {
+            for n in 0..item.options.len() {
+                let option = item.options[n]
+                let chosen = item.answer == option
+                let label = if n == 0 { "★ ${option} (Recommended)" } else { option.clone() }
+                v.button_box("option-${n}", label, .Fill, .Hug, if chosen { selected } else { plain }, .Answer(k, option.clone()))
+                v.describe(if chosen { ui.SELECTED } else { ui.SELECTABLE }, if n == 0 { item.reason } else { "" })
+                if n == 0 { v.text_box("reason", item.reason, .Fill, .Hug, detail) }
+            }
+        }
+    }
+    if !item.done {
+        let field = field_style(mut v, WASH, 14.5)
+        v.field("answer-${k}", "Write your answer", item.answer, ui.FieldSpec { style: field }, { move value => Msg.Answer(k, move value) })
+        v.on_key(.Enter, ui.Mods { cmd: true }, .Record(k))
+        v.row("decision-controls", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+            let status = if item.answer.is_empty() { "Local only" } else { "Draft · Local only" }
+            v.text("status", status, detail)
+            v.space()
+            v.button_styled("save", "Record answer", if item.answer.trim().is_empty() { plain } else { save }, .Record(k))
+            if item.answer.trim().is_empty() { v.describe(ui.DISABLED, "Write or choose an answer first") }
+        }
+    }
+}

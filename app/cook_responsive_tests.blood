@@ -1,0 +1,159 @@
+namespace substrate
+
+fn review_history() -> State {
+    let s = ready_sample()
+    let at = current(s.desk)
+    history_action(mut s,at,11,.Later(2))
+    history_action(mut s,at,11,.Later(2))
+    history_action(mut s,at,11,.Inspect(4,2))
+    move s
+}
+
+fn review_models() -> State {
+    let s = activation_state(activation_fixture())
+    daily_test_connect(mut s)
+    s.bot.stage = .Checked
+    s.bot.account_checked = true
+    daily_test_event(mut s,.Fetch)
+    daily_test_catalog(mut s)
+    daily_test_event(mut s,.Model(1))
+    s.notice = "Offline layout sample. No account connected."
+    move s
+}
+
+test "cook read-only recorded tools and compact link continuations" {
+    provide {ui.WindowHost,std.sys.Host} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let history = review_history()
+        for size in [(550u64,460u64),(1120u64,740u64),(2000u64,1255u64)] {
+            let (w,h) = size
+            assert capture(history,"plan/cook-read",w,h)
+        }
+        let s = cook_desk()
+        assert capture(s,"plan/cook-tail",550,460,true)
+        let history2 = review_history()
+        history_action(mut history2,current(history2.desk),11,.DetailPage(4,3))
+        assert capture(history2,"plan/cook-read-last",550,460)
+    }
+}
+
+// Reflow the same tree across the shell breakpoints, with an optional
+// idle interval. All states are in memory. No processes or account I/O.
+test "cook reflow retains recorded arguments and model controls across idle" {
+    provide {std.sys.Host} {
+        let history = review_history()
+        let picker = review_models()
+        let initial = std.json.encode(history.desk)
+        let model = picker.daily.model.clone()
+        let doc = ui.Scene.open<Msg>(1024,550.0,460.0)
+        let options = ui.Scene.open<Msg>(1024,550.0,460.0)
+        let page = bot_page()
+        let log = page.child("history").child("detail-11-4-0")
+        let input = log.child("tool-2").child("input")
+        let actions = page.child("bot-input").child("buttons")
+        let long = std.sys.Env.var("SUBSTRATE_REVIEW_IDLE") == .Some("reflow")
+        let cycles = if long {90u64} else {1u64}
+        for i in 0..cycles {
+            for pair in [(550.0f32,460.0f32),(740.0,540.0),(880.0,600.0),(999.0,639.0),(1000.0,640.0),(1120.0,740.0),(1499.0,900.0),(1500.0,900.0),(2000.0,1255.0)] {
+                let (width,height) = pair
+                event(mut doc,mut history,.Resize {width,height})
+                event(mut options,mut picker,.Resize {width,height})
+                if long {std.sys.Clock.sleep(std.time.millis(5000))}
+                let .Some(node) = doc.a11y.node(input) else {assert false;return}
+                assert node.role == .Label && doc.a11y.speak(input).contains("/task Check the printed proof")
+                assert inside_output(options,page,actions.child("apply")) && inside_output(options,page,actions.child("back"))
+                assert native_label(options,page.child("summary").child("usage")).contains("28%")
+                assert picker.daily.model == model && picker.bot.requests == 0 && picker.bot.choosing
+                assert !history.dirty && std.json.encode(history.desk) == initial && history.vote.is_none()
+            }
+            if long {up_print("Reflow sweep ${i+1} · 9 sizes · recorded input inert · selection retained")?}
+        }
+    }
+}
+
+test "cook active bot home distinguishes notes from subscription and keeps draft" {
+    for size in [(550.0f32,460.0f32),(1120.0,740.0),(2000.0,1255.0)] {
+        let (width,height) = size
+        let s = activation_state(activation_fixture())
+        let scene = ui.Scene.open<Msg>(1024,width,height)
+        let page = bot_page()
+        let controls = page.child("composer").child("controls")
+        let home = page.child("transcript-0-0-0")
+        frame(mut scene,s)
+        assert scene.rect_of(controls.child("codex")).is_none()
+        assert native_label(scene,controls.child("providers")) == "Providers"
+        assert inside_output(scene,home,home.child("choose-account"))
+        assert native_label(scene,home.child("hint")).contains("temporary")
+        assert click(mut scene,mut s,home.child("choose-account"))
+        assert s.service == .Some(.Codex) && s.bot.at.is_none() && s.bot.requests == 0
+        event(mut scene,mut s,.Key {key:.Escape})
+        assert scene.focused() == controls.child("providers")
+        assert !s.dirty && s.bot.requests == 0
+    }
+}
+
+test "cook minimum window shows five complete bot rows without footer overlap" {
+    let s = cook_desk()
+    let scene = ui.Scene.open<Msg>(1024,550.0,460.0)
+    frame(mut scene,s)
+    let list = ui.key("root").child("sidebar").child("entries-Bots")
+    let fifth = list.child("local/folio-local/client-4").child("target").child("open")
+    assert inside_output(scene,list,fifth)
+    assert click(mut scene,mut s,fifth)
+    assert s.desk.spaces[s.desk.active].entry.key == "local/folio"
+}
+
+// Keep the failed and cancelled states independent for the entire run.
+// A stale event or resize must never convert an unfinished turn into Send.
+test "cook failed and cancelled drafts remain recoverable after idle and reflow" {
+    provide {std.sys.Host} {
+        let extended = std.sys.Env.var("SUBSTRATE_REVIEW_IDLE") == .Some("recovery")
+        let sweeps = if extended {60u64} else {2u64}
+        for stage in ["uncertain","cancelled"] {
+            let s = bot_view_fixture(stage)
+            s.bot.draft = "Do not resend · Résumé 📝"
+            s.bot.lines[1].body = std.text.repeat("Partial answer with a long line. ",80)
+            let original = s.bot.draft.clone()
+            let desk = std.json.encode(s.desk)
+            let scene = ui.Scene.open<Msg>(1024,550.0,460.0)
+            let page = bot_page()
+            let bar = page.child("bot-input").child("buttons")
+            let outcome = page.child("outcome").child("delivery")
+            let modal = page.child("end-actions")
+            frame(mut scene,s)
+            for i in 0..sweeps {
+                for pair in [(550.0f32,460.0f32),(680.0,460.0),(790.0,540.0),(999.0,640.0),(1120.0,740.0),(1500.0,900.0),(2000.0,1255.0)] {
+                    let (width,height) = pair
+                    event(mut scene,mut s,.Resize {width,height})
+                    assert inside_output(scene,page,outcome) && inside_output(scene,page,bot_field())
+                    assert native_label(scene,outcome).contains(if stage == "cancelled" {"incomplete"} else {"resent"})
+                    assert scene.rect_of(bar.child("send")).is_none()
+                    event(mut scene,mut s,.Key {key:.Escape})
+                    assert s.bot.leaving && inside_output(scene,page,modal.child("keep"))
+                    if extended {std.sys.Clock.sleep(std.time.millis(7500))}
+                    if i%2 == 0 {event(mut scene,mut s,.Key {key:.Escape})}
+                    else {assert click(mut scene,mut s,modal.child("keep"))}
+                    assert !s.bot.leaving && scene.focused() == bot_field()
+                    assert s.bot.draft == original && s.bot.requests == 1 && s.bot.completions == 0
+                    assert !bot_watching(s.bot) && !bot_can_send(s.bot) && std.json.encode(s.desk) == desk
+                }
+                if (i+1)%10 == 0 {up_print("${stage} · ${i+1} sweeps · no retry · text and focus retained")?}
+            }
+        }
+    }
+}
+
+test "cook action row navigates earlier messages without moving the draft" {
+    let s = cook_desk()
+    let scene = ui.Scene.open<Msg>(1024,1120.0,740.0)
+    frame(mut scene,s)
+    let at = current(s.desk)
+    let before = std.json.encode(s.desk)
+    let page = bot_page().child("transcript-${at.space}-${at.chat}-6")
+    let previous = page.child("actions-6").child("previous").child("action")
+    assert inside_output(scene,page,previous)
+    assert click(mut scene,mut s,previous) && s.page == 1
+    let older = bot_page().child("transcript-${at.space}-${at.chat}-4")
+    assert click(mut scene,mut s,older.child("paging").child("tail"))
+    assert s.page == 0 && std.json.encode(s.desk) == before
+}

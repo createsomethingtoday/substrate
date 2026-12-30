@@ -1,0 +1,49 @@
+namespace substrate
+
+fn linear_fetch_memory(raw:str) -> FleetMemory {
+    FleetMemory {verified:"01234567-89ab-4cde-8f01-23456789abcd",
+        access:ConnectorAccess {token_binding:output_digest(raw)}}
+}
+
+test "linear fetch accepts only the bound API credential" {
+    let token = "lin_api_synthetic_fixture_123456789"
+    let m = linear_fetch_memory(token)
+    assert linear_fetch_access(token,m,1700000000000000000).is_some()
+    assert linear_fetch_access("lin_api_synthetic_other_123456789",m,1700000000000000000).is_none()
+    m.access.token_binding = ""
+    assert linear_fetch_access(token,m,1700000000000000000).is_none()
+}
+
+test "linear fetch rejects malformed credentials even with matching binding" {
+    for raw in ["", "invalid", "lin_api_bad\nheader = secret", "{}"] {
+        assert linear_fetch_access(raw,linear_fetch_memory(raw),1700000000000000000).is_none()
+    }
+    let token = "lin_api_synthetic_fixture_123456789"
+    let m = linear_fetch_memory(token)
+    m.verified = "unverified account"
+    assert linear_fetch_access(token,m,1700000000000000000).is_none()
+}
+
+test "linear fetch rejects moved desktop accounts and changed slots" {
+    let now = 1700000000000000000i64
+    let session = linear_session_fixture(now)
+    let raw = std.json.encode(session)
+    let m = linear_fetch_memory(raw)
+    assert linear_fetch_access(raw,m,now) == .Some(session.grant.access.clone())
+    m.verified = "11234567-89ab-4cde-8f01-23456789abcd"
+    assert linear_fetch_access(raw,m,now).is_none()
+    m.verified = session.permission.clone()
+    let changed = raw.replace(session.grant.access,"abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789")
+    assert linear_fetch_access(changed,m,now).is_none()
+}
+
+test "linear fetch rejects expired and renewal due desktop grants without renewal" {
+    let now = 1700000000000000000i64
+    let session = linear_session_fixture(now)
+    let raw = std.json.encode(session)
+    let m = linear_fetch_memory(raw)
+    assert linear_fetch_access(raw,m,session.grant.expires-120000000001).is_some()
+    assert linear_fetch_access(raw,m,session.grant.expires-120000000000).is_none()
+    assert linear_fetch_access(raw,m,session.grant.expires).is_none()
+    assert linear_fetch_access(raw,m,session.grant.expires+1).is_none()
+}

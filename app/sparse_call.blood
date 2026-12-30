@@ -1,0 +1,141 @@
+namespace substrate
+
+struct SparseCall {
+    id: str
+    tool: Option<str> = .None
+    scope: Option<str> = .None
+    input_json: Option<str> = .None
+    status: Option<HistoryKind> = .None
+    success: Option<bool> = .None
+    duration_ms: Option<u64> = .None
+    text: Vec<str> = []
+    raw: str
+}
+@derive(Copy, Eq)
+enum SparseDifference { Tool, Input, Status, Output, Duration }
+struct ResultPair {
+    saved: HistoryPart
+    observed: SparseCall
+    differences: Vec<SparseDifference> = []
+    resolved: Option<HistoryPart> = .None
+}
+
+// Internal journal observations only; arguments remain inert display data.
+fn sparse_call(v: std.json.Value) -> Option<SparseCall> {
+    if !unique_object_tree(v) { return .None }
+    let .Object { keys, .. } = v else { return .None }
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if key != "type" && key != "id" && key != "namespace" && key != "tool" &&
+           key != "arguments" && key != "status" && key != "success" && key != "durationMs" && key != "contentItems" { return .None }
+    }
+    let .Some(out) = sparse_values(v) else { return .None }
+    if rpc_has(v,"status") {
+        let status = rpc_text(v,"status")
+        if status != "completed" && status != "failed" { return .None }
+        out.status = .Some(if status == "completed" { .Completed } else { .Failed })
+    }
+    if rpc_has(v,"success") {
+        let .Some(status) = out.status else { return .None }
+        let .Some(ok) = rpc_field(v,"success").as_bool() else { return .None }
+        if ok != (status == .Completed) { return .None }
+        out.success = .Some(ok)
+    }
+    .Some(move out)
+}
+
+// Only shared payload fields. Each caller validates its own envelope,
+// outcome rules and allowlist before using these inert values.
+fn sparse_values(v: std.json.Value) -> Option<SparseCall> {
+    let id = rpc_text(v,"id")
+    if rpc_text(v,"type") != "dynamicToolCall" || !wire_identifier(id) { return .None }
+    let out = SparseCall { id: move id, raw: v.encode() }
+    for key in ["tool","namespace"] {
+        if !rpc_has(v,key) { continue }
+        // Only omission can inherit a named scope. JSON null explicitly
+        // denotes an unqualified dynamic tool, represented by an empty scope.
+        if key == "namespace" && rpc_field(v,key) is .Null {
+            out.scope = .Some("")
+            continue
+        }
+        let name = rpc_text(v,key)
+        if !wire_identifier(name) { return .None }
+        if key == "tool" { out.tool = .Some(move name) } else { out.scope = .Some(move name) }
+    }
+    if rpc_has(v,"arguments") {
+        let args = rpc_field(v,"arguments")
+        if !bounded_argument(args) { return .None }
+        let raw = args.encode()
+        if raw.len() > HISTORY_INPUT_BYTES { return .None }
+        out.input_json = .Some(move raw)
+    }
+    if rpc_has(v,"durationMs") && !(rpc_field(v,"durationMs") is .Null) {
+        let .Some(ms) = rpc_field(v,"durationMs").as_u64() else { return .None }
+        if ms > 9223372036854775807u64 { return .None }
+        out.duration_ms = .Some(ms)
+    }
+    if rpc_has(v,"contentItems") && !(rpc_field(v,"contentItems") is .Null) {
+        let .List { items } = rpc_field(v,"contentItems") else { return .None }
+        if items.len() > 3 { return .None }
+        for i in 0..items.len() {
+            let item = items[i]
+            if !history_object_size(item,2) || rpc_text(item,"type") != "inputText" { return .None }
+            let text = rpc_text(item,"text")
+            if text.trim().is_empty() || text.len() > 1024 { return .None }
+            out.text.push(move text)
+        }
+    }
+    .Some(move out)
+}
+
+fn sparse_json_equal(a: std.json.Value, b: std.json.Value) -> bool {
+    if a is .Object { keys, .. } {
+        let .Object { keys: other, .. } = b else { return false }
+        if keys.len() != other.len() { return false }
+        for i in 0..keys.len() {
+            let key = keys[i]
+            if !rpc_has(b,key) || !sparse_json_equal(rpc_field(a,key),rpc_field(b,key)) { return false }
+        }
+        return true
+    }
+    if a is .List { items } {
+        let .List { items: other } = b else { return false }
+        if items.len() != other.len() { return false }
+        for i in 0..items.len() { if !sparse_json_equal(items[i],other[i]) { return false } }
+        return true
+    }
+    a.encode() == b.encode()
+}
+
+fn invocation_differences(saved: HistoryPart, observed: SparseCall) -> Option<Vec<SparseDifference>> {
+    if saved.id != observed.id || !history_tool(saved) { return .None }
+    let differences = Vec.new<SparseDifference>()
+    let tool_diff = false
+    if observed.tool is .Some(tool) { tool_diff = tool != saved.tool }
+    if observed.scope is .Some(scope) { tool_diff = tool_diff || scope != saved.scope }
+    if tool_diff { differences.push(.Tool) }
+    if observed.input_json is .Some(input) {
+        let a = try { std.json.decode<std.json.Value>(saved.input_json)? } catch { _ => return .None }
+        let b = try { std.json.decode<std.json.Value>(input)? } catch { _ => return .None }
+        if !unique_object_tree(a) || !bounded_argument(a) || saved.input_json.len() > HISTORY_INPUT_BYTES { return .None }
+        if !sparse_json_equal(a,b) { differences.push(.Input) }
+    }
+    .Some(move differences)
+}
+
+fn compare_history_result(saved: HistoryPart, observed: SparseCall) -> Option<ResultPair> {
+    let .Some(differences) = invocation_differences(saved,observed) else { return .None }
+    let pair = ResultPair { saved:saved.clone(), observed:observed.clone(), differences:move differences }
+    if observed.status is .Some(status) { if status != saved.kind { pair.differences.push(.Status) } }
+    if !observed.text.is_empty() && std.json.encode(observed.text) != std.json.encode(saved.text) { pair.differences.push(.Output) }
+    // Conservative: differing durations remain visible even if upstream rounds.
+    if saved.duration_ms is .Some(ms) {
+        if observed.duration_ms is .Some(other) { if ms != other { pair.differences.push(.Duration) } }
+    }
+    if pair.differences.is_empty() {
+        let resolved = saved.clone()
+        if resolved.duration_ms.is_none() { resolved.duration_ms = observed.duration_ms }
+        pair.resolved = .Some(move resolved)
+    }
+    .Some(move pair)
+}

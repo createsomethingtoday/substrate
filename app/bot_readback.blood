@@ -1,0 +1,117 @@
+namespace substrate
+
+@derive(Copy, Eq)
+enum BotEvidence { Missing, Invalid, NotSent, Unconfirmed, Confirmed }
+
+// Read only the closed, canonical evidence format. A hash binds the files to
+// one local run. It does not authenticate a provider or grant permission.
+fn bot_decode_record(rehearsal: str, reservation: str, attempt: str, record: str, source: str) -> BotEvidence {
+    if !sub_digest(source) || rehearsal.len() > 4096 || reservation.len() > 4096 || attempt.len() > 4096 ||
+        record.len() > 4096 || record.is_empty() { return .Invalid }
+    try {
+        let p = std.json.decode<BotProof>(rehearsal)?
+        let g = std.json.decode<BotClaim>(reservation)?
+        let r = std.json.decode<BotReceipt>(record)?
+        if rehearsal != "${std.json.encode(p)}\n" || p.scheme != 1 || p.source_sha256 != source ||
+            p.message_sha256 != output_digest(BOT_CHECK_TEXT) || p.role_sha256 != output_digest(bot_opening("local/kata")) ||
+            !sub_digest(p.executable_sha256) || p.issuer != "local-blood" || p.max_turns != 1 || p.retry ||
+            !p.text_only || !p.ephemeral || p.sign_in != "chatgpt" || p.provider != "openai" || p.transport != "codex-app-server" ||
+            !bot_claim_matches(g,output_digest(rehearsal),reservation) { return .Invalid }
+        if record != "${std.json.encode(r)}\n" || r.schema != 1 || r.source != "Subscription" ||
+            r.guard_sha256 != output_digest(reservation) || r.tool_replies != 0 || r.automatic_retry ||
+            (r.retry_cause != .None && r.issue != .Retry && r.issue != .Cleanup && r.issue != .Deadline) ||
+            r.turn_requests > 1 || r.text_deltas > 8192 || r.advisory_count > 24576 { return .Invalid }
+        let before = std.time.parse_rfc3339(g.reserved)?
+        let start = std.time.parse_rfc3339(r.began)?
+        let end = std.time.parse_rfc3339(r.ended)?
+        if before.ns > start.ns || start.ns > end.ns || std.time.format_rfc3339(before) != g.reserved ||
+            std.time.format_rfc3339(start) != r.began || std.time.format_rfc3339(end) != r.ended { return .Invalid }
+        if (r.thread_opened && !r.account_checked) || (r.turn_requests == 1 && !r.thread_opened) ||
+            (r.completed && (!r.turn_accepted || !r.turn_started)) || (r.exact_text && !r.completed) ||
+            (r.visible_in_chat && !r.exact_text) || (r.clean_exit && !r.completed) { return .Invalid }
+        if r.turn_requests == 0 {
+            if !attempt.is_empty() || r.turn_accepted || r.turn_started || r.verified || r.text_deltas > 0 { return .Invalid }
+            return .NotSent
+        }
+        let a = std.json.decode<BotClaim>(attempt)?
+        if !bot_claim_matches(a,r.guard_sha256,attempt) { return .Invalid }
+        let dispatch = std.time.parse_rfc3339(a.reserved)?
+        if std.time.format_rfc3339(dispatch) != a.reserved || dispatch.ns < start.ns || dispatch.ns > end.ns { return .Invalid }
+        if !r.verified { return .Unconfirmed }
+        if !r.account_checked || !r.thread_opened || !r.turn_accepted || !r.turn_started || !r.completed ||
+            !r.exact_text || !r.visible_in_chat || !r.clean_exit || !r.cleaned_up || r.issue != .None { return .Invalid }
+        .Confirmed
+    } catch { _ => .Invalid }
+}
+
+fn bot_readback(root: str = EVIDENCE_ROOT) -> BotEvidence needs { std.sys.Fs } {
+    try {
+        let folder = "${root}/bot-turn"
+        if !(std.sys.Fs.lstat(root)?.kind is .Dir) { return .Invalid }
+        if !std.sys.Fs.exists(folder)? { return .Missing }
+        if !(std.sys.Fs.lstat(folder)?.kind is .Dir) { return .Invalid }
+        let present = false
+        for file in std.sys.Fs.list(folder)? {
+            if file.name == "attempt.json" { present = true }
+            else if file.name != "send-guard.json" && file.name != "result.json" { return .Invalid }
+        }
+        let attempt = if present { sub_artifact("${folder}/attempt.json")? } else { "" }
+        if present && attempt.is_empty() { return .Invalid }
+        bot_decode_record(sub_artifact("${root}/bot-rehearsal.json")?,sub_artifact("${folder}/send-guard.json")?,
+            attempt,sub_artifact("${folder}/result.json")?,output_digest(sub_artifact("${root}/sources.sha256",SUB_MANIFEST_MAX)?))
+    } catch { _ => .Invalid }
+}
+
+fn bot_evidence_label(value: BotEvidence) -> str {
+    match value {
+        .Missing => "No bot chat test saved."
+        .Invalid => "Bot chat record incomplete. Delivery unknown."
+        .NotSent => "Account unconfirmed during the test. No message was sent."
+        .Unconfirmed => "One attempt. Reply unconfirmed."
+        .Confirmed => "One exact reply verified in chat."
+    }
+}
+
+fn bot_report() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let value = connection_saved()
+    try {
+        up_print("Saved Codex bot test · ${bot_evidence_label(value)}")?
+        up_print("Read only. This record does not report a current connection.")?
+        match value {
+            .Missing | .Invalid => 2u8
+            .NotSent | .Unconfirmed => 1u8
+            .Confirmed => 0u8
+        }
+    } catch { _ => 2u8 }
+}
+
+// This view is a rendering of saved booleans, independent of the account.
+// No raw bot transcript, email, user ID or provider output is available.
+fn bot_render_record() -> u8 needs { std.sys.Fs, std.sys.Stdio, ui.WindowHost } {
+    let value = connection_saved()
+    if value == .Missing || value == .Invalid { return 2u8 }
+    try {
+        for folder in ["evidence",EVIDENCE_ROOT,".blood",".blood/plan"] {
+            if !(std.sys.Fs.lstat(folder)?.kind is .Dir) { return 2u8 }
+        }
+        let s = State {desk:new_desk(),bot:BotChat {enabled:true},saved_chat:value,
+            saved_probe:match sub_saved() { .Some(probe) => probe, .None => .EvidenceMissing }}
+        new_chat(mut s.desk)
+        let at = current(s.desk)
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s,.Service(at,0,.Open),mut cmds)
+        let token = s.service_token
+        on(mut s,.Bot(at,token,.Records),mut cmds)
+        if !s.bot.review_records || s.bot.at.is_some() || bot_watching(s.bot) || live_count(s.desk) != 0 { return 2u8 }
+        for size in [(550u64,460u64),(880u64,540u64),(1120u64,740u64)] {
+            let (w,h) = size
+            let src = ".blood/plan/bot-receipt-${w}x${h}.png"
+            let dest = "${EVIDENCE_ROOT}/bot-receipt-${w}x${h}.png"
+            if !capture(s,"plan/bot-receipt",w,h) { return 3u8 }
+            if !std.sys.Fs.exists(dest)? { let _ = std.sys.Fs.copy_file(src,dest)? }
+            if !inv_identical(src,dest) { return 3u8 }
+        }
+        up_print("Rendered the saved test record in three offscreen windows. No provider process.")?
+        0u8
+    } catch { _ => 3u8 }
+}

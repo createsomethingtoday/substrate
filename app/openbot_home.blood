@@ -1,0 +1,153 @@
+namespace substrate
+
+// Home/Bots "Needs you" summary strip and "Working now" live pill
+// (inspired by CopilotKit/OpenBot app/src/components/needs-you/strip.tsx and
+// app/src/components/channels/working-now.tsx).
+// Draws nothing when idle, preserving calm Home geometry.
+
+struct NeedsYouSummary {
+    total: u64 = 0
+    first_title: str = ""
+    more: u64 = 0
+    single_session: Option<u64> = .None
+}
+
+struct WorkingNowItem {
+    session: u64 = 0
+    space: u64 = 0
+    bot_name: str = ""
+    status: str = ""
+}
+
+// Single authoritative count across parked chats needing attention, unread
+// automation attention/failures, and Webflow inbox attention items.
+fn ob_needs_you_summary(s: State) -> NeedsYouSummary {
+    let total = 0u64
+    let first = ""
+    let first_session: Option<u64> = .None
+    for t in s.parked {
+        if inbox_group(t) == .Attention {
+            total += 1
+            if first.is_empty() {
+                let name = session_label(s, t.bot)
+                let why = if !t.bot.auto_working && !t.bot.read_request.is_empty() { "Review request" } else { tab_activity(t) }
+                first = if why.is_empty() { name } else { "${name} · ${why}" }
+                first_session = .Some(t.bot.session)
+            }
+        }
+    }
+    let auto_items = s.automations.attention.items.len()
+    let auto_failed = auto_failed_unread_count(s.automations.runs)
+    if auto_items > 0 {
+        total += auto_items
+        if first.is_empty() {
+            let item = s.automations.attention.items[0]
+            first = if !item.title.is_empty() { "${item.title} · Needs review" } else { "Automation needs review" }
+        }
+    }
+    if auto_failed > 0 {
+        total += auto_failed
+        if first.is_empty() { first = "Failed automation run" }
+    }
+    let wf = wf_inbox_count(s)
+    if wf > 0 {
+        total += wf
+        if first.is_empty() { first = "Webflow review item needs attention" }
+    }
+    if total == 0 { return NeedsYouSummary {} }
+    NeedsYouSummary {
+        total,
+        first_title: move first,
+        more: total - 1,
+        single_session: if total == 1 { first_session } else { .None }
+    }
+}
+
+fn ob_needs_you_headline(total: u64) -> str {
+    if total == 1 { "1 thing needs you" } else { "${total} things need you" }
+}
+
+// Find the most recently active parked bot conversation currently working.
+fn ob_working_now(s: State) -> Option<WorkingNowItem> {
+    let best: Option<WorkingNowItem> = .None
+    let best_session = 0u64
+    for t in s.parked {
+        if (t.bot.stage == .Sending || t.bot.stage == .Queued) && inbox_group(t) != .Attention {
+            if t.bot.session >= best_session {
+                best_session = t.bot.session
+                let space = if t.bot.at is .Some(at) { at.space } else { 0u64 }
+                let act = tab_activity(t)
+                let detail = if act.is_empty() || act == "Working" || act == "Working…" {
+                    "Reply in progress"
+                } else { move act }
+                best = .Some(WorkingNowItem {
+                    session: t.bot.session,
+                    space,
+                    bot_name: session_label(s, t.bot),
+                    status: move detail
+                })
+            }
+        }
+    }
+    move best
+}
+
+fn ob_needs_you_strip(s: State, mut v: ui.View<Msg>, width: f32) {
+    if !s.fleet_chat_enabled || s.totals.open { return }
+    let summary = ob_needs_you_summary(s)
+    if summary.total == 0 { return }
+    let stamp = s.service_token
+    let can_direct = summary.single_session.is_some() && s.memory.draft.is_empty() && !s.memory.missing_thread
+    let action = if can_direct {
+        let .Some(sid) = summary.single_session else { return }
+        Msg.Tabs(stamp, .Switch(sid))
+    } else {
+        Msg.Inbox(stamp, .Show)
+    }
+    let card = v.style(ui.Style { bg: .Some(rgb(OB_WARNING_BG)), border_w: 1.0, border: .Some(rgb(OB_WARNING_BORDER)), radius: 10.0 })
+    let review_btn = v.style(ui.Style {
+        bg: .Some(rgb(PAPER)), hover_bg: .Some(rgb(WASH)), pressed_bg: .Some(rgb(ACTIVE)),
+        border_w: 1.0, border: .Some(rgb(0xe5c8a8)), color: .Some(rgb(INK)),
+        font: ui.Font.sized(12.0, CHROME_SEMIBOLD), radius: 7.0, pad: ui.Insets.xy(11.0, 5.0)
+    })
+    let detail = if summary.more > 0 { "${summary.first_title} and ${summary.more} more" } else { summary.first_title.clone() }
+    let room = std.num.max(120.0, std.num.min(680.0, width) - 170.0)
+    v.row("needs-you-strip", ui.Box { w: .Fill, max_w: 680.0, align: .Center, gap: 10.0, style: card, pad: ui.Insets.xy(13.0, 9.0) }) { mut v =>
+        ob_status_dot(mut v, "dot", OB_WARNING_FG)
+        v.col("copy", ui.Box { w: .Fill, gap: 1.5 }) { mut v =>
+            v.text("headline", ob_needs_you_headline(summary.total), label_style(mut v, 13.0, OB_WARNING_FG, true))
+            v.text("detail", fit(mut v, detail, room, 12.0, false), label_style(mut v, 12.0, BODY, false))
+        }
+        v.button_styled("review", "Review", review_btn, move action)
+        v.describe(0u8, "${ob_needs_you_headline(summary.total)}: ${detail}")
+    }
+}
+
+fn ob_working_now_pill(s: State, mut v: ui.View<Msg>, width: f32) {
+    if !s.fleet_chat_enabled || s.totals.open { return }
+    let .Some(w) = ob_working_now(s) else { return }
+    let stamp = s.service_token
+    let can_switch = s.memory.draft.is_empty() && !s.memory.missing_thread
+    let pill = v.style(ui.Style {
+        bg: .Some(rgb(PAPER)), border_w: 1.0, border: .Some(rgb(OB_NEUTRAL_BORDER)), radius: 12.0,
+        shadow_dy: 2.0, shadow_blur: 6.0, shadow_alpha: 0.07
+    })
+    let open_btn = v.style(ui.Style {
+        bg: .Some(rgb(OB_CARD_SURFACE)), hover_bg: .Some(rgb(WASH)), pressed_bg: .Some(rgb(ACTIVE)),
+        border_w: 1.0, border: .Some(rgb(LINE)), color: .Some(rgb(INK)),
+        font: ui.Font.sized(12.0, CHROME_SEMIBOLD), radius: 7.0, pad: ui.Insets.xy(11.0, 5.0)
+    })
+    let room = std.num.max(100.0, std.num.min(680.0, width) - 180.0)
+    v.row("working-now-pill", ui.Box { w: .Fill, max_w: 680.0, align: .Center, gap: 10.0, style: pill, pad: ui.Insets.xy(13.0, 8.0) }) { mut v =>
+        if w.space < s.desk.spaces.len() { fleet_face(s, mut v, w.space, 24.0) }
+        v.col("copy", ui.Box { w: .Fill, gap: 1.5 }) { mut v =>
+            v.row("title-row", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                ob_status_dot(mut v, "dot", OB_PROGRESS_FG)
+                v.text("title", "${w.bot_name} is working", label_style(mut v, 12.5, INK, true))
+            }
+            v.text("status", fit(mut v, w.status, room, 11.5, false), label_style(mut v, 11.5, MUTED, false))
+        }
+        v.button_styled("open", "Open", open_btn, if can_switch { Msg.Tabs(stamp, .Switch(w.session)) } else { .Locked })
+        v.describe(if can_switch { 0u8 } else { ui.DISABLED }, if can_switch { "Open ${w.bot_name}’s active chat" } else { "Finish or remove your current draft before switching" })
+    }
+}

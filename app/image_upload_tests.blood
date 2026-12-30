@@ -1,0 +1,82 @@
+namespace substrate
+
+test "image upload validates magic bytes, normalizes PNG, rejects non-images, and builds Codex and Claude envelopes" {
+    provide { std.sys.Host } {
+        let root = auto_test_dir("img-up")
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let _ = try std.sys.Fs.make_dir_all(root)
+
+        // 1. Valid PNG ingestion stores content-addressed PNG under <root>/uploads/<sha256>.png
+        let src_png = "${root}/sample.png"
+        let png_bytes = try { std.enc.base64_decode_vec_with(std.bytes.of_str(CREATIVE_TEST_PNG), .Standard, .Strict)? } catch { _ => Vec.new<u8>() }
+        assert png_bytes.len() > 20
+        try { std.sys.Fs.write_atomic(src_png, png_bytes.view_of())? } catch { _ => assert false }
+
+        let ingested = match upload_ingest(root, src_png) {
+            .Ok(img) => img
+            .Err(_) => { assert false; UploadedImage {} }
+        }
+        assert upload_path_valid(ingested.path) && ingested.name == "sample.png" && ingested.width == 1 && ingested.height == 1
+        // Tampered cached digest file must be atomically replaced with freshly verified PNG bytes on re-ingest
+        try { std.sys.Fs.write_atomic(ingested.path, std.bytes.of_str("corrupt-not-png"))? } catch { _ => assert false }
+        assert upload_ingest(root, src_png) is .Ok(_)
+        let restored_bytes = try { std.sys.Fs.read_regular_bounded_nofollow(ingested.path, 4096)? } catch { _ => std.bytes.Bytes.new() }
+        assert creative_png_header(restored_bytes.view_of())
+
+        // 2. Non-image (SVG/HTML/script pretending to be PNG) is rejected
+        let fake_png = "${root}/evil.png"
+        try { std.sys.Fs.write_atomic(fake_png, std.bytes.of_str("<svg onload=alert(1)></svg>"))? } catch { _ => assert false }
+        assert upload_ingest(root, fake_png) is .Err(_)
+
+        // 3. Codex turn/start wire includes localImage and chat_echo_matches verifies exact path and rejects arbitrary image URLs
+        let w = ChatWire { phase: .Ready, thread: "thr_img_test" }
+        let .Some(wire) = chat_wire_send_bounded_images(mut w, "Inspect this screenshot", 4096, [ingested.path.clone()]) else { assert false; return }
+        assert wire.contains("\"type\":\"localImage\"") && wire.contains(std.json.encode(ingested.path))
+        let good_echo = try {
+            std.json.decode<std.json.Value>("{\"type\":\"userMessage\",\"content\":[{\"type\":\"text\",\"text\":\"Inspect this screenshot\"},{\"type\":\"localImage\",\"path\":${std.json.encode(ingested.path)}}]}")?
+        } catch { _ => std.json.Value.Null }
+        assert chat_echo_matches(w, good_echo)
+        let bad_echo = try {
+            std.json.decode<std.json.Value>("{\"type\":\"userMessage\",\"content\":[{\"type\":\"text\",\"text\":\"Inspect this screenshot\"},{\"type\":\"localImage\",\"path\":\"/tmp/other.png\"}]}")?
+        } catch { _ => std.json.Value.Null }
+        assert !chat_echo_matches(w, bad_echo)
+        let unrelated_url_echo = try {
+            std.json.decode<std.json.Value>("{\"type\":\"userMessage\",\"content\":[{\"type\":\"text\",\"text\":\"Inspect this screenshot\"},{\"type\":\"image\",\"url\":\"https://evil.example/x.png\"}]}")?
+        } catch { _ => std.json.Value.Null }
+        assert !chat_echo_matches(w, unrelated_url_echo)
+
+        // Reject arbitrary unverified paths in wire builder
+        let w2 = ChatWire { phase: .Ready, thread: "thr_img_test2" }
+        assert chat_wire_send_bounded_images(mut w2, "Hi", 4096, ["/etc/passwd"]).is_none()
+
+        // 4. Claude stream-json image payload encodes verified base64 PNG cleanly & claude_send_key binds attachments
+        let .Some(sj) = upload_claude_stream_json("Check layout", [ingested.clone()]) else { assert false; return }
+        assert sj.contains("\"type\":\"image\"") && sj.contains("\"media_type\":\"image/png\"") && sj.contains(CREATIVE_TEST_PNG) && sj.contains("Check layout")
+        let prof = SpaceProfile { id: "swatch", name: "Swatch", model: "claude-sonnet-5-5", role: "Reviewer", skills: [], connectors: [] }
+        let desk = SpaceDesk { value: "Review this" }
+        let key_before = claude_send_key(desk, prof, 1)
+        desk.pending_images.push(ingested.clone())
+        let key_after = claude_send_key(desk, prof, 1)
+        assert key_before != key_after
+
+        // 5. Texture working set stays bounded at <= 16 newest attachments even with 20 distinct chat images
+        let s = auto_ui_fixture()
+        for i in 0..20 {
+            let tag = if i < 10 { "0${i}" } else { "${i}" }
+            let fake_hex = "${tag}aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            s.bot.lines.push(Line { id: i + 1, body: "img", images: ["/tmp/uploads/${fake_hex}.png"] })
+        }
+        let ws = upload_working_set(s)
+        assert ws.len() == 16 && ws[0].contains("19aaa") && !ws.contains("/tmp/uploads/00aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png")
+
+        // 6. Image-only draft triggers leave confirmation instead of silently closing
+        let s2 = auto_ui_fixture()
+        s2.local = false
+        s2.bot.enabled = true
+        s2.bot.at = .Some(current(s2.desk))
+        s2.bot.pending_images.push(ingested.clone())
+        let cmds = ui.Cmds.new<Msg>()
+        bot_action(mut s2, current(s2.desk), s2.service_token, .Leave, mut cmds)
+        assert s2.bot.leaving
+    }
+}

@@ -1,0 +1,37 @@
+namespace substrate
+
+test "composer draft and send remain reachable in narrow and wide chats" {
+    for width in [550.0f32,680.0f32,1120.0f32] {
+        let s = conversation_sample()
+        let scene = ui.Scene.open<Msg>(2048,width,460.0)
+        scene.prefer(.Instant)
+        let panel = bot_page().child("bot-input")
+        let send = panel.child("buttons").child("send")
+        frame(mut scene,s)
+        assert inside_output(scene,panel,bot_field())
+        assert inside_output(scene,panel,send)
+        assert click(mut scene,mut s,bot_field())
+        assert scene.focused() == bot_field()
+        let before = s.bot.draft.clone()
+        event(mut scene,mut s,.Commit {text:" Please."})
+        assert s.bot.draft != before && s.bot.draft.contains("Please.")
+        assert click(mut scene,mut s,send)
+        assert s.bot.stage == .Queued
+    }
+}
+
+test "composer empty draft does not queue and keyboard submit retains draft" {
+    let s = conversation_sample()
+    s.bot.draft = ""
+    let scene = ui.Scene.open<Msg>(2048,550.0,460.0)
+    scene.prefer(.Instant)
+    let send = bot_page().child("bot-input").child("buttons").child("send")
+    frame(mut scene,s)
+    let stage = s.bot.stage
+    assert click(mut scene,mut s,send)
+    assert s.bot.stage == stage && s.bot.draft.is_empty()
+    assert click(mut scene,mut s,bot_field())
+    event(mut scene,mut s,.Commit {text:"A keyboard follow-up"})
+    event(mut scene,mut s,.Key {key:.Enter,mods:ui.Mods {cmd:true}})
+    assert s.bot.stage == .Queued && s.bot.draft == "A keyboard follow-up"
+}

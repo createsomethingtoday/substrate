@@ -1,0 +1,293 @@
+namespace substrate
+
+fn space_switch_test_home(tag: str) -> str needs { std.sys.Fs } {
+    let dir = ".blood/test-space-switch-${tag}"
+    let _ = try std.sys.Fs.remove_tree(dir)
+    let _ = try std.sys.Fs.make_dir_all("${dir}/Library/Application Support")
+    let spaces = "${dir}/Library/Application Support/Substrate Blood Spaces"
+    let hd = "${spaces}/half-dozen"
+    let _ = try std.sys.Fs.create_dir_mode(spaces, 448u32)
+    let _ = try std.sys.Fs.create_dir_mode(hd, 448u32)
+    let _ = try std.sys.Fs.create_dir_mode("${hd}/portraits", 448u32)
+    let _ = try std.sys.Fs.create_dir_mode("${hd}/skills", 448u32)
+    let _ = try std.sys.Fs.create_dir_mode("${hd}/skills/hex", 448u32)
+    let _ = try std.sys.Fs.create_dir_mode("${dir}/default-store", 448u32)
+    try { std.sys.Fs.resolve(dir)? } catch { _ => dir }
+}
+
+fn space_switch_seed_half_dozen(home: str) -> bool needs { std.sys.Fs } {
+    let space_dir = "${home}/Library/Application Support/Substrate Blood Spaces/half-dozen"
+    let overview = SpaceOverview {
+        id: "half-dozen",
+        name: "Half Dozen",
+        members: [
+            SpaceProfile {
+                id: "96673cd7-f6fd-454b-b901-c106622deeb0",
+                name: "Hex · Operations Coordinator",
+                folder: "hex",
+                avatar: "030c4103040639a7",
+                role: "# Hex\n\nCoordinate Half Dozen client work safely.",
+                model: "gpt-6.3-astra",
+                groups: ["Half Dozen"],
+                skills: ["Hd operations coordinator"],
+                connectors: ["Slack", "Google", "MCP · linear"],
+            }
+        ],
+    }
+    let raw = std.json.encode(overview)
+    try {
+        std.sys.Fs.write_atomic("${space_dir}/space.json", std.bytes.of_str(raw))?
+        std.sys.Fs.write_atomic("${space_dir}/space.sha256", std.bytes.of_str(output_digest(raw)))?
+        std.sys.Fs.write_atomic(
+            "${space_dir}/skills/hex/hd-operations-coordinator.md",
+            std.bytes.of_str("# Half Dozen Operations Coordinator\nStart by reading and reporting only.\n")
+        )?
+        true
+    } catch { _ => false }
+}
+
+test "space switch refuses while active or parked turn or approval is in flight" {
+    provide { std.sys.Host } {
+        let s = starter_fleet()
+        s.fleet_chat_enabled = true
+        assert space_can_switch(s).is_empty()
+
+        // Active sending turn blocks switch
+        s.bot.stage = .Sending
+        assert !space_can_switch(s).is_empty()
+        s.bot.stage = .Closed
+
+        // Pending approval blocks switch
+        s.bot.read_request = "req-1"
+        assert !space_can_switch(s).is_empty()
+        s.bot.read_request = ""
+
+        // Active parked background turn blocks switch
+        s.parked = [openbot_parked(BotChat { enabled: true, stage: .Sending, session: 9 })]
+        assert !space_can_switch(s).is_empty()
+        s.parked = []
+        assert space_can_switch(s).is_empty()
+    }
+}
+
+test "space switch checkpoints workspace-v1 isolates memory and hydrates migrated skills" {
+    provide { std.sys.Host } {
+        let home = space_switch_test_home("roundtrip")
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        assert space_switch_seed_half_dozen(home)
+
+        let default_store = "${home}/default-store"
+        let s = starter_fleet()
+        s.space_home = home.clone()
+        s.active_space_id = "create-something"
+        s.active_store_root = default_store.clone()
+        s.fleet_chat_enabled = true
+        s.autonomous = true
+        space_catalog(mut s, home)
+        restore_start(mut s, default_store)
+
+        // Seed a Workspace Memory rule and an idle parked tab with a draft in create-something before switching.
+        let _ = workspace_memory_save(mut s.workspace_memory, default_store, "Keep CREATE SOMETHING rule isolated.", "Canon")
+        s.parked = [openbot_parked(BotChat {
+            enabled: true, at: .Some(Visit { space: 0, chat: 0 }), session: 11, route: .Codex,
+            key: s.desk.spaces[0].entry.key.clone(), name: s.fleet[0].name.clone(),
+            stage: .Completed, opened: true, draft: "Unfinished CREATE SOMETHING draft"
+        })]
+        let before_token = s.service_token
+        let chats = Vec.new<BotWorker>()
+        defer bot_shutdown(move chats)
+        let parked = Vec.new<BotWorker>()
+        defer bot_shutdown(move parked)
+        let writer = WorkspaceWriter {}
+
+        // Switch into half-dozen and jump to bot 0 (Hex · Operations Coordinator).
+        assert space_switch_apply(mut chats, mut parked, mut writer, mut s, "half-dozen", .Some(0u64), 1000000000u64)
+        assert s.active_space_id == "half-dozen"
+        assert s.service_token > before_token
+        assert s.fleet.len() == 1
+        assert s.fleet[0].name == "Hex · Operations Coordinator"
+        assert fleet_role_available(s.fleet[0])
+        assert s.fleet[0].skills.len() == 1
+        assert !fleet_instructions(s.fleet[0], .Some(0u64)).is_empty()
+        assert s.fleet_tab == 4 && s.desk.active == 0
+
+        // Half Dozen must NOT inherit CREATE SOMETHING's Workspace Memory rule!
+        assert s.workspace_memory.notes.is_empty()
+        let _ = workspace_memory_save(mut s.workspace_memory, s.active_store_root, "Half Dozen only rule.", "Hex")
+        assert s.workspace_memory.notes.len() == 1
+
+        // Outgoing create-something workspace-v1.json was checkpointed with the draft!
+        let .Some(saved_cs) = workspace_load(default_store) else { assert false; return }
+        assert saved_cs.items.len() == 1 && saved_cs.items[0].draft == "Unfinished CREATE SOMETHING draft"
+
+        // Checkpoint a Half Dozen parked tab draft into Half Dozen's isolated workspace-v1.json
+        let hd_root = s.active_store_root.clone()
+        s.parked = [openbot_parked(BotChat {
+            enabled: true, at: .Some(Visit { space: 0, chat: 0 }), session: 21, route: .Codex,
+            key: s.desk.spaces[0].entry.key.clone(), name: s.fleet[0].name.clone(),
+            stage: .Completed, opened: true, draft: "Half Dozen draft"
+        })]
+        restore_sync(mut s, mut writer, hd_root, 2000000000u64, true)
+        let .Some(saved_hd) = workspace_load(hd_root) else { assert false; return }
+        assert saved_hd.items.len() == 1 && saved_hd.items[0].draft == "Half Dozen draft"
+        assert workspace_memory_load(default_store).notes.len() == 1
+        assert workspace_memory_load(hd_root).notes.len() == 1
+        assert workspace_memory_load(default_store).notes[0].text != workspace_memory_load(hd_root).notes[0].text
+    }
+}
+
+test "migration multi-profile discovery group filter and generalized claude spaces" {
+    provide { std.sys.Host } {
+        let tmp_home = space_switch_test_home("multi-profile")
+        defer { let _ = try std.sys.Fs.remove_tree(tmp_home) }
+
+        // 1. Seed default ~/Library/Application Support/orca (must be ignored by extra-profile detector)
+        //    alongside a synthetic orca-dev-client-team profile (must be detected read-only).
+        let default_orca_db_dir = "${tmp_home}/Library/Application Support/orca/profiles/local-default"
+        std.sys.Fs.make_dir_all(default_orca_db_dir)?
+        assert migrate_test_sqlite_exec(
+            "${default_orca_db_dir}/profile-state.db",
+            r#"CREATE TABLE profile_state_documents (domain TEXT PRIMARY KEY, payload TEXT);
+INSERT INTO profile_state_documents (domain, payload) VALUES ('bots', '[{"id":"bot-default","name":"DefaultBot","folder":"defaultbot","agent":"codex"}]');"#
+        )
+
+        let client_root = "${tmp_home}/Library/Application Support/orca-dev-client-team"
+        let client_db_dir = "${client_root}/profiles/local-default"
+        let alpha_dir = "${client_root}/bots/alpha"
+        let beta_dir = "${client_root}/bots/beta"
+        std.sys.Fs.make_dir_all(client_db_dir)?
+        std.sys.Fs.make_dir_all("${alpha_dir}/skills/hd-operations-coordinator")?
+        std.sys.Fs.make_dir_all("${alpha_dir}/.orca")?
+        std.sys.Fs.make_dir_all(beta_dir)?
+
+        assert migrate_test_sqlite_exec(
+            "${client_db_dir}/profile-state.db",
+            r#"CREATE TABLE profile_state_documents (domain TEXT PRIMARY KEY, payload TEXT);
+INSERT INTO profile_state_documents (domain, payload) VALUES ('bots', '[{"id":"bot-alpha","name":"Alpha","folder":"alpha","agent":"claude","purpose":"Client operations specialist."},{"id":"bot-beta","name":"Beta","folder":"beta","agent":"codex","purpose":"Internal operations specialist."}]');
+INSERT INTO profile_state_documents (domain, payload) VALUES ('automations', '[{"id":"auto-alpha","name":"Alpha Daily","rrule":"RRULE:FREQ=DAILY;BYHOUR=9;BYMINUTE=0","timezone":"America/Chicago","prompt":"Summarize client status.","bot":{"botId":"bot-alpha"}},{"id":"auto-beta","name":"Beta Weekly","rrule":"RRULE:FREQ=DAILY;BYHOUR=10;BYMINUTE=0","timezone":"America/Chicago","prompt":"Summarize internal status.","bot":{"botId":"bot-beta"}}]');"#
+        )
+        assert migrate_test_sqlite_exec(
+            "${client_root}/orchestration.db",
+            r#"CREATE TABLE bot_groups (id TEXT PRIMARY KEY, record TEXT);
+INSERT INTO bot_groups (id, record) VALUES ('grp-client', '{"name":"Client Ops","members":["bot-alpha"]}');
+INSERT INTO bot_groups (id, record) VALUES ('grp-internal', '{"name":"Internal","members":["bot-beta"]}');"#
+        )
+
+        std.sys.Fs.write_atomic("${alpha_dir}/SOUL.md", std.bytes.of_str("# Alpha\nCoordinate Client Ops workflows read-only first.\n"))?
+        std.sys.Fs.write_atomic("${alpha_dir}/skills/hd-operations-coordinator/SKILL.md", std.bytes.of_str("# HD Operations Coordinator\nRead and report before mutating.\n"))?
+        std.sys.Fs.write_atomic(
+            "${alpha_dir}/.orca/bot-tools.json",
+            std.bytes.of_str(r#"{"servers":[{"name":"client-mcp","transport":"http","url":"https://user:pass@mcp.client.example/mcp?token=tok999","credential":"sk-client-secret-999"}]}"#)
+        )?
+        std.sys.Fs.write_atomic("${beta_dir}/SOUL.md", std.bytes.of_str("# Beta\nInternal engineering specialist.\n"))?
+
+        let extra = migrate_detect_extra_orca_profiles(tmp_home)
+        assert extra.len() == 1u64
+        assert extra[0].detected
+        assert extra[0].label == "Orca · Client Team"
+        assert extra[0].root_path.ends_with("/orca-dev-client-team")
+        assert extra[0].bots == 2u64
+        assert extra[0].automations == 2u64
+        assert extra[0].groups == 2u64
+
+        // 2. Group discovery + group-filtered scan isolates only Client Ops items and strips all secrets.
+        let groups = migrate_orca_group_names(client_root)
+        assert groups.len() == 2u64 && groups[0] == "Client Ops" && groups[1] == "Internal"
+
+        let filtered = migrate_scan_orca_filtered(client_root, "", "Client Ops")
+        assert filtered.source == .Orca
+        assert filtered.source_label == "Orca.dev · Client Ops"
+        assert filtered.redacted_secrets >= 1u64
+
+        let saw_alpha = false
+        let saw_alpha_auto = false
+        let saw_beta = false
+        for item in filtered.items {
+            if item.kind == .Bot && item.name == "Alpha" { saw_alpha = true }
+            if item.kind == .Automation && item.name == "Alpha Daily" {
+                saw_alpha_auto = true
+                assert item.paused_default
+            }
+            if item.name == "Beta" || item.name == "Beta Weekly" { saw_beta = true }
+        }
+        assert saw_alpha && saw_alpha_auto && !saw_beta
+
+        let encoded = std.json.encode(filtered)
+        assert !encoded.contains("sk-client-secret-999")
+        assert !encoded.contains("user:pass")
+        assert !encoded.contains("tok999")
+
+        // Verify acronym-preserving skill titles & middle path truncation helpers.
+        assert migrate_skill_title("hd-operations-coordinator") == "HD Operations Coordinator"
+        assert migrate_skill_title("signudoc-mcp-api-qa") == "SignuDoc MCP API QA"
+        assert migrate_skill_title("halfdozen-ui-ux-sql-ci-cd") == "Half Dozen UI UX SQL CI CD"
+        let skill_titles = migrate_space_skill_titles(alpha_dir)
+        assert skill_titles.len() == 1u64 && skill_titles[0] == "HD Operations Coordinator"
+        let trunc_origin = migrate_middle_truncate("~/Library/Application Support/orca-dev-business-suggestions/bots/hex/SOUL.md", 58u64)
+        assert trunc_origin.starts_with("~/Library/") && trunc_origin.contains("…") && trunc_origin.ends_with("/bots/hex/SOUL.md")
+        let trunc_src = migrate_middle_truncate("~/Library/Application Support/orca-dev-business-suggestions", 42u64)
+        assert trunc_src.starts_with("~/Library/") && trunc_src.contains("…") && trunc_src.ends_with("orca-dev-business-suggestions")
+
+        // 3. Generalized Claude Spaces: Claude models route to Claude; Codex models stay Codex;
+        //    claude_key and space_storage_root isolate state per space_id without Webflow-only hooks.
+        let claude_bot = SpaceProfile {
+            id: "partner-claude-lead",
+            name: "Clara · Partner Lead",
+            folder: "clara",
+            avatar: "",
+            role: "# Clara\nCoordinate partner Claude workflows.",
+            model: "claude-sonnet-5-6",
+            groups: ["Partner Claude"],
+            skills: ["MCP API QA"],
+            connectors: ["Slack"],
+        }
+        let codex_bot = SpaceProfile {
+            id: "partner-codex-ops",
+            name: "Hex · Operations Coordinator",
+            folder: "hex",
+            avatar: "",
+            role: "# Hex\nCoordinate Codex workflows.",
+            model: "gpt-6.3-astra",
+            groups: ["Half Dozen"],
+            skills: ["HD Operations Coordinator"],
+            connectors: ["Linear"],
+        }
+        let partner_claude = SpaceOverview {
+            id: "partner-claude",
+            name: "Partner Claude",
+            members: [claude_bot.clone()],
+        }
+        let partner_codex = SpaceOverview {
+            id: "partner-codex",
+            name: "Partner Codex",
+            members: [codex_bot.clone()],
+        }
+
+        assert space_uses_claude(partner_claude.id, partner_claude.members[0])
+        assert !space_uses_claude(partner_codex.id, partner_codex.members[0])
+        assert space_uses_claude("webflow", codex_bot)
+
+        let journal = ClaudeJournal { owner: claude_bot.id.clone(), model: claude_bot.model.clone(), revision: 3 }
+        let key_partner = claude_key(claude_bot, journal, "partner-claude")
+        let key_webflow = claude_key(claude_bot, journal, "webflow")
+        let key_other = claude_key(claude_bot, journal, "partner-other")
+        assert !key_partner.is_empty() && key_partner != key_webflow && key_partner != key_other
+
+        let s = starter_fleet()
+        s.space_home = tmp_home.clone()
+        s.webflow_root = "${tmp_home}/webflow-store"
+        s.spaces = [partner_claude.clone(), partner_codex.clone()]
+        assert space_storage_root(s, "partner-claude") == "${migrate_spaces_root(tmp_home)}/partner-claude"
+        assert space_storage_root(s, "partner-claude") != s.webflow_root
+        assert space_storage_root(s, "webflow") == s.webflow_root
+        assert space_storage_root(s, "create-something").is_empty()
+
+        // Webflow-only Grant actions must never leak into migrated Claude Spaces.
+        s.spaces_open = true
+        s.space_index = 0
+        s.studio_space = SpaceDesk { member: .Some(0u64), ready: true }
+        let cmds = ui.Cmds.new<Msg>()
+        space_action(mut s, "partner-claude", .Grant(claude_bot.id.clone(), "linear", "read", 1u64), mut cmds)
+        assert !s.studio_space.grants.open
+    }
+}

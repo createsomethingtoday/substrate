@@ -1,0 +1,76 @@
+namespace substrate
+
+test "settings notice after thread start does not abort the first reply" {
+    let w=ChatWire {phase:.Ready,thread:"t"}
+    let notice=r#"{"method":"thread/settings/updated","params":{"threadId":"t","threadSettings":{"model":"fixture"}}}"#
+    assert chat_wire_send(mut w,"hello").is_some()
+    assert chat_wire_frame(mut w,notice).is_empty()
+    assert w.phase==.Sending && w.fault==.None && w.turn.is_empty() && !w.accepted
+    chat_wire_frame(mut w,r#"{"id":4,"result":{"turn":{"id":"v","status":"inProgress"}}}"#)
+    assert chat_wire_frame(mut w,notice).is_empty() && w.phase==.Streaming && w.turn=="v"
+    for other in [
+        r#"{"method":"thread/settings/updated","params":{"threadId":"other","threadSettings":{}}}"#,
+        r#"{"method":"thread/settings/updated","params":{"threadSettings":{}}}"#,
+        r#"{"method":"thread/settings/updated","params":{"threadId":"t","turnId":"v","threadSettings":{}}}"#,
+        r#"{"method":"thread/settings/updated","params":{"threadId":"t","threadSettings":false}}"#
+    ] {
+        let bad=w.clone()
+        assert chat_wire_frame(mut bad,other).is_empty() && bad.phase==.Failed
+    }
+}
+
+test "direct entry ordinary chat skips both gates while setup remains available" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let s=fleet_picker_fixture()
+        s.autonomous=true
+        s.ctx_default=true
+        let cmds=ui.Cmds.new<Msg>()
+        fleet_action(mut s,.Pick(3),mut cmds)
+        fleet_action(mut s,.Tab(4),mut cmds)
+        let manual=s.clone()
+        fleet_action(mut manual,.Continue,mut cmds)
+        assert manual.service==.Some(.Codex) && manual.bot.at.is_none()
+        let stale=s.clone()
+        fleet_action(mut stale,.OpenChat(s.service_token+1,3),mut cmds)
+        assert !stale.fleet_session
+        assert capture(s,"plan/direct-entry",550,460)
+        assert capture(s,"plan/direct-entry",1120,740)
+        let scene=ui.Scene.open<Msg>(4096,1120.0,740.0)
+        frame(mut scene,s)
+        assert click(mut scene,mut s,ui.key("fleet").child("reader").child("chat-actions").child("continue"))
+        assert direct_pending(s.bot) && s.service.is_none() && s.bot.requests==0
+        assert capture(s,"plan/direct-opening",1120,740)
+        s.bot.stage=.Checked
+        s.bot.account_checked=true
+        direct_advance(mut s)
+        assert s.bot.stage==.Checked
+        s.bot.catalog.failed=true
+        direct_advance(mut s)
+        assert !s.bot.direct_open && s.bot.stage==.Checked && s.bot.requests==0
+    }
+}
+
+test "direct entry preserves review on changed account, explicit skill or unavailable model" {
+    let s=fleet_picker_fixture()
+    s.autonomous=true
+    s.ctx_default=true
+    let cmds=ui.Cmds.new<Msg>()
+    fleet_action(mut s,.Tab(4),mut cmds)
+    assert direct_eligible(s)
+    s.fleet_skill=.Some(0)
+    assert !direct_eligible(s)
+    s.fleet_skill=.None
+    fleet_action(mut s,.OpenChat(s.service_token,s.desk.active),mut cmds)
+    assert s.bot.direct_open
+    s.bot.stage=.Checked
+    s.bot.account_checked=true
+    s.bot.catalog.ready=true
+    let changed=s.clone()
+    changed.bot.profile="other"
+    direct_advance(mut changed)
+    assert !changed.bot.direct_open && changed.bot.stage==.Checked
+    s.bot.config.model="unavailable"
+    direct_advance(mut s)
+    assert !s.bot.direct_open && s.bot.stage==.Checked && s.bot.requests==0
+}

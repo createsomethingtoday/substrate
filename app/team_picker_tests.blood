@@ -1,0 +1,211 @@
+namespace substrate
+
+fn team_picker_ready_fixture() -> State {
+    let s=fleet_picker_fixture()
+    s.fleet.push(teammate_fixture("flick","Flick","Motion specialist"))
+    s.autonomous=true
+    s.ctx_default=true
+    let cmds=ui.Cmds.new<Msg>()
+    fleet_action(mut s,.Pick(3),mut cmds)
+    fleet_action(mut s,.Tab(4),mut cmds)
+    fleet_action(mut s,.OpenChat(s.service_token,s.desk.active),mut cmds)
+    s.bot.opened=true
+    s.bot.account_checked=true
+    s.bot.stage=.Ready
+    s.bot.catalog.ready=true
+    s.bot.draft="Stress-test our Q2 pricing page."
+    move s
+}
+
+test "team picker toggles up to 3 teammates removes chips escapes and dispatches natural prompts" {
+    provide {ui.WindowHost,std.sys.Host} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let s=team_picker_ready_fixture()
+        assert team_picker_eligible(s)
+        let scene=ui.Scene.open<Msg>(4096,1120.0,740.0)
+        scene.prefer(.Instant)
+        let panel=bot_page().child("bot-input")
+        let buttons=panel.child("buttons")
+        let tray=panel.child("team-picker")
+        let members=tray.child("members")
+        frame(mut scene,s)
+        assert inside_output(scene,panel,buttons.child("team"))
+        assert inside_output(scene,panel,buttons.child("send"))
+        assert native_label(scene,buttons.child("team"))=="+ Team"
+        assert click(mut scene,mut s,buttons.child("team"))
+        assert s.bot.team_open
+        // Bare Enter does not submit while the picker tray is open.
+        event(mut scene,mut s,.Key {key:.Enter})
+        assert s.bot.stage==.Ready
+        // Toggle 3 distinct visible teammates (Kata=0, Bobbin=1, Loupe=4); 4th (Scout=5) is blocked/ignored.
+        assert click(mut scene,mut s,members.child("member-0").child("pick"))
+        assert click(mut scene,mut s,members.child("member-1").child("pick"))
+        assert capture(s,"plan/team-picker-wide",1120,740)
+        assert capture(s,"plan/team-picker-compact",550,460)
+        let compact=ui.Scene.open<Msg>(4096,550.0,460.0)
+        compact.prefer(.Instant)
+        frame(mut compact,s)
+        assert inside_output(compact,panel,buttons.child("team"))
+        assert inside_output(compact,panel,buttons.child("send"))
+        assert click(mut scene,mut s,members.child("member-4").child("pick"))
+        assert s.bot.team_picks.len()==3
+        assert native_label(scene,tray.child("head").child("count"))=="3/6 selected · 7 available"
+        assert native_label(scene,tray.child("scroll-cue"))=="Scroll to see all 7 eligible teammates."
+        // Picks 4..6 succeed across 2 waves of 3; 7th eligible pick is blocked.
+        let eligible=cook68_eligible_indices(s)
+        assert eligible.len()==7
+        for idx in eligible {
+            let key="fleet/${s.fleet[idx].id}"
+            if !s.bot.team_picks.contains(key) && s.bot.team_picks.len()<6 {bot_test_event(mut s,.Team(.TogglePick(idx)))}
+        }
+        assert s.bot.team_picks.len()==6
+        for idx in eligible {
+            let key="fleet/${s.fleet[idx].id}"
+            if !s.bot.team_picks.contains(key) {bot_test_event(mut s,.Team(.TogglePick(idx)))}
+        }
+        assert s.bot.team_picks.len()==6
+        // Escape closes picker and focuses draft while preserving picks.
+        event(mut scene,mut s,.Key {key:.Escape})
+        assert !s.bot.team_open && s.bot.team_picks.len()==6
+        assert scene.focused()==bot_field()
+        assert capture(s,"plan/team-chips-wide",910,600)
+        // Remove chips down to 2 and verify count updates.
+        assert click(mut scene,mut s,panel.child("team-picks").child("pick-1"))
+        for idx in eligible {
+            if s.bot.team_picks.len()>2 {
+                let key="fleet/${s.fleet[idx].id}"
+                if s.bot.team_picks.contains(key) && idx!=0 && idx!=4 {bot_test_event(mut s,.Team(.TogglePick(idx)))}
+            }
+        }
+        assert s.bot.team_picks.len()==2
+        scene.invalidate()
+        frame(mut scene,s)
+        assert native_label(scene,buttons.child("team"))=="Team · 2"
+        // Natural prompt (no "Ask X and Y") queues consultation with explicit picks.
+        let rev=s.bot.revision
+        bot_test_event(mut s,.Submit(rev))
+        assert s.bot.stage==.Queued && s.bot.consultation.waiting
+        assert s.bot.consultation.names=="Kata, Loupe"
+        assert s.bot.consultation.progress.len()==2
+        // Exclusion phrase blocks dispatch even when team_picks are selected.
+        bot_test_event(mut s,.Stop)
+        s.bot.draft="Stress-test our Q2 pricing page, do not delegate."
+        let .Some(context)=s.bot.fleet_context else {assert false;return}
+        s.bot.submitted_task=.Some(thread_brief(s.bot,task_pin(context)))
+        assert consultation_plan(s).is_none()
+        // Clear removes all picks cleanly.
+        assert click(mut scene,mut s,panel.child("team-picks").child("clear"))
+        assert s.bot.team_picks.is_empty() && !s.bot.team_open
+    }
+}
+
+test "team mentions route valid prompts and fail closed on invalid mentions while ignoring emails" {
+    let s=team_picker_ready_fixture()
+    let .Some(context)=s.bot.fleet_context else {assert false;return}
+    s.bot.draft="@Flick @Nib review the homepage!"
+    s.bot.submitted_task=.Some(thread_brief(s.bot,task_pin(context)))
+    let .Some(pair)=consultation_plan(s) else {assert false;return}
+    assert pair.name=="Flick, Nib" && pair.jobs.len()==2
+    assert pair.jobs[0].brief=="Flick: review the homepage!"
+    assert pair.jobs[1].brief=="Nib: review the homepage!"
+    s.bot.draft="@Loupe, check the schema."
+    s.bot.submitted_task=.Some(thread_brief(s.bot,task_pin(context)))
+    let .Some(single)=consultation_plan(s) else {assert false;return}
+    assert single.name=="Loupe" && single.jobs.len()==1
+    // Emails do not trigger delegation.
+    s.bot.draft="Send feedback to ops@example.com about the rollout."
+    s.bot.submitted_task=.Some(thread_brief(s.bot,task_pin(context)))
+    assert consultation_plan(s).is_none()
+    // Four mentions plan 2 parallel waves; >6, invalid, self, paused, duplicate, mention-only, or excluded fail closed.
+    s.bot.draft="@Flick @Nib @Loupe @Scout check the homepage"
+    s.bot.submitted_task=.Some(thread_brief(s.bot,task_pin(context)))
+    let .Some(four)=consultation_plan(s) else {assert false;return}
+    assert four.jobs.len()==4
+    for draft in [
+        "@ghost check the homepage",
+        "@Canon check the homepage",
+        "@Folio check the homepage",
+        "@Flick @Flick check the homepage",
+        "@Flick @Nib @Loupe @Scout @Bobbin @Pennant @Kata check the homepage",
+        "@Flick @Nib",
+        "@Flick @Nib check this, no tools",
+        "@Flick @"
+    ] {
+        s.bot.draft=draft.clone()
+        s.bot.submitted_task=.Some(thread_brief(s.bot,task_pin(context)))
+        assert consultation_plan(s).is_none()
+    }
+}
+
+test "team picks survive tab parking without sending" {
+    let s=team_picker_ready_fixture()
+    bot_test_event(mut s,.Team(.TogglePick(4)))
+    bot_test_event(mut s,.Team(.TogglePick(5)))
+    let session=s.bot.session
+    let cmds=ui.Cmds.new<Msg>()
+    on(mut s,.Tabs(s.service_token,.Home),mut cmds)
+    assert !s.fleet_session && s.parked.len()==1
+    on(mut s,.Tabs(s.service_token,.Switch(session)),mut cmds)
+    assert s.fleet_session && s.bot.session==session && s.bot.requests==0
+    assert s.bot.team_picks.len()==2 && !s.bot.team_open
+}
+
+test "team picker dispatches 3 parallel workers on a natural prompt clears picks and saves notes" {
+    provide {std.sys.Host,ui.WindowHost} {
+        if std.sys.Env.var("SUBSTRATE_PARALLEL_PEER")!=.Some("1") {return}
+        let exe=std.sys.Fs.resolve(".blood/worker-candidate")?
+        let parents=Vec.new<BotWorker>()
+        defer bot_shutdown(move parents)
+        let s=fleet_picker_fixture()
+        s.autonomous=true
+        s.ctx_default=true
+        let cmds=ui.Cmds.new<Msg>()
+        fleet_action(mut s,.Pick(3),mut cmds)
+        fleet_action(mut s,.Tab(4),mut cmds)
+        let root=sub_scratch()?
+        defer {let _=try std.sys.Fs.remove_tree(root)}
+        memory_action(mut s,"fleet/canon",.Save)
+        memory_disk(mut s,root)
+        fleet_action(mut s,.OpenChat(s.service_token,s.desk.active),mut cmds)
+        assert bot_child(mut parents,s.bot,bot_fixture_command(exe,"team-auto-owner"),"")
+        assert daily_wait(mut parents[0],mut s,.Ready)
+        // Select Bobbin (1), Loupe (4), Scout (5) via composer team picker.
+        bot_test_event(mut s,.Team(.TogglePick(1)))
+        bot_test_event(mut s,.Team(.TogglePick(4)))
+        bot_test_event(mut s,.Team(.TogglePick(5)))
+        assert s.bot.team_picks.len()==3
+        bot_test_send(mut s,"Stress-test our Q2 pricing page against the source brief.")
+        assert s.bot.stage==.Queued && s.bot.consultation.waiting
+        let kids=Vec.new<BotWorker>()
+        defer bot_shutdown(move kids)
+        let batch=TeamBatch {}
+        team_step(mut batch,mut kids,mut parents,mut s,"",false)
+        assert batch.local && batch.jobs.len()==3 && s.bot.consultation.started
+        for i in 0..3 {
+            let fresh=Vec.new<BotWorker>()
+            assert bot_child(mut fresh,batch.jobs[i].child,bot_fixture_command(exe,"team-auto-peer"),"")
+            for child in move fresh {kids.push(move child)}
+            batch.jobs[i].slot=.Some(i)
+        }
+        let overlap=false
+        let deadline=std.sys.Clock.now()+8_000_000_000
+        while std.sys.Clock.now()<deadline && s.bot.stage!=.Completed && s.bot.stage!=.Failed {
+            bot_pump(mut parents[0],mut s,BotAccess {desktop:true})
+            team_step(mut batch,mut kids,mut parents,mut s,"",false)
+            if batch.jobs.len()==3 && batch.jobs[0].child.stage==.Sending && batch.jobs[1].child.stage==.Sending && batch.jobs[2].child.stage==.Sending {
+                overlap=true
+            }
+            std.sys.Clock.sleep(std.time.millis(6))
+        }
+        assert overlap && kids.is_empty()
+        assert s.bot.stage==.Completed && s.bot.requests==1 && s.bot.completions==1
+        assert s.bot.team_picks.is_empty() && !s.bot.team_open
+        assert s.bot.consultation.notes.len()==3
+        memory_commit(mut s,root)
+        let .Some(saved)=archive_load(root,"fleet/canon") else {assert false;return}
+        assert saved.chats.len()==1
+        let .Some(team)=team_archive_load(root,"fleet/canon") else {assert false;return}
+        assert team.records.len()==1 && team.records[0].chat_id==saved.chats[0].id && team.records[0].turn==1
+        assert team.records[0].notes.len()==3
+    }
+}

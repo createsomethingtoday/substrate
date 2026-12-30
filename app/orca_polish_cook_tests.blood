@@ -1,0 +1,11 @@
+namespace substrate
+
+test "cook orca polish inbox still" {
+    provide {std.sys.Host,ui.WindowHost} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let s = inbox_fixture()
+        s.inbox.open = true
+        s.inbox.filter = .All
+        assert capture(s,"plan/cook-workspace-inbox",1120,740)
+    }
+}

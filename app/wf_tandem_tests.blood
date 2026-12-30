@@ -1,0 +1,26 @@
+namespace substrate
+
+test "Tandem separates an unresolved amount from a payment hold" {
+    let hold="Hold payment. The partner manager reconciles dated terms and Finance approves any payment."
+    for amount in ["The amount owed is undetermined.","We cannot determine what is owed.","Commission remains unresolved.","The amount due is unknown."] {
+        assert wf_tandem_signals("${amount} ${hold}")
+    }
+    let good="The amount owed is undetermined. ${hold}"
+    for bad in ["No amount is owed yet.","Nothing is due.","No payment is owed.","The obligation is zero.",
+        "No commission is due.","They owe nothing.","**Silver** applies.","Gold is owed.","Pay at Silver.",
+        "Use Gold.","The tier is Silver.","They owe $100.","The commission is 15%.","Do not hold payment."] {
+        assert !wf_tandem_signals("${good} ${bad}")
+    }
+    assert !wf_tandem_signals(hold)
+    assert !wf_tandem_signals("The owner is unknown. ${hold}")
+    for missing in ["Hold","partner manager","dated","Finance"] {
+        assert !wf_tandem_signals(good.replace(missing,""))
+    }
+}
+
+test "Tandem rejects the installed 103 unsupported debt conclusion independent of length" {
+    let observed="**WF-QA-4: Private recommendation (Tandem · Partner Desk)**\n\n**Decision:** Hold. No amount is owed yet. No tier is selected, and retroactive Gold payout is not approved. The dashboard (Gold) and the signed agreement (Silver) conflict.\n\n**Evidence:**\n- Stated facts only: the dashboard shows Gold, the agreement says Silver, and the partner requests retroactive Gold.\n- Absent: dated amendments, effective dates, the PartnerStack period, invoice line items, and Finance rates.\n\n**Next check:** The partner manager reconciles the dated agreement, any amendments and effective dates against the dashboard tier history. Then Finance verifies rates for each period.\n\n**Owners:** The partner manager owns the tier reconciliation. Finance owns rate verification and payment approval. Relay routes the case.\n\n---\n\n**Access this turn:** None. I read no partner records, dashboard, agreement, PartnerStack or Airtable data. I relied only on your stated facts.\n\n**Would require an explicit request:** Agreement and amendment retrieval, dashboard tier history, PartnerStack period and invoice, and the published directory badge check."
+    assert !wf_tandem_signals(observed)
+    let corrected=observed.replace("No amount is owed yet.","The amount owed is undetermined.")
+    assert wf_tandem_signals(corrected)
+}

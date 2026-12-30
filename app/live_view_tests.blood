@@ -1,0 +1,90 @@
+namespace substrate
+
+test "live product saved and example checks remain separate and keyboard navigation stays local" {
+    for size in [(550.0f32,460.0f32),(679.0f32,460.0f32),(680.0f32,460.0f32),
+        (790.0f32,460.0f32),(880.0f32,540.0f32),(1120.0f32,740.0f32)] {
+        let (width,height) = size
+        for kind in [AccountRecordKind.Saved,.Simulation,.Invalid] {
+            for trace in [live_test_complete(),live_test_failure()] {
+                let s = bot_view_fixture("records")
+                s.live_history = LiveHistory {kind,when:"2026-12-24 00:00 UTC",trace:trace.clone()}
+                s.account_record = AccountHistory {kind:.Saved,when:"2026-12-24 13:11 UTC",outcome:.AccountFailure}
+                let before = std.json.encode(s.desk)
+                let scene = ui.Scene.open<Msg>(1024,width,height)
+                scene.prefer(.Instant)
+                frame(mut scene,s)
+                let page = bot_page()
+                let panel = page.child("providers")
+                let card = panel.child("detail")
+                let back = panel.child("records")
+                let earlier = panel.child("history-actions").child("earlier")
+                for id in [card,back,earlier,panel.child("explain")] { assert inside_output(scene,page,id) }
+                assert inside_output(scene,card,card.child("record"))
+                assert native_label(scene,card.child("title")) == live_history_title(kind)
+                assert scene.rect_of(bot_field()).is_none() && scene.rect_of(card.child("actions").child("connect")).is_none()
+                assert scene.rect_of(card.child("match")).is_some() == (kind != .Invalid && live_complete(trace))
+                if kind == .Invalid {
+                    assert scene.rect_of(card.child("stamp")).is_none() && native_label(scene,card.child("record")).contains("Do not resend")
+                } else {
+                    assert native_label(scene,card.child("record")) == live_summary(trace)
+                    assert native_label(scene,card.child("stamp")) == s.live_history.when
+                    assert inside_output(scene,card,card.child("effect"))
+                    if kind == .Simulation {
+                        assert native_label(scene,card.child("effect")).contains("No account was used")
+                    } else { assert native_label(scene,card.child("effect")) == live_delivery(trace) }
+                }
+                assert native_label(scene,panel.child("explain")).contains("History only")
+                assert click(mut scene,mut s,earlier) && s.bot.review_earlier && scene.focused() == back
+                assert native_label(scene,card.child("title")) == "Saved sign-in check"
+                assert native_label(scene,card.child("record")) == account_summary(.AccountFailure)
+                assert native_label(scene,back) == "Back to latest check"
+                assert click(mut scene,mut s,back) && scene.focused() == earlier && !s.bot.review_earlier
+                assert s.bot.review_records && click(mut scene,mut s,back)
+                assert !s.bot.review_records && scene.focused() == back
+                event(mut scene,mut s,.Key {key:.Escape})
+                assert scene.focused() == provider_button() && std.json.encode(s.desk) == before && !s.dirty
+                assert !bot_watching(s.bot) && s.bot.at.is_none()
+            }
+        }
+    }
+}
+
+test "live product sample history captures are offscreen and cannot write actual records" {
+    provide { std.sys.Host, ui.WindowHost } {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        for tag in ["sample-history","sample-failure","sample-unavailable"] {
+            let h = LiveHistory {kind:if tag == "sample-unavailable" { .Invalid } else { .Simulation },
+                when:"2026-12-24 00:00 UTC",trace:if tag == "sample-history" { live_test_complete() } else { live_test_failure() }}
+            let s = live_history_state(h)
+            assert s.bot.review_records && !s.bot.review_earlier && s.bot.at.is_none() && s.account_record.kind == .Saved
+            assert !live_capture(s,"record") && !live_capture(s,"decision") && !live_capture(s,"anything")
+            assert live_capture(s,tag)
+        }
+    }
+}
+
+test "live product delivery language distinguishes disclosure partial write and prior subscription use" {
+    let t = live_test_failure()
+    assert live_delivery(t).contains("No role or message")
+    t.thread_requests = 1
+    assert live_delivery(t).contains("role may have reached")
+    t.send_reserved = true
+    assert live_delivery(t).contains("No message")
+    t.turn_requests = 1
+    assert live_delivery(t).contains("may have occurred")
+    assert !live_delivery(t).contains("No message")
+    assert live_delivery(live_test_complete()).contains("One message sent through ChatGPT")
+    let b = BotChat {stage:.Completed,route:.Codex,opened:true,draft:"no",verification_done:true}
+    assert !bot_can_send(b) && !bot_status(b).contains("Connected")
+    b.sample_check = true
+    assert bot_status(b) == "Sample complete" && bot_source(b) == "Offline sample"
+}
+
+test "live product interrupted startup is not an incomplete assistant reply" {
+    let trace = LiveTrace {outcome:.Incomplete}
+    assert !live_summary(trace).contains("reply")
+    trace.thread_requests = 1
+    assert !live_summary(trace).contains("reply")
+    trace.turn_requests = 1
+    assert live_summary(trace).contains("reply") && live_delivery(trace).contains("may have occurred")
+}

@@ -1,0 +1,25 @@
+namespace substrate
+
+// Dispatch to confirmed completion, using the worker's monotonic clock.
+// A partial, cancelled or imported reply has no inferred work time.
+struct ReplyTime {line:u64,seconds:u64,received:u64}
+
+fn record_reply_time(mut b:BotChat,start:u64,end:u64) {
+    if b.stage != .Completed || b.uncertain || b.lines.is_empty() || end < start {return}
+    let line = b.lines[b.lines.len()-1]
+    if line.author.is_empty() {return}
+    for sample in b.elapsed_replies {if sample.line == line.id {return}}
+    b.elapsed_replies.push(ReplyTime {line:line.id,received:end,seconds:(end-start)/1000000000})
+}
+
+fn reply_elapsed(b:BotChat,id:u64) -> str {
+    for sample in b.elapsed_replies {
+        if sample.line != id {continue}
+        let n = sample.seconds
+        if n == 0 {return "Worked for <1s"}
+        if n < 60 {return "Worked for ${n}s"}
+        if n%60 == 0 {return "Worked for ${n/60}m"}
+        return "Worked for ${n/60}m ${n%60}s"
+    }
+    ""
+}

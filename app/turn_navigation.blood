@@ -1,0 +1,58 @@
+namespace substrate
+
+@derive(Copy, Eq) struct LogCursor { turn: u64, frame: u64 }
+
+fn approval(c: Chat) -> Option<Packet> {
+    if !running(c) { return .None }
+    let frames = c.turns[c.turns.len() - 1].events
+    let last = frames[frames.len() - 1]
+    if last.kind == .Tool { return .Some(last.clone()) }
+    .None
+}
+
+fn approval_count(d: Desk) -> u64 {
+    let total = 0u64
+    for space in d.spaces {
+        for c in space.chats { if approval(c).is_some() { total += 1 } }
+    }
+    total
+}
+
+// A waiting run remains reachable after the user closes its tab or collapses
+// its group. Multiple requests cycle in stable host and chat order.
+fn next_run(d: Desk) -> Option<Visit> {
+    let focus = current(d)
+    let requested = approval_count(d) > 0
+    let first: Option<Visit> = .None
+    for i in 0..d.spaces.len() {
+        for n in 0..d.spaces[i].chats.len() {
+            let c = d.spaces[i].chats[n]
+            if !active_chat(c) || (requested && approval(c).is_none()) { continue }
+            let at = Visit { space: i, chat: n }
+            if first.is_none() { first = .Some(at) }
+            if i > focus.space || (i == focus.space && n > focus.chat) { return .Some(at) }
+        }
+    }
+    first
+}
+
+fn open_log(mut s: State, k: u64) {
+    let at = current(s.desk)
+    let c = s.desk.spaces[at.space].chats[at.chat]
+    if active_chat(c) || k >= c.turns.len() || c.turns[k].end == .Active { return }
+    let frame = c.turns[k].events.len() - 1
+    s.review = .None
+    s.log = .Some(LogCursor { turn: k, frame })
+}
+
+// Cut the history at the chosen event. Exclude any later record of a tool
+// effect so replay can never imply the user already approved a pending call.
+fn replay_frame(t: Turn, frame: u64) -> Option<Playback> {
+    if frame >= t.events.len() { return .None }
+    let prefix = Turn { root: t.root, provider: t.provider }
+    for i in 0..(frame + 1) {
+        if t.events[i].kind == .Allow { prefix.item = t.item }
+        prefix.events.push(t.events[i].clone())
+    }
+    replay(prefix)
+}

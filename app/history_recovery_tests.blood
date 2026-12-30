@@ -1,0 +1,448 @@
+namespace substrate
+
+// Simulate a control on the currently drawn page. For stale input tests,
+// capture and replay the older token explicitly with history_action.
+fn history_input(mut s: State, action: HistoryAction) {
+    let at = current(s.desk)
+    let token = s.history.token
+    history_action(mut s,at,token,action)
+}
+
+fn launch_read(thread: str) -> Vec<HistoryEntry> {
+    let entries = Vec.new<HistoryEntry>()
+    for n in 1..10u64 { entries.push(history_sample(thread, n)) }
+    move entries
+}
+
+test "history sample keeps stable line handles and only accepts a complete known source" {
+    let d = new_desk()
+    draft(mut d,"Keep my draft here")
+    let home = current(d)
+    assert open_history_sample(mut d)
+    let at = current(d)
+    assert at != home && valid_desk(d)
+    assert open_history_sample(mut d) && current(d) == at
+    assert d.spaces[home.space].chats[home.chat].draft == "Keep my draft here"
+    draft(mut d,"An unrelated note")
+    assert submit(mut d) == .Note
+    let c = d.spaces[at.space].chats[at.chat]
+    assert c.title == "Launch notes" && !matches_chat(c,"pencils")
+    let thread = history_thread(c)
+    let entries = launch_read(thread)
+    let timeline = conversation_lines(c)
+    assert timeline.len() == 7 && timeline[6].id == 1 && timeline[6].body == "An unrelated note"
+    assert timeline[4].body == entries[8].prompt && timeline[4].id == MAX_LINES + 17
+    assert history_gap(c,at,thread,entries) == .Some(6u64)
+    assert history_gap(c,at,"thr_wrong",entries).is_none()
+    assert history_gap(c,home,thread,entries).is_none()
+    for i in 0..entries.len() {
+        let corrupt = entries.clone()
+        corrupt[i].answer = "Different text"
+        assert history_gap(c,at,thread,corrupt).is_none()
+    }
+    entries.swap(1, 2)
+    assert history_gap(c,at,thread,entries).is_none()
+    entries.clear()
+    assert history_gap(c,at,thread,entries).is_none()
+}
+
+test "history store rejects forged archive entries cross-chat aliases and legacy injections" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir(STORE_DIR)?
+        let d = new_desk()
+        assert open_history_sample(mut d)
+        let at = current(d)
+        let .Some(original) = d.spaces[at.space].chats[at.chat].archive.clone() else { assert false; return }
+        assert original.entries.len() == 3
+        for i in 0..7u64 {
+            let broken = d.clone()
+            let bad = original.clone()
+            match i {
+                0 => bad.thread = "thr_archive_1_2"
+                1 => bad.entries[1].started += 1
+                2 => bad.entries[2].answer = "/task Run an effect"
+                3 => bad.entries.swap(0,1)
+                4 => bad.entries.push(history_sample(bad.thread,2))
+                5 => broken.format = 4
+                _ => broken.spaces[at.space].chats[0].archive = .Some(bad.clone())
+            }
+            broken.spaces[at.space].chats[at.chat].archive = .Some(move bad)
+            let raw = std.json.encode(broken)
+            std.sys.write_text(STORE_FILE,raw)?
+            assert load_desk().is_none() && std.sys.Fs.read_text(STORE_FILE)? == raw
+        }
+        let legacy = new_desk()
+        legacy.format = 4
+        let data = changed_wire(std.json.encode(legacy),",\"archive\":null","")
+        assert !data.contains("\"archive\"")
+        std.sys.write_text(STORE_FILE,data)?
+        let .Some(upgraded) = load_desk() else { assert false; return }
+        assert upgraded.format == 6 && valid_desk(upgraded)
+        assert upgraded.spaces[0].chats[0].archive.is_none() && std.sys.Fs.read_text(STORE_FILE)? == data
+    }
+}
+
+fn read_history(mut pool: Vec<Worker>, mut s: State, exe: str, mode: str = "normal") -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    if !queue_history(mut s,mode) { return false }
+    if !drain_processes(mut pool,mut s,exe) { return false }
+    s.history.stage == .Ready
+}
+
+test "history real pipe previews then commits only selected gaps and reopens without another child" {
+    provide { std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let pool = Vec.new<Worker>()
+        defer shutdown(move pool)
+        let (pid, seed) = std.sys.Fs.temp_seed("archive")
+        let root = ".blood/archive-${pid}-${seed}"
+        std.sys.Fs.create_dir_mode(root,448u32)?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let s = State { desk: new_desk(), local: true }
+        assert open_history_sample(mut s.desk)
+        let at = current(s.desk)
+        draft(mut s.desk,"Note on my desk")
+        assert submit(mut s.desk) == .Note
+        draft(mut s.desk,"Unsaved prompt")
+        assert save_desk(s.desk,root)
+        let file = "${root}/desk.json"
+        let original = std.sys.Fs.read_text(file)?
+        assert read_history(mut pool,mut s,exe)
+        assert !s.dirty && pool.is_empty() && s.history.missing == 6
+        assert s.history.reader.entries.len() == 9 && s.history.reader.id == 7
+        assert std.sys.Fs.read_text(file)? == original && std.json.encode(s.desk) == original
+        let prior = s.history.token
+        history_action(mut s,at,prior,.Restore)
+        pump_once(mut pool,mut s,exe,"${root}/absent")
+        assert s.history.stage == .Failed && s.history.reader.issue == .Storage
+        assert std.sys.Fs.read_text(file)? == original && std.json.encode(s.desk) == original
+        history_action(mut s,at,prior,.Retry)
+        assert drain_processes(mut pool,mut s,exe,root) && s.history.stage == .Ready
+        history_action(mut s,at,prior,.Restore)
+        assert s.history.stage == .Ready
+        let token = s.history.token
+        history_action(mut s,at,token,.Restore)
+        assert s.history.stage == .Saving && std.sys.Fs.read_text(file)? == original
+        pump_once(mut pool,mut s,exe,root)
+        assert s.history.stage == .Restored && s.desk.items.is_empty()
+        let saved = std.sys.Fs.read_text(file)?
+        assert saved == std.json.encode(s.desk) && saved != original
+        let .Some(restored) = load_desk(root) else { assert false; return }
+        s = State { desk: move restored, local: true }
+        pump_once(mut pool,mut s,exe,root)
+        let c = s.desk.spaces[at.space].chats[at.chat]
+        assert pool.is_empty() && c.lines.len() == 1 && c.lines[0].id == 1 && c.draft == "Unsaved prompt"
+        assert c.turns.is_empty() && c.pending == 0 && c.lines[0].body == "Note on my desk"
+        assert matches_chat(c,"pencils") && c.title == "Launch notes"
+        let lines = conversation_lines(c)
+        assert lines.len() == 29 && lines[10].body == "/task Check the printed proof"
+        let pos = 0u64
+        let ids = Vec.new<u64>()
+        for n in 0..9u64 {
+            let root = MAX_LINES + 2*n + 1
+            let e = history_sample(archive_thread(at),n+1)
+            assert lines[pos].id == root && lines[pos].body == e.prompt
+            pos += 1
+            for part in e.middle {
+                assert lines[pos].parent == root && lines[pos].id > MAX_LINES + 18
+                assert !ids.contains(lines[pos].id)
+                ids.push(lines[pos].id)
+                assert lines[pos].author.is_empty() == (part.kind == .User)
+                for text in part.text { assert lines[pos].body.contains(text) }
+                pos += 1
+            }
+            assert lines[pos].id == root+1 && lines[pos].parent == root && lines[pos].body == e.answer
+            pos += 1
+        }
+        assert pos == 28 && lines[pos].id == 1 && lines[pos].body == "Note on my desk"
+        assert matches_chat(c,"first scan") && matches_chat(c,"another way in") && matches_chat(c,"sides")
+        assert read_history(mut pool,mut s,exe,"oversize")
+        assert s.history.missing == 0 && s.history.reader.reductions == 1
+        let done = s.history.token
+        history_action(mut s,at,done,.Restore)
+        pump_once(mut pool,mut s,exe,root)
+        assert s.history.stage == .Ready && std.sys.Fs.read_text(file)? == saved
+        close_history(mut s)
+        draft(mut s.desk,"/codex recall")
+        assert submit(mut s.desk) == .Started
+        assert drain_processes(mut pool,mut s,exe,root)
+        let after = s.desk.spaces[at.space].chats[at.chat]
+        let .Some(link) = after.turns[0].link else { assert false; return }
+        assert link.number == 10 && link.thread == archive_thread(at)
+        assert after.lines[2].body == "Previous prompt\nWhat still needs a decision?"
+        assert valid_desk(s.desk) && read_history(mut pool,mut s,exe)
+        assert s.history.reader.entries.len() == 10 && s.history.missing == 0
+    }
+}
+
+test "history actual failures discard every record and never mutate a desk" {
+    provide { std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let pool = Vec.new<Worker>()
+        defer shutdown(move pool)
+        let s = State { desk: new_desk() }
+        assert open_history_sample(mut s.desk)
+        let original = std.json.encode(s.desk)
+        for mode in ["changed","cycle","duplicate","unsafe","unknown"] {
+            assert !read_history(mut pool,mut s,exe,mode)
+            assert pool.is_empty() && s.history.stage == .Failed && s.history.reader.entries.is_empty()
+            assert s.history.reader.issue != .None
+            if mode == "changed" { assert s.history.reader.issue == .Changed }
+            if mode == "cycle" || mode == "duplicate" { assert s.history.reader.issue == .Repeat }
+            if mode == "unsafe" { assert s.history.reader.issue == .Shape }
+            assert std.json.encode(s.desk) == original && !s.dirty && s.desk.items.is_empty()
+        }
+        assert !read_history(mut pool,mut s,"")
+        assert s.history.reader.issue == .Source && pool.is_empty()
+    }
+}
+
+test "history cancellation clocks and stale actions reap just the read worker" {
+    provide { std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let pool = Vec.new<Worker>()
+        defer shutdown(move pool)
+        let s = State { desk: new_desk() }
+        assert open_history_sample(mut s.desk)
+        let at = current(s.desk)
+        let original = std.json.encode(s.desk)
+        for action in 0..5u64 {
+            assert queue_history(mut s,"slow")
+            let now = std.sys.Clock.now()
+            pump_workers(mut pool,mut s,exe,now)
+            assert pool.len() == 1 && pool[0].history_token == s.history.token && pool[0].child.pid() != std.sys.Process.pid()
+            assert s.history.stage == .Reading && !s.dirty
+            let token = s.history.token
+            let deadline = now
+            match action {
+                0 => history_action(mut s,at,token,.Back)
+                1 => deadline += HISTORY_IDLE_NS
+                2 => pool[0].wall_activity -= HISTORY_IDLE_NS.to_i64()
+                3 => { deadline += HISTORY_TOTAL_NS; pool[0].activity = deadline }
+                _ => pool[0].wall_began -= HISTORY_TOTAL_NS.to_i64()
+            }
+            pump_workers(mut pool,mut s,exe,deadline)
+            assert pool.is_empty()
+            if action == 0 { assert s.history.stage == .Closed }
+            else { assert s.history.stage == .Failed && s.history.reader.issue == .Timeout }
+            assert std.json.encode(s.desk) == original && !s.dirty
+        }
+        assert queue_history(mut s)
+        for _ in 0..60u64 {
+            pump_once(mut pool,mut s,exe)
+            if !s.history.reader.entries.is_empty() { break }
+        }
+        assert s.history.stage == .Reading && s.history.reader.entries.len() == 1
+        let token = s.history.token
+        select_chat(mut s.desk,0)
+        pump_once(mut pool,mut s,exe)
+        assert pool.is_empty() && s.history.stage == .Closed && s.history.reader.entries.is_empty()
+        assert !queue_history(mut s)
+        select_chat(mut s.desk,at.chat)
+        assert read_history(mut pool,mut s,exe)
+        history_action(mut s,at,token,.Back)
+        history_action(mut s,at,token,.Restore)
+        history_action(mut s,Visit { space: at.space, chat: 0 },s.history.token,.Restore)
+        assert s.history.stage == .Ready && std.json.encode(s.desk) == original
+        let current_token = s.history.token
+        history_action(mut s,at,current_token,.Restore)
+        s.history.reader.entries[4].prompt = "/task Tamper"
+        pump_once(mut pool,mut s,exe)
+        assert s.history.stage == .Failed && s.history.reader.issue == .Changed && std.json.encode(s.desk) == original
+    }
+}
+
+test "history importing gaps preserves a real receipt and does not resolve lost delivery" {
+    provide { std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let pool = Vec.new<Worker>()
+        defer shutdown(move pool)
+        let s = State { desk: new_desk() }
+        assert open_history_sample(mut s.desk)
+        let at = current(s.desk)
+        assert start_turn(mut s.desk,"task One local receipt",.Codex) == .Started
+        let .Some(tool) = await_request(mut pool,mut s,exe,at) else { assert false; return }
+        assert !queue_history(mut s)
+        decide_tool(mut s,tool,true)
+        assert drain_processes(mut pool,mut s,exe)
+        assert s.desk.items.len() == 1 && start_trial(mut s.desk,.Lost,"task One local receipt")
+        assert drain_processes(mut pool,mut s,exe)
+        let c = s.desk.spaces[at.space].chats[at.chat]
+        assert recovery_target(c) == .Some(1u64)
+        let journal = std.json.encode(c.turns)
+        let items = std.json.encode(s.desk.items)
+        assert read_history(mut pool,mut s,exe)
+        assert s.history.missing == 6 && s.history.reader.entries.len() == 10
+        let token = s.history.token
+        history_action(mut s,at,token,.Restore)
+        pump_once(mut pool,mut s,exe)
+        assert s.history.stage == .Restored
+        let d = s.desk.spaces[at.space].chats[at.chat]
+        assert std.json.encode(d.turns) == journal && std.json.encode(s.desk.items) == items
+        assert recovery_target(d) == .Some(1u64) && valid_desk(s.desk)
+        // The two source records have no authority over a local approval or
+        // a lost receipt, even in a linked chat with a newer completed turn.
+        let after_restore = std.json.encode(s.desk)
+        history_action(mut s,at,token,.Compare)
+        assert comparing(s,2)
+        history_input(mut s,.Fields(2,true))
+        history_input(mut s,.SourcePage(2,true))
+        let .Some(inspected) = s.history.comparison else { assert false; return }
+        assert inspected.new_record
+        pump_once(mut pool,mut s,exe)
+        assert comparing(s,2,true) && pool.is_empty() && s.vote.is_none()
+        history_input(mut s,.Back)
+        history_input(mut s,.PickResult(2,1))
+        history_input(mut s,.Timeline(1))
+        history_input(mut s,.Moment(1,4,0))
+        pump_once(mut pool,mut s,exe)
+        assert viewing_update(s,1,0) && pool.is_empty() && s.vote.is_none()
+        history_input(mut s,.Back)
+        history_input(mut s,.LongOutput(1))
+        history_input(mut s,.ReadOutput(1,false))
+        pump_once(mut pool,mut s,exe)
+        assert output_location(s.history) == .Reading(false,0) && pool.is_empty() && s.vote.is_none()
+        history_input(mut s,.Back)
+        history_input(mut s,.Back)
+        history_input(mut s,.Media(1))
+        assert media_shown(s) == .Some(.Saved)
+        history_input(mut s,.MediaSide(1,.Saved,.Later))
+        pump_once(mut pool,mut s,exe)
+        assert media_shown(s) == .Some(.Later) && pool.is_empty() && s.vote.is_none()
+        assert std.json.encode(s.desk) == after_restore
+        assert recovery_target(s.desk.spaces[at.space].chats[at.chat]) == .Some(1u64)
+        close_history(mut s)
+        assert start_turn(mut s.desk,"recall",.Codex) == .ReviewFirst
+        decide_tool(mut s,tool,true)
+        assert s.vote.is_none()
+    }
+}
+
+test "history reads a full 128-turn ordinary desk and splits real oversized replies" {
+    provide { std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let pool = Vec.new<Worker>()
+        defer shutdown(move pool)
+        let s = State { desk: new_desk() }
+        new_chat(mut s.desk)
+        let at = current(s.desk)
+        let thread = "thr_${run_id(at,1)}"
+        let long = ""
+        for _ in 0..400u64 { long.push("café · ") }
+        assert long.len() > 2000
+        long = shorten(long,2700)
+        for i in 0..128u64 {
+            let run = run_id(at,2*i+1)
+            append_turn(mut s.desk,at,"Local question ${i+1}",.Codex)
+            s.desk.spaces[at.space].chats[at.chat].epoch = i
+            s.desk.spaces[at.space].chats[at.chat].turns[i].link =
+                .Some(SessionLink { number: i+1, thread: thread.clone(), turn: "turn_${run}" })
+            let text = if i < 4 { long.clone() } else { "Answer ${i+1}" }
+            assert append_codex(mut s.desk,at,run,CodexEvent { kind: .Delta, text: move text })
+            assert append_codex(mut s.desk,at,run,CodexEvent { kind: .Done })
+            assert end_run(mut s.desk,at,run,.Complete)
+        }
+        assert valid_desk(s.desk)
+        let original = std.json.encode(s.desk)
+        assert queue_history(mut s)
+        for _ in 0..1000u64 {
+            pump_workers(mut pool,mut s,exe,std.sys.Clock.now())
+            if pool.is_empty() { break }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        assert pool.is_empty() && s.history.stage == .Ready && s.history.missing == 0
+        assert s.history.reader.reductions == 1 && s.history.reader.entries.len() == 128
+        assert s.history.reader.entries[0].answer == long && s.history.reader.entries[127].answer == "Answer 128"
+        let token = s.history.token
+        for _ in 0..50u64 { history_action(mut s,at,token,.Later(3)) }
+        assert s.history.offset == 126
+        history_action(mut s,at,token,.Restore)
+        for _ in 0..50u64 { history_action(mut s,at,token,.Earlier(3)) }
+        assert s.history.offset == 0 && s.history.stage == .Ready && std.json.encode(s.desk) == original
+    }
+}
+
+test "history independent read slot leaves four active writers and their pending decisions alone" {
+    provide { std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let pool = Vec.new<Worker>()
+        defer shutdown(move pool)
+        let s = State { desk: new_desk() }
+        assert open_history_sample(mut s.desk)
+        let reader = current(s.desk)
+        let owners = Vec.new<Visit>()
+        let requests = Vec.new<Packet>()
+        for i in 0..TURN_LIMIT {
+            new_chat(mut s.desk)
+            let owner = current(s.desk)
+            assert start_turn(mut s.desk,"task Pending ${i}",.Codex) == .Started
+            let .Some(request) = await_request(mut pool,mut s,exe,owner) else { assert false; return }
+            owners.push(owner)
+            requests.push(request.clone())
+        }
+        select_chat(mut s.desk,reader.chat)
+        let original = std.json.encode(s.desk)
+        assert queue_history(mut s)
+        pump_once(mut pool,mut s,exe)
+        assert pool.len() == TURN_LIMIT+1 && approval_count(s.desk) == TURN_LIMIT
+        for _ in 0..100u64 {
+            pump_once(mut pool,mut s,exe)
+            if s.history.stage == .Ready { break }
+        }
+        assert s.history.stage == .Ready && s.history.missing == 6 && pool.len() == TURN_LIMIT
+        assert original == std.json.encode(s.desk) && s.vote.is_none()
+        let token = s.history.token
+        history_action(mut s,reader,token,.Restore)
+        pump_once(mut pool,mut s,exe)
+        assert approval_count(s.desk) == TURN_LIMIT && valid_desk(s.desk) && s.desk.items.is_empty()
+        close_history(mut s)
+        for i in 0..TURN_LIMIT {
+            select_chat(mut s.desk,owners[i].chat)
+            decide_tool(mut s,requests[i],false)
+            pump_once(mut pool,mut s,exe)
+        }
+        assert drain_processes(mut pool,mut s,exe) && s.desk.items.is_empty() && valid_desk(s.desk)
+    }
+}
+
+test "history format four keeps live session identities and ordinary reads omit notes and scripts" {
+    provide { std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let pool = Vec.new<Worker>()
+        defer shutdown(move pool)
+        let (pid, seed) = std.sys.Fs.temp_seed("old-chat")
+        let root = ".blood/old-chat-${pid}-${seed}"
+        std.sys.Fs.create_dir_mode(root,448u32)?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let s = State { desk: new_desk() }
+        open_space(mut s.desk,"local/bobbin")
+        new_chat(mut s.desk)
+        let at = current(s.desk)
+        assert run_dialogue(mut pool,mut s,exe,.Codex,"One completed prompt")
+        draft(mut s.desk,"Just a note")
+        assert submit(mut s.desk) == .Note
+        assert run_dialogue(mut pool,mut s,exe,.Script,"Local only")
+        assert run_dialogue(mut pool,mut s,exe,.Codex,"fail")
+        assert run_dialogue(mut pool,mut s,exe,.Codex,"Another completed prompt")
+        let current_data = std.json.encode(s.desk)
+        s.desk.format = 4
+        let legacy = changed_wire(std.json.encode(s.desk),",\"archive\":null","")
+        std.sys.write_text("${root}/desk.json",legacy)?
+        let .Some(back) = load_desk(root) else { assert false; return }
+        assert std.json.encode(back) == current_data && back.format == 6
+        s.desk = move back
+        assert read_history(mut pool,mut s,exe)
+        assert s.history.reader.entries.len() == 2 && s.history.missing == 0
+        assert s.history.reader.entries[0].prompt == "One completed prompt"
+        assert s.history.reader.entries[1].prompt == "Another completed prompt"
+        assert std.sys.Fs.read_text("${root}/desk.json")? == legacy
+        let thread = s.history.reader.thread.clone()
+        close_history(mut s)
+        open_space(mut s.desk,"runtime:lab/bobbin")
+        assert !queue_history(mut s)
+        assert open_history_sample(mut s.desk)
+        let lab = current(s.desk)
+        let other = s.desk.spaces[lab.space].chats[lab.chat]
+        assert history_thread(other) != thread && lab.space != at.space
+        assert history_gap(other,at,history_thread(other),launch_read(history_thread(other))).is_none()
+    }
+}

@@ -1,0 +1,80 @@
+namespace substrate
+
+test "unified roster real clicks isolate drafts and never replay" {
+    let s = conversation_sample()
+    let scene = ui.Scene.open<Msg>(4096,910.0,600.0)
+    scene.prefer(.Instant)
+    frame(mut scene,s)
+    let list = ui.key("root").child("workspace").child("rail").child("list")
+    let token = s.service_token
+    let id = s.bot.session
+    let requests = s.bot.requests
+    assert click(mut scene,mut s,list.child("bot-4").child("open"))
+    assert s.desk.active == 4 && s.bot.session != id && scene.focused() == bot_field()
+    s.bot.draft = "Only Loupe"
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s,.Rail(token,.Pick(1)),mut cmds)
+    assert s.desk.active == 4 && s.fleet_session
+    assert click(mut scene,mut s,list.child("bot-3").child("open"))
+    assert s.bot.session == id && s.bot.draft == "Show me the handoff." && s.bot.requests == requests
+    assert click(mut scene,mut s,list.child("bot-4").child("open"))
+    assert s.bot.draft == "Only Loupe"
+    assert click(mut scene,mut s,list.child("bot-1").child("open"))
+    assert !s.fleet_session && s.desk.active == 1 && s.fleet_tab == 4 && s.parked.len() == 4
+    assert s.service.is_none() && s.bot.requests == 0
+}
+
+test "unified roster compact and keyboard focus" {
+    for w in [550.0f32,899.0f32,900.0f32,1120.0f32] {
+        let s = conversation_sample()
+        let scene = ui.Scene.open<Msg>(4096,w,460.0)
+        scene.prefer(.Instant)
+        frame(mut scene,s)
+        let rail = ui.key("root").child("workspace").child("rail")
+        assert scene.rect_of(rail).is_some() == (w >= 900.0)
+        if w < 900.0 {continue}
+        let buttons = bot_page().child("bot-input").child("buttons")
+        assert native_label(scene,buttons.child("model")) == "Codex default"
+        assert inside_output(scene,buttons,buttons.child("send")) && inside_output(scene,buttons,usage_button())
+        event(mut scene,mut s,.Key {key:.Char(98u32),mods:ui.Mods {cmd:true}})
+        assert !s.sidebar && scene.rect_of(rail).is_none()
+        assert scene.focused() == ui.key("root").child("tabs").child("show").child("action")
+        event(mut scene,mut s,.Key {key:.Char(102u32),mods:ui.Mods {cmd:true}})
+        assert s.sidebar && scene.focused() == rail.child("search")
+        event(mut scene,mut s,.Commit {text:"LoUp"})
+        assert s.rail_query == "LoUp"
+        assert scene.rect_of(rail.child("list").child("bot-4")).is_some()
+        assert scene.rect_of(rail.child("list").child("bot-3")).is_none()
+        event(mut scene,mut s,.Key {key:.Escape})
+        assert s.rail_query.is_empty() && s.fleet_session && s.bot.draft == "Show me the handoff."
+    }
+}
+
+test "unified roster keeps pending approvals and chooses newest of two sessions" {
+    let s = conversation_sample()
+    let cmds = ui.Cmds.new<Msg>()
+    s.bot.read_request = "approval"
+    on(mut s,.Rail(s.service_token,.Pick(0)),mut cmds)
+    assert s.desk.active == 3 && s.bot.read_request == "approval"
+    s.bot.read_request = ""
+    let newest = s.parked[2].bot.session
+    on(mut s,.Rail(s.service_token,.Pick(0)),mut cmds)
+    assert s.desk.active == 0 && s.bot.session == newest && s.parked[0].unread
+}
+
+test "unified roster pending reply retains inbox count and selected surface" {
+    let s = conversation_sample()
+    let scene = ui.Scene.open<Msg>(4096,910.0,600.0)
+    scene.prefer(.Instant)
+    frame(mut scene,s)
+    let inbox = ui.key("root").child("tabs").child("inbox")
+    let badge = native_label(scene,inbox)
+    assert badge == "Inbox · 1"
+    stream_fixture(mut s,500)
+    scene.invalidate()
+    frame(mut scene,s)
+    assert !tab_switchable(s)
+    assert native_label(scene,inbox) == badge
+    let row = ui.key("root").child("workspace").child("rail").child("list").child("bot-3")
+    assert scene.rect_of(row.child("selection")).is_some()
+}

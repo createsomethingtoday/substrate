@@ -1,0 +1,41 @@
+namespace substrate
+
+@derive(Copy, Eq)
+struct ChatUsage {
+    used: u64 = 0
+    window: u64 = 0
+    total: Option<u64> = .None
+    input: Option<u64> = .None
+    cached: Option<u64> = .None
+    output: Option<u64> = .None
+    reasoning: Option<u64> = .None
+}
+
+fn chat_usage_update(mut w: ChatWire, p: std.json.Value) {
+    if w.closed || (w.phase != .Sending && w.phase != .Streaming && w.phase != .Stopping && w.phase != .Complete) ||
+        w.thread.is_empty() || w.turn.is_empty() || rpc_text(p,"threadId") != w.thread || rpc_text(p,"turnId") != w.turn { return }
+    let usage = rpc_field(p,"tokenUsage")
+    let last = rpc_field(usage,"last")
+    let .Some(used) = rpc_field(last,"totalTokens").as_u64() else { return }
+    if used == 0 { return }
+    // Context can shrink after compaction. Never reuse a prior model's window.
+    let window = if rpc_field(usage,"modelContextWindow").as_u64() is .Some(size) { size } else { 0u64 }
+    w.usage_turn = w.requests
+    w.usage = ChatUsage {
+        used, window,
+        total: rpc_field(rpc_field(usage,"total"),"totalTokens").as_u64(),
+        input: rpc_field(last,"inputTokens").as_u64(),
+        cached: rpc_field(last,"cachedInputTokens").as_u64(),
+        output: rpc_field(last,"outputTokens").as_u64(),
+        reasoning: rpc_field(last,"reasoningOutputTokens").as_u64()
+    }
+}
+
+fn chat_limits_update(mut w: ChatWire, p: std.json.Value) {
+    let limits = DailyCatalog {}
+    if daily_catalog_usage(mut limits,p) {
+        w.session_used = limits.session_used
+        w.week_used = limits.week_used
+        w.limits_changed = true
+    }
+}

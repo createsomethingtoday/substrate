@@ -1,0 +1,256 @@
+namespace substrate
+
+fn capture_full(s:State,name:str,w:u64,h:u64) -> bool needs {ui.WindowHost,std.sys.Fs} {
+    let win = ui.Window.open(w.to_f32(),h.to_f32(),"Substrate review",.Light,.Headless {scale:.Scale1x})
+    defer win.close()
+    if !win.is_open() {return false}
+    let regular = try {std.sys.Fs.resolve("fonts/OpenMono-Regular.ttf")?} catch {_ => ""}
+    let bold = try {std.sys.Fs.resolve("fonts/OpenMono-Bold.ttf")?} catch {_ => ""}
+    let _ = !regular.is_empty() && win.font(ui.FACE_USER,regular,0u8)
+    let _ = !bold.is_empty() && win.font(ui.FACE_USER + 1u8,bold,0u8)
+    let scene = ui.Scene.open<Msg>(1024,w.to_f32(),h.to_f32())
+    scene.prefer(.Full)
+    let displayed = s.clone()
+    let kind = scene.step_host_with(displayed,mut win,review_draw)
+    let _ = win.flush_offscreen(scene.slab.v.decl.bytes.view_of(),kind,false)
+    let size = win.pixel_size()
+    if size.w.to_u64() != w || size.h.to_u64() != h {return false}
+    let pixels = Vec.filled<u8>(size.byte_len(),0u8)
+    let wrote = {
+        let dst: [u8] = std.buf.slice_u8_mut(mut pixels.items,0u64,size.byte_len())
+        win.read_pixels(mut dst)
+    }
+    if wrote != size.byte_len() {return false}
+    save_frame_png(".blood/${name}-${w}x${h}.png",w,h,pixels.view_of())
+}
+
+fn thinking_fixture() -> State {
+    let s = fleet_picker_fixture()
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s,.Fleet(.Tab(4)),mut cmds)
+    on(mut s,.Fleet(.Continue),mut cmds)
+    bot_test_event(mut s,.Connect)
+    s.bot.stage = .Sending
+    s.bot.account_checked = true
+    s.bot.opened = true
+    s.bot.started = true
+    s.bot.acknowledged = true
+    s.bot.requests = 1
+    s.bot.reasoning = true
+    s.bot.dispatch_ns = 10_000_000_000
+    s.observed_at = 14_000_000_000
+    s.bot.lines = [Line {id:1,body:"Summarize the release checklist and call out any open risks."}]
+    s.bot.draft = ""
+    move s
+}
+
+test "thinking wire tracks reasoning item lifecycle and resets on message and completion" {
+    let s = thinking_fixture()
+    s.bot.reasoning = false
+    let w = ChatWire {phase:.Streaming,thread:"fixture",turn:"turn",requests:1,accepted:true,started:true}
+    let _ = chat_wire_frame(mut w,r#"{"method":"item/started","params":{"threadId":"fixture","turnId":"turn","item":{"id":"rsn-1","type":"reasoning","summary":[],"content":[]}}}"#)
+    assert w.reasoning
+    bot_progress(mut s.bot,w)
+    assert s.bot.reasoning && thinking_label(s,s.bot) == "Thinking…"
+    let _ = chat_wire_frame(mut w,r#"{"method":"item/completed","params":{"threadId":"fixture","turnId":"turn","item":{"id":"rsn-1","type":"reasoning","summary":[],"content":[]}}}"#)
+    assert !w.reasoning
+    bot_progress(mut s.bot,w)
+    assert !s.bot.reasoning
+    let _ = chat_wire_frame(mut w,r#"{"method":"item/started","params":{"threadId":"fixture","turnId":"turn","item":{"id":"rsn-2","type":"reasoning","summary":[],"content":[]}}}"#)
+    assert w.reasoning
+    let _ = chat_wire_frame(mut w,r#"{"method":"item/started","params":{"threadId":"fixture","turnId":"turn","item":{"id":"msg-1","type":"agentMessage","text":""}}}"#)
+    assert !w.reasoning
+    let _ = chat_wire_frame(mut w,r#"{"method":"item/agentMessage/delta","params":{"threadId":"fixture","turnId":"turn","itemId":"msg-1","delta":"Ready."}}"#)
+    assert !w.reasoning
+    bot_progress(mut s.bot,w)
+    assert !s.bot.reasoning && bot_thinking_streaming(s.bot) && thinking_label(s,s.bot) == "Writing…"
+    let _ = chat_wire_frame(mut w,r#"{"method":"item/completed","params":{"threadId":"fixture","turnId":"turn","item":{"id":"msg-1","type":"agentMessage","text":"Ready."}}}"#)
+    let _ = chat_wire_frame(mut w,r#"{"method":"turn/completed","params":{"threadId":"fixture","turnId":"turn","turn":{"id":"turn","status":"completed","error":null}}}"#)
+    assert !w.reasoning
+    bot_progress(mut s.bot,w)
+    assert !s.bot.reasoning && !thinking_motion_active(s)
+    thinking_motion_step(mut s,2000)
+    assert s.think_ms == 0
+}
+
+test "thinking wire clears reasoning on cancellation in both acknowledgement orderings" {
+    // Ordering 1: turn/interrupt response first, then interrupted turn/completed.
+    let w1 = ChatWire {phase:.Streaming,thread:"fixture",turn:"turn",requests:1,accepted:true,started:true,next_id:5}
+    let _ = chat_wire_frame(mut w1,r#"{"method":"item/started","params":{"threadId":"fixture","turnId":"turn","item":{"id":"rsn-1","type":"reasoning","summary":[],"content":[]}}}"#)
+    assert w1.reasoning
+    assert chat_wire_stop(mut w1).is_some()
+    let _ = chat_wire_frame(mut w1,r#"{"id":5,"result":{}}"#)
+    assert w1.interrupt_ack && w1.phase == .Stopping
+    let _ = chat_wire_frame(mut w1,r#"{"method":"turn/completed","params":{"threadId":"fixture","turnId":"turn","turn":{"id":"turn","status":"interrupted","error":null}}}"#)
+    assert w1.phase == .Cancelled && !w1.reasoning
+
+    // Ordering 2: interrupted turn/completed first, then turn/interrupt response.
+    let w2 = ChatWire {phase:.Streaming,thread:"fixture",turn:"turn",requests:1,accepted:true,started:true,next_id:5}
+    let _ = chat_wire_frame(mut w2,r#"{"method":"item/started","params":{"threadId":"fixture","turnId":"turn","item":{"id":"rsn-1","type":"reasoning","summary":[],"content":[]}}}"#)
+    assert w2.reasoning
+    assert chat_wire_stop(mut w2).is_some()
+    let _ = chat_wire_frame(mut w2,r#"{"method":"turn/completed","params":{"threadId":"fixture","turnId":"turn","turn":{"id":"turn","status":"interrupted","error":null}}}"#)
+    assert w2.interrupted && !w2.reasoning && w2.phase == .Stopping
+    let _ = chat_wire_frame(mut w2,r#"{"id":5,"result":{}}"#)
+    assert w2.phase == .Cancelled && !w2.reasoning
+}
+
+test "thinking labels and elapsed time reflect real turn state without fake steps" {
+    let s = thinking_fixture()
+    s.autonomous = false
+    assert thinking_elapsed(s.bot,10_000_000_000) == ""
+    assert thinking_elapsed(s.bot,11_900_000_000) == ""
+    assert thinking_elapsed(s.bot,14_000_000_000) == "4s"
+    assert thinking_elapsed(s.bot,75_000_000_000) == "1m 5s"
+    s.bot.stage = .Queued
+    assert thinking_label(s,s.bot) == "Preparing…"
+    s.bot.consultation.notes = [TeamNote {name:"Loupe",body:"Checked."}]
+    assert thinking_label(s,s.bot) == "Synthesizing…"
+    s.bot.consultation.notes = []
+    s.bot.stage = .Sending
+    s.bot.reasoning = false
+    s.bot.started = false
+    s.bot.acknowledged = false
+    assert thinking_label(s,s.bot) == "Sending…"
+    s.bot.acknowledged = true
+    assert thinking_label(s,s.bot) == "Thinking…"
+    s.bot.recovering_stream = true
+    assert thinking_label(s,s.bot) == "Reconnecting…"
+    s.bot.recovering_stream = false
+    s.bot.generating = true
+    assert thinking_label(s,s.bot) == "Creating image…"
+    s.bot.generating = false
+    s.bot.read_request = "req-1"
+    s.bot.read_choice = .None
+    assert thinking_label(s,s.bot) == "Waiting for approval…"
+    s.autonomous = true
+    s.bot.host_kind = "ctx_search"
+    assert thinking_label(s,s.bot) == "Searching CTX…"
+    s.bot.host_output = "Found 2 matches"
+    assert thinking_label(s,s.bot) == "Checking result…"
+    s.bot.read_request = ""
+    s.bot.host_output = ""
+    s.bot.lines.push(Line {id:2,parent:1,author:s.bot.name.clone(),body:"Drafting the checklist now."})
+    assert thinking_label(s,s.bot) == "Writing…"
+}
+
+test "thinking animation moves under full motion stays calm when reduced and rests cleanly" {
+    provide {ui.WindowHost,std.sys.Host} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let s = thinking_fixture()
+        s.autonomous = false
+        let card = bot_page().child("bot-lines-${s.bot.session}-1").child("bot-thinking")
+        let bar = card.child("wave").child("bar-0")
+        let stop = bot_page().child("bot-input").child("buttons").child("stop")
+
+        // Full motion animates wave bar heights without shifting Stop.
+        let full = ui.Scene.open<Msg>(4096,1120.0,740.0)
+        full.prefer(.Full)
+        thinking_motion_step(mut s,100)
+        frame(mut full,s)
+        assert native_label(full,card.child("status").child("head").child("phase")) == "Thinking…"
+        assert native_label(full,card.child("status").child("head").child("elapsed")) == "· 4s"
+        let .Some(stop_start) = full.rect_of(stop) else {assert false;return}
+        let .Some(b0) = full.rect_of(bar) else {assert false;return}
+        thinking_motion_step(mut s,450)
+        full.invalidate()
+        frame(mut full,s)
+        let .Some(b1) = full.rect_of(bar) else {assert false;return}
+        let .Some(stop_mid) = full.rect_of(stop) else {assert false;return}
+        assert b1.h != b0.h
+        assert stop_mid.x == stop_start.x && stop_mid.y == stop_start.y
+
+        // Capture desktop and compact pre-reply thinking card (animated Full motion).
+        assert capture_full(s,"plan/thinking-card",1120,740)
+        assert capture_full(s,"plan/thinking-card",550,460)
+
+        // Reduced and Instant preferences freeze bar height at 5.0 with zero Stop shift.
+        for pref in [ui.MotionPref.Reduced,.Instant] {
+            let quiet = ui.Scene.open<Msg>(4096,550.0,460.0)
+            quiet.prefer(pref)
+            thinking_motion_step(mut s,100)
+            frame(mut quiet,s)
+            let .Some(q0) = quiet.rect_of(bar) else {assert false;return}
+            assert q0.h == 5.0
+            thinking_motion_step(mut s,450)
+            quiet.invalidate()
+            frame(mut quiet,s)
+            let .Some(q1) = quiet.rect_of(bar) else {assert false;return}
+            assert q1.h == 5.0
+        }
+
+        // instant_ink also freezes motion even under .Full.
+        s.instant_ink = true
+        full.invalidate()
+        frame(mut full,s)
+        let .Some(frozen) = full.rect_of(bar) else {assert false;return}
+        assert frozen.h == 5.0
+        assert capture(s,"plan/thinking-reduced",550,460)
+        s.instant_ink = false
+
+        // Transition to streaming shows compact bot-working indicator beneath the reply.
+        s.bot.reasoning = false
+        s.bot.lines.push(Line {id:2,parent:1,author:s.bot.name.clone(),body:"Here are the three launch checks we should verify before shipping."})
+        full.invalidate()
+        frame(mut full,s)
+        let stream_scroll = bot_page().child("bot-lines-${s.bot.session}-2")
+        assert full.rect_of(stream_scroll.child("bot-thinking")).is_none()
+        assert native_label(full,stream_scroll.child("bot-working").child("phase")) == "Writing…"
+        assert capture_full(s,"plan/thinking-streaming",1120,740)
+
+        // Completing the turn removes both indicators, clears think_ms, and rests cleanly.
+        s.bot.stage = .Completed
+        s.bot.completions = 1
+        s.bot.uncertain = false
+        thinking_motion_step(mut s,900)
+        assert s.think_ms == 0
+        full.invalidate()
+        interaction_frame(mut full,mut s,1000)
+        interaction_frame(mut full,mut s,2500)
+        assert full.rect_of(stream_scroll.child("bot-thinking")).is_none()
+        assert full.rect_of(stream_scroll.child("bot-working")).is_none()
+        assert !full.wants_frame_now()
+    }
+}
+
+test "thinking indicator appears in side chat and keeps tool_ms idle" {
+    provide {ui.WindowHost,std.sys.Host} {
+        std.sys.Fs.make_dir_all(".blood/plan")?
+        let s = parallel_fixture()
+        s.autonomous = true
+        parallel_act(mut s,.Show)
+        s.aside.chat.stage = .Sending
+        s.aside.chat.route = .Codex
+        s.aside.chat.opened = true
+        s.aside.chat.started = true
+        s.aside.chat.acknowledged = true
+        s.aside.chat.reasoning = true
+        s.aside.chat.dispatch_ns = 10_000_000_000
+        s.observed_at = 13_000_000_000
+        s.aside.chat.lines = [Line {id:1,body:"Quick check: is rollback documented?"}]
+        // tool_ms stays 0 for ordinary thinking without a pending tool.
+        tool_motion_step(mut s,1200)
+        assert s.tool_ms == 0
+        thinking_motion_step(mut s,1200)
+        assert s.think_ms == 1200
+        // Reduced mode suppresses redundant refresh requests on subsequent ticks.
+        s.instant_ink = true
+        s.refresh = false
+        thinking_motion_step(mut s,1350)
+        assert !s.refresh
+        s.instant_ink = false
+        let scene = ui.Scene.open<Msg>(4096,550.0,460.0)
+        scene.prefer(.Full)
+        frame(mut scene,s)
+        let card = ui.key("aside").child("transcript").child("bot-thinking")
+        assert native_label(scene,card.child("status").child("head").child("phase")) == "Thinking…"
+        assert native_label(scene,card.child("status").child("hint")) == "Choose Stop to cancel or Escape to return to chat."
+        assert capture_full(s,"plan/thinking-aside",550,460)
+        s.aside.chat.reasoning = false
+        s.aside.chat.lines.push(Line {id:2,parent:1,author:"Codex",body:"Yes, rollback is documented."})
+        scene.invalidate()
+        frame(mut scene,s)
+        assert scene.rect_of(card).is_none()
+        assert native_label(scene,ui.key("aside").child("transcript").child("bot-working").child("phase")) == "Writing…"
+    }
+}

@@ -1,0 +1,15 @@
+namespace substrate
+
+test "context saved search bounds results and retains only complete pairs" {
+    let p=PickerSaved {term:"question"}
+    let archive=FleetArchive {chats:[fleet_resume_example()]}
+    picker_saved_collect(mut p,archive,"Canon")
+    assert p.results.len()==1 && p.results[0].session==0 && p.results[0].lines.len()==32
+    for _ in 0..15u64 {picker_saved_collect(mut p,archive,"Canon")}
+    assert p.results.len()==10
+    let broken=fleet_resume_example()
+    let _=broken.lines.pop()?
+    let empty=PickerSaved {term:"canon"}
+    picker_saved_collect(mut empty,FleetArchive {chats:[broken]},"Canon")
+    assert empty.results.is_empty()
+}

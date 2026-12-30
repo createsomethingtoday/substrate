@@ -1,0 +1,38 @@
+namespace substrate
+
+test "b89 native paragraph editing retains exact untouched paragraphs" {
+    provide {std.sys.Host,ui.WindowHost} {
+        let s=graph_return_fixture()
+        let original="Résumé 🐋 first paragraph.\n\nSecond paragraph — keep this.\nThird line."
+        s.bot.draft=original.clone()
+        s.instant_ink=true
+        let win=ui.Window.open(1120.0,740.0,"Paragraph edit",.Light,.Headless {scale:.Scale1x})
+        defer win.close()
+        assert win.font(ui.FACE_USER,std.sys.Fs.resolve("fonts/OpenMono-Regular.ttf")?,0u8)
+        assert win.font(ui.FACE_USER+1u8,std.sys.Fs.resolve("fonts/OpenMono-Bold.ttf")?,0u8)
+        s.portraits=cook_workspace_faces(s,mut win)
+        let scene=ui.Scene.open<Msg>(4096,1120.0,740.0)
+        scene.prefer(.Instant)
+        let shown=scene.step_host_with(s,mut win,review_draw)
+        let _=win.flush_offscreen(scene.slab.v.decl.bytes.view_of(),shown,false)
+        assert click(mut scene,mut s,bot_field())
+        event(mut scene,mut s,.Key {key:.End,mods:ui.Mods {cmd:true}})
+        event(mut scene,mut s,.Commit {text:" Added."})
+        assert s.bot.draft=="${original} Added."
+    }
+}
+
+test "b89 paragraph reconciliation respects replacement deletion and Unicode" {
+    let original="Résumé 🐋\n\nQuoted — context\nLast"
+    assert draft_native_edit(original,"Résumé 🐋  Quoted — context Last!")=="${original}!"
+    assert draft_native_edit(original,"New Résumé 🐋  Quoted — context Last")=="New ${original}"
+    assert draft_native_edit(original,"Résumé 🐋  Revised — context Last")=="Résumé 🐋\n\nRevised — context\nLast"
+    // Removing a projected separator removes precisely that break.
+    assert draft_native_edit("one\n\ntwo","one two")=="one\ntwo"
+    assert draft_native_edit("one\ntwo","onetwo")=="onetwo"
+    assert draft_native_edit(original,"")==""
+    assert draft_native_edit(original,"Short")=="Short"
+    assert draft_native_edit(original,"New\n\nmultiline 🐋")=="New\n\nmultiline 🐋"
+    assert draft_native_edit("é\r\n🐋\tend","é 🐋 end!")=="é\r\n🐋\tend!"
+    assert draft_native_edit("plain","replacement")=="replacement"
+}

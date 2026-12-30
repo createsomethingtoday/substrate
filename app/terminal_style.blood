@@ -1,0 +1,551 @@
+namespace substrate
+
+// First-class Obsidian Graphite terminal styling & ANSI SGR display model
+// (Ghostty / Linear dark neutral craft, 100% native Blood).
+// Supports 16-color, 256-color (38;5;N / 48;5;N), 24-bit truecolor
+// (38;2;R;G;B / 48;2;R;G;B), colon-separated ISO-8613-6 forms, inverse (7/27),
+// and safe skipping of underline color (58). Kept strictly separate from
+// Console.output so plain text and provider-sharing safety remain untouched.
+
+const TERM_BG: u32 = 0x0e0f11
+const TERM_SUB_BG: u32 = 0x131519
+const TERM_INPUT_BG: u32 = 0x14161a
+const TERM_BORDER: u32 = 0x262930
+const TERM_BORDER_ACTIVE: u32 = 0x3b4454
+const TERM_BORDER_SUBTLE: u32 = 0x1d2026
+const TERM_BTN_BG: u32 = 0x191c22
+const TERM_BTN_HOVER: u32 = 0x232730
+const TERM_BTN_PRESS: u32 = 0x2c313c
+const TERM_KEYCAP_BG: u32 = 0x20242c
+const TERM_KEYCAP_BORDER: u32 = 0x343a46
+const TERM_KEYCAP_FG: u32 = 0xd6dce5
+const TERM_FG: u32 = 0xe4e8ee
+const TERM_FG_STRONG: u32 = 0xf4f6f9
+const TERM_FG_MUTED: u32 = 0xa8b1be
+const TERM_FG_DIM: u32 = 0x9aa3b2
+const TERM_PLACEHOLDER: u32 = 0x8c95a3
+const TERM_PROMPT: u32 = 0x60a5fa
+const TERM_LIVE_DOT: u32 = 0x46c278
+const TERM_PROGRESS_DOT: u32 = 0x60a5fa
+const TERM_WARN_DOT: u32 = 0xd9a742
+const TERM_DANGER_BG: u32 = 0x2b161a
+const TERM_DANGER_HOVER: u32 = 0x3d1e24
+const TERM_DANGER_BORDER: u32 = 0x682c36
+const TERM_DANGER_FG: u32 = 0xffa198
+const TERM_PRIMARY_BG: u32 = 0xd4dae3
+const TERM_PRIMARY_HOVER: u32 = 0xe6ebf2
+const TERM_PRIMARY_PRESS: u32 = 0xbfc6d1
+const TERM_PRIMARY_FG: u32 = 0x0e0f11
+const TERM_DISABLED_BG: u32 = 0x1c2028
+const TERM_DISABLED_FG: u32 = 0x8b94a3
+const TERM_CODE_SIZE: f32 = 13.0
+const TERM_CODE_LEADING: f32 = 20.0
+const TERM_MAX_DISPLAY_LINES: u64 = 240
+const TERM_MAX_CMD_HISTORY: u64 = 64
+const CONSOLE_AGENT_REVEAL_NS: u64 = 900000000
+
+@derive(Eq)
+struct TermSpan {
+    text: str = ""
+    fg: u32 = TERM_FG
+    bg: Option<u32> = .None
+    bold: bool = false
+    dim: bool = false
+}
+
+@derive(Eq)
+struct TermLine {
+    spans: Vec<TermSpan> = []
+}
+
+struct TermDisplay {
+    lines: Vec<TermLine> = [TermLine {}]
+    fg: u32 = TERM_FG
+    bg: Option<u32> = .None
+    bold: bool = false
+    dim: bool = false
+    inverse: bool = false
+    sgr_buf: str = ""
+    cr_pending: bool = false
+}
+
+fn term_ansi_fg(code: i64, bright: bool) -> Option<u32> {
+    if bright {
+        return match code {
+            0 => .Some(0x848d97)
+            1 => .Some(0xf87171)
+            2 => .Some(0x5fd38d)
+            3 => .Some(0xe3b856)
+            4 => .Some(0x79b8ff)
+            5 => .Some(0xd2a8ff)
+            6 => .Some(0x56d4dd)
+            7 => .Some(0xf4f6f9)
+            _ => .None
+        }
+    }
+    match code {
+        0 => .Some(0x767f8c)
+        1 => .Some(0xf06560)
+        2 => .Some(0x46c278)
+        3 => .Some(0xd4a03a)
+        4 => .Some(0x60a5fa)
+        5 => .Some(0xbc8cff)
+        6 => .Some(0x46c4cf)
+        7 => .Some(0xe4e8ee)
+        _ => .None
+    }
+}
+
+fn term_ansi_bg(code: i64, bright: bool) -> Option<u32> {
+    if bright {
+        return match code {
+            0 => .Some(0x2d323b)
+            1 => .Some(0x5c2228)
+            2 => .Some(0x1b4730)
+            3 => .Some(0x4f3d16)
+            4 => .Some(0x1e3a5f)
+            5 => .Some(0x3f2659)
+            6 => .Some(0x18434a)
+            7 => .Some(0x4b5360)
+            _ => .None
+        }
+    }
+    match code {
+        0 => .Some(0x181b20)
+        1 => .Some(0x3e1a1e)
+        2 => .Some(0x143322)
+        3 => .Some(0x3b2d12)
+        4 => .Some(0x172b47)
+        5 => .Some(0x2e1c42)
+        6 => .Some(0x123138)
+        7 => .Some(0x323741)
+        _ => .None
+    }
+}
+
+fn term_pack_rgb(r: i64, g: i64, b: i64) -> u32 {
+    let ru = (r.to_u64() & 255u64).to_u32()
+    let gu = (g.to_u64() & 255u64).to_u32()
+    let bu = (b.to_u64() & 255u64).to_u32()
+    (ru << 16) | (gu << 8) | bu
+}
+
+fn term_cube_level(idx: i64) -> i64 {
+    if idx <= 0 { 0i64 } else { 55i64 + idx * 40i64 }
+}
+
+fn term_ansi_256(n: i64) -> u32 {
+    if n >= 0 && n <= 7 { return term_ansi_fg(n, false) ?? TERM_FG }
+    if n >= 8 && n <= 15 { return term_ansi_fg(n - 8, true) ?? TERM_FG }
+    if n >= 16 && n <= 231 {
+        let v = n - 16
+        let r = term_cube_level(v / 36)
+        let g = term_cube_level((v / 6) % 6)
+        let b = term_cube_level(v % 6)
+        return term_pack_rgb(r, g, b)
+    }
+    if n >= 232 && n <= 255 {
+        let gray = 8i64 + (n - 232) * 10i64
+        return term_pack_rgb(gray, gray, gray)
+    }
+    TERM_FG
+}
+
+fn term_apply_extended_color(mut d: TermDisplay, target: i64, color: u32) {
+    if target == 38 { d.fg = color }
+    else if target == 48 { d.bg = .Some(color) }
+    // target == 58 (underline color): consumed safely without mutating fg/bg.
+}
+
+fn term_apply_colon_sgr(mut d: TermDisplay, tok: str) {
+    let sub = tok.split(":")
+    if sub.len() < 2 { return }
+    let head = parse_uint_range(sub[0].clone(), 0, 255) ?? -1i64
+    if head != 38 && head != 48 && head != 58 { return }
+    let mode = parse_uint_range(sub[1].clone(), 0, 255) ?? -1i64
+    if mode == 5 && sub.len() >= 3 {
+        if parse_uint_range(sub[2].clone(), 0, 255) is .Some(idx) {
+            term_apply_extended_color(mut d, head, term_ansi_256(idx))
+        }
+    } else if mode == 2 {
+        // ISO-8613-6 allows 38:2:<cs>:R:G:B (len >= 6) or 38:2:R:G:B (len == 5).
+        let off = if sub.len() >= 6 { 3u64 } else { 2u64 }
+        if sub.len() >= off + 3 {
+            let .Some(r) = parse_uint_range(sub[off].clone(), 0, 255) else { return }
+            let .Some(g) = parse_uint_range(sub[off + 1].clone(), 0, 255) else { return }
+            let .Some(b) = parse_uint_range(sub[off + 2].clone(), 0, 255) else { return }
+            term_apply_extended_color(mut d, head, term_pack_rgb(r, g, b))
+        }
+    }
+}
+
+fn term_apply_sgr(mut d: TermDisplay, raw: str) {
+    if raw.is_empty() {
+        d.fg = TERM_FG
+        d.bg = .None
+        d.bold = false
+        d.dim = false
+        d.inverse = false
+        return
+    }
+    let parts = raw.split(";")
+    let i = 0u64
+    while i < parts.len() {
+        let p = parts[i]
+        if p.contains(":") {
+            term_apply_colon_sgr(mut d, p)
+            i += 1
+            continue
+        }
+        let code = if p.is_empty() { 0i64 } else { parse_uint_range(p.clone(), 0, 255) ?? -1i64 }
+        if code == 38 || code == 48 || code == 58 {
+            if i + 1 < parts.len() {
+                let mode = parse_uint_range(parts[i + 1].clone(), 0, 255) ?? -1i64
+                if mode == 5 {
+                    if i + 2 < parts.len() {
+                        if parse_uint_range(parts[i + 2].clone(), 0, 255) is .Some(idx) {
+                            term_apply_extended_color(mut d, code, term_ansi_256(idx))
+                        }
+                        i += 3
+                        continue
+                    }
+                    i = parts.len()
+                    continue
+                } else if mode == 2 {
+                    if i + 4 < parts.len() {
+                        let r = parse_uint_range(parts[i + 2].clone(), 0, 255)
+                        let g = parse_uint_range(parts[i + 3].clone(), 0, 255)
+                        let b = parse_uint_range(parts[i + 4].clone(), 0, 255)
+                        if r is .Some(rv) && g is .Some(gv) && b is .Some(bv) {
+                            term_apply_extended_color(mut d, code, term_pack_rgb(rv, gv, bv))
+                        }
+                        i += 5
+                        continue
+                    }
+                    i = parts.len()
+                    continue
+                }
+            }
+            i += 1
+            continue
+        }
+        if code == 0 {
+            d.fg = TERM_FG
+            d.bg = .None
+            d.bold = false
+            d.dim = false
+            d.inverse = false
+        } else if code == 1 {
+            d.bold = true
+        } else if code == 2 {
+            d.dim = true
+        } else if code == 7 {
+            d.inverse = true
+        } else if code == 22 {
+            d.bold = false
+            d.dim = false
+        } else if code == 27 {
+            d.inverse = false
+        } else if code == 39 {
+            d.fg = TERM_FG
+        } else if code == 49 {
+            d.bg = .None
+        } else if code >= 30 && code <= 37 {
+            if term_ansi_fg(code - 30, false) is .Some(c) { d.fg = c }
+        } else if code >= 40 && code <= 47 {
+            if term_ansi_bg(code - 40, false) is .Some(c) { d.bg = .Some(c) }
+        } else if code >= 90 && code <= 97 {
+            if term_ansi_fg(code - 90, true) is .Some(c) { d.fg = c }
+        } else if code >= 100 && code <= 107 {
+            if term_ansi_bg(code - 100, true) is .Some(c) { d.bg = .Some(c) }
+        }
+        i += 1
+    }
+}
+
+fn term_display_push_text(mut d: TermDisplay, text: str) {
+    if text.is_empty() { return }
+    if d.lines.is_empty() { d.lines.push(TermLine {}) }
+    let idx = d.lines.len() - 1
+    if d.cr_pending {
+        d.lines[idx] = TermLine {}
+        d.cr_pending = false
+    }
+    let base_fg = if d.dim && d.fg == TERM_FG { TERM_FG_MUTED } else { d.fg }
+    let fg = if d.inverse { d.bg ?? TERM_BG } else { base_fg }
+    let bg: Option<u32> = if d.inverse { .Some(base_fg) } else { d.bg }
+    let n = d.lines[idx].spans.len()
+    if n > 0 && d.lines[idx].spans[n - 1].fg == fg && d.lines[idx].spans[n - 1].bg == bg &&
+        d.lines[idx].spans[n - 1].bold == d.bold && d.lines[idx].spans[n - 1].dim == d.dim {
+        d.lines[idx].spans[n - 1].text.push(text)
+    } else {
+        d.lines[idx].spans.push(TermSpan { text: text.clone(), fg, bg, bold: d.bold, dim: d.dim })
+    }
+}
+
+fn term_display_newline(mut d: TermDisplay) {
+    d.cr_pending = false
+    d.lines.push(TermLine {})
+    while d.lines.len() > TERM_MAX_DISPLAY_LINES {
+        let _ = try d.lines.remove(0)
+    }
+}
+
+fn term_display_backspace(mut d: TermDisplay) {
+    if d.lines.is_empty() { return }
+    let idx = d.lines.len() - 1
+    let n = d.lines[idx].spans.len()
+    if n == 0 { return }
+    let s = d.lines[idx].spans[n - 1].text
+    if s.is_empty() {
+        let _ = try d.lines[idx].spans.remove(n - 1)
+        return
+    }
+    let cut = s.floor_char_boundary(s.len() - 1)
+    if cut == 0 {
+        let _ = try d.lines[idx].spans.remove(n - 1)
+    } else {
+        d.lines[idx].spans[n - 1].text = s[0..cut].clone()
+    }
+}
+
+fn term_line_plain(line: TermLine) -> str {
+    let out = ""
+    for sp in line.spans { out.push(sp.text) }
+    move out
+}
+
+fn term_elapsed_text(observed_ns: u64, started_ns: u64) -> str {
+    let secs = if started_ns > 0 && observed_ns > started_ns {
+        (observed_ns - started_ns) / 1000000000u64
+    } else {
+        (observed_ns / 100000000u64) % 60u64
+    }
+    let mins = secs / 60u64
+    let rem = secs % 60u64
+    if rem < 10 { "${mins}:0${rem}" } else { "${mins}:${rem}" }
+}
+
+// Crisp machined terminal badge icon (optical center at both 1x and 2x).
+fn term_header_badge(mut v: ui.View<Msg>) {
+    let badge = v.style(ui.Style {
+        bg: .Some(rgb(TERM_BTN_BG)), border_w: 1.0, border: .Some(rgb(0x343b48)), radius: 5.0
+    })
+    v.row("icon-badge", ui.Box { w: .Fixed(22.0), h: .Fixed(19.0), align: .Center, justify: .Center, style: badge }) { mut v =>
+        v.decorative()
+        v.text("glyph", ">_", v.style(ui.Style { color: .Some(rgb(TERM_PROMPT)), font: md_font(.Code, 10.5, true) }))
+    }
+}
+
+// Parse plain/ANSI display lines cleanly for rendering; prompt lines ("› cmd")
+// get subtle cobalt prompt glyph + bright command emphasis + breathing room.
+fn term_render_line(mut v: ui.View<Msg>, key: str, line: TermLine, room: f32, first_line: bool) {
+    let plain = term_line_plain(line)
+    if plain.trim().is_empty() {
+        v.spacer(key, .Fixed(1.0), .Fixed(6.0))
+        return
+    }
+    let single_default = line.spans.len() == 1 && line.spans[0].fg == TERM_FG && line.spans[0].bg.is_none() && !line.spans[0].bold && !line.spans[0].dim
+    if single_default && plain.starts_with("›") {
+        let rest = if plain.len() > 3 { plain[3..plain.len()].clone() } else { "" }
+        let trimmed = rest.trim()
+        let p_style = v.style(ui.Style { color: .Some(rgb(TERM_PROMPT)), font: md_font(.Code, TERM_CODE_SIZE, true) })
+        let c_style = v.style(ui.Style { color: .Some(rgb(TERM_FG_STRONG)), font: md_font(.Code, TERM_CODE_SIZE, true) })
+        let top_pad = if first_line { 0.0f32 } else { 10.0f32 }
+        v.row(key, ui.Box { w: .Fill, align: .Center, gap: 7.0, pad: ui.Insets { top: top_pad, bottom: 3.0 } }) { mut v =>
+            v.text("glyph", "❯", p_style)
+            if !trimmed.is_empty() {
+                v.text_box("cmd", trimmed, .Fill, .Hug, c_style)
+            }
+        }
+        return
+    }
+    if single_default {
+        let st = v.style(ui.Style { color: .Some(rgb(TERM_FG)), font: md_font(.Code, TERM_CODE_SIZE, false) })
+        v.text_box(key, plain, .Fill, .Hug, st)
+        return
+    }
+    let total_w = 0.0f32
+    for sp in line.spans {
+        total_w += v.measure_text(sp.text, md_font(.Code, TERM_CODE_SIZE, sp.bold)) + (if sp.bg.is_some() { 4.0f32 } else { 0.0f32 })
+    }
+    if total_w <= room && line.spans.len() <= 24 {
+        v.row(key, ui.Box { w: .Fill, align: .Center }) { mut v =>
+            v.describe(0u8, plain)
+            for j in 0..line.spans.len() {
+                let sp = line.spans[j]
+                if sp.bg is .Some(bg_hex) {
+                    // Text hosts do not paint a rounded text background; wrap ANSI bg / inverse spans in a real surface.
+                    let bg_box = v.style(ui.Style { bg: .Some(rgb(bg_hex)), radius: 3.5 })
+                    let ink = v.style(ui.Style { color: .Some(rgb(sp.fg)), font: md_font(.Code, TERM_CODE_SIZE, sp.bold) })
+                    v.row("sp-bg-${j}", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets.xy(2.0, 0.5), style: bg_box }) { mut v =>
+                        v.text("sp-${j}", sp.text, ink)
+                        v.decorative()
+                    }
+                } else {
+                    let st = v.style(ui.Style { color: .Some(rgb(sp.fg)), font: md_font(.Code, TERM_CODE_SIZE, sp.bold) })
+                    v.text("sp-${j}", sp.text, st)
+                    v.decorative()
+                }
+            }
+        }
+    } else {
+        let fg = if !line.spans.is_empty() { line.spans[0].fg } else { TERM_FG }
+        let bold = !line.spans.is_empty() && line.spans[0].bold
+        let st = v.style(ui.Style { color: .Some(rgb(fg)), font: md_font(.Code, TERM_CODE_SIZE, bold) })
+        v.text_box(key, plain, .Fill, .Hug, st)
+    }
+}
+
+// Quiet ghost utility button for header controls (Copy, Clear, Terminal ↗).
+fn term_ghost_btn(mut v: ui.View<Msg>, enabled: bool = true) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(ui.Color.clear()),
+        hover_bg: .Some(if enabled { rgb(TERM_BTN_BG) } else { ui.Color.clear() }),
+        pressed_bg: .Some(if enabled { rgb(TERM_BTN_HOVER) } else { ui.Color.clear() }),
+        color: .Some(rgb(if enabled { TERM_FG_MUTED } else { 0x454b56 })),
+        pressed_color: .Some(rgb(if enabled { TERM_FG_STRONG } else { 0x454b56 })),
+        font: ui.Font.sized(12.0, CHROME_MEDIUM), radius: 6.0, pad: ui.Insets.xy(7.0, 4.0)
+    })
+}
+
+// Bordered graphite control button (Close, ⌃C, ⌃D).
+fn term_btn_style(mut v: ui.View<Msg>, fg: u32 = TERM_FG_MUTED, bg: u32 = TERM_BTN_BG, hover: u32 = TERM_BTN_HOVER, border: u32 = TERM_BORDER) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(rgb(bg)), hover_bg: .Some(rgb(hover)), pressed_bg: .Some(rgb(TERM_BTN_PRESS)),
+        border_w: 1.0, border: .Some(rgb(border)),
+        color: .Some(rgb(fg)), pressed_color: .Some(rgb(TERM_FG_STRONG)),
+        font: ui.Font.sized(12.0, CHROME_MEDIUM), radius: 6.0, pad: ui.Insets.xy(8.0, 4.0)
+    })
+}
+
+// Calibrated soft-zinc primary action pill: tactile & high-contrast without harsh glare,
+// visibly recessed when input is empty.
+fn term_primary_btn(mut v: ui.View<Msg>, ready: bool) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(rgb(if ready { TERM_PRIMARY_BG } else { TERM_DISABLED_BG })),
+        hover_bg: .Some(rgb(if ready { TERM_PRIMARY_HOVER } else { TERM_DISABLED_BG })),
+        pressed_bg: .Some(rgb(if ready { TERM_PRIMARY_PRESS } else { TERM_DISABLED_BG })),
+        color: .Some(rgb(if ready { TERM_PRIMARY_FG } else { TERM_DISABLED_FG })),
+        font: ui.Font.sized(12.0, CHROME_SEMIBOLD), radius: 6.0, pad: ui.Insets.xy(10.0, 4.5)
+    })
+}
+
+fn term_history_step(mut c: Console, up: bool) {
+    if c.cmd_history.is_empty() { return }
+    let n = c.cmd_history.len().to_i64()
+    if up {
+        if c.history_pos == -1 {
+            c.history_saved_draft = c.draft.clone()
+            c.history_pos = n - 1
+        } else if c.history_pos > 0 {
+            c.history_pos -= 1
+        }
+        c.draft = c.cmd_history[c.history_pos.to_u64()].clone()
+    } else {
+        if c.history_pos == -1 { return }
+        if c.history_pos + 1 < n {
+            c.history_pos += 1
+            c.draft = c.cmd_history[c.history_pos.to_u64()].clone()
+        } else {
+            c.history_pos = -1
+            c.draft = c.history_saved_draft.clone()
+            c.history_saved_draft = ""
+        }
+    }
+}
+
+fn term_history_push(mut c: Console, line: str) {
+    let trimmed = line.trim().clone()
+    c.history_pos = -1
+    c.history_saved_draft = ""
+    if trimmed.is_empty() { return }
+    let n = c.cmd_history.len()
+    if n > 0 && c.cmd_history[n - 1] == trimmed { return }
+    while c.cmd_history.len() >= TERM_MAX_CMD_HISTORY {
+        let _ = try c.cmd_history.remove(0)
+    }
+    c.cmd_history.push(move trimmed)
+}
+
+// Shorten a working directory path cleanly for the obsidian terminal header.
+fn term_format_cwd(raw: str) -> str {
+    let clean = raw.trim().clone()
+    if clean.is_empty() || clean == "~" { return "~" }
+    while clean.len() > 1 && clean.ends_with("/") {
+        clean = clean[0..clean.len() - 1].clone()
+    }
+    // Collapse /Users/<user> prefix to ~ without needing Env reads.
+    if clean.starts_with("/Users/") {
+        let rest = clean[7..clean.len()].clone()
+        let slash = try { rest.find("/")? } catch { _ => return "~" }
+        clean = "~${rest[slash..rest.len()]}"
+    }
+    if clean.len() <= 34 { return clean }
+    let parts = clean.split("/")
+    let n = parts.len()
+    if n >= 3 {
+        let prefix = if clean.starts_with("~") { "~" } else { "" }
+        let tail = "${prefix}/…/${parts[n - 1]}"
+        if tail.len() <= 38 { return tail }
+    }
+    "…${clean[clean.floor_char_boundary(clean.len() - 28)..clean.len()]}"
+}
+
+// Parse an OSC 7 payload ("7;file://host/path") into a clean header cwd label.
+fn term_cwd_from_osc(osc: str) -> Option<str> {
+    if !osc.starts_with("7;") { return .None }
+    let rest = osc[2..osc.len()].clone()
+    let path = if rest.starts_with("file://") {
+        let after = rest[7..rest.len()].clone()
+        let slash = try { after.find("/")? } catch { _ => return .None }
+        after[slash..after.len()].clone()
+    } else if rest.starts_with("/") {
+        rest.clone()
+    } else {
+        return .None
+    }
+    let decoded = path.replace("%20", " ")
+    if decoded.is_empty() { return .None }
+    .Some(term_format_cwd(decoded))
+}
+
+// Update header cwd immediately when the user types a plain `cd ...` command.
+fn term_observe_cd(current: str, line: str) -> str {
+    let trimmed = line.trim()
+    if trimmed == "cd" || trimmed == "cd ~" || trimmed == "cd ~/" { return "~" }
+    if !trimmed.starts_with("cd ") { return current.clone() }
+    let arg = trimmed[3..trimmed.len()].trim()
+    if arg.is_empty() || arg.contains("&&") || arg.contains(";") || arg.contains("|") || arg == "-" {
+        return current.clone()
+    }
+    if arg.starts_with("/") || arg.starts_with("~") {
+        return term_format_cwd(arg.clone())
+    }
+    if arg == ".." {
+        if current == "~" || current == "/" { return current.clone() }
+        let parts = current.split("/")
+        if parts.len() <= 2 { return if current.starts_with("~") { "~" } else { "/" } }
+        let out = ""
+        for i in 0..parts.len() - 1 {
+            if i > 0 { out.push("/") }
+            out.push(parts[i])
+        }
+        return term_format_cwd(out)
+    }
+    let base = if current == "/" { "" } else { current.clone() }
+    term_format_cwd("${base}/${arg}")
+}
+
+// Append a subtle dimmed signal marker (^C · Interrupted / ^D · EOF) strictly to
+// Console.display so Console.output stays 100% pure PTY text.
+fn term_push_signal_marker(mut d: TermDisplay, label: str) {
+    if d.lines.is_empty() { d.lines.push(TermLine {}) }
+    let last = d.lines.len() - 1
+    if !d.lines[last].spans.is_empty() {
+        term_display_newline(mut d)
+    }
+    let idx = d.lines.len() - 1
+    d.lines[idx].spans.push(TermSpan { text: label.clone(), fg: TERM_WARN_DOT, bg: .None, bold: false, dim: true })
+    term_display_newline(mut d)
+}

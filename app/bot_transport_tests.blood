@@ -1,0 +1,180 @@
+namespace substrate
+
+fn bot_test_state() -> State {
+    let s = State {desk:new_desk(),bot:BotChat {enabled:true}}
+    new_chat(mut s.desk)
+    draft(mut s.desk,"A local note that stays separate")
+    move s
+}
+
+fn bot_test_event(mut s: State, action: BotAction) {
+    let at = current(s.desk)
+    let stamp = s.service_token
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s,.Bot(at,stamp,action.clone()),mut cmds)
+}
+
+fn bot_test_attach(mut s: State) {
+    let at = current(s.desk)
+    let stamp = s.service_token
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s,.Service(at,stamp,.Open),mut cmds)
+    bot_test_event(mut s,.Preview)
+}
+
+fn bot_test_send(mut s: State, value: str) {
+    bot_test_event(mut s,.Draft(value.clone()))
+    let rev = s.bot.revision
+    bot_test_event(mut s,.Submit(rev))
+}
+
+fn bot_wait(mut pool: Vec<BotWorker>, mut s: State, exe: str, scenario: str, wanted: BotStage, partial: bool = false)
+    -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let until = std.sys.Clock.now() + 5_000_000_000
+    while std.sys.Clock.now() < until {
+        bot_step(mut pool,mut s,exe,BotAccess {scenario:scenario.clone()})
+        if s.bot.stage == wanted && (!partial || s.bot.deltas > 0) { return true }
+        if s.bot.stage == .Failed || s.bot.stage == .Cancelled { return false }
+        std.sys.Clock.sleep(std.time.millis(8))
+    }
+    false
+}
+
+test "bot chat round trip uses the displayed controls and an exact synthetic reply" {
+    provide { ui.WindowHost, std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let report = bot_exercise(BotAccess {scenario:"verify"},exe)
+        assert report.source == "Synthetic" && report.guard_sha256.is_empty()
+        assert report.account_checked && report.thread_opened && report.turn_requests == 1
+        assert report.turn_accepted && report.turn_started && report.text_deltas == 2
+        assert report.completed && report.exact_text && report.visible_in_chat
+        assert report.clean_exit && report.cleaned_up && report.verified
+        let raw = std.json.encode(report)
+        for blocked in ["example.invalid","thr_chat_fixture","turn_chat","msg_chat","SUBSTRATE_BLOOD_OK","A local note"] {
+            assert !raw.contains(blocked)
+        }
+        assert !report.automatic_retry && report.tool_replies == 0
+    }
+}
+
+test "bot chat streams ordinary drafts twice without moving notes or responses across tabs" {
+    provide { std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let pool = Vec.new<BotWorker>()
+        defer bot_shutdown(move pool)
+        let s = bot_test_state()
+        let before = std.json.encode(s.desk)
+        let at = current(s.desk)
+        bot_test_attach(mut s)
+        assert bot_wait(mut pool,mut s,exe,"sample",.Ready)
+        assert s.bot.lines.is_empty() && s.bot.draft.is_empty() && s.bot.requests == 0
+        let id = pool[0].child.pid()
+        let thread = pool[0].wire.thread.clone()
+        let first = "A question about café design?"
+        bot_test_send(mut s,first)
+        assert bot_wait(mut pool,mut s,exe,"sample",.Sending,true)
+        assert s.bot.lines.len() == 2 && s.bot.lines[1].body.starts_with("Sample reply")
+        assert !s.bot.lines[1].body.contains(first) && s.bot.uncertain
+        assert bot_wait(mut pool,mut s,exe,"sample",.Completed)
+        assert s.bot.lines[0].body == first && s.bot.lines[1].body.contains(first)
+        assert !s.bot.uncertain && s.bot.lines[1].parent == 1 && s.bot.lines[1].author == "Kata"
+        let previous = pool[0].wire.turn.clone()
+        let old = s.service_token
+        bot_test_send(mut s,"/task This stays text")
+        assert bot_wait(mut pool,mut s,exe,"sample",.Sending)
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s,.Select(0),mut cmds)
+        assert !bot_visible(s)
+        on(mut s,.Bot(at,old,.Draft("injected")),mut cmds)
+        assert bot_wait(mut pool,mut s,exe,"sample",.Completed)
+        assert pool[0].child.pid() == id && pool[0].wire.thread == thread && pool[0].wire.turn != previous
+        assert s.bot.requests == 2 && s.bot.completions == 2 && s.bot.deltas == 4
+        assert s.bot.lines.len() == 4 && s.bot.lines[3].body.contains("/task This stays text")
+        assert s.bot.lines[3].parent == 3 && s.bot.draft.is_empty() && s.desk.items.is_empty()
+        bot_test_event(mut s,.Return)
+        assert bot_visible(s) && current(s.desk) == at
+        on(mut s,.Bot(at,old,.Draft("late")),mut cmds)
+        assert s.bot.draft.is_empty()
+        bot_test_event(mut s,.Leave)
+        assert s.bot.leaving
+        bot_test_event(mut s,.Discard)
+        bot_step(mut pool,mut s,exe,BotAccess {})
+        assert pool.is_empty() && reaped(id) && s.bot.at.is_none() && s.bot.lines.is_empty()
+        assert std.json.encode(s.desk) == before
+    }
+}
+
+test "bot chat cancels only after both interruption signals and reaps the pipe" {
+    provide { std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        for scenario in ["slow","ack-only"] {
+            let pool = Vec.new<BotWorker>()
+            defer bot_shutdown(move pool)
+            let s = bot_test_state()
+            bot_test_attach(mut s)
+            assert bot_wait(mut pool,mut s,exe,scenario,.Ready)
+            let id = pool[0].child.pid()
+            bot_test_send(mut s,"Interrupt the example")
+            assert bot_wait(mut pool,mut s,exe,scenario,.Sending,true)
+            let partial = s.bot.lines[1].body.clone()
+            bot_test_event(mut s,.Draft("Don't send this next line"))
+            bot_test_event(mut s,.Stop)
+            assert s.bot.stage == .Stopping
+            let target = if scenario == "slow" { BotStage.Cancelled } else { BotStage.Failed }
+            assert bot_wait(mut pool,mut s,exe,scenario,target)
+            assert pool.is_empty() && reaped(id)
+            assert s.bot.lines[1].body == partial && s.bot.draft == "Don't send this next line"
+            assert s.bot.requests == 1 && s.bot.completions == 0 && s.bot.uncertain == (scenario == "ack-only")
+            if scenario == "ack-only" { assert s.bot.issue == .StopUnknown }
+        }
+    }
+}
+
+test "bot chat handles signed out API key partial output stale turn tools and terminal errors without retry" {
+    provide { std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        for row in [("signed-out",BotIssue.SignIn),("api-key",.DifferentAccount),
+            ("offline",.Transport),("late",.WrongThread),("tool",.Tool),("failure",.FailedTurn)] {
+            let (scenario,issue) = row
+            let pool = Vec.new<BotWorker>()
+            defer bot_shutdown(move pool)
+            let s = bot_test_state()
+            bot_test_attach(mut s)
+            let connected = scenario != "signed-out" && scenario != "api-key"
+            if connected {
+                assert bot_wait(mut pool,mut s,exe,scenario,.Ready)
+                bot_test_send(mut s,BOT_CHECK_TEXT)
+            }
+            assert bot_wait(mut pool,mut s,exe,scenario,.Failed)
+            assert pool.is_empty() && s.bot.issue == issue && s.bot.uncertain == connected
+            assert s.bot.requests == (if connected { 1u64 } else { 0u64 }) && s.bot.completions == 0
+            if scenario == "failure" { assert s.bot.lines.len() == 2 && s.bot.lines[1].body == PLAN_MATCH }
+            for _ in 0..3u64 {
+                bot_test_send(mut s,"No retry")
+                bot_step(mut pool,mut s,exe,BotAccess {scenario:"sample"})
+                assert pool.is_empty() && s.bot.stage == .Failed
+            }
+        }
+    }
+}
+
+test "bot chat changing tabs before dispatch or dismissing the queue never sends a draft" {
+    provide { std.sys.Host } {
+        let exe = std.sys.Fs.resolve("substrate")?
+        let pool = Vec.new<BotWorker>()
+        defer bot_shutdown(move pool)
+        let s = bot_test_state()
+        bot_test_attach(mut s)
+        assert bot_wait(mut pool,mut s,exe,"sample",.Ready)
+        bot_test_send(mut s,"Still a draft")
+        assert s.bot.stage == .Queued
+        bot_test_event(mut s,.Stop)
+        assert s.bot.stage == .Ready && s.bot.draft == "Still a draft"
+        bot_test_send(mut s,"Do not send when away")
+        let cmds = ui.Cmds.new<Msg>()
+        on(mut s,.Select(0),mut cmds)
+        bot_step(mut pool,mut s,exe,BotAccess {})
+        assert s.bot.stage == .Ready && s.bot.draft == "Do not send when away"
+        assert pool[0].wire.requests == 0 && s.bot.lines.is_empty()
+    }
+}

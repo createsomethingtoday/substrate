@@ -1,0 +1,196 @@
+namespace substrate
+
+// One outstanding read per pipe. The peer never receives an instruction to
+// start or resume a conversation. A full page must prove it is the same slice
+// that was discovered earlier, including its continuation.
+const HISTORY_CAP: u64 = 137
+const HISTORY_PAGE: u64 = 4
+const HISTORY_CALLS: u64 = 600
+@derive(Copy, Eq) enum HistoryPhase { Initialize, Summary, Full, Split, Done, Failed }
+@derive(Copy, Eq) enum HistoryIssue { None, Changed, Repeat, Shape, Limit, Source, Timeout, Storage }
+struct TurnStamp {
+    id: str
+    started: u64
+}
+struct HistoryPage {
+    cursor: str
+    next: str
+    limit: u64
+    stamps: Vec<TurnStamp> = []
+}
+struct HistoryReader {
+    thread: str = ""
+    phase: HistoryPhase = .Initialize
+    issue: HistoryIssue = .None
+    id: u64 = 1
+    cursor: str = ""
+    limit: u64 = HISTORY_PAGE
+    reductions: u64 = 0
+    pages: Vec<HistoryPage> = []
+    cursors: Vec<str> = []
+    seen: Vec<str> = []
+    entries: Vec<HistoryEntry> = []
+}
+
+fn history_request(r: HistoryReader) -> str {
+    let cursor = if r.cursor.is_empty() { "null" } else { std.json.encode(r.cursor) }
+    let view = if r.phase == .Full { "full" } else { "summary" }
+    "{\"id\":${r.id},\"method\":\"thread/turns/list\",\"params\":{\"threadId\":${std.json.encode(r.thread)},\"cursor\":${cursor},\"sortDirection\":\"desc\",\"limit\":${r.limit},\"itemsView\":\"${view}\"}}"
+}
+
+fn history_object_size(v: std.json.Value, n: u64) -> bool {
+    if v is .Object { keys, .. } { return keys.len() == n }
+    false
+}
+
+fn start_full_page(mut r: HistoryReader) {
+    if r.pages.is_empty() {
+        r.phase = .Done
+        return
+    }
+    let p = r.pages[r.pages.len()-1]
+    let cursor = p.cursor.clone()
+    let limit = p.limit
+    r.phase = .Full
+    r.cursor = move cursor
+    r.limit = limit
+}
+
+fn smaller_history_page(mut r: HistoryReader, error: std.json.Value) -> HistoryIssue {
+    // This error belongs only to our synthetic peer. Generic transport
+    // errors, bad data, and writer refusals never change the request size.
+    if !history_object_size(error, 2) || rpc_field(error, "code").encode() != "-32001" ||
+       rpc_text(error, "message") != "Fixture history page exceeds frame limit" { return .Shape }
+    if r.phase == .Summary {
+        if r.limit <= 1 { return .Limit }
+        r.limit = r.limit / 2
+    } else if r.phase == .Full && !r.pages.is_empty() {
+        let size = r.pages[r.pages.len()-1].stamps.len()
+        if size < 2 { return .Limit }
+        // Ask the peer for the boundary of the newer half. Its opaque
+        // cursor is the only valid way to request the older records.
+        r.phase = .Split
+        r.limit = size / 2
+    } else { return .Limit }
+    r.reductions += 1
+    .None
+}
+
+fn match_stamps(got: [TurnStamp], expected: [TurnStamp]) -> bool {
+    if got.len() > expected.len() { return false }
+    for i in 0..got.len() {
+        if got[i].id != expected[i].id || got[i].started != expected[i].started { return false }
+    }
+    true
+}
+
+fn accept_history_page(mut r: HistoryReader, value: std.json.Value) -> HistoryIssue {
+    if !history_object_size(value, 2) || !rpc_has(value, "nextCursor") { return .Shape }
+    let .List { items } = rpc_field(value, "data") else { return .Shape }
+    if items.len() > r.limit { return .Limit }
+    let next = ""
+    let continuation = rpc_field(value, "nextCursor")
+    if !(continuation is .Null) {
+        let .Some(text) = continuation.as_str() else { return .Shape }
+        if !single_line(text, 160) { return .Shape }
+        next = move text
+    }
+    if items.len() == 0 {
+        if r.phase != .Summary || !r.pages.is_empty() || !next.is_empty() { return .Changed }
+        r.phase = .Done
+        return .None
+    }
+    let page = HistoryPage { cursor: r.cursor.clone(), next: next.clone(), limit: r.limit }
+    for i in 0..items.len() {
+        let row = items[i]
+        let id = rpc_text(row, "id")
+        let .Some(started) = rpc_field(row, "startedAt").as_u64() else { return .Shape }
+        if !history_object_size(row, 5) || !wire_identifier(id) || started == 0 || rpc_text(row, "status") != "completed" { return .Shape }
+        let view = rpc_text(row, "itemsView")
+        if r.phase == .Full {
+            if view != "full" { return .Shape }
+        } else {
+            let .List { items: preview } = rpc_field(row, "items") else { return .Shape }
+            if view != "summary" || preview.len() != 0 { return .Shape }
+        }
+        if i > 0 && started >= page.stamps[i-1].started { return .Changed }
+        page.stamps.push(TurnStamp { id: move id, started })
+    }
+    if r.phase == .Summary {
+        if r.seen.len() + page.stamps.len() > HISTORY_CAP { return .Limit }
+        if !next.is_empty() {
+            if r.cursors.contains(next) { return .Repeat }
+            r.cursors.push(next.clone())
+        }
+        for h in page.stamps {
+            if r.seen.contains(h.id) { return .Repeat }
+            r.seen.push(h.id.clone())
+        }
+        if !r.pages.is_empty() {
+            let prior = r.pages[r.pages.len()-1].stamps
+            if prior[prior.len()-1].started <= page.stamps[0].started { return .Changed }
+        }
+        r.pages.push(move page)
+        if next.is_empty() { start_full_page(mut r) } else { r.cursor = move next }
+        return .None
+    }
+    let expected = try { r.pages.pop()? } catch { _ => return .Changed }
+    if expected.cursor != r.cursor || !match_stamps(page.stamps, expected.stamps) { return .Changed }
+    if r.phase == .Split {
+        if items.len() != r.limit || items.len() >= expected.stamps.len() || next.is_empty() || r.cursors.contains(next) { return .Changed }
+        r.cursors.push(next.clone())
+        let older = HistoryPage { cursor: next.clone(), next: expected.next.clone(), limit: expected.stamps.len() - items.len() }
+        for i in items.len()..expected.stamps.len() { older.stamps.push(expected.stamps[i].clone()) }
+        r.pages.push(move page)
+        r.pages.push(move older)
+    } else {
+        if expected.next != next || items.len() != expected.stamps.len() { return .Changed }
+        let i = items.len()
+        while i > 0 {
+            i -= 1
+            let .Some(entry) = history_entry(items[i], expected.stamps[i]) else { return .Shape }
+            r.entries.push(move entry)
+        }
+    }
+    start_full_page(mut r)
+    .None
+}
+
+fn history_failure(mut r: HistoryReader, problem: HistoryIssue) -> Vec<str> {
+    r.phase = .Failed
+    r.issue = problem
+    r.entries.clear()
+    r.pages.clear()
+    []
+}
+
+fn history_receive(mut r: HistoryReader, line: str) -> Vec<str> {
+    if r.phase == .Done || r.phase == .Failed || line.is_empty() || line.len() >= WIRE_LIMIT {
+        return history_failure(mut r, .Shape)
+    }
+    let frame = try { std.json.decode<std.json.Value>(line)? } catch { _ => return history_failure(mut r, .Shape) }
+    if !unique_object_tree(frame) || !history_object_size(frame, 2) || rpc_field(frame, "id").as_u64() != .Some(r.id) {
+        return history_failure(mut r, .Shape)
+    }
+    let writes = Vec.new<str>()
+    if r.phase == .Initialize {
+        let info = rpc_field(frame, "result")
+        if !history_object_size(info,4) || rpc_text(info,"userAgent") != "substrate synthetic Blood peer" ||
+           rpc_text(info,"codexHome") != "/fixture" || rpc_text(info,"platformFamily") != "unix" ||
+           rpc_text(info,"platformOs") != "macos" { return history_failure(mut r,.Shape) }
+        r.phase = .Summary
+        writes.push(CODEX_READY.clone())
+    } else {
+        let issue = if rpc_has(frame, "error") { smaller_history_page(mut r, rpc_field(frame, "error")) }
+            else { accept_history_page(mut r, rpc_field(frame, "result")) }
+        if issue != .None { return history_failure(mut r, issue) }
+    }
+    if r.phase == .Done {
+        if r.entries.len() != r.seen.len() { return history_failure(mut r, .Changed) }
+        return []
+    }
+    if r.id >= HISTORY_CALLS { return history_failure(mut r, .Limit) }
+    r.id += 1
+    writes.push(history_request(r))
+    move writes
+}

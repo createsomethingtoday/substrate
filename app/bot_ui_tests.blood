@@ -1,0 +1,250 @@
+namespace substrate
+
+test "bot chat provider selection and keyboard controls fit six short windows" {
+    for width in [550.0f32,680.0f32,790.0f32,880.0f32,1000.0f32,1120.0f32] {
+        let s = bot_test_state()
+        let before = std.json.encode(s.desk)
+        let scene = ui.Scene.open<Msg>(1024,width,460.0)
+        scene.prefer(.Instant)
+        let panel = bot_page().child("providers")
+        let details = panel.child("detail")
+        let connect = details.child("actions").child("connect")
+        let sample = details.child("actions").child("sample")
+        let codex = panel.child("choices").child("codex")
+        let field = bot_field()
+        let controls = bot_page().child("bot-input").child("buttons")
+        frame(mut scene,s)
+        assert click(mut scene,mut s,provider_button())
+        assert scene.focused() == codex && s.bot.at.is_none()
+        for id in [connect,sample,details.child("description"),panel.child("explain"),panel.child("records")] {
+            assert inside_output(scene,panel,id)
+        }
+        assert native_label(scene,details.child("account")) == "Chat with Kata"
+        assert native_label(scene,details.child("description")).contains("No files")
+        assert native_label(scene,connect) == "Check sign-in"
+        assert click(mut scene,mut s,panel.child("records"))
+        assert s.bot.review_records && scene.rect_of(connect).is_none()
+        assert click(mut scene,mut s,panel.child("records"))
+        event(mut scene,mut s,.Key {key:.Escape})
+        assert scene.focused() == provider_button() && s.bot.at.is_none()
+        assert click(mut scene,mut s,provider_button())
+        event(mut scene,mut s,.Key {key:.Tab})
+        event(mut scene,mut s,.Key {key:.Enter})
+        assert s.service == .Some(.Claude) && scene.rect_of(connect).is_none()
+        assert click(mut scene,mut s,codex)
+        assert click(mut scene,mut s,sample)
+        assert s.bot.route == .Preview && s.bot.stage == .Connecting && s.bot.requests == 0
+        assert scene.focused() == field && s.bot.draft.is_empty()
+        assert inside_output(scene,bot_page(),controls.child("stop"))
+        s.bot.stage = .Ready
+        s.bot.opened = true
+        // Mirror the invalidation that the desktop pump requests after a state change.
+        scene.invalidate()
+        frame(mut scene,s)
+        assert native_label(scene,controls.child("status")) == "Offline sample"
+        event(mut scene,mut s,.Commit {text:"A local question"})
+        assert s.bot.draft == "A local question" && std.json.encode(s.desk) == before
+        assert inside_output(scene,bot_page(),controls.child("send"))
+        event(mut scene,mut s,.Key {key:.Enter,mods:ui.Mods {cmd:true}})
+        assert s.bot.stage == .Queued && s.bot.requests == 0
+        event(mut scene,mut s,.Key {key:.Escape})
+        assert s.bot.stage == .Ready && s.bot.draft == "A local question"
+        assert click(mut scene,mut s,bot_page().child("bot-title").child("end"))
+        assert s.bot.leaving && scene.focused() == bot_page().child("end-actions").child("keep")
+        event(mut scene,mut s,.Key {key:.Escape})
+        assert scene.focused() == field && !s.bot.leaving && s.bot.draft == "A local question"
+        event(mut scene,mut s,.Key {key:.Escape})
+        assert click(mut scene,mut s,bot_page().child("end-actions").child("discard"))
+        assert s.bot.at.is_none() && scene.focused() == provider_button()
+        assert std.json.encode(s.desk) == before
+    }
+}
+
+test "bot chat connect needs an explicit current control and an authorized host" {
+    provide { std.sys.Host } {
+        let s = bot_test_state()
+        let a = current(s.desk)
+        let cmds = ui.Cmds.new<Msg>()
+        let stamp = s.service_token
+        bot_test_event(mut s,.Connect)
+        assert s.bot.at.is_none()
+        on(mut s,.Service(a,stamp,.Open),mut cmds)
+        on(mut s,.Bot(a,stamp,.Connect),mut cmds)
+        assert s.bot.at.is_none()
+        let active = s.service_token
+        on(mut s,.Service(a,active,.Pick(.Claude)),mut cmds)
+        bot_test_event(mut s,.Connect)
+        assert s.bot.at.is_none()
+        let token = s.service_token
+        on(mut s,.Service(a,token,.Pick(.Codex)),mut cmds)
+        bot_test_event(mut s,.Connect)
+        assert s.bot.route == .Codex && s.bot.stage == .Connecting && s.bot.requests == 0 && s.bot.lines.is_empty()
+        on(mut s,.Draft("/run ignored"),mut cmds)
+        on(mut s,.Send,mut cmds)
+        bot_test_send(mut s,"Connection alone is not consent")
+        assert s.bot.stage == .Connecting && s.bot.requests == 0 && s.bot.lines.is_empty()
+        let pool = Vec.new<BotWorker>()
+        defer bot_shutdown(move pool)
+        bot_step(mut pool,mut s,"",BotAccess {})
+        assert pool.is_empty() && s.bot.stage == .Failed && s.bot.issue == .Unsupported
+        assert s.desk.spaces[a.space].chats[a.chat].draft == "A local note that stays separate"
+        assert !s.bot.account_checked && !s.bot.opened && s.bot.requests == 0
+    }
+}
+
+test "bot chat local saved desks untrusted profiles and reused connections cannot select live sends" {
+    let s = bot_test_state()
+    let cmds = ui.Cmds.new<Msg>()
+    let at = current(s.desk)
+    s.local = true
+    bot_test_attach(mut s)
+    assert s.bot.at.is_none()
+    s.local = false
+    s.desk.spaces[at.space].entry.name = "Another user name"
+    assert !bot_eligible(s.desk.spaces[at.space].entry)
+    assert bot_opening("local/custom").is_empty() && bot_opening("local/client").is_empty()
+    s.desk.spaces[at.space].entry.name = "Kata"
+    bot_test_attach(mut s)
+    let owner = s.bot.at
+    assert owner == .Some(at)
+    on(mut s,.New,mut cmds)
+    let next = current(s.desk)
+    assert at != next
+    bot_test_attach(mut s)
+    assert s.bot.at == owner && s.bot.route == .Preview && !bot_visible(s)
+    bot_test_event(mut s,.Submit(0))
+    assert s.bot.requests == 0
+    let fresh = State {desk:s.desk.clone(),bot:BotChat {enabled:true}}
+    assert !bot_watching(fresh.bot) && fresh.bot.at.is_none() && fresh.bot.lines.is_empty()
+}
+
+test "bot chat only a current typed revision may be queued once" {
+    let s = bot_test_state()
+    bot_test_attach(mut s)
+    s.bot.stage = .Ready
+    s.bot.opened = true
+    bot_test_event(mut s,.Draft("one"))
+    let stale = s.bot.revision
+    bot_test_event(mut s,.Draft("two"))
+    bot_test_event(mut s,.Submit(stale))
+    assert s.bot.stage == .Ready
+    let fresh = s.bot.revision
+    bot_test_event(mut s,.Submit(fresh))
+    bot_test_event(mut s,.Draft("replacement"))
+    bot_test_event(mut s,.Submit(fresh))
+    assert s.bot.stage == .Queued && s.bot.draft == "two" && s.bot.requests == 0
+    bot_test_event(mut s,.Stop)
+    bot_test_event(mut s,.Submit(fresh))
+    assert s.bot.stage == .Ready && s.bot.draft == "two"
+}
+
+test "bot chat owner switch restores only the active draft and blocks a stale send" {
+    let s = bot_test_state()
+    bot_test_attach(mut s)
+    s.bot.stage = .Ready
+    s.bot.opened = true
+    bot_test_event(mut s,.Draft("Only for the current chat"))
+    let original = current(s.desk)
+    let revision = s.bot.revision
+    let stamp = s.service_token
+    let scene = ui.Scene.open<Msg>(1024,550.0,460.0)
+    frame(mut scene,s)
+    event(mut scene,mut s,.Key {key:.Char(116u32),mods:ui.Mods {cmd:true}})
+    assert !bot_owner(s) && s.bot.at == .Some(original) && scene.rect_of(bot_field()).is_none()
+    let back = ui.key("root").child("workspace").child("status").child("return-bot")
+    assert click(mut scene,mut s,back)
+    assert current(s.desk) == original && bot_visible(s) && scene.focused() == bot_field()
+    let cmds = ui.Cmds.new<Msg>()
+    on(mut s,.Bot(original,stamp,.Submit(revision)),mut cmds)
+    assert s.bot.stage == .Ready && s.bot.requests == 0 && s.bot.draft == "Only for the current chat"
+    assert s.desk.spaces[original.space].chats[original.chat].draft == "A local note that stays separate"
+}
+
+test "bot chat interrupt and quit are separate from note and saved workspace actions" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let s = bot_test_state()
+        let runner = ui.app.Runner.open_headless<ui.app.Main,Msg>(.Scale1x)
+        defer runner.close()
+        runner.set_idle_wait_ms(0)
+        runner.set_quit_policy(.LastWindowClosed)
+        let old = std.json.encode(s.desk)
+        let exe = std.sys.Fs.resolve("substrate")?
+        let pool = Vec.new<BotWorker>()
+        defer bot_shutdown(move pool)
+        let workers = Vec.new<Worker>()
+        defer shutdown(move workers)
+        assert desktop_step(mut runner,mut workers,mut s,exe)
+        assert host_press(mut runner,provider_button())
+        assert desktop_step(mut runner,mut workers,mut s,exe)
+        let sample = bot_page().child("providers").child("detail").child("actions").child("sample")
+        assert host_press(mut runner,sample)
+        assert desktop_step(mut runner,mut workers,mut s,exe) && s.bot.route == .Preview
+        assert bot_wait(mut pool,mut s,exe,"slow",.Ready)
+        runner.invalidate(ui.app.MAIN)
+        assert desktop_step(mut runner,mut workers,mut s,exe)
+        let at = current(s.desk)
+        let token = s.service_token
+        assert runner.send(mut s,ui.app.MAIN,.Bot(at,token,.Draft("Temporary draft")),on)
+        assert desktop_step(mut runner,mut workers,mut s,exe)
+        assert host_press(mut runner,bot_page().child("bot-input").child("buttons").child("send"))
+        assert desktop_step(mut runner,mut workers,mut s,exe) && s.bot.stage == .Queued
+        assert bot_wait(mut pool,mut s,exe,"slow",.Sending,true)
+        let pid = pool[0].child.pid()
+        runner.invalidate(ui.app.MAIN)
+        assert desktop_step(mut runner,mut workers,mut s,exe)
+        assert host_press(mut runner,bot_page().child("bot-input").child("buttons").child("stop"))
+        assert desktop_step(mut runner,mut workers,mut s,exe) && s.bot.stage == .Stopping
+        assert bot_wait(mut pool,mut s,exe,"slow",.Cancelled)
+        assert reaped(pid) && workers.is_empty() && pool.is_empty() && std.json.encode(s.desk) == old
+        assert post(mut runner,ui.engine.EV_QUIT,0,0,0)
+        if desktop_step(mut runner,mut workers,mut s,exe) { assert !desktop_step(mut runner,mut workers,mut s,exe) }
+        assert std.json.encode(s.desk) == old && s.bot.completions == 0 && !s.bot.uncertain
+    }
+}
+
+test "bot product regression incomplete long replies keep the warning and draft visible" {
+    for w in [550.0f32,790.0f32,1120.0f32] {
+        for cancelled in [false,true] {
+            let s = bot_view_fixture("uncertain")
+            s.bot.lines[1].body = std.text.repeat("Long sample with many words.\n",100)
+            s.bot.draft = "Leave this unsent"
+            if cancelled {
+                s.bot.issue = .None
+                s.bot.stage = .Cancelled
+                s.bot.uncertain = false
+            }
+            let scene = ui.Scene.open<Msg>(1024,w,460.0)
+            frame(mut scene,s)
+            let page = bot_page()
+            let note = page.child("outcome").child("delivery")
+            assert inside_output(scene,page,note)
+            assert inside_output(scene,page,bot_field())
+            assert inside_output(scene,page,page.child("bot-input").child("buttons").child("back"))
+            assert native_label(scene,note).contains(if cancelled { "incomplete" } else { "resent" })
+            assert scene.rect_of(page.child("bot-input").child("buttons").child("send")).is_none()
+            event(mut scene,mut s,.Key {key:.Escape})
+            assert s.bot.leaving
+            event(mut scene,mut s,.Key {key:.Escape})
+            assert !s.bot.leaving && s.bot.draft == "Leave this unsent" && scene.focused() == bot_field()
+        }
+    }
+}
+
+test "bot product regression offered account entry only opens provider choices" {
+    for w in [550.0f32,790.0f32,1120.0f32] {
+        let s = bot_view_fixture("desk")
+        let at = current(s.desk)
+        let scene = ui.Scene.open<Msg>(1024,w,460.0)
+        frame(mut scene,s)
+        let panel = bot_page().child("transcript-${at.space}-${at.chat}-0")
+        let choice = panel.child("choose-account")
+        assert inside_output(scene,panel,choice)
+        assert native_label(scene,choice) == "Choose a provider"
+        assert click(mut scene,mut s,choice)
+        assert s.service == .Some(.Codex) && s.bot.at.is_none() && !s.bot.account_checked && s.bot.requests == 0
+        assert scene.focused() == bot_page().child("providers").child("choices").child("codex")
+        event(mut scene,mut s,.Key {key:.Escape})
+        assert click(mut scene,mut s,provider_button())
+        assert s.service == .Some(.Codex) && s.bot.at.is_none()
+    }
+}

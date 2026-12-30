@@ -1,0 +1,96 @@
+namespace substrate
+
+// Both peers have synthetic account responses and run with network denied.
+// Never let a missing fixture trigger the desktop launcher.
+fn compact_peer_wait(mut primary:Vec<BotWorker>,mut candidate:Vec<BotWorker>,mut s:State,wanted:BotStage) -> bool
+    needs {std.sys.Fs,std.sys.Process,std.sys.Env,std.sys.Clock} {
+    let deadline = std.sys.Clock.now()+5_000_000_000
+    while std.sys.Clock.now() < deadline {
+        compact_step(mut primary,mut candidate,mut s,"",false)
+        if !s.compact.open {return wanted == .Ready && s.bot.stage == .Ready}
+        if s.compact.chat.stage == wanted {return true}
+        if s.compact.chat.stage == .Failed {return false}
+        std.sys.Clock.sleep(std.time.millis(8))
+    }
+    false
+}
+
+test "context budget isolated handoff preserves the source on failure and sends chosen turns only on explicit submit" {
+    provide {std.sys.Host} {
+        if std.sys.Env.var("SUBSTRATE_COMPACT_PEER") != .Some("1") {return}
+        let exe = std.sys.Fs.resolve("substrate-recent")?
+        for fail_open in [true,false] {
+            let primary = Vec.new<BotWorker>()
+            defer bot_shutdown(move primary)
+            let candidate = Vec.new<BotWorker>()
+            defer bot_shutdown(move candidate)
+            let s = fleet_picker_fixture()
+            let cmds = ui.Cmds.new<Msg>()
+            on(mut s,.Fleet(.Tab(4)),mut cmds)
+            on(mut s,.Fleet(.Continue),mut cmds)
+            bot_test_event(mut s,.Connect)
+            let cmd = bot_fixture_command(exe,"sample")
+            assert cmd.program == SUB_SANDBOX && cmd.args[1].contains("(deny network*)")
+            assert bot_child(mut primary,s.bot,cmd,"")
+            assert daily_wait(mut primary[0],mut s,.Checked)
+            bot_test_event(mut s,.StartChat)
+            assert daily_wait(mut primary[0],mut s,.Ready)
+            for question in ["OMIT_OLD","KEEP_RECENT"] {
+                bot_test_send(mut s,question)
+                assert s.bot.stage == .Queued
+                assert daily_wait(mut primary[0],mut s,.Completed)
+            }
+            bot_test_event(mut s,.Draft("FOLLOW_UP"))
+            let original = std.json.encode(s.bot.lines)
+            let kept = s.bot.lines[3].body.clone()
+            assert kept == "Sample reply — you wrote: \"KEEP_RECENT\""
+            let pid = primary[0].child.pid()
+            let session = s.bot.session
+            on(mut s,.Compact(s.service_token,s.compact.epoch,.Open),mut cmds)
+            assert s.compact.open
+            on(mut s,.Compact(s.service_token,s.compact.epoch,.Recent),mut cmds)
+            assert s.compact.pairs == 2 && candidate.is_empty()
+            on(mut s,.Compact(s.service_token,s.compact.epoch,.Toggle(0)),mut cmds)
+            on(mut s,.Compact(s.service_token,s.compact.epoch,.Check),mut cmds)
+            assert s.compact.chat.stage == .Connecting
+            let peer = bot_fixture_command(exe,if fail_open {"chat-error"} else {"sample"})
+            assert peer.program == SUB_SANDBOX && peer.args[1].contains("(deny network*)")
+            assert bot_child(mut candidate,s.compact.chat,peer,"")
+            let other = candidate[0].child.pid()
+            assert other != pid
+            assert compact_peer_wait(mut primary,mut candidate,mut s,.Checked)
+            assert std.json.encode(s.bot.lines) == original && s.bot.draft == "FOLLOW_UP"
+            assert primary[0].child.pid() == pid && candidate[0].wire.requests == 0
+            on(mut s,.Compact(s.service_token,s.compact.epoch,.Start),mut cmds)
+            if fail_open {
+                assert compact_peer_wait(mut primary,mut candidate,mut s,.Failed)
+                on(mut s,.Compact(s.service_token,s.compact.epoch,.Cancel),mut cmds)
+                assert !s.compact.open && primary[0].child.pid() == pid && s.bot.session == session
+                assert std.json.encode(s.bot.lines) == original && s.bot.draft == "FOLLOW_UP"
+                assert s.bot.requests == 2 && s.bot.completions == 2
+            } else {
+                assert compact_peer_wait(mut primary,mut candidate,mut s,.Ready)
+                assert !s.compact.open && candidate.is_empty() && primary.len() == 1
+                assert primary[0].child.pid() == other && s.bot.session != session
+                assert primary[0].wire.requests == 0 && s.bot.requests == 0 && s.bot.completions == 0
+                assert s.bot.draft == "FOLLOW_UP" && s.bot.lines.len() == 2
+                assert s.bot.lines[0].id == 1 && s.bot.lines[0].parent == 0 && s.bot.lines[0].body == "KEEP_RECENT"
+                assert s.bot.lines[1].id == 2 && s.bot.lines[1].parent == 1 && s.bot.lines[1].body == kept
+            }
+            bot_test_event(mut s,.Submit(s.bot.revision))
+            assert s.bot.stage == .Queued
+            assert daily_wait(mut primary[0],mut s,.Completed)
+            if fail_open {
+                assert s.bot.requests == 3 && s.bot.lines.len() == 6
+                assert s.bot.lines[5].body == "Sample reply — you wrote: \"FOLLOW_UP\""
+            } else {
+                assert s.bot.requests == 1 && s.bot.lines.len() == 4
+                let echo = s.bot.lines[3].body
+                assert echo.contains("FOLLOW_UP") && echo.contains("KEEP_RECENT") && !echo.contains("OMIT_OLD")
+                bot_test_send(mut s,"NEXT_ONLY")
+                assert daily_wait(mut primary[0],mut s,.Completed)
+                assert s.bot.lines[5].body == "Sample reply — you wrote: \"NEXT_ONLY\""
+            }
+        }
+    }
+}

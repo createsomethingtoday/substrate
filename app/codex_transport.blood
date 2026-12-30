@@ -1,0 +1,52 @@
+namespace substrate
+
+fn accept_codex_bytes(mut w: Worker, mut d: Desk, bytes: [u8]) -> ReadResult needs { std.sys.Process } {
+    let result = ReadResult.Idle
+    for byte in bytes {
+        // A trailing fragment is also a protocol violation, even when the
+        // interruption path is ready to reap the child without waiting for EOF.
+        if w.rpc.phase == .Finished { return .Invalid }
+        if byte != 10 {
+            if w.buffer.len() >= WIRE_LIMIT - 1 { return .Invalid }
+            w.buffer.push(byte)
+            continue
+        }
+        let line = try { std.text.from_utf8(w.buffer)? } catch { _ => return .Invalid }
+        w.buffer.clear()
+        let prior = w.rpc.phase
+        let .Some(effect) = codex_receive(mut w.rpc, line) else { return .Invalid }
+        if prior == .Turn && w.rpc.phase == .Streaming && w.rpc.session.is_some() {
+            if !accept_turn_id(mut d, w.at, w.run, w.rpc.turn) { return .Invalid }
+        }
+        for event in effect.events {
+            if !append_codex(mut d, w.at, w.run, event) { return .Invalid }
+        }
+        for write in effect.writes {
+            if !send_line(mut w.child, write) { return .Invalid }
+        }
+        if w.rpc.phase == .Finished { w.child.close_stdin() }
+        result = .Updated
+    }
+    result
+}
+
+// A successful response to turn/interrupt only means the request arrived.
+// Keep one absolute budget while awaiting both that response and the matching
+// interrupted turn/completed. Any other outcome stops this process locally.
+fn poll_interrupt(mut w: Worker, mut s: State, now: u64, wall: i64) -> TurnEnd needs { std.sys.Process } {
+    if w.provider != .Codex { return .Invalid }
+    if !w.rpc.stopping {
+        let .Some(request) = codex_interrupt(mut w.rpc) else { return .Unconfirmed }
+        if !send_line(mut w.child, request) { return .Unconfirmed }
+        w.activity = now
+        w.wall_activity = wall
+    }
+    if now >= w.activity && now - w.activity >= STOP_IDLE_NS { return .Unconfirmed }
+    if wall >= w.wall_activity && wall - w.wall_activity >= STOP_IDLE_NS.to_i64() { return .Unconfirmed }
+    let result = read_step(mut w, mut s.desk)
+    if result != .Idle { s.dirty = true }
+    if result == .Invalid { return .Invalid }
+    if w.rpc.accepted && w.rpc.interrupted { return .Cancelled }
+    if w.eof { return .Unconfirmed }
+    .Active
+}

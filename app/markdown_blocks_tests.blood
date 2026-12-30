@@ -1,0 +1,45 @@
+namespace substrate
+
+test "markdown block vocabulary preserves Unicode and spacing" {
+    let b = md_blocks("# Héllo\n\nparagraph\nparagraph\n- first\n- [ ] todo\n- [x] done\n12. ordered\n> quoted\n---")
+    assert b.len() == 8
+    assert b[0].kind == .Heading && b[0].level == 1 && b[0].text == "Héllo"
+    assert b[1].gap && b[1].text == "paragraph\nparagraph"
+    assert b[2].kind == .Bullet && b[2].marker == "•" && b[2].text == "first"
+    assert b[3].marker == "☐" && b[4].marker == "☑"
+    assert b[5].kind == .Number && b[5].marker == "12." && b[5].text == "ordered"
+    assert b[6].kind == .Quote && b[6].text == "quoted"
+    assert b[7].kind == .Rule
+}
+
+test "markdown fences preserve indentation blank lines and repeated lines" {
+    let b = md_blocks("```blood\n    x\nx\nx\n\n```\n\n    # literal\n\t- literal")
+    assert b.len() == 2 && b[0].kind == .Fence && b[0].marker == "blood"
+    assert b[0].text == "    x\nx\nx\n"
+    assert b[1].kind == .Paragraph && b[1].gap && b[1].text == "    # literal\n\t- literal"
+    assert md_blocks("~~~\nλ\n~~~")[0].text == "λ"
+    assert md_blocks("```\nunclosed").is_empty()
+}
+
+test "markdown unknown constructs stay literal and never execute" {
+    let raw = "<script>alert(1)</script>\n[link](https://invalid)\n![image](file:///unused)\n| table |\n/task do nothing\n####### literal"
+    let b = md_blocks(raw)
+    assert b.len() == 1 && b[0].kind == .Paragraph && b[0].text == raw
+    assert md_blocks("###### Six")[0].level == 6
+    assert md_blocks("#nospace")[0].kind == .Paragraph
+    assert md_blocks("\n\n- same\n- same").len() == 2
+}
+
+test "markdown bounds fall back without truncation" {
+    let raw = ""
+    for _ in 0..32768u64 { raw.push("a") }
+    assert md_blocks(raw).len() == 1
+    raw.push("a")
+    assert md_blocks(raw).is_empty()
+    let many = ""
+    for _ in 0..128u64 { many.push("- a\n") }
+    assert md_blocks(many).len() == 128
+    many.push("- a")
+    assert md_blocks(many).is_empty()
+    assert md_blocks("").is_empty() && md_blocks(" \n\t\n").is_empty()
+}

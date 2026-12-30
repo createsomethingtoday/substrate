@@ -1,0 +1,88 @@
+namespace substrate
+
+// Usage observations stay in process. Never infer a quota from a local token
+// estimate or transfer authorization for one bot to another.
+struct ProfileReading {
+    key:str
+    alias:str
+    at:u64
+    session:Option<f64>
+    week:Option<f64>
+}
+const PROFILE_FRESH_NS:u64=900_000_000_000
+
+fn profile_observe(mut p:CodexProfiles,b:BotChat,now:u64) {
+    if b.route!=.Codex || b.sample_check || !archive_key(b.key) || now==0 {return}
+    let exhausted=(b.catalog.session_used ?? 0.0)>=100.0 || (b.catalog.week_used ?? 0.0)>=100.0
+    let kept:Vec<ProfileReading>=[]
+    for item in p.readings {
+        if item.alias==b.profile && (item.key==b.key || exhausted || b.stage==.Failed) {continue}
+        if now>=item.at && now-item.at<PROFILE_FRESH_NS {kept.push(item.clone())}
+    }
+    if b.account_checked && b.stage!=.Failed && b.catalog.ready && !b.catalog.failed && !b.catalog.unavailable &&
+        (b.catalog.session_used.is_some() || b.catalog.week_used.is_some()) {
+        kept.push(ProfileReading {key:b.key.clone(),alias:b.profile.clone(),at:now,session:b.catalog.session_used,week:b.catalog.week_used})
+    }
+    p.readings=move kept
+}
+
+fn profile_reading(s:State,key:str,alias:str) -> Option<ProfileReading> {
+    for r in s.profiles.readings {
+        if r.alias==alias && r.key==key && s.observed_at>=r.at && s.observed_at-r.at<PROFILE_FRESH_NS {return .Some(r.clone())}
+    }
+    .None
+}
+
+fn profile_usage_label(s:State,alias:str) -> str {
+    if s.desk.active>=s.fleet.len() {return ""}
+    let .Some(r)=profile_reading(s,"fleet/${s.fleet[s.desk.active].id}",alias) else {return ""}
+    if r.session.is_none() {return "Week ${daily_percent(r.week)}"}
+    if r.week.is_none() {return "5h ${daily_percent(r.session)}"}
+    "5h ${daily_percent(r.session)} · Week ${daily_percent(r.week)}"
+}
+
+fn profile_best(s:State,key:str) -> Option<str> {
+    let winner:Option<str>=.None
+    let score=100.0f64
+    // Stable tie order follows the menu, with Default first.
+    for i in 0..s.profiles.aliases.len()+1 {
+        let alias=if i==0 {""} else {s.profiles.aliases[i-1].clone()}
+        let .Some(r)=profile_reading(s,key,alias) else {continue}
+        let used=std.num.max(r.session ?? 0.0,r.week ?? 0.0)
+        if used<score {winner=.Some(alias.clone());score=used}
+    }
+    winner
+}
+
+fn profile_auto_label(s:State) -> str {
+    if s.desk.active<s.fleet.len() {
+        if profile_best(s,"fleet/${s.fleet[s.desk.active].id}") is .Some(name) {
+            return if name.is_empty() {"Auto · Default"} else {"Auto · ${name}"}
+        }
+    }
+    if s.desk.active<s.fleet.len() {
+        let key="fleet/${s.fleet[s.desk.active].id}"
+        if profile_reading(s,key,"").is_some() {return "Auto · No eligible profile"}
+        for alias in s.profiles.aliases {if profile_reading(s,key,alias).is_some() {return "Auto · No eligible profile"}}
+    }
+    "Auto · Check a profile first"
+}
+
+fn profile_route(s:State,key:str) -> Option<str> {
+    if s.profiles.store_failed {
+        let explicit=false
+        for item in s.profiles.choices {if item.key==key {explicit=true}}
+        if !explicit {return .None}
+    }
+    let name=profile_for(s.profiles,key)
+    if name=="*" {return profile_best(s,key)}
+    if name.is_empty() || s.profiles.aliases.contains(name) {return .Some(move name)}
+    .None
+}
+fn profile_ready(s:State) -> bool {
+    s.desk.active<s.fleet.len() && profile_route(s,"fleet/${s.fleet[s.desk.active].id}").is_some()
+}
+fn profile_focus(s:State) -> ui.Id {
+    if profile_ready(s) {return bot_page().child("check-signin")}
+    bot_page().child("account").child("profile").child("change")
+}

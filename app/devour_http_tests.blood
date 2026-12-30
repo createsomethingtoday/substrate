@@ -1,0 +1,19 @@
+namespace substrate;
+
+test "devour HTTP permits only fixed relay routes" {
+    assert(devour_http_path_ok("/loki/api/v1/push"))
+    assert(devour_http_path_ok("/heartbeat/substrate-devour"))
+    assert(devour_http_path_ok("/heartbeat/substrate-devour/fail"))
+    for bad in ["/heartbeat/", "/heartbeat//fail", "/heartbeat/Upper", "/heartbeat/a_b", "/heartbeat/a?x=1", "/heartbeat/a/../b", "/heartbeat/a\r\nInjected: yes", "http://example.com/", "/other"] {
+        assert(!devour_http_path_ok(bad))
+    }
+}
+
+test "devour HTTP accepts only exact successful status codes" {
+    assert(devour_http_success("HTTP/1.1 200 OK"))
+    assert(devour_http_success("HTTP/1.1 204 No Content"))
+    assert(devour_http_success("HTTP/1.0 200 OK"))
+    for bad in ["HTTP/1.1 302 Found", "HTTP/1.1 500 Error", "HTTP/1.1 2000 Spoof", "HTTP/1.1 201 Created", "HTTP/2 200 OK"] {
+        assert(!devour_http_success(bad))
+    }
+}

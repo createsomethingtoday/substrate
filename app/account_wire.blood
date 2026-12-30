@@ -1,0 +1,243 @@
+namespace substrate
+
+// A check owns a fresh pipe until EOF. It never acquires the desktop's
+// permission to open a chat. Only these three exact lines can leave the pipe.
+const ACCOUNT_LIMIT_NS: u64 = 35_000_000_000
+const ACCOUNT_BYTE_LIMIT: u64 = 1_048_576
+const ACCOUNT_FRAME_LIMIT: u64 = 256
+
+@derive(Copy, Eq, std.Json)
+enum AccountOutcome {
+    Pending, Confirmed, SignedOut, OtherAuth, ClientUnavailable, NoLocalProfile,
+    Setup, Launch, StartupBusy, StartupFailure, AccountBusy, AccountFailure,
+    WorkspaceFailure, WorkspaceDenied, WorkspaceTimeout, WorkspaceMissing, WorkspacePolicy,
+    Authentication, Changed, Capacity, Network, Blocked, Retry, Protocol, Incomplete,
+    Truncated, Timeout, Transport, UncleanExit, Cleanup, Display
+}
+
+// No free text may cross from a provider response into an observation.
+@derive(std.Json)
+struct AccountTrace {
+    outcome: AccountOutcome = .Pending
+    pressed: bool = false
+    launched: bool = false
+    init_sent: bool = false
+    ready_sent: bool = false
+    account_reads: u64 = 0
+    read_written: bool = false
+    chatgpt_reply: bool = false
+    warnings: u64 = 0
+    eof: bool = false
+    clean_exit: bool = false
+    reaped: bool = false
+    cleaned_up: bool = false
+    decision_visible: bool = false
+    visible: bool = false
+    closed: bool = false
+    role_sent: bool = false
+    thread_requests: u64 = 0
+    turn_requests: u64 = 0
+    tool_replies: u64 = 0
+    refresh_requested: bool = false
+    automatic_retry: bool = false
+}
+
+fn account_no_chat(t: AccountTrace) -> bool {
+    !t.role_sent && t.thread_requests == 0 && t.turn_requests == 0 && t.tool_replies == 0 &&
+        !t.refresh_requested && !t.automatic_retry
+}
+
+fn account_confirmed(t: AccountTrace) -> bool {
+    t.outcome == .Confirmed && t.pressed && t.launched && t.init_sent && t.ready_sent &&
+        t.account_reads == 1 && t.read_written && t.chatgpt_reply && t.eof && t.clean_exit &&
+        t.reaped && t.cleaned_up && t.decision_visible && t.visible && t.closed && account_no_chat(t)
+}
+
+fn account_can_write(number: u64, line: str) -> bool {
+    match number {
+        0 => line == r#"{"id":1,"method":"initialize","params":{"clientInfo":{"name":"substrate_blood","version":"0.1.0"}}}"#
+        1 => line == r#"{"method":"initialized"}"#
+        2 => line == r#"{"id":2,"method":"account/read","params":{"refreshToken":false}}"#
+        _ => false
+    }
+}
+fn account_protocol_ok() -> bool {
+    account_can_write(0,PLAN_INIT) && account_can_write(1,CODEX_READY) && account_can_write(2,PLAN_ACCOUNT)
+}
+
+fn account_remaining(start: BotBudget, limit: u64) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let wall = std.sys.Clock.wall().ns
+    if limit > ACCOUNT_LIMIT_NS || now < start.mono || wall < start.wall { return 0 }
+    let used = std.num.max(now-start.mono,(wall-start.wall).to_u64())
+    if used >= limit { 0u64 } else { limit-used }
+}
+
+fn account_issue(w: ChatWire, prior: ChatWirePhase, raw: str) -> AccountOutcome {
+    match w.fault {
+        .Auth => {
+            if prior == .Checked { return .Changed }
+            if prior == .Account && codex_plan_state(raw,2) == .Some(.SignedOut) { return .SignedOut }
+            .Authentication
+        }
+        .ChangedAccount => .Changed
+        .OtherAccount => .OtherAuth
+        .Limit => .Capacity
+        .Network => .Network
+        .Tool => .Blocked
+        .Retry => .Retry
+        .Service => match w.detail {
+            .StartupBusy => .StartupBusy
+            .StartupFailed => .StartupFailure
+            .AccountCheckBusy => .AccountBusy
+            .WorkspaceRoutingFailed | .DuplicateWorkspace => .WorkspaceFailure
+            .WorkspaceAccountChanged => .Changed
+            .WorkspaceConfigChanged => .Retry
+            .WorkspaceRoutingTimedOut => .WorkspaceTimeout
+            .WorkspaceRoutingUnauthorized => .WorkspaceDenied
+            .SelectedWorkspaceMissing => .WorkspaceMissing
+            .WorkspacePolicy => .WorkspacePolicy
+            _ => .AccountFailure
+        }
+        _ => .Protocol
+    }
+}
+
+struct AccountPipe {
+    wire: ChatWire = ChatWire {}
+    pending: Vec<u8> = []
+    began_after_read: bool = false
+    bytes: u64 = 0
+    frames: u64 = 0
+    closed: bool = false
+}
+
+// Decode exactly as in the interactive client, without using the ordinary
+// chat worker. Count an attempted read before writing even a partial frame.
+fn account_line(mut pipe: AccountPipe, mut t: AccountTrace, mut child: std.sys.IoChild, raw: str) {
+    let phase = pipe.wire.phase
+    if phase != .Initialize && phase != .Account && phase != .Checked { t.outcome = .Protocol; return }
+    if plan_frame(raw) is .Some(frame) {
+        if phase == .Account && !pipe.began_after_read && rpc_has(frame,"id") { t.outcome = .Protocol; return }
+        let method = rpc_text(frame,"method")
+        if method.starts_with("thread/") || method.starts_with("turn/") || method.starts_with("item/") {
+            t.outcome = .Protocol
+            return
+        }
+    } else if phase == .Account && !pipe.began_after_read {
+        t.outcome = .Protocol
+        return
+    }
+    let replies = chat_wire_frame(mut pipe.wire,raw)
+    t.warnings = pipe.wire.warnings
+    if pipe.wire.phase == .Failed {
+        t.outcome = account_issue(pipe.wire,phase,raw)
+        return
+    }
+    if !pipe.wire.thread.is_empty() || pipe.wire.requests != 0 || pipe.wire.thread_notice {
+        t.outcome = .Protocol
+        return
+    }
+    if !replies.is_empty() {
+        if phase != .Initialize || pipe.wire.phase != .Account || pipe.closed || !t.init_sent ||
+            t.ready_sent || t.account_reads != 0 || replies.len() != 2 ||
+            !account_can_write(1,replies[0]) || !account_can_write(2,replies[1]) {
+            t.outcome = .Protocol
+            return
+        }
+        if !send_line(mut child,CODEX_READY) { t.outcome = .Transport; return }
+        t.ready_sent = true
+        t.account_reads = 1
+        if !send_line(mut child,PLAN_ACCOUNT) { t.outcome = .Transport; return }
+        t.read_written = true
+        return
+    }
+    if pipe.wire.phase == .Checked && phase != .Checked {
+        if phase != .Account || t.account_reads != 1 || !t.read_written || t.chatgpt_reply ||
+            codex_plan_state(raw,2) != .Some(.ChatGPT) { t.outcome = .Protocol; return }
+        t.chatgpt_reply = true
+        t.outcome = .Confirmed
+    } else if pipe.wire.phase != phase { t.outcome = .Protocol }
+}
+
+fn account_chunk(mut pipe: AccountPipe, mut t: AccountTrace, mut child: std.sys.IoChild, bytes: [u8]) needs { std.sys.Process } {
+    if bytes.len() > ACCOUNT_BYTE_LIMIT-pipe.bytes { t.outcome = .Capacity; return }
+    pipe.bytes += bytes.len()
+    // A read may deliver an initialize reply plus a prewritten account
+    // reply. Preserve causality even if the second line crosses read calls.
+    let already_sent = t.read_written
+    for byte in bytes {
+        if pipe.pending.is_empty() { pipe.began_after_read = already_sent }
+        if byte != 10 {
+            if pipe.pending.len() >= 65536 { t.outcome = .Capacity; return }
+            pipe.pending.push(byte)
+            continue
+        }
+        if pipe.frames >= ACCOUNT_FRAME_LIMIT { t.outcome = .Capacity; return }
+        pipe.frames += 1
+        let line = try { std.text.from_utf8(pipe.pending)? } catch { _ => { t.outcome = .Protocol; return } }
+        pipe.pending.clear()
+        account_line(mut pipe,mut t,mut child,line)
+        if t.outcome != .Pending && !pipe.closed {
+            child.close_stdin()
+            pipe.closed = true
+        }
+        if t.outcome != .Pending && t.outcome != .Confirmed { return }
+    }
+}
+
+fn account_io(mut pipe: AccountPipe, mut child: std.sys.IoChild, mut t: AccountTrace, start: BotBudget, limit: u64)
+    needs { std.sys.Process, std.sys.Clock } {
+    if !send_line(mut child,PLAN_INIT) { t.outcome = .Transport; return }
+    t.init_sent = true
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        let left = account_remaining(start,limit)
+        if left == 0 { t.outcome = .Timeout; return }
+        bytes.clear()
+        let count = try { child.read_stdout_within(mut bytes,left)? } catch {
+            std.sys.IoError {kind:.TimedOut,..} => { t.outcome = .Timeout; return }
+            _ => { t.outcome = .Transport; return }
+        }
+        if count == 0 { t.eof = true; break }
+        if t.outcome == .Pending || t.outcome == .Confirmed {
+            account_chunk(mut pipe,mut t,mut child,bytes.view_of())
+        } else {
+            // Discard a failing stream without retaining it or issuing any reply.
+            if count > ACCOUNT_BYTE_LIMIT-pipe.bytes { t.outcome = .Capacity; return }
+            pipe.bytes += count
+        }
+        if t.outcome != .Pending && !pipe.closed { child.close_stdin(); pipe.closed = true }
+    }
+    if !pipe.closed { child.close_stdin() }
+    if !pipe.pending.is_empty() && (t.outcome == .Pending || t.outcome == .Confirmed) { t.outcome = .Truncated }
+    if t.outcome == .Pending { t.outcome = .Incomplete }
+    let left = account_remaining(start,limit)
+    if left == 0 { t.outcome = .Timeout; return }
+    let status = try { child.wait_within(left)? } catch { _ => { t.outcome = .UncleanExit; return } }
+    if status.is_none() || account_remaining(start,limit) == 0 { t.outcome = .Timeout; return }
+    t.clean_exit = status == .Some(.Code(0u8))
+    if !t.clean_exit && t.outcome == .Confirmed { t.outcome = .UncleanExit }
+}
+
+// The command is constructed by one of two separate entry points. Neither
+// receives a draft, a bot role, a thread identifier or a write capability.
+fn account_exchange(cmd: std.sys.Command, mut t: AccountTrace, start: BotBudget, limit: u64) -> ChatWire
+    needs { std.sys.Process, std.sys.Clock } {
+    if t.launched || t.outcome != .Pending || t.init_sent || t.account_reads != 0 || !account_no_chat(t) { return ChatWire {closed:true} }
+    if !account_protocol_ok() { t.outcome = .Protocol; return ChatWire {closed:true} }
+    if account_remaining(start,limit) == 0 { t.outcome = .Timeout; return ChatWire {closed:true} }
+    let options = std.sys.SpawnOptions {stdin:.Pipe,stdout:.Capture,stderr:.Null,own_group:true,reset_sigpipe:true}
+    let child = try { std.sys.spawn_io(cmd,options)? } catch { _ => { t.outcome = .Launch; return ChatWire {closed:true} } }
+    t.launched = true
+    let pid = child.pid()
+    let pipe = AccountPipe {}
+    account_io(mut pipe,mut child,mut t,start,limit)
+    child.abort()
+    t.reaped = reaped(pid)
+    if !t.reaped { t.outcome = .UncleanExit }
+    // Return only the decoded state. The UI can inspect the result, but
+    // chat_wire_open cannot attach an account check to another session.
+    pipe.wire.closed = true
+    pipe.wire.clone()
+}

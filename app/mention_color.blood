@@ -1,0 +1,48 @@
+namespace substrate
+
+// Identity and status are separate. Roster order and turn order never pick a hue.
+fn bot_name_ink(name:str) -> u32 {
+    let key=std.text.ascii_lower_str(name)
+    let names=["flick","nib","loupe","canon","splice","folio","bobbin","scout","pennant","spline","kata"]
+    let inks=[0x6938acu32,0x00695cu32,0x9b4415u32,0x2158acu32,0xa12662u32,0x4556a4u32,0x795817u32,0x23662cu32,0x8d3442u32,0x076582u32,0x55467cu32]
+    for i in 0..names.len() {if names[i]==key {return inks[i]}}
+    inks[std.hash.crc32(std.bytes.of_str(key)).to_u64()%inks.len()]
+}
+
+fn mention_ink(s:State,raw:str) -> Option<u32> {
+    if !s.fleet_session || !raw.starts_with("@") {return .None}
+    let .Some(i)=consultation_mention_index(s,raw) else {return .None}
+    .Some(bot_name_ink(s.fleet[i].name))
+}
+
+// Keep the editable field's native caret, selection and full accessible value.
+fn draft_mentions(s:State) -> Vec<u64> {
+    let found:Vec<u64>=[]
+    if !s.fleet_session || !s.bot.draft.contains("@") {return found}
+    let flat=s.bot.draft.replace("\n"," ").replace("\r"," ").replace("\t"," ")
+    for token in flat.split(" ") {
+        if !token.starts_with("@") {continue}
+        let .Some(i)=consultation_mention_index(s,token) else {continue}
+        if !found.contains(i) {found.push(i)}
+        if found.len()>=TEAM_MAX_SPECIALISTS {break}
+    }
+    move found
+}
+
+fn mention_strip(s:State,mut v:ui.View<Msg>,width:f32) {
+    let bots=draft_mentions(s)
+    if bots.is_empty() {return}
+    let room=std.num.min(138.0f32,(width-36.0)/bots.len().to_f32()-21.0)
+    v.row("mentions",ui.Box {w:.Fill,gap:5.0,align:.Center}) {mut v =>
+        for i in 0..bots.len() {
+            let name=s.fleet[bots[i]].name
+            let ink=bot_name_ink(name)
+            let label=fit(mut v,"@${name}",room,12.0,true)
+            let chip=v.style(ui.Style {bg:.Some(motion_mix(PAPER,ink,0.09)),radius:6.0})
+            v.row("mention-${i}",ui.Box {w:.Hug,h:.Hug,pad:ui.Insets.xy(7.0,3.0),style:chip}) {mut v =>
+                v.text("name",label,label_style(mut v,12.0,ink,true))
+                if label!="@${name}" {v.describe(0u8,"@${name}")}
+            }
+        }
+    }
+}

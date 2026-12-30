@@ -38,7 +38,7 @@ fn parse_render_context(raw_json: str) -> RenderContext {
         blood_forks: BLOOD_FORKS_DEFAULT,
         tracked_views: 0,
         tracked_downloads: 0,
-        active_screen: "agent-shell",
+        active_screen: "dark-chat-diff",
     }
     if raw_json.len() == 0u64 {
         return base
@@ -58,7 +58,7 @@ fn parse_render_context(raw_json: str) -> RenderContext {
         blood_forks: opt_i64_or(val, "bloodForks", BLOOD_FORKS_DEFAULT),
         tracked_views: opt_i64_or(val, "trackedViews", 0),
         tracked_downloads: opt_i64_or(val, "trackedDownloads", 0),
-        active_screen: opt_str_or(val, "activeScreen", "agent-shell"),
+        active_screen: opt_str_or(val, "activeScreen", "dark-chat-diff"),
     }
 }
 
@@ -86,7 +86,7 @@ fn push_telemetry_beacon(mut b: std.bytes.Bytes) {
 (function(){
   function send(ev,tgt){
     try{
-      var p=JSON.stringify({event:ev,target:tgt||"",path:location.pathname||"/",referrerHost:document.referrer?(new URL(document.referrer).hostname||""):"",arch:"macos-arm64",build:138});
+      var p=JSON.stringify({event:ev,target:tgt||"",path:location.pathname||"/",referrerHost:document.referrer?(new URL(document.referrer).hostname||""):"",arch:"macos-arm64",build:146});
       if(navigator.sendBeacon){navigator.sendBeacon("/api/track",new Blob([p],{type:"application/json"}));}
       else{fetch("/api/track",{method:"POST",headers:{"content-type":"application/json"},body:p,keepalive:true}).catch(function(){});}
     }catch(_){}
@@ -141,14 +141,14 @@ pub fn render_landing_page(raw_ctx_json: str) -> str {
     let show_mono_counts = ctx.monorepo_stars >= 10
     let tests_txt = format_count(NATIVE_TEST_COUNT)
 
-    let verify_cmd = "shasum -a 256 Substrate-Blood-138.zip && spctl --assess --type execute --verbose \"Substrate Blood.app\""
+    let verify_cmd = "shasum -a 256 Substrate-Blood-146.zip && spctl --assess --type execute --verbose \"Substrate Blood.app\""
 
     let b = std.bytes.Bytes.new()
     b.push_str("<!doctype html>\n<html lang=\"en\" data-theme=\"dark\">\n<head>\n")
     b.push_str("<meta charset=\"utf-8\" />\n")
     b.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n")
     b.push_str("<title>Substrate · Native macOS Agent Workspace, Written in Blood</title>\n")
-    b.push_str("<meta name=\"description\" content=\"Download Substrate Blood 138 (Blood v0.0.26) for macOS Apple Silicon. A native Metal agent workspace written in Blood with live Business Spaces, @ mentions, visual automations, Orca and OpenBot migration, and a 24-bit terminal.\" />\n")
+    b.push_str("<meta name=\"description\" content=\"Download Substrate Blood 146 (Blood v0.0.26) for macOS Apple Silicon. Native Metal agent workspace with Google Antigravity (Gemini Neon), Codex, Claude, native DiffView and Mermaid diagrams, live GPU context telemetry, Obsidian Dark/Light/System themes, and RSA-3072 signed auto-updates.\" />\n")
     b.push_str("<link rel=\"canonical\" href=\"")
     push_html_escaped(mut b, ctx.canonical_url)
     b.push_str("\" />\n")
@@ -156,13 +156,13 @@ pub fn render_landing_page(raw_ctx_json: str) -> str {
     b.push_str("<link rel=\"preload\" href=\"/bw/substrate-islands.wasm\" as=\"fetch\" type=\"application/wasm\" crossorigin />\n")
     b.push_str("<meta property=\"og:type\" content=\"website\" />\n")
     b.push_str("<meta property=\"og:title\" content=\"Substrate · Your local agent fleet, written in Blood\" />\n")
-    b.push_str("<meta property=\"og:description\" content=\"Native Metal agent workspace compiled on Blood v0.0.26. Apple-notarized Build 138 for macOS Apple Silicon with interactive blood-web WASM demo.\" />\n")
+    b.push_str("<meta property=\"og:description\" content=\"Native Metal agent workspace compiled on Blood v0.0.26. Apple-notarized Build 146 with Gemini Neon, DiffView, GPU telemetry, and zero Electron apologies.\" />\n")
     b.push_str("<meta property=\"og:url\" content=\"")
     push_html_escaped(mut b, ctx.canonical_url)
     b.push_str("\" />\n")
     b.push_str("<meta property=\"og:image\" content=\"")
     push_html_escaped(mut b, ctx.canonical_url)
-    b.push_str("/screens/agent-shell.png\" />\n")
+    b.push_str("/screens/dark-chat-diff.png\" />\n")
     b.push_str("<link rel=\"icon\" type=\"image/png\" href=\"/brand/canon-128.png\" />\n")
     b.push_str("<style>")
     b.push_str(render_styles())
@@ -230,9 +230,9 @@ pub fn render_landing_page(raw_ctx_json: str) -> str {
     b.push_str("<h1>Your local agent fleet, written in Blood.</h1>\n")
     b.push_str("<div class=\"hero-row\">\n")
     b.push_str("<div class=\"hero-lead-col\">\n")
-    b.push_str("<p class=\"hero-sub\">Run Codex and Claude teammates in isolated Business Spaces on macOS Metal. Zero Electron, read-only migration from Orca.dev and OpenBot, and ")
+    b.push_str("<p class=\"hero-sub\">Run Google Antigravity (Gemini Neon), Codex, and Claude on native macOS Metal without donating 1.4 GB of RAM to another disguised Chrome tab. ")
     b.push_str(tests_txt)
-    b.push_str(" native Blood tests.</p>\n")
+    b.push_str(" native Blood tests, RSA-3072 auto-updates, and zero Electron apologies.</p>\n")
     b.push_str("<div class=\"hero-actions\">\n")
     b.push_str("<a class=\"btn btn-primary\" href=\"")
     push_html_escaped(mut b, ctx.download_url)
@@ -253,8 +253,8 @@ pub fn render_landing_page(raw_ctx_json: str) -> str {
     b.push_str("${BUILD_NUMBER}")
     b.push_str("</span><span>Blood ")
     b.push_str(BLOOD_TOOLCHAIN)
-    b.push_str(" · Apple Silicon notarized →</span></a>\n")
-    b.push_str("<div class=\"hero-proof\">macOS 14+ · <span class=\"nowrap-pair\"><button type=\"button\" class=\"xray-inline-btn\" data-xray-trigger=\"1\">Shift+B</button> Blood X-Ray</span></div>\n")
+    b.push_str(" · Apple notarized (yes, really) →</span></a>\n")
+    b.push_str("<div class=\"hero-proof\">macOS 14+ · 0 Chromium helpers · <span class=\"nowrap-pair\"><button type=\"button\" class=\"xray-inline-btn\" data-xray-trigger=\"1\">Shift+B</button> Blood X-Ray</span></div>\n")
     b.push_str("</div>\n</div>\n</div>\n")
 
     b.push_str("<div class=\"hero-island-wrap\">\n")
@@ -263,14 +263,14 @@ pub fn render_landing_page(raw_ctx_json: str) -> str {
 
     // 2. Linear-style Editorial Two-Tone Statement + Unified Teammates Frame
     b.push_str("<section id=\"teammates\" class=\"section\">\n<div class=\"wrap\">\n")
-    b.push_str("<p class=\"editorial-lead\"><strong>A native agent workspace written in Blood.</strong> Built for Codex and Claude teams across isolated Business Spaces, with zero Electron and read-only migration.</p>\n")
+    b.push_str("<p class=\"editorial-lead\"><strong>Built in Blood so your MacBook fans can retire.</strong> Native Metal DiffView, pure-Blood Mermaid diagrams, live GPU context telemetry, and read-only migration that refuses to touch your secrets.</p>\n")
     b.push_str("<div class=\"teammates-frame\">\n")
     b.push_str(mascot_island_html)
     b.push_str("\n<div class=\"teammates-shell\">\n")
     b.push_str("<div class=\"teammates-copy\">\n")
-    b.push_str("<h2>Your local AI teammates, never trapped in one tab.</h2>\n")
-    b.push_str("<p>Every teammate carries its own <code class=\"inline-code\">SOUL.md</code> role, searchable Direct and Bundled <code class=\"inline-code\">SKILL.md</code> packs, Keychain-isolated read-only connectors, and explicit approval guardrails.</p>\n")
-    b.push_str("<p>Consult up to six teammates in parallel waves of three, or switch Spaces (<code class=\"inline-code\">[HD] Half Dozen ▾</code>) with lossless per-Space state checkpointing.</p>\n")
+    b.push_str("<h2>Your local AI teammates, minus the browser-tab tax.</h2>\n")
+    b.push_str("<p>Every teammate carries its own <code class=\"inline-code\">SOUL.md</code> persona, 6 bundled Anomaly Blood &amp; Rune <code class=\"inline-code\">SKILL.md</code> packs, Keychain-isolated read-only connectors, and an immutable safety floor that actually refuses bad ideas.</p>\n")
+    b.push_str("<p>Switch between Gemini Neon, Codex, and Claude in one click, or hop isolated Spaces (<code class=\"inline-code\">[HD] Half Dozen ▾</code>) with lossless state checkpointing.</p>\n")
     b.push_str("<div class=\"teammates-links\">\n")
     b.push_str("<a href=\"/docs/spaces\">Explore Business Spaces ↗</a>\n")
     b.push_str("<a href=\"/docs/migration\">Migrate from Orca or OpenBot ↗</a>\n")
@@ -294,8 +294,8 @@ pub fn render_landing_page(raw_ctx_json: str) -> str {
     // 3b. Island 3: Live Blood Pulse & Capability Lab (Canvas2d BWC2 + PCM Audio BWAU)
     b.push_str("<section id=\"blood-lab\" class=\"section\">\n<div class=\"wrap\">\n")
     b.push_str("<div class=\"section-head\">\n")
-    b.push_str("<h2>Written in Blood. Literally beating in your browser.</h2>\n")
-    b.push_str("<p>An arterial ECG drawn by Blood <code class=\"inline-code\">Canvas2d</code> <code class=\"inline-code\">BWC2</code>, a 24kHz heartbeat synthesized from raw Blood <code class=\"inline-code\">f32</code> PCM <code class=\"inline-code\">BWAU</code>, and a live <code class=\"inline-code\">caps: []</code> sandbox you can try to break.</p>\n")
+    b.push_str("<h2>Written in Blood. Allergic to Electron.</h2>\n")
+    b.push_str("<p>Inspect Substrate's real vital signs: a resting 64 BPM Metal pulse that spikes to 194 BPM on Chromium contact, a live Build 146 GPU context conduit, and the compile-time <code class=\"inline-code\">caps: []</code> safety floor keeping your local agent fleet well-behaved.</p>\n")
     b.push_str("</div>\n")
     b.push_str(lab_island_html)
     b.push_str("\n</div>\n</section>\n")
@@ -363,14 +363,14 @@ pub fn render_landing_page(raw_ctx_json: str) -> str {
     b.push_str("<section id=\"compare\" class=\"section\">\n<div class=\"wrap\">\n")
     b.push_str("<div class=\"section-head\">\n")
     b.push_str("<h2>Built in Blood from Metal to the edge.</h2>\n")
-    b.push_str("<p>How Substrate Blood 138 compares alongside Orca.dev and CopilotKit OpenBot, and why switching takes one read-only command.</p>\n")
+    b.push_str("<p>How Substrate Blood 146 stacks up beside Orca.dev and CopilotKit OpenBot, and why switching takes one read-only command instead of a weekend of tears.</p>\n")
     b.push_str("</div>\n")
-    b.push_str("<div class=\"compare-wrap\">\n<table class=\"compare-table\">\n<thead><tr><th>Capability</th><th class=\"col-sub\">Substrate Blood 138</th><th>Orca.dev</th><th>OpenBot</th></tr></thead>\n<tbody>\n")
-    b.push_str("<tr><td>Desktop engine</td><td class=\"col-sub\"><strong>Native Blood + macOS Metal</strong> (0 MB Electron, 0 Chromium)</td><td>Electron + WebGL terminals</td><td>Electron / local Docker backend</td></tr>\n")
-    b.push_str("<tr><td>Workspace isolation</td><td class=\"col-sub\"><strong>Business Spaces + Clean Switch Boundary</strong> (isolated per-Space state/, zero leak guard)</td><td>Git worktrees &amp; pods</td><td>Sandboxed workspaces &amp; skins</td></tr>\n")
-    b.push_str("<tr><td>Migration</td><td class=\"col-sub\"><strong>Built-in read-only Migration Studio + CLI</strong> for both Orca.dev &amp; OpenBot with SHA-256 rollback</td><td>Native workspace format</td><td>OpenBot DB / JSON export</td></tr>\n")
-    b.push_str("<tr><td>Credentials &amp; safety</td><td class=\"col-sub\"><strong>macOS Keychain</strong>, 0 copied migration secrets, Immutable safety floor, 15 read-only connectors</td><td>BYOS accounts + MCP</td><td>BYOM + CEL policy engine + AG-UI</td></tr>\n")
-    b.push_str("<tr><td>Terminal &amp; ergonomics</td><td class=\"col-sub\"><strong>900ms anti-flash drawer</strong>, 24-bit Metal PTY, @ mentions, / skills, mid-turn queue (8)</td><td>Split terminals, diff review, mobile app</td><td>Container shell, routines, team channels</td></tr>\n")
+    b.push_str("<div class=\"compare-wrap\">\n<table class=\"compare-table\">\n<thead><tr><th>Capability</th><th class=\"col-sub\">Substrate Blood 146</th><th>Orca.dev</th><th>OpenBot</th></tr></thead>\n<tbody>\n")
+    b.push_str("<tr><td>Desktop engine</td><td class=\"col-sub\"><strong>Native Blood + macOS Metal</strong> (9.8 MB binary; your fans stay suspiciously quiet)</td><td>Electron + WebGL terminals</td><td>Electron / local Docker backend</td></tr>\n")
+    b.push_str("<tr><td>Agent runtimes</td><td class=\"col-sub\"><strong>Antigravity (Gemini Neon), Codex &amp; Claude</strong> with 1-click composer engine swap &amp; 6 Anomaly skills</td><td>Multi-agent sessions</td><td>BYOM + AG-UI routines</td></tr>\n")
+    b.push_str("<tr><td>Rich output &amp; telemetry</td><td class=\"col-sub\"><strong>Native Metal DiffView, pure-Blood Mermaid &amp; 4K gallery</strong> + live GPU spring Context Conduit</td><td>Web diff &amp; logs</td><td>Webview cards</td></tr>\n")
+    b.push_str("<tr><td>Updates &amp; safety</td><td class=\"col-sub\"><strong>RSA-3072 auto-updates</strong> (<code class=\"inline-code\">updates.createsomething.agency</code>), 4 pinned helpers, scrubbed <code class=\"inline-code\">--diagnostics</code></td><td>Auto-updater + BYOS</td><td>Docker / CLI updates</td></tr>\n")
+    b.push_str("<tr><td>Workspace &amp; migration</td><td class=\"col-sub\"><strong>Docked/slide-over Right Pane, Dark/Light/System sync</strong> + read-only Orca/OpenBot migration &amp; SHA-256 rollback</td><td>Git worktrees &amp; pods</td><td>OpenBot DB / JSON export</td></tr>\n")
     b.push_str("<tr><td>AI-first web &amp; docs</td><td class=\"col-sub\"><strong>Pure Blood 0.0.26 Wasm</strong> (<code class=\"inline-code\">blood-web</code>), <code class=\"inline-code\">/llms.txt</code>, <code class=\"inline-code\">Accept: text/markdown</code>, live <code class=\"inline-code\">POST /mcp</code></td><td>Web docs &amp; CLI</td><td>Web docs &amp; guides</td></tr>\n")
     b.push_str("</tbody>\n</table>\n</div>\n</div>\n</section>\n")
 
@@ -400,7 +400,7 @@ pub fn render_landing_page(raw_ctx_json: str) -> str {
     b.push_str("<pre class=\"code-block\" aria-label=\"Terminal verification commands\"><code>")
     b.push_str("<span class=\"tok-dim\">$</span> shasum -a 256 ")
     b.push_str(ARCHIVE_NAME)
-    b.push_str("\n<span class=\"tok-green\">abab0c1bdb16c537...de406e40</span>  ")
+    b.push_str("\n<span class=\"tok-green\">71d6232bfeea625b...26545bc7</span>  ")
     b.push_str(ARCHIVE_NAME)
     b.push_str("\n\n<span class=\"tok-dim\">$</span> spctl --assess --type execute --verbose \"Substrate Blood.app\"")
     b.push_str("\n<span class=\"tok-green\">accepted · source=Notarized Developer ID</span></code></pre>\n")
@@ -411,7 +411,7 @@ pub fn render_landing_page(raw_ctx_json: str) -> str {
     b.push_str("</code>\n")
     b.push_str("<button type=\"button\" class=\"copy-btn\" data-bw-tap=\"copy\" data-bw-copy=\"")
     b.push_str(ARCHIVE_SHA256)
-    b.push_str("\" data-bw-done=\"Copied\" data-track-event=\"checksum_copy\" data-track-target=\"build-138-sha\">Copy SHA-256</button>\n")
+    b.push_str("\" data-bw-done=\"Copied\" data-track-event=\"checksum_copy\" data-track-target=\"build-146-sha\">Copy SHA-256</button>\n")
     b.push_str("</div>\n")
 
     b.push_str("<dl class=\"receipt-list\">\n")
@@ -426,7 +426,9 @@ pub fn render_landing_page(raw_ctx_json: str) -> str {
     b.push_str("<div><dt>Apple notarization ID</dt><dd>")
     b.push_str(NOTARIZATION_ID)
     b.push_str("</dd></div>\n")
-    b.push_str("<div><dt>Release manifest</dt><dd><a href=\"/api/release\">/api/release ↗</a></dd></div>\n")
+    b.push_str("<div><dt>Signed update feed</dt><dd><a href=\"")
+    b.push_str(UPDATE_FEED_URL)
+    b.push_str("\" target=\"_blank\" rel=\"noopener noreferrer\">updates.createsomething.agency ↗</a></dd></div>\n")
     b.push_str("</dl>\n</div>\n")
 
     // Right: 3 Open Source GitHub Repo Cards (monorepo + blood + blood-web)
@@ -516,24 +518,25 @@ pub fn render_landing_page(raw_ctx_json: str) -> str {
     b.push_str("<a class=\"btn btn-secondary btn-sm\" href=\"/api/stats\">Inspect JSON ↗</a>\n")
     b.push_str("</div>\n</div>\n")
 
-    // Build 138 release notes + FAQ unified 1px hairline accordion
+    // Build 146 release notes + FAQ unified 1px hairline accordion
     b.push_str("<div class=\"accordion-group\">\n")
     b.push_str("<details id=\"release-notes-details\" class=\"release-details\">\n<summary>Build ")
     b.push_str("${BUILD_NUMBER}")
-    b.push_str(" release notes (")
+    b.push_str(" release notes (Builds 139 to 146 · ")
     b.push_str(RELEASE_DATE)
     b.push_str(")</summary>\n<ul class=\"release-notes-list\">\n")
-    b.push_str("<li>Full Blood v0.0.26 native toolchain upgrade: 1,572/1,572 native Blood tests passing, smaller 9.4 MB native Metal binary, and sharper glyph/hairline rendering.</li>\n")
-    b.push_str("<li>In-app Automation authoring (+ New automation, Edit, Delete, visual schedule presets) and direct Workspace Memory authoring with N/512 byte counter and All / Direct / Via bot filters.</li>\n")
-    b.push_str("<li>Inline composer model &amp; effort picker (model ▾), live @ bot mention autocomplete with shared ↑/↓/Tab/Enter cursor alongside / skills, and contextual skill-derived starter cards.</li>\n")
-    b.push_str("<li>Unified Settings &amp; Keyboard Shortcuts sheet (⌘, / ⌘/), Activity Inbox keyboard triage (⌘1-4, ↑/↓/↵), live Space switching ([HD] Half Dozen ▾), and read-only Orca/OpenBot Migration Studio.</li>\n")
+    b.push_str("<li><strong>Build 146 (0.1.146):</strong> Live RSA-3072 signed update feed at updates.createsomething.agency, bounded sanitized local diagnostic telemetry (diagnostics-v1.jsonl, zero prompts or tokens, 1-click Copy diagnostics &amp; --diagnostics --json), 4-pin helper binary verification, and 1,597/1,597 native Blood v0.0.26 tests green.</li>\n")
+    b.push_str("<li><strong>Builds 144 to 145:</strong> Semantic Obsidian Dark / Refined Light / live macOS System theme engine, unified Geist + OpenMono scale, borderless composer, docked and 550x460 slide-over Right Pane (Inbox + 4K Artifacts inspector + 36pt in-place search), multi-timezone DST automations, and 128 KiB roles.</li>\n")
+    b.push_str("<li><strong>Builds 141 to 143:</strong> Live GPU spring-physics Context &amp; Systems Telemetry Conduit (Context -> Gather -> Reason -> Verify -> Respond, 0% idle CPU wake), native Metal DiffView (+N/-M), pure-Blood Mermaid renderer (flowchart, sequence, state), inline 4K artifact gallery, and 6 bundled Anomaly Blood &amp; Rune skills.</li>\n")
+    b.push_str("<li><strong>Builds 139 to 140:</strong> First-class Google Antigravity (agy CLI · Gemini Neon) runtime with 1-click composer engine switching alongside Codex and Claude, NDJSON streaming, and 24-tab workspace restore cap.</li>\n")
     b.push_str("</ul>\n</details>\n")
 
     // Concise FAQ (native <details name="faq">, 0 JS)
     b.push_str("<div class=\"faq-list\">\n")
-    b.push_str("<details class=\"faq-item\" name=\"faq\"><summary>Can I migrate from Orca.dev or OpenBot without touching my existing setup?</summary><p>Yes. Migration Studio and the native CLI open source folders and SQLite databases strictly read-only (<code class=\"inline-code\">mode=ro&amp;immutable=1</code>), strip all credentials, pause imported automations, and write a SHA-256 receipt so <code class=\"inline-code\">--migrate-rollback</code> can undo every imported item cleanly.</p></details>\n")
-    b.push_str("<details class=\"faq-item\" name=\"faq\"><summary>How much of this website actually runs in Blood?</summary><p>Every page, documentation guide, search endpoint, MCP server, and all five interactive browser islands (Hero Workspace, Mascot Boop strip, Agent Machine, Blood Pulse &amp; Capability Lab, and Docs Pulse) are written in Blood 0.0.26 (<code class=\"inline-code\">caps: []</code>) compiled to zero-import <code class=\"inline-code\">wasm32-unknown-unknown</code> using <code class=\"inline-code\">anomalyco/blood-web</code>.</p></details>\n")
-    b.push_str("<details class=\"faq-item\" name=\"faq\"><summary>How can my coding agent read the docs?</summary><p>Fetch <code class=\"inline-code\">/llms.txt</code>, <code class=\"inline-code\">/llms-full.txt</code>, any <code class=\"inline-code\">/docs/&lt;slug&gt;.md</code> URL, send <code class=\"inline-code\">Accept: text/markdown</code>, or point any MCP client at <code class=\"inline-code\">POST https://substrate.createsomething.agency/mcp</code>.</p></details>\n")
+    b.push_str("<details class=\"faq-item\" name=\"faq\"><summary>Wait, why write a macOS agent app in Blood?</summary><p>Because shipping 240 MB of Chromium to render a chat box felt personally insulting. Compiling Substrate directly to Apple Silicon Metal (9.8 MB) in Blood gives us native DiffView, pure-Blood Mermaid, 0 RPM MacBook fans, and compile-time capability boundaries instead of runtime prayer.</p></details>\n")
+    b.push_str("<details class=\"faq-item\" name=\"faq\"><summary>Can I migrate from Orca.dev or OpenBot without touching my existing setup?</summary><p>Yes. Migration Studio and the native CLI open source folders and SQLite databases strictly read-only (<code class=\"inline-code\">mode=ro&amp;immutable=1</code>), strip every credential, pause imported automations, and write a SHA-256 receipt so <code class=\"inline-code\">--migrate-rollback</code> can undo every imported item cleanly.</p></details>\n")
+    b.push_str("<details class=\"faq-item\" name=\"faq\"><summary>How do signed updates and diagnostics work without leaking my prompts?</summary><p>Every release is RSA-3072 signed and published to <code class=\"inline-code\">updates.createsomething.agency</code> with zero redirects and 4 pinned helper binaries. Local <code class=\"inline-code\">diagnostics-v1.jsonl</code> records only scrubbed failure reason codes (max 64 KiB ring buffer), never prompts, tokens, or <code class=\"inline-code\">SOUL.md</code> bodies.</p></details>\n")
+    b.push_str("<details class=\"faq-item\" name=\"faq\"><summary>How can my coding agent read the docs without parsing HTML?</summary><p>Fetch <code class=\"inline-code\">/llms.txt</code>, <code class=\"inline-code\">/llms-full.txt</code>, any <code class=\"inline-code\">/docs/&lt;slug&gt;.md</code> URL, send <code class=\"inline-code\">Accept: text/markdown</code>, or point any MCP client at <code class=\"inline-code\">POST https://substrate.createsomething.agency/mcp</code> (try <code class=\"inline-code\">check_pulse</code> if your agent has a sense of humor).</p></details>\n")
     b.push_str("</div>\n</div>\n</div>\n</section>\n")
 
     // Closing CTA Band

@@ -157,10 +157,10 @@ async function fetchGitHubCounts() {
   try {
     const [mRes, bRes] = await Promise.all([
       fetch('https://api.github.com/repos/createsomethingtoday/substrate', {
-        headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'substrate-blood-wasm/0.1.138' },
+        headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'substrate-blood-wasm/0.1.146' },
       }),
       fetch('https://api.github.com/repos/anomalyco/blood', {
-        headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'substrate-blood-wasm/0.1.138' },
+        headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'substrate-blood-wasm/0.1.146' },
       }),
     ]);
     const m = mRes.ok ? ((await mRes.json()) as { stargazers_count?: number; forks_count?: number }) : {};
@@ -192,7 +192,7 @@ export default {
     // 1. Landing page rendered LIVE at the Cloudflare edge by compiled Blood 0.0.26 Wasm
     if (url.pathname === '/' && (request.method === 'GET' || request.method === 'HEAD')) {
       const [gh, counters] = await Promise.all([fetchGitHubCounts(), readDurableCounters(env)]);
-      const activeScreen = url.searchParams.get('screen') ?? 'agent-shell';
+      const activeScreen = url.searchParams.get('screen') ?? 'dark-chat-diff';
       const html = callBlood(
         'substrate_render_page',
         JSON.stringify({
@@ -446,7 +446,7 @@ export default {
       });
     }
 
-    // 9. Verified Apple-notarized Build 138 ZIP download streamed directly from Cloudflare R2 with Blood-validated tracking
+    // 9. Verified Apple-notarized Build 146 ZIP download streamed directly from Cloudflare R2 with Blood-validated tracking
     if (url.pathname === '/api/download' && (request.method === 'GET' || request.method === 'HEAD')) {
       const obj = await env.ASSETS_BUCKET.get(env.RELEASE_OBJECT_KEY);
       if (!obj) {
@@ -469,7 +469,7 @@ export default {
               path: '/api/download',
               referrerHost: refHost,
               arch: 'macos-arm64',
-              build: Number(env.RELEASE_BUILD) || 138,
+              build: Number(env.RELEASE_BUILD) || 146,
             }),
           ),
         ) as { ok: boolean };
@@ -480,7 +480,7 @@ export default {
       const headers = new Headers();
       obj.writeHttpMetadata(headers);
       headers.set('content-type', 'application/zip');
-      headers.set('content-disposition', 'attachment; filename="Substrate-Blood-138.zip"');
+      headers.set('content-disposition', 'attachment; filename="Substrate-Blood-146.zip"');
       headers.set('content-length', String(obj.size));
       headers.set('etag', obj.httpEtag);
       headers.set('cache-control', 'public, max-age=3600');

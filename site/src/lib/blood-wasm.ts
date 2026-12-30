@@ -125,7 +125,7 @@ export function validateTrackEventInBlood(rawJson: string): BloodEnvelope<Valida
   const path = sanitizeToken(obj.path, 128) || '/';
   const referrerHost = sanitizeToken(obj.referrerHost, 96);
   const arch = sanitizeToken(obj.arch, 32) || 'macos-arm64';
-  const build = typeof obj.build === 'number' && Number.isInteger(obj.build) ? obj.build : 138;
+  const build = typeof obj.build === 'number' && Number.isInteger(obj.build) ? obj.build : 146;
   if (build < 1 || build > 99999) {
     return {
       ok: false,
@@ -180,7 +180,7 @@ export function buildStatsInBlood(
     ok: true,
     result: {
       schema: 'substrate.stats.v1',
-      build: 138,
+      build: 146,
       storageMode: sanitizeToken(input.storageMode, 40) || 'edge-isolate',
       pageViews: input.pageViews,
       downloads: input.downloads,

@@ -189,7 +189,7 @@ async function runApiSmokeTests() {
       path: '/',
       referrerHost: 'substrate.createsomething.agency',
       arch: 'macos-arm64',
-      build: 138,
+      build: 146,
     }),
   });
   const trackJson = await trackRes.json();
@@ -301,10 +301,10 @@ try {
     if (autoBtn) autoBtn.click();
     const switchBtn = Array.from(document.querySelectorAll('#machine button')).find(b => b.textContent.trim() === 'Switch Space');
     if (switchBtn) switchBtn.click();
-    const tapTab = document.querySelector('[data-bw-tap="tab"][data-bw-panel="command-palette"]');
+    const tapTab = document.querySelector('[data-bw-tap="tab"][data-bw-panel="dark-right-pane-inbox"]');
     if (tapTab) tapTab.click();
 
-    // Island 3: blood-lab BWC2 canvas pixel check on fresh load (BEFORE clicks) + 350ms live animation check!
+    // Island 3: blood-lab BWC2 canvas pixel check on fresh load (BEFORE clicks) + 380ms live animation check!
     const sampleEcg = () => {
       const c = document.querySelector('canvas.ecg-canvas');
       let crimson = 0, nonBg = 0, checksum = 0;
@@ -327,8 +327,12 @@ try {
     const ecgBefore = sampleEcg();
     await new Promise(r => setTimeout(r, 380));
     const ecgAfter = sampleEcg();
-    const breachBtn = Array.from(document.querySelectorAll('.lab-breach-btn')).find(b => b.textContent.includes('.Net'));
-    if (breachBtn) breachBtn.click();
+    // Click Boot Electron (240 MB) to trigger live 194 BPM Electron-allergy tachycardia alarm!
+    const electronBtn = Array.from(document.querySelectorAll('.lab-breach-btn')).find(b => b.textContent.includes('Electron'));
+    if (electronBtn) electronBtn.click();
+    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+    const electronPanicText = document.querySelector('.lab-verdict strong')?.textContent || '';
+    const electronBpmText = document.querySelector('.lab-bpm-pill')?.textContent || '';
     const pulseBtn = document.querySelector('.lab-btn-crimson');
     if (pulseBtn) pulseBtn.click();
 
@@ -338,17 +342,19 @@ try {
 
     await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
     return {
-      heroSwitchedToAutomations: document.body.innerText.includes('Visual Automation Schedule Picker'),
+      heroSwitchedToAutomations: document.body.innerText.includes('Multi-Timezone DST') || document.body.innerText.includes('Visual Automation Schedule Picker'),
       heroEasterEggTriggered,
       machineBlockedSwitch: document.body.innerText.includes('Switch blocked safely'),
       heroPatchesText: document.querySelector('.sim-wasm-pill')?.textContent || '',
-      tapPanelVisible: !document.querySelector('[data-bw-panel-id="command-palette"]')?.hidden,
+      tapPanelVisible: !document.querySelector('[data-bw-panel-id="dark-right-pane-inbox"]')?.hidden,
       ecgCanvasSize: ecgBefore.size,
       ecgCrimsonPixels: ecgBefore.crimson,
       ecgTotalNonBgPixels: ecgBefore.nonBg,
       ecgAnimatedLive: ecgBefore.checksum !== 0 && ecgAfter.checksum !== ecgBefore.checksum,
+      electronPanicTriggered: electronBpmText.includes('194 BPM') || electronPanicText.includes('Electron'),
+      electronBpmText,
       labRefusalCount: document.querySelector('.lab-refusal-pill')?.textContent || '',
-      labVerdictText: document.querySelector('.lab-verdict strong')?.textContent || '',
+      labVerdictText: electronPanicText,
       mascotQuipText: document.querySelector('.mascot-quip-text')?.textContent || '',
       mascotActiveBot: document.querySelector('.mascot-boop-bar')?.getAttribute('data-active-bot') || '',
     };
@@ -362,13 +368,43 @@ try {
   await waitPageReady(cdp);
   await capturePng(cdp, 'S02-mascot-teammates-1440x900.png');
 
-  // S03: Blood Pulse & Capability Lab (BWC2 ECG + BWAU PCM + caps: [] fence)
+  // S03: Blood Pulse & Capability Lab (BWC2 ECG + 194 BPM Electron-allergy tachycardia + caps: [] fence)
   await cdp.eval(`(() => {
     const sec = document.getElementById('blood-lab');
     if (sec) sec.scrollIntoView({ behavior: 'instant', block: 'start' });
   })()`);
   await waitPageReady(cdp);
   await capturePng(cdp, 'S03-blood-lab-1440x900.png');
+
+  // S08: Blood Lab switched to GPU Conduit (Build 146) live BWC2 animation!
+  const conduitState = await cdp.eval(`(async () => {
+    const btn = Array.from(document.querySelectorAll('.lab-scope-btn')).find(b => b.textContent.includes('Conduit'));
+    if (btn) btn.click();
+    await new Promise(r => setTimeout(r, 340));
+    const c = document.querySelector('canvas.ecg-canvas');
+    let nonBg = 0, crimson = 0;
+    if (c) {
+      const ctx = c.getContext('2d');
+      const img = ctx ? ctx.getImageData(0, 0, c.width, c.height).data : null;
+      if (img) {
+        for (let i = 0; i < img.length; i += 4) {
+          const r = img[i], g = img[i + 1], b = img[i + 2], a = img[i + 3];
+          if (a > 0 && (r !== 11 || g !== 13 || b !== 18)) nonBg++;
+          if (r > 180 && g < 140 && b > 60) crimson++;
+        }
+      }
+    }
+    return {
+      conduitRendered: nonBg > 2000 && crimson > 150,
+      conduitNonBg: nonBg,
+      conduitCrimson: crimson,
+      conduitModeActive: document.querySelector('.lab-scope-btn.is-active')?.textContent || '',
+    };
+  })()`);
+  await waitPageReady(cdp);
+  await capturePng(cdp, 'S08-conduit-1440x900.png');
+  // Switch back to Arterial ECG for X-Ray & Light captures
+  await cdp.eval(`Array.from(document.querySelectorAll('.lab-scope-btn')).find(b => b.textContent.includes('Arterial'))?.click()`);
 
   // S04: Blood X-Ray Mode on Blood Lab (Shift+B / #xray-toggle)
   const xrayState = await cdp.eval(`(async () => {
@@ -435,6 +471,7 @@ try {
     desktopMetrics,
     wasmHydration,
     wasmInteractive,
+    conduitState,
     xrayState,
     mobileMetrics,
     consoleErrors: cdp.consoleErrors,

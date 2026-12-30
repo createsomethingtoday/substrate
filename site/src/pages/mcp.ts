@@ -61,7 +61,7 @@ export const POST: APIRoute = async ({ request }) => {
     return ok({
       protocolVersion: '2025-06-18',
       capabilities: { tools: { listChanged: false }, resources: { listChanged: false } },
-      serverInfo: { name: 'substrate-docs-blood-wasm', version: '0.1.138' },
+      serverInfo: { name: 'substrate-docs-blood-wasm', version: '0.1.146' },
     });
   }
   if (method === 'notifications/initialized' || method === 'ping') {
@@ -72,7 +72,7 @@ export const POST: APIRoute = async ({ request }) => {
       tools: [
         {
           name: 'search_docs',
-          description: 'Search Substrate Blood Build 138 documentation: Quickstart, Orca.dev and OpenBot migration CLI, live Business Spaces, Workspace search, @ mentions, Settings, Automations, Connectors, CLI reference, and Blood Architecture.',
+          description: 'Search Substrate Blood Build 146 documentation: Quickstart, Antigravity Gemini Neon, Metal DiffView & Mermaid, GPU Context Conduit, Obsidian Dark/Light themes, RSA-3072 auto-updates, Orca & OpenBot migration, Business Spaces, and CLI reference.',
           inputSchema: {
             type: 'object',
             properties: { query: { type: 'string' }, limit: { type: 'integer', minimum: 1, maximum: 20 } },
@@ -95,12 +95,12 @@ export const POST: APIRoute = async ({ request }) => {
         },
         {
           name: 'get_release_manifest',
-          description: 'Return verified Substrate Blood Build 138 release metadata, SHA-256 checksum, and Apple notarization ID.',
+          description: 'Return verified Substrate Blood Build 146 release metadata, SHA-256 checksum, RSA-3072 update feed, and Apple notarization ID.',
           inputSchema: { type: 'object', properties: {} },
         },
         {
           name: 'check_pulse',
-          description: 'Easter egg vital-signs check executed live inside Blood 0.0.26 WebAssembly (caps: []).',
+          description: 'Vital-signs check for Substrate Blood.app (Build 146 on macOS Apple Silicon): native Metal binary size, Blood Type, 1,597 native test count, 0 RPM fan telemetry, and severe Electron allergy status.',
           inputSchema: { type: 'object', properties: {} },
         },
       ],
@@ -141,16 +141,19 @@ export const POST: APIRoute = async ({ request }) => {
           {
             type: 'text',
             text: JSON.stringify({
-              status: 'beating',
-              bloodType: 'O- (Universal Donor)',
+              subject: 'Substrate Blood.app (macOS Apple Silicon)',
+              status: 'beating_smugly',
+              bloodType: 'O- (Native Metal)',
               toolchain: 'Blood 0.0.26',
-              target: 'wasm32-unknown-unknown',
-              caps: [],
+              binaryMb: 9.8,
               electronMb: 0,
-              build: 138,
-              nativeTests: 1572,
+              fanRpm: 0,
+              build: 146,
+              nativeTests: 1597,
+              electronAllergy: 'severe (194 BPM tachycardia on Chromium contact)',
+              updateFeed: 'https://updates.createsomething.agency/substrate/stable/manifest.json',
               easterEgg:
-                'Press Shift+B on https://substrate.createsomething.agency for Blood X-Ray mode or click Listen to Pulse for pure Blood f32 PCM heartbeat synthesis.',
+                'Download Build 146 to give your MacBook fans early retirement, or poke Boot Electron in the Blood Lab to watch its allergy monitor spike to 194 BPM.',
             }),
           },
         ],

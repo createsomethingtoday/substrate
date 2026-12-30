@@ -95,6 +95,7 @@ try {
   const searchJson = await (await fetch(`${baseUrl}/api/docs/search?q=migrate-rollback`)).json();
   const searchWs = await (await fetch(`${baseUrl}/api/docs/search?q=in-chat+find`)).json();
   const searchCli = await (await fetch(`${baseUrl}/api/docs/search?q=turbopuffer-search`)).json();
+  const searchAntigravity = await (await fetch(`${baseUrl}/api/docs/search?q=antigravity+diffview`)).json();
   const mcpTools = await (
     await fetch(`${baseUrl}/mcp`, {
       method: 'POST',
@@ -205,9 +206,10 @@ try {
         searchTopMigration: searchJson.results?.[0]?.slug,
         searchTopWorkspace: searchWs.results?.[0]?.slug,
         searchTopCli: searchCli.results?.[0]?.slug,
+        searchTopAntigravity: searchAntigravity.results?.[0]?.slug,
         mcpToolsCount: mcpTools.result?.tools?.length,
         mcpReadCliOk: Boolean(mcpRead.result?.content?.[0]?.text?.includes('--turbopuffer-search')),
-        mcpPulseOk: Boolean(mcpPulse.result?.content?.[0]?.text?.includes('Universal Donor')),
+        mcpPulseOk: Boolean(mcpPulse.result?.content?.[0]?.text?.includes('beating_smugly') && mcpPulse.result?.content?.[0]?.text?.includes('1597')),
         docsPulseCheck,
         docsOverflowDesktop,
         migOverflowDesktop,

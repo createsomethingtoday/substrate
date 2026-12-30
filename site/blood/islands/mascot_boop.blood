@@ -1,6 +1,6 @@
 /// Island 4: Needle-Felted Mascot Boop Strip (`mascot-boop`).
 /// Click any of the 4 handmade needle-felted bots (Canon, Flick, Nib, Loupe) for a playful
-/// Blood-synthesized 24kHz f32 PCM felt-mallet boop chime and dry-witted systems one-liner.
+/// Blood-synthesized 24kHz f32 PCM felt-mallet boop chime and dry-witted Build 146 sarcasm.
 namespace substrate_islands
 
 @derive(Eq, Show, Default, web.Wire)
@@ -8,7 +8,7 @@ pub struct MascotState {
     pub active: BotId = .Canon
     pub boops: u32 = 0u32
     pub pcm_loaded: bool = false
-    pub quip: str = "Click any needle-felted teammate to check their pulse."
+    pub quip: str = "Poke a needle-felted teammate for unsolicited opinions and a 24kHz Blood PCM boop."
 }
 
 @derive(Copy, Eq, Show)
@@ -21,7 +21,7 @@ pub fn mascot_init(move _p: web.Empty) -> MascotState {
         active: .Canon,
         boops: 0u32,
         pcm_loaded: false,
-        quip: "Click any needle-felted teammate to check their pulse.",
+        quip: "Poke a needle-felted teammate for unsolicited opinions and a 24kHz Blood PCM boop.",
     }
 }
 
@@ -63,32 +63,32 @@ priv fn mascot_quip(b: BotId, n: u32) -> str {
     let slot = n % 3u32
     match b {
         .Canon => if slot == 0u32 {
-            "Canon: \"Compiled clean in 0.0.26. Still 0 MB of Electron in my bloodstream.\""
+            "Canon: \"1,597 native Blood tests green. Still 0 MB of Electron in my bloodstream, thanks for asking.\""
         } else if slot == 1u32 {
-            "Canon: \"Type O- Universal Donor. Zero host imports, zero excuses.\""
+            "Canon: \"Type O− Universal Donor. Gemini Neon, Codex, and Claude in one Metal window while your 47 browser tabs weep.\""
         } else {
-            "Canon: \"Try typing 'electron' or 'vampire' into my composer above.\""
+            "Canon: \"Try typing 'electron' or 'webpack' into my composer above. I promise to be mature about it.\""
         },
         .Flick => if slot == 0u32 {
-            "Flick: \"That 900ms anti-flash drawer saves your retina 40 times a day.\""
+            "Flick: \"Native Metal DiffView and pure-Blood Mermaid diagrams. Turns out you do not need Chromium to draw three boxes.\""
         } else if slot == 1u32 {
-            "Flick: \"0px horizontal overflow at 390px and 1440px. Measured, not guessed.\""
+            "Flick: \"Obsidian Dark, Refined Light, and live macOS System sync. My laptop fans have been unemployed since Build 144.\""
         } else {
-            "Flick: \"Press Shift+B if you want to inspect the Blood WASM arteries.\""
+            "Flick: \"Press Shift+B for Blood X-Ray, or poke 'Boot Electron' below to watch a 194 BPM allergy spike.\""
         },
         .Nib => if slot == 0u32 {
-            "Nib: \"Zero em dashes survived my editorial pass. Not a single one.\""
+            "Nib: \"Zero em dashes survived my editorial pass. If you think you saw one, clean your glasses.\""
         } else if slot == 1u32 {
-            "Nib: \"Every /docs page serves clean Markdown on Accept: text/markdown.\""
+            "Nib: \"Send Accept: text/markdown to any /docs URL so your Substrate agents can skip HTML theater completely.\""
         } else {
-            "Nib: \"Psst: call check_pulse on POST /mcp from your coding agent.\""
+            "Nib: \"Every guide ships as clean Markdown and llms.txt so your bots read their own manual instead of guessing flags.\""
         },
         .Loupe => if slot == 0u32 {
-            "Loupe: \"1,572 native Blood tests green. Apple Gatekeeper stapled.\""
+            "Loupe: \"RSA-3072 signed auto-updates and 4 pinned helper binaries. Paranoia is just engineering with receipts.\""
         } else if slot == 1u32 {
-            "Loupe: \"Migration opens Orca and OpenBot read-only. Zero secrets copied.\""
+            "Loupe: \"diagnostics-v1.jsonl strips every prompt and token before touching disk. Deeply unexciting, wildly safe.\""
         } else {
-            "Loupe: \"Boop count #${n} logged with 0 cookies and 0 third-party scripts.\""
+            "Loupe: \"Boop #${n} logged with zero cloud telemetry and mild skepticism toward any desktop chat app over 200 MB.\""
         },
     }
 }
@@ -99,7 +99,6 @@ pub fn mascot_on(mut s: MascotState, move msg: MascotMsg, mut cmds: web.Cmds<Mas
             s.active = b
             s.boops += 1u32
             s.quip = mascot_quip(b, s.boops)
-            // Use clip_id 101 / voice_id 101 so BWAU state never collides with blood-lab (1/2, 10/20)
             let a = web.AudioBuf.new()
             a.unlock()
             a.set_master_gain(0.8)
@@ -125,8 +124,8 @@ priv fn draw_peek_btn(s: MascotState, b: BotId, key: str, name: str, src: str, m
         v.el("img") { v =>
             v.attr("src", src)
             v.attr("alt", "")
-            v.attr("width", "64")
-            v.attr("height", "64")
+            v.attr("width", "56")
+            v.attr("height", "56")
         }
     }
 }

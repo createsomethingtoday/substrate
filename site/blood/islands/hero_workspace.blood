@@ -1,4 +1,4 @@
-/// Island 1: Live Interactive Substrate Blood 138 Desktop Workspace (`hero-workspace`).
+/// Island 1: Live Interactive Substrate Blood 146 Desktop Workspace (`hero-workspace`).
 /// Compiles to freestanding zero-import wasm32-unknown-unknown and hydrates SSR DOM in place.
 namespace substrate_islands
 
@@ -210,15 +210,15 @@ priv fn seeded_turns() -> Vec<ChatTurn> {
             id: 1u64,
             author: "You",
             is_user: true,
-            text: "Verify the Build 138 (Blood v0.0.26) suite and check git status before signing.",
-            meta: "23:18 · gpt-6.3-astra · medium",
+            text: "Verify Build 146 (Antigravity Gemini Neon + DiffView + RSA-3072 feed) before signing.",
+            meta: "09:18 · gemini-4-neon · high",
         },
         ChatTurn {
             id: 2u64,
             author: "Canon",
             is_user: false,
-            text: "All 1,572 native Blood v0.0.26 tests passed. Clean Switch Boundary, visual schedule picker, and @ mentions are green with 0 regressions.",
-            meta: "Worked for 4s · 0 MB Electron · macOS Metal",
+            text: "All 1,597 native Blood v0.0.26 tests passed, all 4 helper pins match, and your laptop fans are suspiciously quiet. Type 'electron' or 'webpack' below if you want a live demonstration of zero empathy.",
+            meta: "Worked for 4s · 6 systems · 0 MB Electron · macOS Metal",
         },
     ]
 }
@@ -254,28 +254,34 @@ pub fn hero_init(move _p: web.Empty) -> HeroState {
 priv fn reply_for(bot: BotId, space: SpaceId, prompt: str, is_claude: bool, effort: EffortLevel) -> str {
     let low = to_lower_ascii(prompt)
     if low.contains("electron") || low.contains("chromium") {
-        return "Checked ps aux: 0 Chromium helpers, 0 MB Electron, 100% native Apple Silicon Metal (9.4 MB binary). Your RAM stays yours."
+        return "Checked ps aux: 0 Chromium helpers, 0 MB Electron, 9.8 MB native Apple Silicon Metal binary. Your MacBook battery just sent a handwritten thank-you note."
+    }
+    if low.contains("react") || low.contains("webpack") || low.contains("node_modules") {
+        return "Zero node_modules in Substrate Blood.app, zero Chromium helpers, and zero waiting four seconds for a blank white window to figure out its feelings."
     }
     if low.contains("vampire") || low.contains("garlic") || low.contains("sunlight") {
-        return "Compiles cleanly in direct sunlight (caps: []). Zero dark-magic runtime macros, zero garlic allergies."
+        return "Substrate Blood 146 compiles cleanly in direct sunlight and even ships Refined Light mode in Build 144+. Zero Electron wrappers, zero garlic allergies."
+    }
+    if low.contains("fan") || low.contains("battery") || low.contains("ram") {
+        return "Telemetry check: 9.8 MB native binary, GPU spring conduit settled at 0% idle CPU, fans at an alarming 0 RPM. Please verify your laptop is still turned on."
     }
     if low.contains("sudo") || low.contains("rm -rf") {
-        return "Immutable safety floor engaged: destructive shell command blocked before execution. Nice try."
+        return "Immutable safety floor engaged: destructive shell command politely declined before execution. Bold attempt though."
     }
     if low.contains("blood") || low.contains("pulse") || low.contains("donor") {
-        return "Blood Type O- (Universal Donor): freestanding zero-import wasm32-unknown-unknown, 1,572 native Blood v0.0.26 tests passing. Scroll to the Blood Pulse Lab to hear our 24kHz PCM heartbeat."
+        return "Substrate Blood 146 (Type O− Native Metal): 9.8 MB arm64 binary, 1,597 native Blood v0.0.26 tests passing, RSA-3072 auto-updates live. Scroll to the Blood Lab and poke 'Boot Electron' to watch the app have a 194 BPM allergy spike."
     }
     if low.contains("konami") || low.contains("easter") {
-        return "Easter egg unlocked: press Shift+B anywhere for Blood X-Ray mode, boop the needle-felted mascots below, or call check_pulse on POST /mcp."
+        return "Achievement unlocked: you found Substrate's sarcastic engineering desk. Try typing 'electron', 'fan', or 'sudo' here, poke 'Boot Electron' in the Blood Lab, or boop Loupe 3 times."
     }
-    let model = if is_claude { "claude-opus-4-6" } else { "gpt-6.3-astra" }
+    let model = if is_claude { "claude-opus-4-6" } else { "gemini-4-neon" }
     let eff = effort_label(effort)
     let sp = space_label(space)
     match bot {
-        .Canon => "Staged in ${sp} (${model} · ${eff}). Checked workspace-v1.json and verified zero leaked credentials for: \"${prompt}\".",
-        .Flick => "Rendered Metal capture diff in ${sp} (${model} · ${eff}). Typography and 900ms anti-flash drawer metrics hold at 0px overflow for: \"${prompt}\".",
-        .Nib => "Drafted clean Markdown & llms.txt updates in ${sp} (${model} · ${eff}) with zero em dashes for: \"${prompt}\".",
-        .Loupe => "Independent release gate in ${sp} (${model} · ${eff}): 0 P0 findings, SHA-256 receipt verified, ready for sign-off on: \"${prompt}\".",
+        .Canon => "Staged in ${sp} (${model} · ${eff}). Checked 4 helper pins, verified diagnostics-v1.jsonl scrubbed every secret, and prepared: \"${prompt}\".",
+        .Flick => "Rendered Obsidian Dark and Refined Light Metal diffs in ${sp} (${model} · ${eff}) at 0px overflow for: \"${prompt}\".",
+        .Nib => "Drafted clean Markdown and llms.txt updates in ${sp} (${model} · ${eff}) with zero em dashes and mild editorial judgment for: \"${prompt}\".",
+        .Loupe => "Independent release gate in ${sp} (${model} · ${eff}): 0 P0 findings, RSA-3072 feed verified, ready to ship: \"${prompt}\".",
     }
 }
 
@@ -443,16 +449,16 @@ priv fn draw_terminal_body(cmd: str, count: u32, mut v: web.View<HeroMsg>) {
             v.div(class: "sim-term-ok") { v => v.text("ok: check (0 errors · caps: [] verified · Blood 0.0.26)") }
         } else {
             v.div(class: "sim-term-prompt") { v => v.text("$ ${cmd}") }
-            v.div(class: "sim-term-dim") { v => v.text("Compiling substrate (Build 138 · Blood v0.0.26 Metal)...") }
-            v.div(class: "sim-term-ok") { v => v.text("✓ openbot mid-turn follow-up queue (8 msgs)") }
-            v.div(class: "sim-term-ok") { v => v.text("✓ openbot @ mention + / skill shared cursor") }
-            v.div(class: "sim-term-ok") { v => v.text("✓ 1,572/1,572 native Blood tests passed (run #${count})") }
+            v.div(class: "sim-term-dim") { v => v.text("Compiling substrate (Build 146 · Blood v0.0.26 Metal)...") }
+            v.div(class: "sim-term-ok") { v => v.text("✓ Antigravity (agy 1.6.6 · Gemini Neon) + 6 Anomaly skills verified") }
+            v.div(class: "sim-term-ok") { v => v.text("✓ 4 helper pins ok (codex, ctx-blood, devour, substrate-update)") }
+            v.div(class: "sim-term-ok") { v => v.text("✓ 1,597/1,597 native Blood tests passed (run #${count})") }
         }
     }
 }
 
 priv fn draw_chat_stage(s: HeroState, mut v: web.View<HeroMsg>) {
-    let model_lbl = if s.model_is_claude { "claude-opus-4-6" } else { "gpt-6.3-astra" }
+    let model_lbl = if s.model_is_claude { "claude-opus-4-6" } else { "Antigravity · gemini-4-neon" }
     let eff_lbl = effort_label(s.effort)
     v.div(class: "sim-stage-head") { v =>
         v.div(class: "sim-stage-bot") { v =>
@@ -488,9 +494,9 @@ priv fn draw_chat_stage(s: HeroState, mut v: web.View<HeroMsg>) {
 
         // Skill-derived starter prompt cards (populate draft, never auto-send)
         v.div(class: "sim-starters") { v =>
-            v.button("st-1", "Audit Build 138 release", .InsertSnippet("Audit Build 138 (Blood v0.0.26) notarization receipt and verify all 1,572 native tests."), class: "sim-starter-chip")
-            v.button("st-2", "@Flick check Metal diff", .InsertSnippet("@Flick inspect compact 550x460 and 1440x900 typography diffs."), class: "sim-starter-chip")
-            v.button("st-3", "/migrate-scan Orca", .InsertSnippet("/migrate-scan --source orca --group \"Half Dozen\""), class: "sim-starter-chip")
+            v.button("st-1", "Audit Build 146 release", .InsertSnippet("Audit Build 146 (Blood v0.0.26) RSA-3072 feed, 4 helper pins, and 1,597 native tests."), class: "sim-starter-chip")
+            v.button("st-2", "Roast Electron bloat", .InsertSnippet("electron"), class: "sim-starter-chip")
+            v.button("st-3", "/blood-check + DiffView", .InsertSnippet("/blood-check Verify native Metal DiffView and Mermaid diagram contrast."), class: "sim-starter-chip")
         }
 
         if s.terminal_open {
@@ -524,10 +530,10 @@ priv fn draw_chat_stage(s: HeroState, mut v: web.View<HeroMsg>) {
         v.div(class: "sim-popover") { v =>
             v.span(class: "sim-pop-title") { v => v.text("Slash skills (/ · inserts directive into draft)") }
             v.div(class: "sim-pop-row") { v =>
-                v.button("sk-1", "/blood-check", .InsertSnippet("/blood-check"), class: "sim-pop-btn")
-                v.button("sk-2", "/review-pr", .InsertSnippet("/review-pr"), class: "sim-pop-btn")
-                v.button("sk-3", "/migrate-scan", .InsertSnippet("/migrate-scan"), class: "sim-pop-btn")
-                v.button("sk-4", "/release-gate", .InsertSnippet("/release-gate"), class: "sim-pop-btn")
+                v.button("sk-1", "/blood (v0.0.26)", .InsertSnippet("/blood"), class: "sim-pop-btn")
+                v.button("sk-2", "/rune (Metal UI)", .InsertSnippet("/rune"), class: "sim-pop-btn")
+                v.button("sk-3", "/cook (visual loop)", .InsertSnippet("/cook"), class: "sim-pop-btn")
+                v.button("sk-4", "/system-assessment", .InsertSnippet("/system-assessment"), class: "sim-pop-btn")
             }
         }
     } else if s.popover == .ModelPicker {
@@ -536,7 +542,7 @@ priv fn draw_chat_stage(s: HeroState, mut v: web.View<HeroMsg>) {
             v.div(class: "sim-pop-row") { v =>
                 let c1 = if !s.model_is_claude { "sim-pop-btn is-active" } else { "sim-pop-btn" }
                 let c2 = if s.model_is_claude { "sim-pop-btn is-active" } else { "sim-pop-btn" }
-                v.button("md-astra", "gpt-6.3-astra", .SetModelClaude(false), class: c1)
+                v.button("md-astra", "Antigravity · gemini-4-neon", .SetModelClaude(false), class: c1)
                 v.button("md-claude", "claude-opus-4-6", .SetModelClaude(true), class: c2)
             }
             v.div(class: "sim-pop-row") { v =>

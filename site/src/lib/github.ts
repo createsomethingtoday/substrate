@@ -42,7 +42,7 @@ async function fetchOneRepo(fallback: RepoCounts): Promise<RepoCounts> {
     const res = await fetch(`https://api.github.com/repos/${fallback.slug}`, {
       headers: {
         Accept: 'application/vnd.github+json',
-        'User-Agent': 'substrate-landing-blood-wasm/0.1.138',
+        'User-Agent': 'substrate-landing-blood-wasm/0.1.146',
       },
       signal: controller.signal,
     });

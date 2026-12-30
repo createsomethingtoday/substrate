@@ -22,7 +22,7 @@ export const GET: APIRoute = async ({ request, locals }) => {
       path: '/api/download',
       referrerHost: refHost,
       arch: 'macos-arm64',
-      build: 138,
+      build: 146,
     }),
   );
 
@@ -33,8 +33,8 @@ export const GET: APIRoute = async ({ request, locals }) => {
       location: downloadTarget,
       'cache-control': 'no-store',
       'x-rendered-by': 'Blood-0.0.26-Wasm',
-      'x-substrate-build': '138',
-      'x-substrate-sha256': 'abab0c1bdb16c537f00ba3cdb58d018219bc57486fadfb7bdb8a87b5de406e40',
+      'x-substrate-build': '146',
+      'x-substrate-sha256': '71d6232bfeea625b22c1ad6640904df7959b22851a984d0ee546a17e26545bc7',
     },
   });
 };

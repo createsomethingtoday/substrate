@@ -2,17 +2,19 @@ namespace substrate_landing_core
 
 pub const APP_NAME: str = "Substrate"
 pub const APP_TAGLINE: str = "Native macOS agent workspace written in Blood."
-pub const BUILD_NUMBER: i64 = 138
-pub const APP_VERSION: str = "0.1.138"
-pub const RELEASE_DATE: str = "2026-12-29"
-pub const ARCHIVE_NAME: str = "Substrate-Blood-138.zip"
-pub const ARCHIVE_SIZE_LABEL: str = "136 MB"
-pub const ARCHIVE_SHA256: str = "abab0c1bdb16c537f00ba3cdb58d018219bc57486fadfb7bdb8a87b5de406e40"
-pub const NOTARIZATION_ID: str = "19aed933-023d-49c8-9f58-fb916069d852"
+pub const BUILD_NUMBER: i64 = 146
+pub const APP_VERSION: str = "0.1.146"
+pub const RELEASE_DATE: str = "2026-12-30"
+pub const ARCHIVE_NAME: str = "Substrate-Blood-146.zip"
+pub const ARCHIVE_SIZE_LABEL: str = "138 MB .zip"
+pub const ARCHIVE_BYTES: i64 = 145160779
+pub const ARCHIVE_SHA256: str = "71d6232bfeea625b22c1ad6640904df7959b22851a984d0ee546a17e26545bc7"
+pub const NOTARIZATION_ID: str = "c8662e3f-61d9-42f9-bcc8-ae4326d0e576"
 pub const SIGNING_TEAM_ID: str = "PRP5VQQPPB"
-pub const NATIVE_TEST_COUNT: i64 = 1572
+pub const NATIVE_TEST_COUNT: i64 = 1597
 pub const BLOOD_TOOLCHAIN: str = "0.0.26"
 pub const CANONICAL_URL: str = "https://substrate.createsomething.agency"
+pub const UPDATE_FEED_URL: str = "https://updates.createsomething.agency/substrate/stable/manifest.json"
 
 pub const MONOREPO_SLUG: str = "createsomethingtoday/substrate"
 pub const MONOREPO_URL: str = "https://github.com/createsomethingtoday/substrate"
@@ -126,87 +128,87 @@ pub struct ScreenItem {
 pub fn showcase_screens() -> Vec<ScreenItem> {
     let out = Vec.new<ScreenItem>()
     out.push(ScreenItem {
-        id: "agent-shell",
-        label: "Agent shell",
-        title: "Docked agent terminal with zero layout jump",
-        caption: "Commands under 900ms stay collapsed in a quiet inline ribbon. Longer builds dock below the active thread so output streams live without covering your conversation.",
-        src: "/screens/agent-shell.png",
-        alt: "Substrate Blood desktop window showing a docked obsidian agent shell running native Blood tests inside a Canon chat.",
-        spec_surface: "Docked stdin drawer",
-        spec_behavior: "900ms grace window",
-        spec_render: "macOS Metal",
-        point_one: "Send live stdin, ^C interrupt, or ^D EOF directly from the docked bar.",
-        point_two: "Stop command halts the shell and withholds partial output from the model.",
+        id: "dark-chat-diff",
+        label: "DiffView & Neon",
+        title: "Obsidian Metal chat, native DiffView, and Gemini Neon",
+        caption: "Renders unified diffs, Markdown tables, pure-Blood Mermaid diagrams, and a 6-system audit receipt without waking up a single Chromium helper process.",
+        src: "/screens/dark-chat-diff.png",
+        alt: "Substrate Blood Obsidian dark mode desktop window showing Antigravity Gemini Neon, native DiffView, Markdown table, and borderless composer.",
+        spec_surface: "Obsidian Dark Metal",
+        spec_behavior: "1-click engine swap",
+        spec_render: "Geist 14pt + OpenMono",
+        point_one: "Switch live between Antigravity (Gemini Neon), OpenAI Codex, and Claude inside the borderless composer.",
+        point_two: "Native DiffView (+N / -M pills, copy button) and Mermaid flowcharts render with zero webviews.",
         is_window: true,
     })
     out.push(ScreenItem {
-        id: "command-palette",
-        label: "Command palette",
-        title: "Keyboard-first routing across bots, skills, and inbox",
-        caption: "Jump into any teammate, open Search workspace (⇧⌘F), launch Migration Studio, trigger automations, or dispatch tasks from GitHub, GitLab, Linear, and Jira.",
-        src: "/screens/command-palette.png",
-        alt: "Substrate Blood command palette with filter pills, teammate actions, and OpenMono shortcut keycaps.",
-        spec_surface: "Palette + Task dispatch",
-        spec_behavior: "Instant fuzzy filter",
-        spec_render: "OpenMono keycaps",
-        point_one: "Filter across All, Needs you, Unread, and Working states in one keystroke.",
-        point_two: "Jump directly to Workspace memory, Migrate, Automations, or Search workspace.",
-        is_window: false,
-    })
-    out.push(ScreenItem {
-        id: "obsidian-terminal",
-        label: "24-bit terminal",
-        title: "Personal zsh shell rendered directly on Metal",
-        caption: "Full 16-color, 256-color, and 24-bit truecolor ANSI foreground, background, and inverse spans with quick-command chips, history, and local-only session scoping.",
-        src: "/screens/obsidian-terminal.png",
-        alt: "Substrate Blood personal zsh obsidian terminal showing colored git status and green native Blood test badges.",
-        spec_surface: "Local zsh PTY",
-        spec_behavior: "24-bit SGR color",
-        spec_render: "Metal inverse spans",
-        point_one: "Quick chips (git status, diff, blood check, test) run strictly in personal zsh.",
-        point_two: "Arrow history, Cmd+K / Ctrl+L clear, and Ctrl+C work natively on Metal.",
+        id: "dark-right-pane-inbox",
+        label: "Docked inbox",
+        title: "Docked Right Pane inbox with 0pt layout shift",
+        caption: "Filter chats, pending approvals, and scheduled automations in place while Canon finishes auditing your questionable weekend refactor in the center pane.",
+        src: "/screens/dark-right-pane-inbox.png",
+        alt: "Substrate Blood desktop window with docked Right Pane Inbox showing live filter search, Needs you and Unread tabs, and Automations decisions.",
+        spec_surface: "376pt Right Pane",
+        spec_behavior: "36pt in-place search",
+        spec_render: "macOS Metal vectors",
+        point_one: "Three responsive breakpoints adapt smoothly from 1100pt docked pane down to a 550x460 slide-over.",
+        point_two: "Triage Needs you, Unread, and Working states with keyboard shortcuts and Mark all read.",
         is_window: true,
     })
     out.push(ScreenItem {
-        id: "home-workspace",
-        label: "Bot profiles",
-        title: "Inspectable bot skills, connectors, and live status",
-        caption: "Every teammate shows its active skills, read-only permissions, review queue alerts, and live working indicators inside one unified native sidebar.",
-        src: "/screens/home-workspace.png",
-        alt: "Substrate Blood workspace showing Canon profile Skills tab, unified sidebar, and live teammate status banners.",
-        spec_surface: "Soul, Skills, Chat",
-        spec_behavior: "Per-bot boundaries",
-        spec_render: "13pt Geist scale",
-        point_one: "Pin priority teammates, author Workspace memory, switch Spaces, and open Settings (⌘,).",
-        point_two: "Search Direct/Bundled skills with rendered Markdown reading and compact connectors.",
+        id: "dark-artifacts-gallery",
+        label: "4K artifacts",
+        title: "Inline 4K artifact gallery and verified receipts",
+        caption: "Decodes 4K PNG, JPEG, and WebP masters straight onto Metal textures with zero disk IO during draw(), paired with 1-click Copy path and receipt badges.",
+        src: "/screens/dark-artifacts-gallery.png",
+        alt: "Substrate Blood showing inline 4K Canon Noir visual delivery cards, verified file receipts, and the Right Pane Artifacts inspector.",
+        spec_surface: "2-up GPU gallery",
+        spec_behavior: "Zero draw() disk IO",
+        spec_render: "Metal texture upload",
+        point_one: "Typed file receipts (MD, BLOOD, JSON, IMG) and verified URL badges keep delivery evidence inspectable.",
+        point_two: "Click any artifact to inspect full-bleed in the Right Pane or attach straight back into chat.",
         is_window: true,
     })
     out.push(ScreenItem {
-        id: "activity-inbox",
-        label: "Activity inbox",
-        title: "Calm triage across parallel teammate runs",
-        caption: "Review requests, unread replies, and active background runs settle into a single rail-aligned inbox with inline filtering and Mark all read.",
-        src: "/screens/activity-inbox.png",
-        alt: "Substrate Blood Activity inbox showing Canon review request, Flick draft reply, and Nib working status.",
-        spec_surface: "Needs you & Unread",
-        spec_behavior: "Floating or docked",
-        spec_render: "Rail-aligned badges",
-        point_one: "Navigate Inbox tabs (⌘1-4) and rows (↑/↓/↵) with 1-line reply previews.",
-        point_two: "Mark all read clears replies and finished runs while preserving failures.",
-        is_window: false,
+        id: "context-telemetry",
+        label: "GPU conduit",
+        title: "Live GPU spring-physics context telemetry",
+        caption: "Watch Context, Gather, Reason, Verify, and Respond pulse across Metal while your agent works, then fold itself into a quiet 34px bar the moment it finishes.",
+        src: "/screens/context-telemetry.png",
+        alt: "Substrate Blood live context telemetry conduit showing GPU spring progress across Context, Gather, Reason, Verify, and Respond.",
+        spec_surface: "ui.canvas + v.spring",
+        spec_behavior: "0% idle CPU wake",
+        spec_render: "Auto-fold 34px bar",
+        point_one: "Surfaces exact granted authority (Edits and shell vs Plan read-only) and salience-sorted system chips.",
+        point_two: "Parses live Antigravity step targets, thinking previews, token usage, and Fleet Host tool calls.",
+        is_window: true,
     })
     out.push(ScreenItem {
-        id: "compact-shell",
-        label: "Compact mode",
-        title: "Disciplined layout down to a 550px side window",
-        caption: "Designed to sit beside an editor or terminal without clipping controls, dropping interactive stdin bars, or breaking keyboard focus order.",
-        src: "/screens/compact-shell.png",
-        alt: "Substrate Blood compact 550 by 460 pixel desktop window keeping chat and docked terminal legible.",
-        spec_surface: "550x460 minimum",
-        spec_behavior: "Preserved Tab order",
-        spec_render: "Compact line tailing",
-        point_one: "Compact tailing keeps the latest build lines clear above the stdin bar.",
-        point_two: "Every focusable control stays visible during keyboard navigation.",
+        id: "dark-compact-slideover",
+        label: "Compact 550px",
+        title: "Civilized behavior at 550x460",
+        caption: "Slides the Right Pane cleanly over chat when parked beside your editor, preserving scroll depth and your half-typed rant underneath.",
+        src: "/screens/dark-compact-slideover.png",
+        alt: "Substrate Blood compact 550 by 460 window showing the full-stage slide-over Right Pane with return breadcrumb.",
+        spec_surface: "550x460 slide-over",
+        spec_behavior: "Preserved draft state",
+        spec_render: "One-click <- return",
+        point_one: "Never clips controls, never drops keyboard focus order, and never forces a full-screen window.",
+        point_two: "Includes the 900ms anti-flash docked agent shell so sub-second commands stay quiet.",
+        is_window: true,
+    })
+    out.push(ScreenItem {
+        id: "light-chat-theme",
+        label: "Light & System",
+        title: "Obsidian Dark, Refined Light, and live macOS System sync",
+        caption: "Tracks macOS Appearance natively without new FFI callbacks. Built for the fearless operators who write systems code in direct sunlight.",
+        src: "/screens/light-chat-theme.png",
+        alt: "Substrate Blood in Refined Light mode showing crisp porcelain chrome, AA semantic badges, and hairline diff card.",
+        spec_surface: "Dark / Light / System",
+        spec_behavior: "Live NSApp sync",
+        spec_render: "AA+ contrast tokens",
+        point_one: "Persists cleanly in appearance.json and repaints Main, Activity, and Web windows in place.",
+        point_two: "Same 14pt Geist prose and 12.5pt OpenMono code cadence across both surfaces.",
         is_window: true,
     })
     out
@@ -227,6 +229,8 @@ pub fn release_manifest_json() -> str {
     push_json_str(mut b, ARCHIVE_NAME)
     b.push_str(",\"sizeLabel\":")
     push_json_str(mut b, ARCHIVE_SIZE_LABEL)
+    b.push_str(",\"archiveBytes\":")
+    b.push_str("${ARCHIVE_BYTES}")
     b.push_str(",\"sha256\":")
     push_json_str(mut b, ARCHIVE_SHA256)
     b.push_str(",\"notarizationId\":")
@@ -235,6 +239,8 @@ pub fn release_manifest_json() -> str {
     push_json_str(mut b, SIGNING_TEAM_ID)
     b.push_str(",\"nativeTestsPassed\":")
     b.push_str("${NATIVE_TEST_COUNT}")
+    b.push_str(",\"updateFeed\":")
+    push_json_str(mut b, UPDATE_FEED_URL)
     b.push_str(",\"platform\":\"macOS 14+ (Apple Silicon)\"")
     b.push_str(",\"renderedBy\":\"Blood ")
     b.push_str(BLOOD_TOOLCHAIN)

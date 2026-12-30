@@ -1,11 +1,12 @@
 namespace substrate_landing_core
 
-test "release manifest contains build 138 digest and both github repos" {
+test "release manifest contains build 146 digest and both github repos" {
     let manifest = release_manifest_json()
-    assert manifest.contains("\"build\":138")
-    assert manifest.contains("\"nativeTestsPassed\":1572")
+    assert manifest.contains("\"build\":146")
+    assert manifest.contains("\"nativeTestsPassed\":1597")
     assert manifest.contains(ARCHIVE_SHA256)
     assert manifest.contains(NOTARIZATION_ID)
+    assert manifest.contains(UPDATE_FEED_URL)
     assert manifest.contains(MONOREPO_URL)
     assert manifest.contains(BLOOD_REPO_URL)
 }
@@ -43,17 +44,17 @@ test "rendered landing page honors cook slop ban list and required blood-web isl
 }
 
 test "html escaping protects canonical and download attributes" {
-    let html = render_landing_page(r#"{"canonicalUrl":"https://substrate.createsomething.agency/?a=1&b=\"x\"","downloadUrl":"/api/download?v=<138>"}"#)
+    let html = render_landing_page(r#"{"canonicalUrl":"https://substrate.createsomething.agency/?a=1&b=\"x\"","downloadUrl":"/api/download?v=<146>"}"#)
     assert html.contains("&amp;b=&quot;x&quot;")
-    assert html.contains("&lt;138&gt;")
+    assert html.contains("&lt;146&gt;")
 }
 
 test "tracking event validator accepts allowed events and sanitizes fields" {
-    let ev = validate_track_event(r#"{"event":"download_click","target":"hero-primary","path":"/","referrerHost":"createsomething.agency","arch":"macos-arm64","build":138}"#)?
+    let ev = validate_track_event(r#"{"event":"download_click","target":"hero-primary","path":"/","referrerHost":"createsomething.agency","arch":"macos-arm64","build":146}"#)?
     assert ev.accepted
     assert ev.event == "download_click"
     assert ev.target == "hero-primary"
-    assert ev.build == 138
+    assert ev.build == 146
     let serialized = track_event_json(ev)
     assert serialized.contains("\"schema\":\"substrate.track.v1\"")
     assert serialized.contains("\"event\":\"download_click\"")
@@ -143,7 +144,7 @@ test "blood mcp json-rpc serves initialize, tools, search, read_doc, and resourc
     let init = handle_mcp_jsonrpc(r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#)
     assert init.contains("2025-06-18")
     assert init.contains("substrate-docs-blood-wasm")
-    assert init.contains("0.1.138")
+    assert init.contains("0.1.146")
 
     let tools = handle_mcp_jsonrpc(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
     assert tools.contains("search_docs")
@@ -163,7 +164,9 @@ test "blood mcp json-rpc serves initialize, tools, search, read_doc, and resourc
     assert res_read.contains("mode=ro&immutable=1")
 
     let pulse_res = handle_mcp_jsonrpc(r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"check_pulse","arguments":{}}}"#)
-    assert pulse_res.contains("Universal Donor")
-    assert pulse_res.contains("1572")
+    assert pulse_res.contains("Native Metal")
+    assert pulse_res.contains("beating_smugly")
+    assert pulse_res.contains("1597")
+    assert pulse_res.contains("updates.createsomething.agency")
 }
 

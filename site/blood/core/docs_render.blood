@@ -421,7 +421,7 @@ pub fn handle_mcp_jsonrpc(raw_json: str) -> str {
     if method == "initialize" {
         return jsonrpc_ok(
             id_raw,
-            r#"{"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":false},"resources":{"listChanged":false}},"serverInfo":{"name":"substrate-docs-blood-wasm","version":"0.1.138"}}"#,
+            r#"{"protocolVersion":"2025-06-18","capabilities":{"tools":{"listChanged":false},"resources":{"listChanged":false}},"serverInfo":{"name":"substrate-docs-blood-wasm","version":"0.1.146"}}"#,
         )
     }
     if method == "notifications/initialized" || method == "ping" {
@@ -430,7 +430,7 @@ pub fn handle_mcp_jsonrpc(raw_json: str) -> str {
     if method == "tools/list" {
         return jsonrpc_ok(
             id_raw,
-            r#"{"tools":[{"name":"search_docs","description":"Search Substrate Blood Build 138 documentation: Quickstart, Orca.dev and OpenBot migration CLI, live Business Spaces, Workspace search, @ mentions, Settings, Automations, Connectors, CLI reference, and Blood Architecture.","inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"Search query (e.g. migrate-rollback, in-chat find, automations-tick, turbopuffer, Clean Switch Boundary)"},"limit":{"type":"integer","minimum":1,"maximum":20}},"required":["query"]}},{"name":"read_doc","description":"Read the complete clean Markdown of a Substrate documentation page by slug (index, quickstart, migration, spaces, workspace, automations, connectors, cli, architecture).","inputSchema":{"type":"object","properties":{"slug":{"type":"string","enum":["index","quickstart","migration","spaces","workspace","automations","connectors","cli","architecture"]}},"required":["slug"]}},{"name":"get_release_manifest","description":"Return verified Substrate Blood Build 138 release metadata, SHA-256 checksum, Apple notarization ID, and GitHub repository URLs.","inputSchema":{"type":"object","properties":{}}},{"name":"check_pulse","description":"Easter egg vital-signs check executed live inside Blood 0.0.26 WebAssembly (caps: []). Returns Blood Type, native test count, and zero-Electron status.","inputSchema":{"type":"object","properties":{}}}]}"#,
+            r#"{"tools":[{"name":"search_docs","description":"Search Substrate Blood Build 146 documentation: Quickstart, Antigravity Gemini Neon, Native DiffView and Mermaid, Live GPU Context Telemetry, Orca.dev and OpenBot migration CLI, Business Spaces, Dark/Light/System theme, Right Pane, RSA-3072 auto-updates, diagnostics, and Blood Architecture.","inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"Search query (e.g. migrate-rollback, diagnostics, antigravity, diffview, updates, Clean Switch Boundary)"},"limit":{"type":"integer","minimum":1,"maximum":20}},"required":["query"]}},{"name":"read_doc","description":"Read the complete clean Markdown of a Substrate documentation page by slug (index, quickstart, migration, spaces, workspace, automations, connectors, cli, architecture).","inputSchema":{"type":"object","properties":{"slug":{"type":"string","enum":["index","quickstart","migration","spaces","workspace","automations","connectors","cli","architecture"]}},"required":["slug"]}},{"name":"get_release_manifest","description":"Return verified Substrate Blood Build 146 release metadata, SHA-256 checksum, Apple notarization ID, RSA-3072 update feed URL, and GitHub repository URLs.","inputSchema":{"type":"object","properties":{}}},{"name":"check_pulse","description":"Vital-signs check for Substrate Blood.app (Build 146 on macOS Apple Silicon): native Metal binary size, Blood Type, 1,597 native test count, 0 RPM fan telemetry, and severe Electron allergy status.","inputSchema":{"type":"object","properties":{}}}]}"#,
         )
     }
     if method == "resources/list" {
@@ -494,7 +494,7 @@ pub fn handle_mcp_jsonrpc(raw_json: str) -> str {
             return jsonrpc_ok(id_raw, mcp_tool_text_result(release_manifest_json(), false))
         }
         if tool_name == "check_pulse" {
-            let pulse = r#"{"status":"beating","bloodType":"O- (Universal Donor)","toolchain":"Blood 0.0.26","target":"wasm32-unknown-unknown","caps":[],"electronMb":0,"build":138,"nativeTests":1572,"easterEgg":"Press Shift+B on https://substrate.createsomething.agency for Blood X-Ray mode or click Listen to Pulse for pure Blood f32 PCM heartbeat synthesis."}"#
+            let pulse = r#"{"subject":"Substrate Blood.app (macOS Apple Silicon)","status":"beating_smugly","bloodType":"O- (Native Metal)","toolchain":"Blood 0.0.26","binaryMb":9.8,"electronMb":0,"fanRpm":0,"build":146,"nativeTests":1597,"electronAllergy":"severe (194 BPM tachycardia on Chromium contact)","updateFeed":"https://updates.createsomething.agency/substrate/stable/manifest.json","easterEgg":"Download Build 146 to give your MacBook fans early retirement, or poke Boot Electron in the Blood Lab to watch its allergy monitor spike to 194 BPM."}"#
             return jsonrpc_ok(id_raw, mcp_tool_text_result(pulse, false))
         }
         if tool_name == "search_docs" {
@@ -1039,7 +1039,7 @@ fn push_docs_script(mut b: std.bytes.Bytes, slug: str, md_href: str, base_url: s
     b.push_str(r#"
   function track(event, target){
     try {
-      const payload = JSON.stringify({ event: event, target: target || "", path: location.pathname || "/docs", arch: "web", build: 138 });
+      const payload = JSON.stringify({ event: event, target: target || "", path: location.pathname || "/docs", arch: "web", build: 146 });
       if (navigator.sendBeacon) {
         navigator.sendBeacon("/api/track", new Blob([payload], { type: "application/json" }));
       } else {

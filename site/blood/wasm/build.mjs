@@ -110,7 +110,7 @@ const renderedTemplate = callBlood(
     bloodForks: 1071,
     trackedViews: 0,
     trackedDownloads: 0,
-    activeScreen: 'agent-shell',
+    activeScreen: 'dark-chat-diff',
   }),
 );
 const releaseEnvelope = JSON.parse(callBlood('substrate_release_json', '{}'));

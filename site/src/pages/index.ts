@@ -6,7 +6,7 @@ import { readCounters, resolveRuntimeEnv } from '../lib/telemetry';
 export const GET: APIRoute = async ({ url, locals }) => {
   const env = resolveRuntimeEnv(locals);
   const [gh, counters] = await Promise.all([getGitHubCounts(), readCounters(env)]);
-  const activeScreen = url.searchParams.get('screen') ?? 'agent-shell';
+  const activeScreen = url.searchParams.get('screen') ?? 'dark-chat-diff';
 
   const html = renderLandingPageFromBlood({
     canonicalUrl: env.CANONICAL_URL || 'https://substrate.createsomething.agency',
@@ -25,7 +25,7 @@ export const GET: APIRoute = async ({ url, locals }) => {
     headers: {
       'content-type': 'text/html; charset=utf-8',
       'x-rendered-by': 'Blood-0.0.26-Wasm',
-      'x-substrate-build': '138',
+      'x-substrate-build': '146',
       'cache-control': 'public, max-age=60, stale-while-revalidate=300',
     },
   });

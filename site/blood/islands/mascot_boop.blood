@@ -1,0 +1,155 @@
+/// Island 4: Needle-Felted Mascot Boop Strip (`mascot-boop`).
+/// Click any of the 4 handmade needle-felted bots (Canon, Flick, Nib, Loupe) for a playful
+/// Blood-synthesized 24kHz f32 PCM felt-mallet boop chime and dry-witted systems one-liner.
+namespace substrate_islands
+
+@derive(Eq, Show, Default, web.Wire)
+pub struct MascotState {
+    pub active: BotId = .Canon
+    pub boops: u32 = 0u32
+    pub pcm_loaded: bool = false
+    pub quip: str = "Click any needle-felted teammate to check their pulse."
+}
+
+@derive(Copy, Eq, Show)
+pub enum MascotMsg {
+    Boop(BotId)
+}
+
+pub fn mascot_init(move _p: web.Empty) -> MascotState {
+    MascotState {
+        active: .Canon,
+        boops: 0u32,
+        pcm_loaded: false,
+        quip: "Click any needle-felted teammate to check their pulse.",
+    }
+}
+
+priv fn bot_slug(b: BotId) -> str {
+    match b {
+        .Canon => "canon",
+        .Flick => "flick",
+        .Nib => "nib",
+        .Loupe => "loupe",
+    }
+}
+
+priv fn bot_pitch(b: BotId) -> f32 {
+    match b {
+        .Canon => 1.0,
+        .Flick => 1.189,
+        .Nib => 1.335,
+        .Loupe => 0.891,
+    }
+}
+
+/// Synthesizes a 90ms warm needle-felt mallet pluck in pure Blood 24kHz f32 PCM.
+priv fn synth_felt_boop_pcm() -> Vec<f32> {
+    let sr: u32 = 24000u32
+    let total: u64 = 2160u64 // 0.09s
+    let samples = Vec.with_capacity<f32>(total)
+    let tau: f32 = 6.2831853
+    for i in 0u64..total {
+        let t = i.to_f32() / sr.to_f32()
+        let attack = if t < 0.006 { t / 0.006 } else { 1.0 }
+        let decay = (1.0 - t / 0.09) * (1.0 - t / 0.09)
+        let v = attack * decay * 0.34 * (fast_sin(tau * 392.0 * t) + 0.38 * fast_sin(tau * 784.0 * t))
+        samples.push(v)
+    }
+    samples
+}
+
+priv fn mascot_quip(b: BotId, n: u32) -> str {
+    let slot = n % 3u32
+    match b {
+        .Canon => if slot == 0u32 {
+            "Canon: \"Compiled clean in 0.0.26. Still 0 MB of Electron in my bloodstream.\""
+        } else if slot == 1u32 {
+            "Canon: \"Type O- Universal Donor. Zero host imports, zero excuses.\""
+        } else {
+            "Canon: \"Try typing 'electron' or 'vampire' into my composer above.\""
+        },
+        .Flick => if slot == 0u32 {
+            "Flick: \"That 900ms anti-flash drawer saves your retina 40 times a day.\""
+        } else if slot == 1u32 {
+            "Flick: \"0px horizontal overflow at 390px and 1440px. Measured, not guessed.\""
+        } else {
+            "Flick: \"Press Shift+B if you want to inspect the Blood WASM arteries.\""
+        },
+        .Nib => if slot == 0u32 {
+            "Nib: \"Zero em dashes survived my editorial pass. Not a single one.\""
+        } else if slot == 1u32 {
+            "Nib: \"Every /docs page serves clean Markdown on Accept: text/markdown.\""
+        } else {
+            "Nib: \"Psst: call check_pulse on POST /mcp from your coding agent.\""
+        },
+        .Loupe => if slot == 0u32 {
+            "Loupe: \"1,572 native Blood tests green. Apple Gatekeeper stapled.\""
+        } else if slot == 1u32 {
+            "Loupe: \"Migration opens Orca and OpenBot read-only. Zero secrets copied.\""
+        } else {
+            "Loupe: \"Boop count #${n} logged with 0 cookies and 0 third-party scripts.\""
+        },
+    }
+}
+
+pub fn mascot_on(mut s: MascotState, move msg: MascotMsg, mut cmds: web.Cmds<MascotMsg>) {
+    match msg {
+        .Boop(b) => {
+            s.active = b
+            s.boops += 1u32
+            s.quip = mascot_quip(b, s.boops)
+            // Use clip_id 101 / voice_id 101 so BWAU state never collides with blood-lab (1/2, 10/20)
+            let a = web.AudioBuf.new()
+            a.unlock()
+            a.set_master_gain(0.8)
+            if !s.pcm_loaded {
+                let pcm = synth_felt_boop_pcm()
+                a.load_pcm_f32(101u32, 24000u32, 1u16, pcm)
+                s.pcm_loaded = true
+            }
+            a.play(101u32, 101u32, 0.72, bot_pitch(b), 0.0, false, 0.0)
+            cmds.audio(move a.to_vec())
+        },
+    }
+}
+
+priv fn draw_peek_btn(s: MascotState, b: BotId, key: str, name: str, src: str, mut v: web.View<MascotMsg>) {
+    let is_sel = s.boops > 0u32 && s.active == b
+    let cls = if is_sel { "mascot-peek-btn is-booped" } else { "mascot-peek-btn" }
+    let aria_lbl = "Boop ${name}"
+    v.el("button", key: key, class: cls, label: aria_lbl) { v =>
+        v.attr("type", "button")
+        v.aria(.Pressed(is_sel))
+        v.on_click(.Boop(b))
+        v.el("img") { v =>
+            v.attr("src", src)
+            v.attr("alt", "")
+            v.attr("width", "64")
+            v.attr("height", "64")
+        }
+    }
+}
+
+pub fn mascot_draw(s: MascotState, mut v: web.View<MascotMsg>) {
+    let active_slug = if s.boops > 0u32 { bot_slug(s.active) } else { "none" }
+    v.div(class: "mascot-boop-bar") { v =>
+        v.attr("data-active-bot", active_slug)
+        v.div(class: "mascot-peeks") { v =>
+            draw_peek_btn(s, .Canon, "pk-c", "Canon", "/brand/canon-128.png", mut v)
+            draw_peek_btn(s, .Flick, "pk-f", "Flick", "/brand/flick-128.png", mut v)
+            draw_peek_btn(s, .Nib, "pk-n", "Nib", "/brand/nib-128.png", mut v)
+            draw_peek_btn(s, .Loupe, "pk-l", "Loupe", "/brand/loupe-128.png", mut v)
+        }
+        v.div(class: "mascot-speech") { v =>
+            v.aria(.Live(.Polite))
+            v.attr("aria-atomic", "true")
+            v.span(class: "mascot-pulse-dot") { _ => }
+            v.span(class: "mascot-quip-text") { v => v.text(s.quip) }
+        }
+    }
+}
+
+pub fn mascot_boop_part() -> web.Part<MascotState, MascotMsg, web.Empty> {
+    web.Part.from("mascot-boop", mascot_init, mascot_draw, mascot_on)
+}

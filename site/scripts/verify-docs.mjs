@@ -114,6 +114,18 @@ try {
       }),
     })
   ).json();
+  const mcpPulse = await (
+    await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: { name: 'check_pulse', arguments: {} },
+      }),
+    })
+  ).json();
 
   const debugPort = 9300 + Math.floor(Math.random() * 400);
   chromeChild = spawn(
@@ -133,7 +145,28 @@ try {
   await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 2, mobile: false });
   await cdp.send('Page.navigate', { url: `${baseUrl}/docs` });
   await ready();
+  await new Promise((r) => setTimeout(r, 800));
   const docsOverflowDesktop = await cdp.eval(`Math.max(0, document.documentElement.scrollWidth - window.innerWidth)`);
+  const docsPulseCheck = await cdp.eval(`(async () => {
+    const root = document.querySelector('[data-bw-island="docs-pulse"]');
+    const hydrated = root?.getAttribute('data-bw-hydrated') === '1';
+    const pulseBtn = document.querySelector('.docs-pulse-btn');
+    const beforeFact = document.querySelector('.docs-pulse-fact')?.textContent || '';
+    if (pulseBtn) pulseBtn.click();
+    const veinBtn = document.querySelector('[data-bw-tap="doc-attr"][data-bw-name="data-vein"][data-bw-value="on"]');
+    if (veinBtn) veinBtn.click();
+    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+    return {
+      hydrated,
+      beforeFact,
+      afterFact: document.querySelector('.docs-pulse-fact')?.textContent || '',
+      dataVein: document.documentElement.getAttribute('data-vein'),
+    };
+  })()`);
+  writeFileSync(resolve(outDir, 'D01-docs-vein-1440x900.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
+  // Toggle vein back off for calm capture
+  await cdp.eval(`document.querySelector('[data-bw-tap="doc-attr"][data-bw-name="data-vein"][data-bw-value="off"]')?.click()`);
+  await new Promise((r) => setTimeout(r, 150));
   writeFileSync(resolve(outDir, 'D01-docs-overview-1440x900.png'), Buffer.from((await cdp.send('Page.captureScreenshot', { format: 'png' })).data, 'base64'));
 
   await cdp.send('Page.navigate', { url: `${baseUrl}/docs/migration` });
@@ -174,6 +207,8 @@ try {
         searchTopCli: searchCli.results?.[0]?.slug,
         mcpToolsCount: mcpTools.result?.tools?.length,
         mcpReadCliOk: Boolean(mcpRead.result?.content?.[0]?.text?.includes('--turbopuffer-search')),
+        mcpPulseOk: Boolean(mcpPulse.result?.content?.[0]?.text?.includes('Universal Donor')),
+        docsPulseCheck,
         docsOverflowDesktop,
         migOverflowDesktop,
         cliOverflowDesktop,

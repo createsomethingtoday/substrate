@@ -1,4 +1,4 @@
-/// Island 1: Live Interactive Substrate Blood 137 Desktop Workspace (`hero-workspace`).
+/// Island 1: Live Interactive Substrate Blood 138 Desktop Workspace (`hero-workspace`).
 /// Compiles to freestanding zero-import wasm32-unknown-unknown and hydrates SSR DOM in place.
 namespace substrate_islands
 
@@ -252,6 +252,22 @@ pub fn hero_init(move _p: web.Empty) -> HeroState {
 }
 
 priv fn reply_for(bot: BotId, space: SpaceId, prompt: str, is_claude: bool, effort: EffortLevel) -> str {
+    let low = to_lower_ascii(prompt)
+    if low.contains("electron") || low.contains("chromium") {
+        return "Checked ps aux: 0 Chromium helpers, 0 MB Electron, 100% native Apple Silicon Metal (9.4 MB binary). Your RAM stays yours."
+    }
+    if low.contains("vampire") || low.contains("garlic") || low.contains("sunlight") {
+        return "Compiles cleanly in direct sunlight (caps: []). Zero dark-magic runtime macros, zero garlic allergies."
+    }
+    if low.contains("sudo") || low.contains("rm -rf") {
+        return "Immutable safety floor engaged: destructive shell command blocked before execution. Nice try."
+    }
+    if low.contains("blood") || low.contains("pulse") || low.contains("donor") {
+        return "Blood Type O- (Universal Donor): freestanding zero-import wasm32-unknown-unknown, 1,572 native Blood v0.0.26 tests passing. Scroll to the Blood Pulse Lab to hear our 24kHz PCM heartbeat."
+    }
+    if low.contains("konami") || low.contains("easter") {
+        return "Easter egg unlocked: press Shift+B anywhere for Blood X-Ray mode, boop the needle-felted mascots below, or call check_pulse on POST /mcp."
+    }
     let model = if is_claude { "claude-opus-4-6" } else { "gpt-6.3-astra" }
     let eff = effort_label(effort)
     let sp = space_label(space)
@@ -372,8 +388,14 @@ pub fn hero_on(mut s: HeroState, move msg: HeroMsg, mut _cmds: web.Cmds<HeroMsg>
 }
 
 priv fn draw_scenario_pill(active: AppMode, target: AppMode, key: str, label: str, mut v: web.View<HeroMsg>) {
-    let cls = if active == target { "sim-pill is-active" } else { "sim-pill" }
-    v.button(key, label, .SetMode(target), class: cls)
+    let is_sel = active == target
+    let cls = if is_sel { "sim-pill is-active" } else { "sim-pill" }
+    v.el("button", key: key, class: cls, role: "tab") { v =>
+        v.attr("type", "button")
+        v.attr("aria-selected", if is_sel { "true" } else { "false" })
+        v.on_click(.SetMode(target))
+        v.text(label)
+    }
 }
 
 priv fn draw_bot_row(s: HeroState, b: BotId, key: str, status: str, mut v: web.View<HeroMsg>) {

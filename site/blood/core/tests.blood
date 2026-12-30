@@ -27,8 +27,12 @@ test "rendered landing page honors cook slop ban list and required blood-web isl
     // Live blood-web islands & declarative Tier 1 tap runtime
     assert html.contains("/bw/blood-boot.min.js")
     assert html.contains("/bw/blood-tap.min.js")
+    assert html.contains("/bw/blood-canvas2d.min.js")
+    assert html.contains("/bw/blood-audio.min.js")
     assert html.contains("data-bw-island=\"hero-workspace\"")
     assert html.contains("data-bw-island=\"agent-machine\"")
+    assert html.contains("data-bw-island=\"blood-lab\"")
+    assert html.contains("data-bw-island=\"mascot-boop\"")
     assert html.contains("data-bw-src=\"/bw/substrate-islands.wasm\"")
     // Strict Cook slop ban list: zero em dashes, zero purple gradients, zero uppercase transforms
     assert !html.contains("—")
@@ -115,6 +119,8 @@ test "ai-first docs render llms.txt, full migration guide, and zero slop violati
     assert mig_html.contains("Copy as Markdown")
     assert mig_html.contains("/docs/migration.md")
     assert mig_html.contains("receipts-v1.json")
+    assert mig_html.contains("data-bw-island=\"docs-pulse\"")
+    assert mig_html.contains("/bw/blood-boot.min.js")
     assert !mig_html.contains("—")
 }
 
@@ -153,7 +159,11 @@ test "blood mcp json-rpc serves initialize, tools, search, read_doc, and resourc
     let cli_res = handle_mcp_jsonrpc(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"read_doc","arguments":{"slug":"cli"}}}"#)
     assert cli_res.contains("--turbopuffer-search")
 
-    let res_read = handle_mcp_jsonrpc(r#"{"jsonrpc":"2.0","id":5,"method":"resources/read","params":{"uri":"substrate://docs/spaces.md"}}"#)
-    assert res_read.contains("Clean Switch Boundary")
+    let res_read = handle_mcp_jsonrpc(r#"{"jsonrpc":"2.0","id":5,"method":"resources/read","params":{"uri":"substrate://docs/migration.md"}}"#)
+    assert res_read.contains("mode=ro&immutable=1")
+
+    let pulse_res = handle_mcp_jsonrpc(r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"check_pulse","arguments":{}}}"#)
+    assert pulse_res.contains("Universal Donor")
+    assert pulse_res.contains("1572")
 }
 

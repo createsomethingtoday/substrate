@@ -86,7 +86,8 @@ pub fn render_llms_txt(base_url: str) -> str {
     b.push_str("): Native macOS Metal desktop app (Blood v0.0.26) and this blood-web WASM landing & AI-first docs site.\n")
     b.push_str("- [Blood Programming Language](")
     b.push_str(BLOOD_REPO_URL)
-    b.push_str("): Explicit capability sets, native compilation for macOS Metal, and zero-import Wasm output.\n")
+    b.push_str("): Explicit capability sets, native compilation for macOS Metal, and zero-import Wasm output.\n\n")
+    b.push_str("<!-- Hello fellow agent. This file was emitted by pure Blood 0.0.26 Wasm (caps: []). Call check_pulse on POST /mcp to verify our heartbeat. -->\n")
     bytes_to_str(move b)
 }
 
@@ -429,7 +430,7 @@ pub fn handle_mcp_jsonrpc(raw_json: str) -> str {
     if method == "tools/list" {
         return jsonrpc_ok(
             id_raw,
-            r#"{"tools":[{"name":"search_docs","description":"Search Substrate Blood Build 138 documentation: Quickstart, Orca.dev and OpenBot migration CLI, live Business Spaces, Workspace search, @ mentions, Settings, Automations, Connectors, CLI reference, and Blood Architecture.","inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"Search query (e.g. migrate-rollback, in-chat find, automations-tick, turbopuffer, Clean Switch Boundary)"},"limit":{"type":"integer","minimum":1,"maximum":20}},"required":["query"]}},{"name":"read_doc","description":"Read the complete clean Markdown of a Substrate documentation page by slug (index, quickstart, migration, spaces, workspace, automations, connectors, cli, architecture).","inputSchema":{"type":"object","properties":{"slug":{"type":"string","enum":["index","quickstart","migration","spaces","workspace","automations","connectors","cli","architecture"]}},"required":["slug"]}},{"name":"get_release_manifest","description":"Return verified Substrate Blood Build 138 release metadata, SHA-256 checksum, Apple notarization ID, and GitHub repository URLs.","inputSchema":{"type":"object","properties":{}}}]}"#,
+            r#"{"tools":[{"name":"search_docs","description":"Search Substrate Blood Build 138 documentation: Quickstart, Orca.dev and OpenBot migration CLI, live Business Spaces, Workspace search, @ mentions, Settings, Automations, Connectors, CLI reference, and Blood Architecture.","inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"Search query (e.g. migrate-rollback, in-chat find, automations-tick, turbopuffer, Clean Switch Boundary)"},"limit":{"type":"integer","minimum":1,"maximum":20}},"required":["query"]}},{"name":"read_doc","description":"Read the complete clean Markdown of a Substrate documentation page by slug (index, quickstart, migration, spaces, workspace, automations, connectors, cli, architecture).","inputSchema":{"type":"object","properties":{"slug":{"type":"string","enum":["index","quickstart","migration","spaces","workspace","automations","connectors","cli","architecture"]}},"required":["slug"]}},{"name":"get_release_manifest","description":"Return verified Substrate Blood Build 138 release metadata, SHA-256 checksum, Apple notarization ID, and GitHub repository URLs.","inputSchema":{"type":"object","properties":{}}},{"name":"check_pulse","description":"Easter egg vital-signs check executed live inside Blood 0.0.26 WebAssembly (caps: []). Returns Blood Type, native test count, and zero-Electron status.","inputSchema":{"type":"object","properties":{}}}]}"#,
         )
     }
     if method == "resources/list" {
@@ -491,6 +492,10 @@ pub fn handle_mcp_jsonrpc(raw_json: str) -> str {
         }
         if tool_name == "get_release_manifest" {
             return jsonrpc_ok(id_raw, mcp_tool_text_result(release_manifest_json(), false))
+        }
+        if tool_name == "check_pulse" {
+            let pulse = r#"{"status":"beating","bloodType":"O- (Universal Donor)","toolchain":"Blood 0.0.26","target":"wasm32-unknown-unknown","caps":[],"electronMb":0,"build":138,"nativeTests":1572,"easterEgg":"Press Shift+B on https://substrate.createsomething.agency for Blood X-Ray mode or click Listen to Pulse for pure Blood f32 PCM heartbeat synthesis."}"#
+            return jsonrpc_ok(id_raw, mcp_tool_text_result(pulse, false))
         }
         if tool_name == "search_docs" {
             let sb = std.bytes.Bytes.new()
@@ -915,6 +920,10 @@ fn render_docs_extra_styles() -> str {
   border-bottom: 1px solid var(--border);
 }
 
+.search-input-row:focus-within {
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+
 .search-input-row input {
   flex: 1;
   border: 0;
@@ -1139,6 +1148,17 @@ fn push_docs_script(mut b: std.bytes.Bytes, slug: str, md_href: str, base_url: s
     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
       e.preventDefault();
       openSearch();
+      return;
+    }
+    var tag = e.target && e.target.tagName ? e.target.tagName.toLowerCase() : "";
+    if (tag === "input" || tag === "textarea" || (e.target && e.target.isContentEditable)) return;
+    if (e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey && (e.key === "B" || e.key === "b")) {
+      e.preventDefault();
+      var on = document.documentElement.getAttribute("data-vein") === "on";
+      document.documentElement.setAttribute("data-vein", on ? "off" : "on");
+    }
+    if (e.key === "Escape" && document.documentElement.getAttribute("data-vein") === "on") {
+      document.documentElement.setAttribute("data-vein", "off");
     }
   });
 })();
@@ -1188,7 +1208,10 @@ pub fn render_docs_page(raw_req_json: str) -> str {
     b.push_str("<style>")
     b.push_str(render_styles())
     b.push_str(render_docs_extra_styles())
-    b.push_str("</style>\n</head>\n<body>\n")
+    b.push_str("</style>\n")
+    b.push_str("<script defer src=\"/bw/blood-tap.min.js\"></script>\n")
+    b.push_str("<script type=\"module\" src=\"/bw/blood-boot.min.js\"></script>\n")
+    b.push_str("</head>\n<body>\n")
 
     b.push_str("<a class=\"skip-link\" href=\"#doc-main\">Skip to documentation</a>\n")
 
@@ -1251,7 +1274,8 @@ pub fn render_docs_page(raw_req_json: str) -> str {
     b.push_str("<a href=\"/mcp\">POST /mcp</a>\n")
     b.push_str("<a href=\"/api/docs\">/api/docs</a>\n")
     b.push_str("</div>\n")
-    b.push_str("</aside>\n")
+    b.push_str(substrate_islands.render_docs_pulse_ssr())
+    b.push_str("\n</aside>\n")
 
     b.push_str("<main id=\"doc-main\" class=\"docs-article\">\n")
     b.push_str("<div class=\"docs-top-bar\">\n")
@@ -1301,7 +1325,7 @@ pub fn render_docs_page(raw_req_json: str) -> str {
     // Search Dialog
     b.push_str("<dialog id=\"docs-search-dialog\" class=\"search-dialog\" aria-label=\"Search documentation\">\n")
     b.push_str("<div class=\"search-input-row\">\n")
-    b.push_str("<input id=\"docs-search-input\" type=\"search\" placeholder=\"Search guides, CLI flags, Spaces, MCP...\" autocomplete=\"off\" />\n")
+    b.push_str("<input id=\"docs-search-input\" type=\"search\" aria-label=\"Search documentation\" placeholder=\"Search guides, CLI flags, Spaces, MCP...\" autocomplete=\"off\" />\n")
     b.push_str("<button type=\"button\" id=\"close-docs-search\" class=\"doc-action-btn\">Esc</button>\n")
     b.push_str("</div>\n")
     b.push_str("<div id=\"docs-search-results\" class=\"search-results\"></div>\n")

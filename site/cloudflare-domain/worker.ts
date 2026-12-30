@@ -341,7 +341,7 @@ export default {
               endpoint: `${CANONICAL}/mcp`,
               readOnly: true,
               renderedBy: 'Blood-0.0.26-Wasm',
-              tools: ['search_docs', 'read_doc', 'get_release_manifest'],
+              tools: ['search_docs', 'read_doc', 'get_release_manifest', 'check_pulse'],
               resources: index.docs.map((d) => d.resourceUri),
             },
             null,

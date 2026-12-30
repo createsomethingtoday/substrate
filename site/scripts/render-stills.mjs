@@ -98,6 +98,7 @@ class CdpClient {
     this.id = 0;
     this.pending = new Map();
     this.consoleErrors = [];
+    this.consoleWarnings = [];
     ws.addEventListener('message', (evt) => {
       const msg = JSON.parse(String(evt.data));
       if (msg.id && this.pending.has(msg.id)) {
@@ -107,6 +108,9 @@ class CdpClient {
         else res(msg.result);
       } else if (msg.method === 'Runtime.exceptionThrown') {
         this.consoleErrors.push(msg.params?.exceptionDetails?.text || 'Runtime exception');
+      } else if (msg.method === 'Runtime.consoleAPICalled' && msg.params?.type === 'warning') {
+        const txt = (msg.params?.args || []).map((a) => a.value ?? a.description ?? '').join(' ');
+        this.consoleWarnings.push(txt);
       } else if (msg.method === 'Log.entryAdded' && msg.params?.entry?.level === 'error') {
         this.consoleErrors.push(msg.params.entry.text || 'Log error');
       }
@@ -248,7 +252,7 @@ try {
   const desktopMetrics = await cdp.eval(`(() => {
     const h1 = document.querySelector('h1');
     const heroBtn = document.querySelector('.hero-actions .btn-primary');
-    const heroStage = document.querySelector('.hero-stage');
+    const heroStage = document.querySelector('.hero-island-wrap');
     const brokenImages = Array.from(document.images).filter(i => !i.complete || i.naturalWidth === 0).map(i => i.src);
     const fonts = Array.from(document.fonts).filter(f => f.status === 'loaded').map(f => f.family + ':' + f.weight);
     return {
@@ -277,38 +281,120 @@ try {
   })()`);
   await capturePng(cdp, 'S01-hero-1440x900.png');
 
-  // Interactive Blood WASM proof: click "Automations" inside Hero WASM island + "Switch Space" inside Agent Machine!
+  // Interactive Blood WASM proof across ALL 4 landing islands + Shift+B Blood X-Ray mode!
   const wasmInteractive = await cdp.eval(`(async () => {
+    // Hero composer Easter egg FIRST while still on Live workspace tab: type "vampire" + Send
+    const composer = document.querySelector('.sim-input');
+    const sendBtn = document.querySelector('.sim-send-btn');
+    let heroEasterEggTriggered = false;
+    if (composer && sendBtn) {
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+      setter.call(composer, 'vampire');
+      composer.dispatchEvent(new Event('input', { bubbles: true }));
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+      sendBtn.click();
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+      heroEasterEggTriggered = document.body.innerText.includes('direct sunlight');
+    }
+
     const autoBtn = Array.from(document.querySelectorAll('.sim-pill')).find(b => b.textContent.trim() === 'Automations');
     if (autoBtn) autoBtn.click();
     const switchBtn = Array.from(document.querySelectorAll('#machine button')).find(b => b.textContent.trim() === 'Switch Space');
     if (switchBtn) switchBtn.click();
     const tapTab = document.querySelector('[data-bw-tap="tab"][data-bw-panel="command-palette"]');
     if (tapTab) tapTab.click();
+
+    // Island 3: blood-lab BWC2 canvas pixel check on fresh load (BEFORE clicks) + 350ms live animation check!
+    const sampleEcg = () => {
+      const c = document.querySelector('canvas.ecg-canvas');
+      let crimson = 0, nonBg = 0, checksum = 0;
+      if (c) {
+        const ctx = c.getContext('2d');
+        const img = ctx ? ctx.getImageData(0, 0, c.width, c.height).data : null;
+        if (img) {
+          for (let i = 0; i < img.length; i += 4) {
+            const r = img[i], g = img[i + 1], b = img[i + 2], a = img[i + 3];
+            if (a > 0 && (r !== 11 || g !== 13 || b !== 18)) {
+              nonBg++;
+              checksum = (checksum + r * 3 + g * 5 + b * 7 + (i & 255)) % 2147483647;
+            }
+            if (r > 180 && g < 140 && b > 60) crimson++;
+          }
+        }
+      }
+      return { size: c ? c.width + 'x' + c.height : 'missing', crimson, nonBg, checksum };
+    };
+    const ecgBefore = sampleEcg();
+    await new Promise(r => setTimeout(r, 380));
+    const ecgAfter = sampleEcg();
+    const breachBtn = Array.from(document.querySelectorAll('.lab-breach-btn')).find(b => b.textContent.includes('.Net'));
+    if (breachBtn) breachBtn.click();
+    const pulseBtn = document.querySelector('.lab-btn-crimson');
+    if (pulseBtn) pulseBtn.click();
+
+    // Island 4: mascot-boop click (plays BWAU felt boop chime + highlights Canon card)
+    const mascotBtn = document.querySelector('.mascot-peek-btn');
+    if (mascotBtn) mascotBtn.click();
+
     await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
     return {
       heroSwitchedToAutomations: document.body.innerText.includes('Visual Automation Schedule Picker'),
+      heroEasterEggTriggered,
       machineBlockedSwitch: document.body.innerText.includes('Switch blocked safely'),
       heroPatchesText: document.querySelector('.sim-wasm-pill')?.textContent || '',
       tapPanelVisible: !document.querySelector('[data-bw-panel-id="command-palette"]')?.hidden,
+      ecgCanvasSize: ecgBefore.size,
+      ecgCrimsonPixels: ecgBefore.crimson,
+      ecgTotalNonBgPixels: ecgBefore.nonBg,
+      ecgAnimatedLive: ecgBefore.checksum !== 0 && ecgAfter.checksum !== ecgBefore.checksum,
+      labRefusalCount: document.querySelector('.lab-refusal-pill')?.textContent || '',
+      labVerdictText: document.querySelector('.lab-verdict strong')?.textContent || '',
+      mascotQuipText: document.querySelector('.mascot-quip-text')?.textContent || '',
+      mascotActiveBot: document.querySelector('.mascot-boop-bar')?.getAttribute('data-active-bot') || '',
     };
   })()`);
 
-  // S02: Teammates + Blood Agent Machine
+  // S02: Needle-felted Mascot Boop Strip + Teammates + Blood Agent Machine
   await cdp.eval(`(() => {
-    const sec = document.getElementById('machine');
+    const sec = document.getElementById('teammates');
     if (sec) sec.scrollIntoView({ behavior: 'instant', block: 'start' });
   })()`);
   await waitPageReady(cdp);
-  await capturePng(cdp, 'S02-machine-1440x900.png');
+  await capturePng(cdp, 'S02-mascot-teammates-1440x900.png');
 
-  // S03: Compare + Verification Receipt + GitHub Stack
+  // S03: Blood Pulse & Capability Lab (BWC2 ECG + BWAU PCM + caps: [] fence)
   await cdp.eval(`(() => {
-    const sec = document.getElementById('verify');
+    const sec = document.getElementById('blood-lab');
     if (sec) sec.scrollIntoView({ behavior: 'instant', block: 'start' });
   })()`);
   await waitPageReady(cdp);
-  await capturePng(cdp, 'S03-verify-github-1440x900.png');
+  await capturePng(cdp, 'S03-blood-lab-1440x900.png');
+
+  // S04: Blood X-Ray Mode on Blood Lab (Shift+B / #xray-toggle)
+  const xrayState = await cdp.eval(`(async () => {
+    const sec = document.getElementById('blood-lab');
+    if (sec) sec.scrollIntoView({ behavior: 'instant', block: 'start' });
+    const btn = document.getElementById('xray-toggle');
+    if (btn) btn.click();
+    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+    return {
+      dataXray: document.documentElement.getAttribute('data-xray'),
+      ariaPressed: btn ? btn.getAttribute('aria-pressed') : null,
+    };
+  })()`);
+  await waitPageReady(cdp);
+  await capturePng(cdp, 'S04-xray-1440x900.png');
+
+  // S07: Light Mode Blood Lab (verifies WCAG AA Light Mode crimson tokens)
+  await cdp.eval(`(async () => {
+    document.getElementById('xray-toggle')?.click();
+    document.querySelector('.theme-btn[data-bw-value="light"]')?.click();
+    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+  })()`);
+  await waitPageReady(cdp);
+  await capturePng(cdp, 'S07-light-blood-lab-1440x900.png');
+  // Reset back to Dark theme before full-page & mobile captures
+  await cdp.eval(`document.querySelector('.theme-btn[data-bw-value="dark"]')?.click()`);
 
   // S05: Full-page scroll capture at 1x scale from fresh top navigation (keeps sticky header cleanly at y=0)
   await cdp.send('Emulation.setDeviceMetricsOverride', {
@@ -319,9 +405,10 @@ try {
   });
   await cdp.send('Page.navigate', { url: `${baseUrl}/` });
   await waitPageReady(cdp);
+  await new Promise((r) => setTimeout(r, 700));
   await capturePng(cdp, 'S05-fullpage-1440.png', { captureBeyondViewport: true });
 
-  // S04: Mobile 390x844
+  // S06: Mobile 390x844
   await cdp.send('Emulation.setDeviceMetricsOverride', {
     width: 390,
     height: 844,
@@ -330,13 +417,14 @@ try {
   });
   await cdp.send('Page.navigate', { url: `${baseUrl}/` });
   await waitPageReady(cdp);
+  await new Promise((r) => setTimeout(r, 700));
   const mobileMetrics = await cdp.eval(`(() => ({
     innerWidth: window.innerWidth,
     scrollWidth: document.documentElement.scrollWidth,
     scrollHeight: document.documentElement.scrollHeight,
     overflowPx: Math.max(0, document.documentElement.scrollWidth - window.innerWidth),
   }))()`);
-  await capturePng(cdp, 'S04-mobile-390x844.png');
+  await capturePng(cdp, 'S06-mobile-390x844.png');
 
   const finalStats = await (await fetch(`${baseUrl}/api/stats`)).json();
 
@@ -347,8 +435,10 @@ try {
     desktopMetrics,
     wasmHydration,
     wasmInteractive,
+    xrayState,
     mobileMetrics,
     consoleErrors: cdp.consoleErrors,
+    consoleWarnings: cdp.consoleWarnings,
     finalStats,
   };
   writeFileSync(resolve(outDir, 'metrics.json'), JSON.stringify(report, null, 2));

@@ -36,7 +36,7 @@ Every guide is served in both HTML and clean Markdown, plus a read-only JSON-RPC
 - **Full Markdown Corpus:** `GET https://substrate.createsomething.agency/llms-full.txt`
 - **Per-Page Markdown:** `GET https://substrate.createsomething.agency/docs/<slug>.md` (or send `Accept: text/markdown` to any `/docs/<slug>` URL)
 - **JSON Catalog & Search:** `GET /api/docs` and `GET /api/docs/search?q=migration`
-- **Read-Only MCP Server:** `POST https://substrate.createsomething.agency/mcp` (tools: `search_docs`, `read_doc`, `get_release_manifest`; resources: `substrate://docs/<slug>.md`)
+- **Read-Only MCP Server:** `POST https://substrate.createsomething.agency/mcp` (tools: `search_docs`, `read_doc`, `get_release_manifest`, `check_pulse`; resources: `substrate://docs/<slug>.md`)
 
 ## Documentation Map
 
@@ -65,8 +65,8 @@ curl -s -X POST https://substrate.createsomething.agency/mcp \
 <div class="doc-grid">
   <a class="doc-card" href="/llms.txt"><h3>/llms.txt</h3><p>Concise machine index listing every guide, canonical Markdown URL, and endpoint.</p></a>
   <a class="doc-card" href="/llms-full.txt"><h3>/llms-full.txt</h3><p>Complete plain-Markdown documentation corpus in a single context-friendly fetch.</p></a>
-  <a class="doc-card" href="/docs/migration.md"><h3>/docs/*.md</h3><p>Raw Markdown per guide, also served on <code class="inline-code">Accept: text/markdown</code>.</p></a>
-  <a class="doc-card" href="/mcp"><h3>POST /mcp</h3><p>Read-only JSON-RPC 2.0 MCP server exposing <code class="inline-code">search_docs</code>, <code class="inline-code">read_doc</code>, and Build 138 receipts.</p></a>
+  <a class="doc-card" href="/docs/migration.md"><h3>/docs/*.md</h3><p>Raw Markdown per guide, also served on <code class="inline-code" style="white-space:nowrap">Accept: text/markdown</code>.</p></a>
+  <a class="doc-card" href="/mcp"><h3>POST /mcp</h3><p>Read-only JSON-RPC 2.0 MCP server exposing <code class="inline-code">search_docs</code>, <code class="inline-code">read_doc</code>, and <code class="inline-code">check_pulse</code>.</p></a>
 </div>
 
 <h2 id="guides">Documentation map</h2>
@@ -202,7 +202,7 @@ SUBSTRATE_BUNDLE_PREFLIGHT=1 "$EXE"
         title: "Migrating from Orca.dev & OpenBot",
         nav_label: "Migration Guide",
         section: "Operator guides",
-        summary: "Local-first, read-only, reversible migration pipeline (Desktop Migration Studio with multi-profile GUI parity + native CLI) shipped through Build 137 to import bots, SOUL.md personas, SKILL.md packs, memory rules, paused automations, and sanitized connectors from Orca.dev and CopilotKit/OpenBot.",
+        summary: "Local-first, read-only, reversible migration pipeline (Desktop Migration Studio with multi-profile GUI parity + native CLI) shipped through Build 138 to import bots, SOUL.md personas, SKILL.md packs, memory rules, paused automations, and sanitized connectors from Orca.dev and CopilotKit/OpenBot.",
         updated: "2026-12-29",
         keywords: "migration orca orca.dev openbot migrate-scan migrate-preview migrate-apply migrate-rollback half dozen space clean switch boundary openbot.db json export sha256 receipt",
         markdown: r#"# Migrating from Orca.dev & OpenBot to Substrate Blood

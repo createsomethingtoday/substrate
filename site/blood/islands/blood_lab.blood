@@ -1,0 +1,534 @@
+/// Island 3: Live Blood Pulse & Capability Lab (`blood-lab`).
+/// Draws a real arterial ECG oscilloscope via `web.Canvas2d` (BWC2 v1 binary opcodes)
+/// and synthesizes real 24kHz f32 PCM heartbeat & chime audio via `web.AudioBuf` (BWAU v1)
+/// inside a pure `caps: []` freestanding wasm32-unknown-unknown module.
+namespace substrate_islands
+
+@derive(Copy, Eq, Show, Default, web.Wire)
+pub enum BloodType {
+    @std.Default(default)
+    ONeg
+    APos
+    BPos
+    ABNeg
+}
+
+@derive(Copy, Eq, Show, Default, web.Wire)
+pub enum BreachAttempt {
+    @std.Default(default)
+    None
+    NetSocket
+    FsPasswd
+    EnvSecret
+    ElectronBloat
+}
+
+@derive(Copy, Eq, Show, Default, web.Wire)
+pub struct LabState {
+    pub blood_type: BloodType = .ONeg
+    pub phase: u32 = 0u32
+    pub bpm: u32 = 64u32
+    pub audio_on: bool = false
+    pub pcm_loaded: bool = false
+    pub beats_played: u32 = 0u32
+    pub breach: BreachAttempt = .None
+    pub refusals: u32 = 0u32
+    pub bwc2_frames: u32 = 0u32
+    pub running: bool = true
+}
+
+@derive(Copy, Eq, Show)
+pub enum LabMsg {
+    SetBloodType(BloodType)
+    Tick
+    PlayPulse
+    TogglePause
+    TryBreach(BreachAttempt)
+}
+
+pub fn lab_init(move _p: web.Empty) -> LabState {
+    LabState {
+        blood_type: .ONeg,
+        phase: 0u32,
+        bpm: 64u32,
+        audio_on: false,
+        pcm_loaded: false,
+        beats_played: 0u32,
+        breach: .None,
+        refusals: 0u32,
+        bwc2_frames: 1u32,
+        running: true,
+    }
+}
+
+priv fn blood_type_bpm(bt: BloodType) -> u32 {
+    match bt {
+        .ONeg => 64u32,
+        .APos => 72u32,
+        .BPos => 82u32,
+        .ABNeg => 58u32,
+    }
+}
+
+priv fn blood_type_step(bt: BloodType) -> u32 {
+    match bt {
+        .ONeg => 3u32,
+        .APos => 4u32,
+        .BPos => 5u32,
+        .ABNeg => 2u32,
+    }
+}
+
+priv fn blood_type_pitch(bt: BloodType) -> f32 {
+    match bt {
+        .ONeg => 1.0,
+        .APos => 1.12,
+        .BPos => 1.25,
+        .ABNeg => 0.92,
+    }
+}
+
+priv fn blood_type_heading_prefix(bt: BloodType) -> str {
+    match bt {
+        .ONeg => "O- · Universal Donor",
+        .APos => "A+ · Native Metal",
+        .BPos => "B+ · BWOP v4",
+        .ABNeg => "AB- · Read-Only Migration",
+    }
+}
+
+priv fn blood_type_heading_code(bt: BloodType) -> str {
+    match bt {
+        .ONeg => "caps: []",
+        .APos => "0 MB Electron",
+        .BPos => "0 comment nodes",
+        .ABNeg => "mode=ro",
+    }
+}
+
+priv fn blood_type_note(bt: BloodType) -> str {
+    match bt {
+        .ONeg => "Compiles to freestanding wasm32-unknown-unknown with zero host imports. Accepted cleanly by every browser and Cloudflare edge isolate.",
+        .APos => "9.4 MB native Apple Silicon binary on Blood v0.0.26 drawing straight to macOS Metal with zero Chromium helper processes.",
+        .BPos => "Hydrates server HTML in place with zero <!--b:N--> comment markers and streams single-decode binary opcodes straight to the DOM.",
+        .ABNeg => "Opens Orca.dev and OpenBot databases strictly read-only (mode=ro&immutable=1), strips all credentials, and emits SHA-256 rollback receipts.",
+    }
+}
+
+/// Fast pure-Blood polynomial sine approximation (no libm host import needed in wasm32).
+pub fn fast_sin(x: f32) -> f32 {
+    let pi: f32 = 3.14159265
+    let tau: f32 = 6.2831853
+    let a = x
+    while a > pi { a -= tau }
+    while a < -pi { a += tau }
+    let abs_a = if a < 0.0 { -a } else { a }
+    let y = (1.2732395 * a) - (0.40528473 * a * abs_a)
+    let abs_y = if y < 0.0 { -y } else { y }
+    0.225 * (y * abs_y - y) + y
+}
+
+/// Synthesizes a warm dual-thump "lub-dub" arterial heartbeat in pure Blood f32 PCM (24kHz mono).
+priv fn synth_heartbeat_pcm() -> Vec<f32> {
+    let sr: u32 = 24000u32
+    let total: u64 = 12000u64 // 0.50s
+    let samples = Vec.with_capacity<f32>(total)
+    let tau: f32 = 6.2831853
+    for i in 0u64..total {
+        let t = i.to_f32() / sr.to_f32()
+        let v: f32 = 0.0
+        // "Lub" thump at 0.00s..0.14s (64 Hz + 128 Hz harmonic)
+        if t < 0.14 {
+            let env = (1.0 - t / 0.14) * (1.0 - t / 0.14)
+            let attack = if t < 0.012 { t / 0.012 } else { 1.0 }
+            v += attack * env * 0.55 * (fast_sin(tau * 64.0 * t) + 0.35 * fast_sin(tau * 128.0 * t))
+        }
+        // "Dub" thump at 0.18s..0.34s (88 Hz + 176 Hz harmonic)
+        if t >= 0.18 && t < 0.34 {
+            let td = t - 0.18
+            let env = (1.0 - td / 0.16) * (1.0 - td / 0.16)
+            let attack = if td < 0.010 { td / 0.010 } else { 1.0 }
+            v += attack * env * 0.44 * (fast_sin(tau * 88.0 * td) + 0.3 * fast_sin(tau * 176.0 * td))
+        }
+        // Subtle crystalline Blood fifth chime tail at 0.20s..0.48s
+        if t >= 0.20 && t < 0.48 {
+            let tc = t - 0.20
+            let env = (1.0 - tc / 0.28) * (1.0 - tc / 0.28)
+            v += env * 0.07 * (fast_sin(tau * 528.0 * tc) + 0.5 * fast_sin(tau * 792.0 * tc))
+        }
+        samples.push(v)
+    }
+    samples
+}
+
+/// Synthesizes a crisp mechanical capability-refusal click in pure Blood f32 PCM (24kHz mono).
+priv fn synth_refusal_pcm() -> Vec<f32> {
+    let sr: u32 = 24000u32
+    let total: u64 = 2880u64 // 0.12s
+    let samples = Vec.with_capacity<f32>(total)
+    let tau: f32 = 6.2831853
+    for i in 0u64..total {
+        let t = i.to_f32() / sr.to_f32()
+        let env = (1.0 - t / 0.12) * (1.0 - t / 0.12) * (1.0 - t / 0.12)
+        let v = env * 0.34 * (fast_sin(tau * 310.0 * t) + 0.55 * fast_sin(tau * 465.0 * t))
+        samples.push(v)
+    }
+    samples
+}
+
+/// Evaluates an arterial P-QRS-T ECG deflection in [-1.0, 1.25] for normalized cycle u in [0, 1).
+priv fn ecg_sample(u: f32, amp: f32, t_gain: f32) -> f32 {
+    // P wave around 0.14
+    if u >= 0.09 && u <= 0.19 {
+        let d = (u - 0.14) / 0.05
+        return 0.16 * (1.0 - d * d)
+    }
+    // Q dip around 0.24
+    if u >= 0.22 && u <= 0.26 {
+        let d = (u - 0.24) / 0.02
+        return -0.18 * (1.0 - d * d)
+    }
+    // Sharp R spike around 0.29
+    if u >= 0.26 && u <= 0.32 {
+        let d = (u - 0.29) / 0.03
+        return amp * (1.0 - d * d)
+    }
+    // S dip around 0.35
+    if u >= 0.32 && u <= 0.38 {
+        let d = (u - 0.35) / 0.03
+        return -0.34 * (1.0 - d * d)
+    }
+    // T recovery hump around 0.56
+    if u >= 0.46 && u <= 0.66 {
+        let d = (u - 0.56) / 0.10
+        return t_gain * (1.0 - d * d)
+    }
+    0.0
+}
+
+priv fn build_ecg_canvas(s: LabState) -> Vec<u8> {
+    let w: f32 = 540.0
+    let h: f32 = 164.0
+    let mid: f32 = 96.0
+    let c = web.Canvas2d.new()
+    c.size(w, h, 2.0)
+
+    // Deep obsidian oscilloscope surface
+    c.fill_rgba(11u8, 13u8, 18u8, 1.0)
+    c.fill_rect(0.0, 0.0, w, h)
+
+    // Subtle surgical millimeter grid
+    c.stroke_rgba(255u8, 255u8, 255u8, 0.05)
+    c.line_width(1.0)
+    let gx: f32 = 0.0
+    while gx <= w {
+        c.begin_path()
+        c.move_to(gx, 0.0)
+        c.line_to(gx, h)
+        c.stroke()
+        gx += 27.0
+    }
+    let gy: f32 = 0.0
+    while gy <= h {
+        c.begin_path()
+        c.move_to(0.0, gy)
+        c.line_to(w, gy)
+        c.stroke()
+        gy += 27.0
+    }
+
+    // Center baseline
+    c.stroke_rgba(225u8, 29u8, 72u8, 0.20)
+    c.line_width(1.0)
+    c.begin_path()
+    c.move_to(0.0, mid)
+    c.line_to(w, mid)
+    c.stroke()
+
+    let cycles: f32 = match s.blood_type {
+        .ONeg => 2.2,
+        .APos => 2.6,
+        .BPos => 3.0,
+        .ABNeg => 1.9,
+    }
+    let amp: f32 = match s.blood_type {
+        .ONeg => 1.05,
+        .APos => 1.15,
+        .BPos => 1.22,
+        .ABNeg => 0.94,
+    }
+    let t_gain: f32 = match s.blood_type {
+        .ONeg => 0.28,
+        .APos => 0.33,
+        .BPos => 0.22,
+        .ABNeg => 0.36,
+    }
+    let phase_shift = (s.phase % 200u32).to_f32() * 0.015
+
+    // Soft crimson under-glow trace
+    c.stroke_rgba(225u8, 29u8, 72u8, 0.30)
+    c.line_width(5.0)
+    c.line_join(1u8)
+    c.begin_path()
+    for step in 0u32..181u32 {
+        let fx = step.to_f32() * 3.0
+        let raw_u = (fx / w) * cycles + phase_shift
+        let frac = raw_u - raw_u.to_i32().to_f32()
+        let u = if frac < 0.0 { frac + 1.0 } else { frac }
+        let fy = mid - ecg_sample(u, amp, t_gain) * 58.0
+        if step == 0u32 { c.move_to(fx, fy) } else { c.line_to(fx, fy) }
+    }
+    c.stroke()
+
+    // Razor-sharp arterial primary trace
+    c.stroke_rgba(251u8, 113u8, 133u8, 0.96)
+    c.line_width(2.0)
+    c.line_join(1u8)
+    c.begin_path()
+    let last_x: f32 = 0.0
+    let last_y: f32 = mid
+    for step in 0u32..181u32 {
+        let fx = step.to_f32() * 3.0
+        let raw_u = (fx / w) * cycles + phase_shift
+        let frac = raw_u - raw_u.to_i32().to_f32()
+        let u = if frac < 0.0 { frac + 1.0 } else { frac }
+        let fy = mid - ecg_sample(u, amp, t_gain) * 58.0
+        if step == 0u32 { c.move_to(fx, fy) } else { c.line_to(fx, fy) }
+        if step == 168u32 {
+            last_x = fx
+            last_y = fy
+        }
+    }
+    c.stroke()
+
+    // Glowing sweep dot
+    c.fill_rgba(244u8, 63u8, 94u8, 0.35)
+    c.begin_path()
+    c.arc(last_x, last_y, 8.0, 0.0, 6.2831853, false)
+    c.fill()
+    c.fill_rgba(255u8, 241u8, 242u8, 1.0)
+    c.begin_path()
+    c.arc(last_x, last_y, 3.2, 0.0, 6.2831853, false)
+    c.fill()
+
+    // HUD labels drawn directly in BWC2 (right-aligned telemetry never clips)
+    c.font("11px OpenMono, ui-monospace, monospace")
+    c.text_align(0u8)
+    c.fill_rgba(251u8, 113u8, 133u8, 0.95)
+    c.fill_text("BWC2 v1 · BLOOD 0.0.26 CANVAS", 12.0, 20.0)
+    c.text_align(2u8)
+    c.fill_rgba(226u8, 232u8, 240u8, 0.92)
+    c.fill_text("${s.bpm} BPM · FRAME #${s.bwc2_frames}", w - 12.0, 20.0)
+    c.text_align(0u8)
+    c.to_vec()
+}
+
+priv fn emit_audio_pulse(mut s: LabState, is_refusal: bool, mut cmds: web.Cmds<LabMsg>) {
+    let a = web.AudioBuf.new()
+    a.unlock()
+    a.set_master_gain(0.85)
+    if !s.pcm_loaded {
+        let hb = synth_heartbeat_pcm()
+        let rf = synth_refusal_pcm()
+        a.load_pcm_f32(1u32, 24000u32, 1u16, hb)
+        a.load_pcm_f32(2u32, 24000u32, 1u16, rf)
+        s.pcm_loaded = true
+    }
+    if is_refusal {
+        a.play(2u32, 20u32, 0.8, 1.0, 0.0, false, 0.0)
+    } else {
+        a.play(1u32, 10u32, 0.9, blood_type_pitch(s.blood_type), 0.0, false, 0.0)
+        s.beats_played += 1u32
+    }
+    cmds.audio(move a.to_vec())
+}
+
+pub fn lab_mount(mut s: LabState, env: web.Env, mut cmds: web.Cmds<LabMsg>) {
+    if env.motion == .Reduced {
+        s.running = false
+    }
+    s.bwc2_frames += 1u32
+    cmds.canvas2d("canvas.ecg-canvas", build_ecg_canvas(s))
+}
+
+pub fn lab_on(mut s: LabState, move msg: LabMsg, mut cmds: web.Cmds<LabMsg>) {
+    match msg {
+        .SetBloodType(bt) => {
+            s.blood_type = bt
+            s.bpm = blood_type_bpm(bt)
+            s.phase += 7u32
+            s.bwc2_frames += 1u32
+            cmds.canvas2d("canvas.ecg-canvas", build_ecg_canvas(s))
+            if s.audio_on {
+                emit_audio_pulse(mut s, false, mut cmds)
+            }
+        },
+        .Tick => {
+            if s.running {
+                s.phase += blood_type_step(s.blood_type)
+                s.bwc2_frames += 1u32
+                cmds.canvas2d("canvas.ecg-canvas", build_ecg_canvas(s))
+            }
+        },
+        .PlayPulse => {
+            s.audio_on = true
+            s.phase += 9u32
+            s.bwc2_frames += 1u32
+            cmds.canvas2d("canvas.ecg-canvas", build_ecg_canvas(s))
+            emit_audio_pulse(mut s, false, mut cmds)
+        },
+        .TogglePause => {
+            s.running = !s.running
+            cmds.canvas2d("canvas.ecg-canvas", build_ecg_canvas(s))
+        },
+        .TryBreach(b) => {
+            s.breach = b
+            s.refusals += 1u32
+            s.phase += 5u32
+            s.bwc2_frames += 1u32
+            cmds.canvas2d("canvas.ecg-canvas", build_ecg_canvas(s))
+            emit_audio_pulse(mut s, true, mut cmds)
+        },
+    }
+}
+
+priv fn breach_verdict(b: BreachAttempt) -> (str, str) {
+    match b {
+        .None => (
+            "Sandbox quiet · caps: [] intact",
+            "Click any forbidden capability above to watch Blood refuse it before a single syscall or host import exists.",
+        ),
+        .NetSocket => (
+            "[check] refused: missing capability .Net",
+            "This wasm32 module declares caps: []. There is no socket import in the binary to hijack.",
+        ),
+        .FsPasswd => (
+            "[check] refused: missing capability .Fs",
+            "Zero filesystem host imports exist in substrate-islands.wasm. Even the migration importer opens sources strictly read-only.",
+        ),
+        .EnvSecret => (
+            "[check] refused: missing capability .Env",
+            "No ambient environment variables can leak into Blood islands or model tool arguments. Secrets stay in macOS Keychain.",
+        ),
+        .ElectronBloat => (
+            "[check] refused: 240 MB Chromium helper rejected",
+            "Substrate compiles straight to a 9.4 MB native macOS Metal binary on Blood v0.0.26. Your RAM stays yours.",
+        ),
+    }
+}
+
+pub fn lab_draw(s: LabState, mut v: web.View<LabMsg>) {
+    if s.running {
+        let tick_key = "ecg-tick-${s.bwc2_frames}"
+        v.after(tick_key, std.time.Duration { ns: 140_000_000i64 }, .Tick)
+    }
+    let (verdict_head, verdict_body) = breach_verdict(s.breach)
+
+    v.div(class: "blood-lab-grid") { v =>
+        // Left: Live Arterial ECG Canvas + Blood PCM Synth
+        v.div(class: "lab-card lab-card-pulse") { v =>
+            v.div(class: "lab-top") { v =>
+                v.div { v =>
+                    v.span(class: "lab-tag") { v => v.text("Pure Blood 0.0.26 · BWC2 Canvas + BWAU f32 PCM") }
+                    v.h3(class: "lab-heading") { v =>
+                        let heading_txt = "${blood_type_heading_prefix(s.blood_type)} "
+                        v.text(heading_txt)
+                        v.code(class: "lab-head-code") { v => v.text(blood_type_heading_code(s.blood_type)) }
+                    }
+                }
+                v.span(class: "lab-bpm-pill") { v => v.text("${s.bpm} BPM") }
+            }
+
+            v.div(class: "ecg-frame") { v =>
+                v.el("canvas", class: "ecg-canvas") { v =>
+                    v.attr("role", "img")
+                    v.attr("width", "540")
+                    v.attr("height", "164")
+                    v.attr("aria-label", "Live arterial ECG oscilloscope rendered directly by Blood 0.0.26 Canvas2d")
+                }
+            }
+
+            v.div(class: "lab-pills") { v =>
+                draw_blood_pill(s.blood_type, .ONeg, "bt-on", "O- · caps", mut v)
+                draw_blood_pill(s.blood_type, .APos, "bt-ap", "A+ · Metal", mut v)
+                draw_blood_pill(s.blood_type, .BPos, "bt-bp", "B+ · BWOP", mut v)
+                draw_blood_pill(s.blood_type, .ABNeg, "bt-ab", "AB- · ro", mut v)
+            }
+
+            v.p(class: "lab-note") { v => v.text(blood_type_note(s.blood_type)) }
+
+            v.div(class: "lab-actions") { v =>
+                let pulse_lbl = if s.beats_played > 0u32 { "Play Blood Pulse PCM (${s.beats_played})" } else { "Listen to Pulse (Blood PCM)" }
+                v.button("play-pcm", pulse_lbl, .PlayPulse, class: "lab-btn-crimson")
+                v.el("button", key: "pause-ecg", class: "lab-btn-ghost") { v =>
+                    v.attr("type", "button")
+                    v.aria(.Pressed(!s.running))
+                    v.on_click(.TogglePause)
+                    v.text(if s.running { "Freeze trace" } else { "Resume trace" })
+                }
+            }
+        }
+
+        // Right: Interactive caps: [] Capability Fence + X-Ray Hint
+        v.div(class: "lab-card lab-card-fence") { v =>
+            v.div(class: "lab-top") { v =>
+                v.div { v =>
+                    v.span(class: "lab-tag") { v => v.text("Compile-time capability fence · Zero host imports") }
+                    v.h3(class: "lab-heading") { v =>
+                        v.text("Try to break ")
+                        v.code(class: "lab-head-code") { v => v.text("caps: []") }
+                    }
+                }
+                v.span(class: "lab-refusal-pill") { v => v.text("${s.refusals} refused") }
+            }
+
+            v.p(class: "lab-note") { v =>
+                v.text("Most web apps rely on trust and runtime pray-checks. Blood enforces capabilities in the type system: a ")
+                v.code(class: "inline-code") { v => v.text("caps: []") }
+                v.text(" package literally cannot import network, disk, or env syscalls.")
+            }
+
+            v.div(class: "lab-breach-grid") { v =>
+                v.button("br-net", "Open .Net socket", .TryBreach(.NetSocket), class: if s.breach == .NetSocket { "lab-breach-btn is-hit" } else { "lab-breach-btn" })
+                v.button("br-fs", "Read .Fs /etc/passwd", .TryBreach(.FsPasswd), class: if s.breach == .FsPasswd { "lab-breach-btn is-hit" } else { "lab-breach-btn" })
+                v.button("br-env", "Dump .Env secrets", .TryBreach(.EnvSecret), class: if s.breach == .EnvSecret { "lab-breach-btn is-hit" } else { "lab-breach-btn" })
+                v.button("br-el", "Boot Electron (240 MB)", .TryBreach(.ElectronBloat), class: if s.breach == .ElectronBloat { "lab-breach-btn is-hit" } else { "lab-breach-btn" })
+            }
+
+            let box_cls = if s.breach == .None { "lab-verdict" } else { "lab-verdict is-refused" }
+            v.div(class: box_cls) { v =>
+                v.aria(.Live(.Polite))
+                v.attr("aria-atomic", "true")
+                v.el("strong") { v => v.text(verdict_head) }
+                v.p { v => v.text(verdict_body) }
+            }
+
+            v.div(class: "lab-xray-tip") { v =>
+                v.span { v => v.text("Easter egg: press or tap ") }
+                v.el("button", class: "xray-inline-btn") { v =>
+                    v.attr("type", "button")
+                    v.attr("data-xray-trigger", "1")
+                    v.text("Shift+B")
+                }
+                v.span { v => v.text(" anywhere to toggle ") }
+                v.el("strong") { v => v.text("Blood X-Ray mode") }
+                v.span { v => v.text(" and see every live wasm32 island artery.") }
+            }
+        }
+    }
+}
+
+priv fn draw_blood_pill(current: BloodType, target: BloodType, key: str, label: str, mut v: web.View<LabMsg>) {
+    let active = current == target
+    let cls = if active { "lab-pill is-active" } else { "lab-pill" }
+    v.el("button", key: key, class: cls) { v =>
+        v.attr("type", "button")
+        v.aria(.Pressed(active))
+        v.on_click(.SetBloodType(target))
+        v.text(label)
+    }
+}
+
+pub fn blood_lab_part() -> web.Part<LabState, LabMsg, web.Empty> {
+    web.Part.from("blood-lab", lab_init, lab_draw, lab_on).on_mount(lab_mount)
+}

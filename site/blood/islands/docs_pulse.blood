@@ -1,0 +1,94 @@
+/// Island 5: AI-First Docs Sidebar Vital Sign & Easter Egg (`docs-pulse`).
+/// Hydrates on every `/docs/*` page via `substrate-islands.wasm` to let readers and
+/// engineers ping the live Blood 0.0.26 Wasm runtime directly from documentation.
+namespace substrate_islands
+
+@derive(Copy, Eq, Show, Default, web.Wire)
+pub struct DocsPulseState {
+    pub pings: u32 = 0u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum DocsPulseMsg {
+    Ping
+}
+
+pub fn docs_pulse_init(move _p: web.Empty) -> DocsPulseState {
+    DocsPulseState {
+        pings: 0u32,
+    }
+}
+
+pub fn docs_pulse_on(mut s: DocsPulseState, move msg: DocsPulseMsg, mut _cmds: web.Cmds<DocsPulseMsg>) {
+    match msg {
+        .Ping => {
+            s.pings += 1u32
+        },
+    }
+}
+
+priv fn draw_docs_fact(n: u32, mut v: web.View<DocsPulseMsg>) {
+    if n == 0u32 {
+        v.text("Blood Type O- · ")
+        v.code(class: "docs-pulse-code") { v => v.text("caps: []") }
+        v.text(" · 0 host imports")
+        return
+    }
+    let slot = n % 5u32
+    if slot == 1u32 {
+        v.text("Pulse #${n}: Call ")
+        v.code(class: "docs-pulse-code") { v => v.text("check_pulse") }
+        v.text(" on ")
+        v.code(class: "docs-pulse-code") { v => v.text("POST /mcp") }
+        v.text(" for live vital signs.")
+    } else if slot == 2u32 {
+        v.text("Pulse #${n}: Zero ")
+        v.code(class: "docs-pulse-code") { v => v.text("<!--b:N-->") }
+        v.text(" hydration markers anywhere in this document.")
+    } else if slot == 3u32 {
+        v.text("Pulse #${n}: Send ")
+        v.code(class: "docs-pulse-code") { v => v.text("Accept: text/markdown") }
+        v.text(" to this URL to skip HTML completely.")
+    } else if slot == 4u32 {
+        v.text("Pulse #${n}: Build 138 passed 1,572/1,572 native Blood ")
+        v.code(class: "docs-pulse-code") { v => v.text("v0.0.26") }
+        v.text(" tests before signing.")
+    } else {
+        v.text("Pulse #${n}: 0 HTML parsers harmed. Every guide compiles to Markdown + HTML in pure Blood.")
+    }
+}
+
+pub fn docs_pulse_draw(s: DocsPulseState, mut v: web.View<DocsPulseMsg>) {
+    v.div(class: "docs-pulse-box") { v =>
+        v.div(class: "docs-pulse-head") { v =>
+            v.span(class: "docs-pulse-dot") { _ => }
+            v.el("strong") { v => v.text("Blood 0.0.26 Wasm") }
+            v.span(class: "docs-pulse-type") { v => v.text("O-") }
+        }
+        v.p(class: "docs-pulse-fact") { v =>
+            v.aria(.Live(.Polite))
+            v.attr("aria-atomic", "true")
+            draw_docs_fact(s.pings, mut v)
+        }
+        v.div(class: "docs-pulse-actions") { v =>
+            let ping_lbl = if s.pings == 0u32 { "Check live pulse" } else { "Check pulse (${s.pings})" }
+            v.button("dp-ping", ping_lbl, .Ping, class: "docs-pulse-btn docs-pulse-ping")
+            v.div(class: "docs-pulse-mode-row") { v =>
+                v.el("button", class: "docs-pulse-btn docs-pulse-mode") { v =>
+                    v.attr("type", "button")
+                    v.tap(.DocAttr { name: "data-vein", value: "on", remember: false })
+                    v.text("Vein view")
+                }
+                v.el("button", class: "docs-pulse-btn docs-pulse-mode") { v =>
+                    v.attr("type", "button")
+                    v.tap(.DocAttr { name: "data-vein", value: "off", remember: false })
+                    v.text("Calm")
+                }
+            }
+        }
+    }
+}
+
+pub fn docs_pulse_part() -> web.Part<DocsPulseState, DocsPulseMsg, web.Empty> {
+    web.Part.from("docs-pulse", docs_pulse_init, docs_pulse_draw, docs_pulse_on)
+}

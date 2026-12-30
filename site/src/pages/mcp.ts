@@ -23,7 +23,7 @@ export const GET: APIRoute = async () =>
         transport: 'streamable-http',
         endpoint: 'https://substrate.createsomething.agency/mcp',
         readOnly: true,
-        tools: ['search_docs', 'read_doc', 'get_release_manifest'],
+        tools: ['search_docs', 'read_doc', 'get_release_manifest', 'check_pulse'],
         resources: getDocsIndexFromBlood().docs.map((d) => d.resourceUri),
       },
       null,
@@ -98,6 +98,11 @@ export const POST: APIRoute = async ({ request }) => {
           description: 'Return verified Substrate Blood Build 138 release metadata, SHA-256 checksum, and Apple notarization ID.',
           inputSchema: { type: 'object', properties: {} },
         },
+        {
+          name: 'check_pulse',
+          description: 'Easter egg vital-signs check executed live inside Blood 0.0.26 WebAssembly (caps: []).',
+          inputSchema: { type: 'object', properties: {} },
+        },
       ],
     });
   }
@@ -129,6 +134,27 @@ export const POST: APIRoute = async ({ request }) => {
     if (name === 'get_release_manifest') {
       const m = getReleaseManifestFromBlood();
       return ok({ content: [{ type: 'text', text: JSON.stringify(m.ok ? m.result : m) }] });
+    }
+    if (name === 'check_pulse') {
+      return ok({
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({
+              status: 'beating',
+              bloodType: 'O- (Universal Donor)',
+              toolchain: 'Blood 0.0.26',
+              target: 'wasm32-unknown-unknown',
+              caps: [],
+              electronMb: 0,
+              build: 138,
+              nativeTests: 1572,
+              easterEgg:
+                'Press Shift+B on https://substrate.createsomething.agency for Blood X-Ray mode or click Listen to Pulse for pure Blood f32 PCM heartbeat synthesis.',
+            }),
+          },
+        ],
+      });
     }
     if (name === 'search_docs') {
       const res = searchDocsFromBlood(String(args.query || ''), Number(args.limit || 6));

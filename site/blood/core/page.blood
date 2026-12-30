@@ -96,6 +96,32 @@ fn push_telemetry_beacon(mut b: std.bytes.Bytes) {
     var el=e.target&&e.target.closest?e.target.closest("[data-track-event]"):null;
     if(el){send(el.getAttribute("data-track-event"),el.getAttribute("data-track-target")||"");}
   });
+  function setXray(next){
+    document.documentElement.setAttribute("data-xray",next?"on":"off");
+    if(xrBtn){xrBtn.setAttribute("aria-pressed",next?"true":"false");}
+    send("screen_select",next?"xray-on":"xray-off");
+  }
+  function toggleXray(){
+    var on=document.documentElement.getAttribute("data-xray")==="on";
+    setXray(!on);
+  }
+  var xrBtn=document.getElementById("xray-toggle");
+  if(xrBtn){xrBtn.addEventListener("click",toggleXray);}
+  document.addEventListener("click",function(e){
+    var trg=e.target&&e.target.closest?e.target.closest("[data-xray-trigger]"):null;
+    if(trg){toggleXray();}
+  });
+  document.addEventListener("keydown",function(e){
+    var tag=e.target&&e.target.tagName?e.target.tagName.toLowerCase():"";
+    if(tag==="input"||tag==="textarea"||e.target&&e.target.isContentEditable)return;
+    if(e.shiftKey&&!e.metaKey&&!e.ctrlKey&&!e.altKey&&(e.key==="B"||e.key==="b")){
+      e.preventDefault();
+      toggleXray();
+    }
+    if(e.key==="Escape"&&document.documentElement.getAttribute("data-xray")==="on"){
+      setXray(false);
+    }
+  });
 })();
 </script>"#)
 }
@@ -105,6 +131,8 @@ pub fn render_landing_page(raw_ctx_json: str) -> str {
     let screens = showcase_screens()
     let hero_island_html = substrate_islands.render_hero_ssr()
     let machine_island_html = substrate_islands.render_machine_ssr()
+    let lab_island_html = substrate_islands.render_lab_ssr()
+    let mascot_island_html = substrate_islands.render_mascot_ssr()
 
     let blood_stars_txt = format_count(ctx.blood_stars)
     let blood_forks_txt = format_count(ctx.blood_forks)
@@ -139,8 +167,11 @@ pub fn render_landing_page(raw_ctx_json: str) -> str {
     b.push_str("<style>")
     b.push_str(render_styles())
     b.push_str("</style>\n")
-    // anomalyco/blood-web Tier 1 (blood-tap) + Tier 2 (blood-boot) zero-user-JS runtimes
+    b.push_str("<script>(function(){try{var t=localStorage.getItem(\"bw:data-theme\");if(t===\"light\"||t===\"dark\")document.documentElement.setAttribute(\"data-theme\",t);}catch(_){}})();</script>\n")
+    // anomalyco/blood-web Tier 1 (blood-tap) + Tier 2 (blood-boot + BWC2 Canvas2d + BWAU Audio)
     b.push_str("<script defer src=\"/bw/blood-tap.min.js\"></script>\n")
+    b.push_str("<script type=\"module\" src=\"/bw/blood-canvas2d.min.js\"></script>\n")
+    b.push_str("<script type=\"module\" src=\"/bw/blood-audio.min.js\"></script>\n")
     b.push_str("<script type=\"module\" src=\"/bw/blood-boot.min.js\"></script>\n")
     b.push_str("</head>\n<body>\n")
 
@@ -158,13 +189,14 @@ pub fn render_landing_page(raw_ctx_json: str) -> str {
     b.push_str("<nav class=\"nav-links\" aria-label=\"Primary\">\n")
     b.push_str("<a href=\"#teammates\">Teammates</a>\n")
     b.push_str("<a href=\"#machine\">Agent machine</a>\n")
-    b.push_str("<a href=\"#screens\">Metal captures</a>\n")
+    b.push_str("<a href=\"#blood-lab\">Blood Lab</a>\n")
     b.push_str("<a href=\"#compare\">Compare</a>\n")
     b.push_str("<a href=\"#verify\">Verify</a>\n")
     b.push_str("<a href=\"/docs\">Docs</a>\n")
     b.push_str("</nav>\n")
 
     b.push_str("<div class=\"nav-actions\">\n")
+    b.push_str("<button type=\"button\" id=\"xray-toggle\" class=\"xray-btn\" aria-pressed=\"false\" title=\"Toggle Blood X-Ray mode (Shift+B)\"><span class=\"xray-dot\"></span><span>O-</span><span class=\"xray-key\">⇧B</span></button>\n")
     b.push_str("<div class=\"theme-toggle\" role=\"group\" aria-label=\"Color theme\">\n")
     b.push_str("<button type=\"button\" class=\"theme-btn\" data-bw-tap=\"doc-attr\" data-bw-name=\"data-theme\" data-bw-value=\"dark\" data-bw-remember=\"1\">Dark</button>\n")
     b.push_str("<button type=\"button\" class=\"theme-btn\" data-bw-tap=\"doc-attr\" data-bw-name=\"data-theme\" data-bw-value=\"light\" data-bw-remember=\"1\">Light</button>\n")
@@ -184,6 +216,7 @@ pub fn render_landing_page(raw_ctx_json: str) -> str {
     b.push_str("<nav class=\"mobile-nav\" aria-label=\"Section shortcuts\">\n")
     b.push_str("<a href=\"#teammates\">Teammates</a>\n")
     b.push_str("<a href=\"#machine\">Machine</a>\n")
+    b.push_str("<a href=\"#blood-lab\">Blood Lab</a>\n")
     b.push_str("<a href=\"#compare\">Compare</a>\n")
     b.push_str("<a href=\"#verify\">Verify</a>\n")
     b.push_str("<a href=\"/docs\">Docs</a>\n")
@@ -194,11 +227,13 @@ pub fn render_landing_page(raw_ctx_json: str) -> str {
     // 1. Monumental Centered Hero + Live Blood WASM Desktop Workspace
     b.push_str("<section id=\"top\" class=\"hero\">\n<div class=\"wrap\">\n")
     b.push_str("<div class=\"hero-head\">\n")
-    b.push_str("<span class=\"hero-eyebrow\"><span class=\"eyebrow-dot\"></span>Apple Silicon · Build ")
+    b.push_str("<span class=\"hero-eyebrow\"><span class=\"eyebrow-dot\"></span><span class=\"eyebrow-full\">Apple Silicon · Build ")
     b.push_str("${BUILD_NUMBER}")
     b.push_str(" (")
     b.push_str(APP_VERSION)
-    b.push_str(") · Live blood-web WASM</span>\n")
+    b.push_str(") · Live blood-web WASM</span><span class=\"eyebrow-short\">Apple Silicon · Build ")
+    b.push_str("${BUILD_NUMBER}")
+    b.push_str(" · Blood WASM</span></span>\n")
     b.push_str("<h1>Your local agent fleet, written in Blood.</h1>\n")
     b.push_str("<p class=\"hero-sub\">Run Codex and Claude teammates in isolated Business Spaces on macOS Metal. Zero Electron, read-only migration from Orca.dev and OpenBot, and ")
     b.push_str(tests_txt)
@@ -218,22 +253,17 @@ pub fn render_landing_page(raw_ctx_json: str) -> str {
     push_github_icon(mut b)
     b.push_str("<span>View on GitHub</span></a>\n")
     b.push_str("</div>\n")
-    b.push_str("<div class=\"hero-proof\">macOS 14+ Apple Silicon · Developer ID notarized · Try the live Blood 0.0.26 WASM workspace below</div>\n")
+    b.push_str("<div class=\"hero-proof\">macOS 14+ Apple Silicon · Developer ID notarized · <span class=\"nowrap-pair\"><button type=\"button\" class=\"xray-inline-btn\" data-xray-trigger=\"1\">Shift+B</button> Blood X-Ray</span></div>\n")
     b.push_str("</div>\n")
 
     b.push_str("<div class=\"hero-island-wrap\">\n")
     b.push_str(hero_island_html)
     b.push_str("\n</div>\n</div>\n</section>\n")
 
-    // 2. Needle-Felted Teammates Showcase (Rivaling Orca Bots)
+    // 2. Needle-Felted Teammates Showcase (Interactive Boop Island!)
     b.push_str("<section id=\"teammates\" class=\"section\">\n<div class=\"wrap\">\n")
-    b.push_str("<div class=\"mascot-peeks\" aria-hidden=\"true\">\n")
-    b.push_str("<img src=\"/brand/canon-128.png\" alt=\"\" width=\"68\" height=\"68\" />\n")
-    b.push_str("<img src=\"/brand/flick-128.png\" alt=\"\" width=\"68\" height=\"68\" />\n")
-    b.push_str("<img src=\"/brand/nib-128.png\" alt=\"\" width=\"68\" height=\"68\" />\n")
-    b.push_str("<img src=\"/brand/loupe-128.png\" alt=\"\" width=\"68\" height=\"68\" />\n")
-    b.push_str("</div>\n")
-    b.push_str("<div class=\"teammates-shell\">\n")
+    b.push_str(mascot_island_html)
+    b.push_str("\n<div class=\"teammates-shell\">\n")
     b.push_str("<div class=\"teammates-copy\">\n")
     b.push_str("<h2>Your local AI teammates, never trapped in one tab.</h2>\n")
     b.push_str("<p>Every teammate carries its own <code class=\"inline-code\">SOUL.md</code> role, searchable Direct and Bundled <code class=\"inline-code\">SKILL.md</code> packs, Keychain-isolated read-only connectors, and explicit approval guardrails.</p>\n")
@@ -243,10 +273,10 @@ pub fn render_landing_page(raw_ctx_json: str) -> str {
     b.push_str("<a href=\"/docs/migration\">Migrate from Orca or OpenBot ↗</a>\n")
     b.push_str("</div>\n</div>\n")
     b.push_str("<div class=\"teammate-cards\">\n")
-    b.push_str("<article class=\"teammate-card\"><div class=\"teammate-top\"><img src=\"/brand/canon-128.png\" alt=\"Canon\" width=\"34\" height=\"34\" /><div><strong>Canon</strong><span>Architecture · Blood core</span></div></div><p>Leads implementation, runs Blood checks, and coordinates parallel teammate waves across repositories.</p></article>\n")
-    b.push_str("<article class=\"teammate-card\"><div class=\"teammate-top\"><img src=\"/brand/flick-128.png\" alt=\"Flick\" width=\"34\" height=\"34\" /><div><strong>Flick</strong><span>Motion · Metal polish</span></div></div><p>Audits compact 550x460 and wide 1440x900 captures, typography rhythm, and 900ms anti-flash shell behavior.</p></article>\n")
-    b.push_str("<article class=\"teammate-card\"><div class=\"teammate-top\"><img src=\"/brand/nib-128.png\" alt=\"Nib\" width=\"34\" height=\"34\" /><div><strong>Nib</strong><span>Editorial · Docs &amp; llms.txt</span></div></div><p>Maintains operator migration guides, clean Markdown docs, and AI-native MCP endpoints with zero slop.</p></article>\n")
-    b.push_str("<article class=\"teammate-card\"><div class=\"teammate-top\"><img src=\"/brand/loupe-128.png\" alt=\"Loupe\" width=\"34\" height=\"34\" /><div><strong>Loupe</strong><span>Critique · Release gate</span></div></div><p>Runs independent zero-context visual and security checks before Developer ID signing and notarization.</p></article>\n")
+    b.push_str("<article class=\"teammate-card\" data-bot=\"canon\"><div class=\"teammate-top\"><img src=\"/brand/canon-128.png\" alt=\"Canon\" width=\"34\" height=\"34\" /><div><strong>Canon</strong><span>Architecture · Blood core</span></div></div><p>Leads implementation, runs Blood checks, and coordinates parallel teammate waves across repositories.</p></article>\n")
+    b.push_str("<article class=\"teammate-card\" data-bot=\"flick\"><div class=\"teammate-top\"><img src=\"/brand/flick-128.png\" alt=\"Flick\" width=\"34\" height=\"34\" /><div><strong>Flick</strong><span>Motion · Metal polish</span></div></div><p>Audits compact 550x460 and wide 1440x900 captures, typography rhythm, and 900ms anti-flash shell behavior.</p></article>\n")
+    b.push_str("<article class=\"teammate-card\" data-bot=\"nib\"><div class=\"teammate-top\"><img src=\"/brand/nib-128.png\" alt=\"Nib\" width=\"34\" height=\"34\" /><div><strong>Nib</strong><span>Editorial · Docs &amp; llms.txt</span></div></div><p>Maintains operator migration guides, clean Markdown docs, and AI-native MCP endpoints with zero slop.</p></article>\n")
+    b.push_str("<article class=\"teammate-card\" data-bot=\"loupe\"><div class=\"teammate-top\"><img src=\"/brand/loupe-128.png\" alt=\"Loupe\" width=\"34\" height=\"34\" /><div><strong>Loupe</strong><span>Critique · Release gate</span></div></div><p>Runs independent zero-context visual and security checks before Developer ID signing and notarization.</p></article>\n")
     b.push_str("</div>\n</div>\n</div>\n</section>\n")
 
     // 3. Island 2: Meet the Blood Agent Machine (Rivaling OpenBot's machine + Orca's bento)
@@ -256,6 +286,15 @@ pub fn render_landing_page(raw_ctx_json: str) -> str {
     b.push_str("<p>Click any control below. Every state change runs inside a zero-import Blood 0.0.26 WebAssembly module hydrated in place by <code class=\"inline-code\">anomalyco/blood-web</code>.</p>\n")
     b.push_str("</div>\n")
     b.push_str(machine_island_html)
+    b.push_str("\n</div>\n</section>\n")
+
+    // 3b. Island 3: Live Blood Pulse & Capability Lab (Canvas2d BWC2 + PCM Audio BWAU)
+    b.push_str("<section id=\"blood-lab\" class=\"section\">\n<div class=\"wrap\">\n")
+    b.push_str("<div class=\"section-head\">\n")
+    b.push_str("<h2>Written in Blood. Literally beating in your browser.</h2>\n")
+    b.push_str("<p>An arterial ECG drawn by Blood <code class=\"inline-code\">Canvas2d</code> <code class=\"inline-code\">BWC2</code>, a 24kHz heartbeat synthesized from raw Blood <code class=\"inline-code\">f32</code> PCM <code class=\"inline-code\">BWAU</code>, and a live <code class=\"inline-code\">caps: []</code> sandbox you can try to break.</p>\n")
+    b.push_str("</div>\n")
+    b.push_str(lab_island_html)
     b.push_str("\n</div>\n</section>\n")
 
     // 4. Authentic Metal Captures Gallery (Zero-WASM blood-tap Tier 1 tabs!)
@@ -489,7 +528,7 @@ pub fn render_landing_page(raw_ctx_json: str) -> str {
     // Concise FAQ (native <details name="faq">, 0 JS)
     b.push_str("<div class=\"faq-list\" style=\"margin-top:24px\">\n")
     b.push_str("<details class=\"faq-item\" name=\"faq\"><summary>Can I migrate from Orca.dev or OpenBot without touching my existing setup?</summary><p>Yes. Migration Studio and the native CLI open source folders and SQLite databases strictly read-only (<code class=\"inline-code\">mode=ro&amp;immutable=1</code>), strip all credentials, pause imported automations, and write a SHA-256 receipt so <code class=\"inline-code\">--migrate-rollback</code> can undo every imported item cleanly.</p></details>\n")
-    b.push_str("<details class=\"faq-item\" name=\"faq\"><summary>How much of this website actually runs in Blood?</summary><p>Every page, documentation guide, search endpoint, MCP server, and both interactive browser widgets (the Hero Workspace and Agent Machine) are written in Blood 0.0.26 (<code class=\"inline-code\">caps: []</code>) compiled to zero-import <code class=\"inline-code\">wasm32-unknown-unknown</code> using <code class=\"inline-code\">anomalyco/blood-web</code>.</p></details>\n")
+    b.push_str("<details class=\"faq-item\" name=\"faq\"><summary>How much of this website actually runs in Blood?</summary><p>Every page, documentation guide, search endpoint, MCP server, and all five interactive browser islands (Hero Workspace, Mascot Boop strip, Agent Machine, Blood Pulse &amp; Capability Lab, and Docs Pulse) are written in Blood 0.0.26 (<code class=\"inline-code\">caps: []</code>) compiled to zero-import <code class=\"inline-code\">wasm32-unknown-unknown</code> using <code class=\"inline-code\">anomalyco/blood-web</code>.</p></details>\n")
     b.push_str("<details class=\"faq-item\" name=\"faq\"><summary>How can my coding agent read the docs?</summary><p>Fetch <code class=\"inline-code\">/llms.txt</code>, <code class=\"inline-code\">/llms-full.txt</code>, any <code class=\"inline-code\">/docs/&lt;slug&gt;.md</code> URL, send <code class=\"inline-code\">Accept: text/markdown</code>, or point any MCP client at <code class=\"inline-code\">POST https://substrate.createsomething.agency/mcp</code>.</p></details>\n")
     b.push_str("</div>\n</div>\n</section>\n")
 

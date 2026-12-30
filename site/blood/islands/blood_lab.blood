@@ -90,10 +90,10 @@ priv fn blood_type_pitch(bt: BloodType) -> f32 {
 
 priv fn blood_type_heading_prefix(bt: BloodType) -> str {
     match bt {
-        .ONeg => "O- · Universal Donor",
-        .APos => "A+ · Native Metal",
-        .BPos => "B+ · BWOP v4",
-        .ABNeg => "AB- · Read-Only Migration",
+        .ONeg => "O− Universal Donor",
+        .APos => "A+ Native Metal",
+        .BPos => "B+ BWOP v4",
+        .ABNeg => "AB− Read-Only Migration",
     }
 }
 
@@ -449,10 +449,10 @@ pub fn lab_draw(s: LabState, mut v: web.View<LabMsg>) {
             }
 
             v.div(class: "lab-pills") { v =>
-                draw_blood_pill(s.blood_type, .ONeg, "bt-on", "O- · caps", mut v)
-                draw_blood_pill(s.blood_type, .APos, "bt-ap", "A+ · Metal", mut v)
-                draw_blood_pill(s.blood_type, .BPos, "bt-bp", "B+ · BWOP", mut v)
-                draw_blood_pill(s.blood_type, .ABNeg, "bt-ab", "AB- · ro", mut v)
+                draw_blood_pill(s.blood_type, .ONeg, "bt-on", "O− / caps", mut v)
+                draw_blood_pill(s.blood_type, .APos, "bt-ap", "A+ / Metal", mut v)
+                draw_blood_pill(s.blood_type, .BPos, "bt-bp", "B+ / BWOP", mut v)
+                draw_blood_pill(s.blood_type, .ABNeg, "bt-ab", "AB− / ro", mut v)
             }
 
             v.p(class: "lab-note") { v => v.text(blood_type_note(s.blood_type)) }
